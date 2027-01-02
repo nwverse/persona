@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -446,5 +447,33 @@ func TestTranslationShortcuts(t *testing.T) {
 	}
 	if _, err := ParseTranslation([]byte(`{"shortcuts": {"add": {"description": "` + strings.Repeat("a", 201) + `"}}}`)); err == nil || !strings.Contains(err.Error(), "shortcuts.add.description: at most 200 characters") {
 		t.Fatalf("201-rune description must fail, got %v", err)
+	}
+}
+
+func TestTranslationCloudHosts(t *testing.T) {
+	zh, err := ParseTranslation([]byte(`{"cloud_hosts": {"main": {"name": "示例主机", "custom_actions": {
+		"renew": {"title": "续期", "confirm": "续期一个月？"}, "probe": {"title": "检查", "confirm": "不该出现"}}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	own := CloudHostItem{ID: "main", Name: "Example Hosts", CustomActions: []wire.CloudCustomAction{
+		{ID: "renew", Title: "Renew", Safety: wire.CloudSafetyConfirm, Confirm: "Renew for a month?"},
+		{ID: "probe", Title: "Check", Safety: wire.CloudSafetyRead}}}
+	ts := Translations{i18n.ZhHans: zh}
+	got := ts.CloudHost(i18n.ZhHans, own)
+	if got.Name != "示例主机" || got.CustomActions[0].Title != "续期" || got.CustomActions[0].Confirm != "续期一个月？" || got.CustomActions[1].Title != "检查" {
+		t.Fatalf("zh-Hans = %+v", got)
+	}
+	if got.CustomActions[1].Confirm != "" || got.CustomActions[1].Safety != wire.CloudSafetyRead {
+		t.Fatalf("a translation added a confirmation: %+v", got.CustomActions[1])
+	}
+	if own.CustomActions[0].Title != "Renew" {
+		t.Fatal("the manifest's own item was changed")
+	}
+	if got := ts.CloudHost(i18n.En, own); got.Name != "Example Hosts" || got.CustomActions[0].Title != "Renew" {
+		t.Fatalf("en = %+v", got)
+	}
+	if _, err := ParseTranslation([]byte(`{"cloud_hosts": {"main": {"name": "` + strings.Repeat("a", 41) + `"}}}`)); err == nil || !strings.Contains(err.Error(), "cloud_hosts.main.name") {
+		t.Fatalf("a 41-rune name must fail, got %v", err)
 	}
 }

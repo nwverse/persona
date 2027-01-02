@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/cloudanswer"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -148,7 +149,7 @@ func (h *Manager) cloudCanonical(ext string) string {
 // instance stopped or taken back has none, and the start-and-reconnect compares the address it comes back with against
 // the one it last had (ip_changed).
 func cloudSeen(b wire.CloudBinding, p cloudProvider, inst wire.CloudInstance, now time.Time) wire.CloudBinding {
-	b.ProviderName, b.Vendor, b.DisplayName, b.State, b.SeenAt = p.name, p.vendor, inst.DisplayName, inst.State, now
+	b.ProviderName, b.Vendor, b.DisplayName, b.State, b.SeenAt = cmp.Or(p.ownName, p.name), p.vendor, inst.DisplayName, inst.State, now
 	if len(inst.PublicIps) > 0 {
 		b.PublicIp = inst.PublicIps[0]
 	}
@@ -209,15 +210,16 @@ func (h *Manager) cloudMachineView(ctx context.Context, lang i18n.Lang, m *Machi
 	if b == nil {
 		return wire.CloudMachine{Bound: false}, nil
 	}
-	out := wire.CloudMachine{Bound: true, Binding: b, Recovery: h.cloudRecoveryOf(mid)}
-	t, f := h.cloudTargetOf(b.Extension, b.Provider)
+	shown := h.cloudBindingIn(*b, lang)
+	out := wire.CloudMachine{Bound: true, Binding: &shown, Recovery: h.cloudRecoveryOf(mid)}
+	t, f := h.cloudTargetOf(lang, b.Extension, b.Provider)
 	if f == nil {
 		var inst wire.CloudInstance
 		if inst, f = h.cloudInstance(ctx, lang, t, wire.CloudInstanceRef{Account: b.Account, ID: b.Instance}, refresh); f == nil {
 			host := cloudHostOf(t.p, inst, mid)
 			out.Host = &host
 			h.cloudNoteSeen(ctx, []cloudSeenNote{{machineID: mid, p: t.p, inst: inst}})
-			seen := cloudSeen(*b, t.p, inst, time.Now().UTC())
+			seen := h.cloudBindingIn(cloudSeen(*b, t.p, inst, time.Now().UTC()), lang)
 			out.Binding = &seen
 			return out, nil
 		}
@@ -233,7 +235,7 @@ func (h *Manager) cloudBind(ctx context.Context, lang i18n.Lang, actor string, m
 	if h.store == nil {
 		return wire.CloudMachine{}, cloudStoreFailure(errCloudNoDatabase)
 	}
-	t, f := h.cloudTargetOf(in.Extension, in.Provider)
+	t, f := h.cloudTargetOf(lang, in.Extension, in.Provider)
 	if f != nil {
 		return wire.CloudMachine{}, f
 	}
@@ -268,7 +270,8 @@ func (h *Manager) cloudBind(ctx context.Context, lang i18n.Lang, actor string, m
 	h.cloudAudit(ctx, auditCloudBind, actor, t.p.extension, mid, t.p.contribution, in.Instance, "", "", cloudOutcomeDone)
 	h.logf("cloud: %s bound to an instance of %s/%s", mid, t.p.extension, t.p.contribution)
 	host := cloudHostOf(t.p, inst, mid)
-	return wire.CloudMachine{Bound: true, Binding: &b, Host: &host}, nil
+	shown := h.cloudBindingIn(b, lang)
+	return wire.CloudMachine{Bound: true, Binding: &shown, Host: &host}, nil
 }
 
 // cloudUnbind drops m's binding (none is not an error).
@@ -301,7 +304,7 @@ func (h *Manager) cloudUnbind(ctx context.Context, actor string, m *Machine) (wi
 }
 
 // cloudBound is m's binding with its provider, or why there is none to act on.
-func (h *Manager) cloudBound(ctx context.Context, m *Machine) (wire.CloudBinding, cloudTarget, *cloudFailure) {
+func (h *Manager) cloudBound(ctx context.Context, lang i18n.Lang, m *Machine) (wire.CloudBinding, cloudTarget, *cloudFailure) {
 	b, err := h.cloudBindingOf(ctx, wire.CloudMachineID(m.cfg.ID))
 	if err != nil {
 		return wire.CloudBinding{}, cloudTarget{}, cloudStoreFailure(err)
@@ -309,7 +312,7 @@ func (h *Manager) cloudBound(ctx context.Context, m *Machine) (wire.CloudBinding
 	if b == nil {
 		return wire.CloudBinding{}, cloudTarget{}, cloudFail(http.StatusNotFound, codeCloudNotBound, cloudErr("not_bound", i18n.Args{"machine": m.name()}))
 	}
-	t, f := h.cloudTargetOf(b.Extension, b.Provider)
+	t, f := h.cloudTargetOf(lang, b.Extension, b.Provider)
 	return *b, t, f
 }
 
@@ -336,7 +339,7 @@ func (h *Manager) cloudAct(ctx context.Context, lang i18n.Lang, actor string, m 
 		(in.Name != "" && in.Action != wire.CloudActionKindSnapshotCreate) {
 		return wire.CloudActionOutcome{}, bad
 	}
-	b, t, f := h.cloudBound(ctx, m)
+	b, t, f := h.cloudBound(ctx, lang, m)
 	if f != nil {
 		return wire.CloudActionOutcome{}, f
 	}
@@ -423,22 +426,22 @@ func (h *Manager) cloudAct(ctx context.Context, lang i18n.Lang, actor string, m 
 	}
 	if res.Status == wire.CloudActionStatusRefused {
 		f := cloudFail(http.StatusUnprocessableEntity, codeCloudRefused, cloudErr("refused", i18n.Args{"name": t.p.name}))
-		f.detail = cloudLine(res.Message, cloudProviderWordsMost)
+		f.detail = cloudanswer.Line(res.Message, cloudProviderWordsMost)
 		return failed(f)
 	}
-	out := wire.CloudActionOutcome{Status: res.Status, Message: cloudLine(res.Message, cloudTextMost)}
+	out := wire.CloudActionOutcome{Status: res.Status, Message: cloudanswer.Line(res.Message, cloudTextMost)}
 	if res.Instance != nil && res.Instance.Account == ref.Account && res.Instance.ID == ref.ID {
 		after := cloudCheckInstance(t.p, *res.Instance)
 		host := cloudHostOf(t.p, after, mid)
 		out.Host = &host
 		h.cloudNoteSeen(wctx, []cloudSeenNote{{machineID: mid, p: t.p, inst: after}})
 	}
-	if cloudLink(res.URL) {
+	if cloudanswer.Link(res.URL) {
 		out.URL, out.ExpiresAt = res.URL, res.ExpiresAt
 	}
 	if res.Snapshot != nil {
 		s := *res.Snapshot
-		s.Name = cloudLine(s.Name, cloudSnapshotNameMost)
+		s.Name = cloudanswer.Line(s.Name, cloudSnapshotNameMost)
 		out.Snapshot = &s
 	}
 	switch {
@@ -462,7 +465,7 @@ func (h *Manager) cloudAct(ctx context.Context, lang i18n.Lang, actor string, m 
 // cloudSnapshots are the snapshots of the instance m is bound to, newest first: asked only when the instance offers
 // snapshot_list.
 func (h *Manager) cloudSnapshots(ctx context.Context, lang i18n.Lang, m *Machine) (wire.CloudSnapshots, *cloudFailure) {
-	b, t, f := h.cloudBound(ctx, m)
+	b, t, f := h.cloudBound(ctx, lang, m)
 	if f != nil {
 		return wire.CloudSnapshots{}, f
 	}
@@ -484,7 +487,7 @@ func (h *Manager) cloudSnapshots(ctx context.Context, lang i18n.Lang, m *Machine
 	}
 	out := wire.CloudSnapshots{Snapshots: []wire.CloudSnapshot{}}
 	for _, s := range list.Snapshots {
-		s.Name = cloudLine(s.Name, cloudSnapshotNameMost)
+		s.Name = cloudanswer.Line(s.Name, cloudSnapshotNameMost)
 		out.Snapshots = append(out.Snapshots, s)
 	}
 	return out, nil

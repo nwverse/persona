@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import plistlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -96,6 +97,81 @@ class PersonaServiceEnvironmentTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('restarts once no conversation is busy', result.stdout)
             self.assertIn('--user kill -s HUP --kill-who=main persona-node.service', calls.read_text().splitlines())
+
+    def test_node_launchd_shell_syntax(self):
+        result = subprocess.run([host_bash.bash(), '-n', str(SCRIPT)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_heal_linux_node_scrub_delimiters(self):
+        text = SCRIPT.read_text()
+        match = re.search(r"_HEAL_CHANGED=\$\(.*?python3 - <<'PY'\n(.*?)\nPY\n\)", text, re.DOTALL)
+        self.assertIsNotNone(match, 'heal_linux_node python heredoc not found')
+        source = match.group(1)
+        prefix = source.split('\nchanged = False\n', 1)[0]
+        self.assertIn('def scrub(text):', prefix)
+        with tempfile.TemporaryDirectory() as directory:
+            env = {
+                '_HEAL_DIR': directory,
+                '_HEAL_CANONICAL': 'persona-node',
+                '_HEAL_LEGACY_LIST': 'legacy-node',
+                '_PERSONA_LEGACY_PREFIX': 'LEGACY_',
+                '_PERSONA_LEGACY_DAEMON_BIN': 'legacyd',
+                '_PERSONA_LEGACY_LINK_BIN': 'legacy-link',
+            }
+            old_env = {k: os.environ.get(k) for k in env}
+            try:
+                os.environ.update(env)
+                namespace = {}
+                exec(compile(prefix, str(SCRIPT), 'exec'), namespace)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            scrub = namespace['scrub']
+
+            sample = '\n'.join([
+                '[Service]',
+                'Environment=PERSONA_HOME=/canon',
+                'Environment=LEGACY_HOME=/dup',
+                'Environment="PERSONA_HUB_EDGE=1"',
+                'Environment="LEGACY_HUB_EDGE=2"',
+                "Environment='PERSONA_HUB_SOCKET=/s'",
+                "Environment='LEGACY_HUB_SOCKET=/old'",
+                'Environment=XLEGACY_LOCAL_NODE=keep',
+                'Environment=LEGACY_LOCAL_NODE=1',
+                'Environment="LEGACY_SPLIT_PROGRAMS=1"',
+                "Environment='LEGACY_NODE_PREVENT_IDLE_SLEEP=0'",
+                'Environment=A=1\tLEGACY_HOME=/tabdup',
+                'ExecStart="/opt/bin/legacyd" node --attach',
+                "ExecStart='/opt/bin/legacyd' node --attach",
+                'ExecStart=/opt/bin/legacyd --flag',
+                'ExecStart=/opt/bin/legacyd',
+                'ExecStart=/opt/bin/legacyd-other',
+                'ExecStart=/opt/bin/legacy-link\t--run',
+                '',
+            ])
+            got = scrub(sample)
+            expected = '\n'.join([
+                '[Service]',
+                'Environment=PERSONA_HOME=/canon',
+                'Environment="PERSONA_HUB_EDGE=1"',
+                "Environment='PERSONA_HUB_SOCKET=/s'",
+                'Environment=XLEGACY_LOCAL_NODE=keep',
+                'Environment=PERSONA_LOCAL_NODE=1',
+                'Environment="PERSONA_SPLIT_PROGRAMS=1"',
+                "Environment='PERSONA_NODE_PREVENT_IDLE_SLEEP=0'",
+                'Environment=A=1\tPERSONA_HOME=/tabdup',
+                'ExecStart="/opt/bin/personad" node --attach',
+                "ExecStart='/opt/bin/personad' node --attach",
+                'ExecStart=/opt/bin/personad --flag',
+                'ExecStart=/opt/bin/personad',
+                'ExecStart=/opt/bin/legacyd-other',
+                'ExecStart=/opt/bin/persona-link\t--run',
+                '',
+            ])
+            self.assertEqual(got, expected)
 
 
 if __name__ == '__main__':
