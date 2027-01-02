@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -143,6 +145,16 @@ func (p pendingWrite) target(e *kb.Engine) (string, int64, string, map[string]in
 		return "", 0, "", nil, nil, kb.ErrNotFound
 	}
 	id, _ := e.ResolveEntityID(a.Kind, a.ID, nil)
+	// An implicit project create derives its directory slug from name, not the
+	// raw id; watch that slug so create/delete/recreate is detected.
+	if a.Kind == kb.KindProject {
+		var update updateArgs
+		if json.Unmarshal(p.Args, &update) == nil && strings.TrimSpace(update.Name) != "" {
+			if slug := kb.Slug(update.Name); slug != "" && slug != id && !entityFileExists(e, a.Kind, id) {
+				id = slug
+			}
+		}
+	}
 	if e.ArchiveHidden(a.Kind, id) {
 		return "", 0, "", nil, nil, kb.ErrNotFound
 	}
@@ -207,15 +219,22 @@ func relationEndpointGenerations(e *kb.Engine, raw json.RawMessage) map[string]s
 		out[kind+"/"+resolved] = entityGeneration(primaryEntityPath(e, kind, resolved))
 	}
 	add(a.Kind, a.ID)
-	for _, arg := range a.RelationsAdd {
-		if kind, id, ok := kbrel.SplitRef(arg.To); ok {
-			add(kind, id)
+	pinTarget := func(relationKind, target string) {
+		// resolveRelationTarget accepts bare ids and display names and returns
+		// the canonical kind/id; bare targets must be pinned too.
+		ref, err := resolveRelationTarget(e, a.Kind, relationKind, target, false)
+		if err != nil {
+			return
+		}
+		if targetKind, targetID, ok := kbrel.SplitRef(ref); ok {
+			add(targetKind, targetID)
 		}
 	}
+	for _, arg := range a.RelationsAdd {
+		pinTarget(arg.Kind, arg.To)
+	}
 	for _, arg := range a.RelationsRemove {
-		if kind, id, ok := kbrel.SplitRef(arg.To); ok {
-			add(kind, id)
-		}
+		pinTarget(arg.Kind, arg.To)
 	}
 	return out
 }
@@ -229,6 +248,9 @@ func primaryEntityPath(e *kb.Engine, kind, id string) string {
 
 // entityGeneration reads the stable creation marker from the primary entity
 // JSON. Projects, chats, people and topics use "created"; items use "seen".
+// Entities without either marker (people) fall back to a hash of the metadata,
+// which changes across delete/recreate even though profile-only sidecar
+// writes leave meta.json untouched.
 func entityGeneration(path string) string {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -243,7 +265,13 @@ func entityGeneration(path string) string {
 			return string(bytes.TrimSpace(value))
 		}
 	}
-	return ""
+	sum := sha256.Sum256(raw)
+	return "meta:" + hex.EncodeToString(sum[:8])
+}
+
+func entityFileExists(e *kb.Engine, kind, id string) bool {
+	_, err := os.Stat(primaryEntityPath(e, kind, id))
+	return err == nil
 }
 
 // sidecarFiles lists whole-value files that user updates replace without

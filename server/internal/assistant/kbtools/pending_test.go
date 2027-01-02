@@ -310,7 +310,7 @@ func TestPendingRelationsDoNotCrossEndpointReincarnation(t *testing.T) {
 	h := newHost(t)
 	seedRelationToolEntities(t, h)
 	ctx := failedInspection(relationToolContext(), errors.New("unavailable"))
-	if _, err := callKBRelations(h, ctx, `{"kind":"people","id":"alice","relations_add":[{"kind":"owns","to":"projects/atlas","basis":"Queued basis"}]}`); err != nil {
+	if _, err := callKBRelations(h, ctx, `{"kind":"people","id":"alice","relations_add":[{"kind":"owns","to":"atlas","basis":"Queued basis"}]}`); err != nil {
 		t.Fatal(err)
 	}
 	RetryPendingWrites(t.Context(), h.e, pendingTables, writableTrack,
