@@ -27,8 +27,10 @@
 /apple/Packages/PersonaWire/ @chyroc @szupzj18
 /apple/Packages/TasksKernel/Sources/TasksKernel/ @chyroc @szupzj18
 /apple/Persona/App/Modules.swift @chyroc @szupzj18
-/native/app-core/ @chyroc @szupzj18
-/native/terminal-vt/ @chyroc @szupzj18
+/native/ @chyroc @szupzj18
+/native/iphone-bridge/
+/native/persona-screen/
+/native/pico-spatial-cockpit/
 /schema/core-paths.txt @chyroc @szupzj18
 /schema/module-classification.txt @chyroc @szupzj18
 /schema/module.schema.json @chyroc @szupzj18
