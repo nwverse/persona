@@ -182,6 +182,9 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectPrefScope', 'persona_core_project_pref_scope',
                                'Java_persona_core_rustcore_NativeBridge_projectFileTypesExt', 'persona_core_project_file_types_ext',
                                'Java_persona_core_rustcore_NativeBridge_projectFileTypes', 'persona_core_project_file_types',
+                               'Java_persona_core_rustcore_NativeBridge_projectTimelineHighlights', 'persona_core_project_timeline_highlights',
+                               'Java_persona_core_rustcore_NativeBridge_projectTodoWait', 'persona_core_project_todo_wait',
+                               'Java_persona_core_rustcore_NativeBridge_projectOnboarding', 'persona_core_project_onboarding',
                                'Java_persona_core_rustcore_NativeBridge_projectAgentBots', 'persona_core_project_agent_bots',
                                'Java_persona_core_rustcore_NativeBridge_projectAttention', 'persona_core_project_attention'):
                     lib.write_text(valid + symbol + '\n')

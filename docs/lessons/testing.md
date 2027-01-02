@@ -838,6 +838,28 @@ An unrecognized transcript line returns the four JSON bytes `null`. Compare the 
 assert that the C buffer or JNI string is present. In the ArkTS decoder, only `undefined` asks for a fallback.
 Replaying a known user line with a fallback that fails the test catches accidental `null` coalescing.
 
+## Preserve empty output in timeline receipt comparisons (#52876)
+
+A result ending in `Output:` and a newline after a timestamp header is empty to the Go reader. Trimming
+before removing that header leaves the word `Output:` in the older HarmonyOS decision reader. Pass the original
+bytes to each reader and pin both results for question and plan tools. Trimming in the test adapter hides the difference.
+
+Keep repeated receipt fields in the original result text. Parsing that text into a map before the Go comparison
+loses case-folded key order, nulls after a set value and earlier type errors. Compare both overwrite directions,
+then clear one field while a different dismissal is still set. The older TypeScript reader uses `JSON.parse`
+and can legitimately disagree with Go on the same bytes.
+
+For old supervision messages compare both the raw transcript and the hub-annotated items. The raw classifier can
+recover the source without recovering the user level. `transcripttext.Project` preserves both, so a decision-only
+round marked for the owner survives on the client. Replay the same text with an app ID, a restart ID and a logical
+relay ID: only the right delivery restores a missing recovery or approval marker. Check queued blocks on both sides
+of a wake, since entry membership alone does not determine which turn receives the promotion.
+
+Keep a followup's source separate from whether it continues existing work. Test a starred continuation alone,
+then add a second block under the same entry ID. The first block still supplies the origin if its sibling makes
+that entry visible. A skipped group leaves the preceding turn open; a hidden independent exchange closes it.
+The hub can also recognize a stopped task notice that the older cache reader must leave alone.
+
 ## Compare slot and time values as numbers, not JSON spellings (#52893)
 
 The reference can write a depth as `2` and the same coordinate as `2.0`. Compare numeric leaves within the

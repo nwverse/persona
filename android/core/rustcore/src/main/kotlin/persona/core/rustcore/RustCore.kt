@@ -262,6 +262,13 @@ internal object NativeBridge {
     /** Raw bytes to a JSON MIME string. A successful unknown type is two quotes, never an empty result. */
     @JvmStatic external fun projectFileTypes(head: ByteArray): String
 
+    /** Off-thread host/debug replays only. Failure is an empty string; a successful non-wait is JSON null. */
+    @JvmStatic external fun projectTimelineHighlights(input: String): String
+
+    @JvmStatic external fun projectTodoWait(input: String): String
+
+    @JvmStatic external fun projectOnboarding(input: String): String
+
     /** Projects a session_state or hub_state fixture through the pure host adapter. No runtime handle needed. */
     @JvmStatic external fun projectState(input: String): String
 

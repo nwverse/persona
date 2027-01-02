@@ -244,6 +244,14 @@ impl<'de> Deserialize<'de> for Time {
     }
 }
 
+impl Serialize for Time {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let utc =
+            crate::turns::timestamp_text(self.0).ok_or_else(|| serde::ser::Error::custom("UTC year out of range"))?;
+        s.serialize_str(&utc)
+    }
+}
+
 /// The Go fixture readers use time.Time. Accept its single-digit hour and
 /// comma fraction, but require uppercase T/Z. Also return the local spelling
 /// so the session summary keeps its offset without using a time zone database.
@@ -301,6 +309,11 @@ pub(super) fn optional_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D
     Option::<Text>::deserialize(d)?
         .map(|s| T::deserialize(s.0.as_ref().into_deserializer()))
         .transpose()
+}
+
+/// `serde(default)` permits an omitted key; a present key must have the declared shape, never null.
+pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 /// Keep a future kind verbatim for display. It is never evidence of a known card action.

@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-mod text;
+pub(crate) mod text;
 pub(crate) mod tools;
 
 use std::collections::{HashMap, HashSet};
@@ -54,7 +54,7 @@ struct ToolId(String);
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-enum Role {
+pub(crate) enum Role {
     User,
     Assistant,
     System,
@@ -64,7 +64,7 @@ enum Role {
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-enum Kind {
+pub(crate) enum Kind {
     Text,
     Image,
     ToolUse,
@@ -177,8 +177,11 @@ enum Fold {
 // ItemSource accepts a reaction only when both persisted IDs bind it to the delivery.
 // StructuredItemSource also recognizes scheduler segments, for display only. Neither
 // a pasted source nor a contradictory relay ID can establish that provenance.
-fn legacy_source(id: &str, meta: crate::projection_input::MessageSource) -> Option<Source> {
-    let kind = Origin::deserialize(Value::String(meta.kind)).ok()?;
+fn bound_origin(id: &str, meta: &crate::projection_input::MessageSource) -> Option<Origin> {
+    let kind = Origin::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(
+        &meta.kind,
+    ))
+    .ok()?;
     let relay = &meta.relay_id;
     let bound = if id.is_empty() {
         kind != Origin::Reaction || relay.is_empty() || *relay == meta.reaction_id
@@ -194,8 +197,17 @@ fn legacy_source(id: &str, meta: crate::projection_input::MessageSource) -> Opti
     } else {
         kind == Origin::Conversation && id.starts_with("persona-a2a-") && relay == id
     };
-    bound.then_some(Source {
-        kind,
+    bound.then_some(kind)
+}
+
+// The compact transcript reader uses ItemSource, not the structured history reader.
+pub(crate) fn matches_delivery(id: &str, meta: &crate::projection_input::MessageSource) -> bool {
+    !id.starts_with("segment-once:sched-") && bound_origin(id, meta).is_some()
+}
+
+fn legacy_source(id: &str, meta: crate::projection_input::MessageSource) -> Option<Source> {
+    Some(Source {
+        kind: bound_origin(id, &meta)?,
         title: meta.title,
         owner_quoted: Some(meta.owner_quoted),
         owner_subscribed: Some(meta.owner_subscribed),

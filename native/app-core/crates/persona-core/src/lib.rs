@@ -10,6 +10,7 @@ mod fold_input;
 mod frame_replay;
 mod go_unicode;
 mod hub_url;
+mod legacy_notice;
 mod markdown_syntax;
 #[cfg_attr(
     any(
@@ -92,6 +93,7 @@ pub mod navigation;
 pub mod needs_you;
 #[cfg(feature = "lookup-background-presets")]
 pub mod onboard_presets;
+pub mod onboarding;
 #[cfg(feature = "chat-replay")]
 pub mod passed_up_cards;
 #[cfg(feature = "lookup-background-presets")]
@@ -135,9 +137,11 @@ pub mod stream_repair;
 pub mod sync;
 pub mod task_index;
 pub mod time_rule;
+pub mod timeline_highlights;
 pub mod todo_counts;
 #[cfg(feature = "snapshot-replay")]
 pub mod todo_push;
+pub mod todo_wait;
 pub mod todo_writes;
 pub mod token_count;
 #[cfg(feature = "tool-names")]

@@ -253,6 +253,14 @@ PersonaCoreBytes persona_core_project_attention_decay(const uint8_t *input, size
 // {operation: "decode", hex} -> fields and canonical hex; "encode" takes fields and returns a hex string.
 // A record refusal returns {error: check}, distinct from an empty buffer.
 PersonaCoreBytes persona_core_project_screen_input(const uint8_t *input, size_t length);
+// Off-thread host replays, not Android Release exports. Input and output are UTF-8 JSON.
+// {items, pending_tool_use_ids?, starred_item_ids?, receipt_reader?} or {inputs, stars} -> {inputs}.
+// Optional origin_format: display (default) or wire. Only the cold overlay accepts raw saved stars.
+PersonaCoreBytes persona_core_project_timeline_highlights(const uint8_t *input, size_t length);
+// {now, todo, sessions?, steps?} -> waiting reason or the four bytes null. An empty buffer is an error.
+PersonaCoreBytes persona_core_project_todo_wait(const uint8_t *input, size_t length);
+// {enabled, operations} -> ordered replies with cumulative writes. Restart restores bytes and has no reply.
+PersonaCoreBytes persona_core_project_onboarding(const uint8_t *input, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);

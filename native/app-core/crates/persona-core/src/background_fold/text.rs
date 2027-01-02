@@ -5,7 +5,7 @@ use super::{Item, Kind, Role};
 use crate::projection_input::{attribute_tails, is_relay, title_marker};
 use crate::turns::leading_context;
 
-pub(super) struct Opening<'a> {
+pub(crate) struct Opening<'a> {
     pub body: &'a str,
     pub source: Option<&'a str>,
     pub relay: bool,
@@ -13,7 +13,7 @@ pub(super) struct Opening<'a> {
 }
 
 /// Only the block immediately after the first complete relay can carry the owner's own words.
-pub(super) fn opening(text: &str) -> Opening<'_> {
+pub(crate) fn opening(text: &str) -> Opening<'_> {
     let mut opening = Opening {
         body: text,
         source: None,
@@ -48,7 +48,7 @@ fn owner_quote(attrs: &str) -> bool {
 
 /// Only the distinctions from prompts.ParseInjected needed for a settled background round.
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum Prompt {
+pub(crate) enum Prompt {
     User,
     Supervision,
     Followup,
@@ -67,37 +67,41 @@ impl Item {
                 _ => Prompt::Other,
             });
         }
-        let (head, rest) = body.split_once('\n').unwrap_or((body, ""));
-        if crate::turns::supervision_template(body) {
-            // The first exact level belongs to the digest. A task may quote another one later.
-            for line in rest.split('\n') {
-                match line.trim_end_matches([' ', '\t', '\r']) {
-                    r#"<persona-supervision level="user" />"# => return Some(Prompt::User),
-                    r#"<persona-supervision level="info" />"# | r#"<persona-supervision level="triage" />"# => break,
-                    _ => (),
-                }
-            }
-            return Some(Prompt::Supervision);
-        }
-        if !rest.trim().is_empty()
-            && (matches!(head, "<persona-limit-continue />" | "<persona-limit-fallback />")
-                || head.starts_with("<persona-wake>") && title_marker(head, "wake"))
-        {
-            return Some(Prompt::Continuation);
-        }
-        // i18n-ignore: historical usage-limit, wake and scheduled-run templates.
-        if head.starts_with("⏰（Persona 叫你接着做）订阅的用量额度已经重置了") {
-            return Some(Prompt::Continuation);
-        }
-        if head.starts_with('⏰') && crate::cache_window::automatic_prompt(body) {
-            return Some(if head.starts_with("⏰（") {
-                Prompt::Continuation
-            } else {
-                Prompt::Followup
-            });
-        }
-        None
+        legacy_prompt(body)
     }
+}
+
+pub(crate) fn legacy_prompt(body: &str) -> Option<Prompt> {
+    let (head, rest) = body.split_once('\n').unwrap_or((body, ""));
+    if crate::turns::supervision_template(body) {
+        // The first exact level belongs to the digest. A task may quote another one later.
+        for line in rest.split('\n') {
+            match line.trim_end_matches([' ', '\t', '\r']) {
+                r#"<persona-supervision level="user" />"# => return Some(Prompt::User),
+                r#"<persona-supervision level="info" />"# | r#"<persona-supervision level="triage" />"# => break,
+                _ => (),
+            }
+        }
+        return Some(Prompt::Supervision);
+    }
+    if !rest.trim().is_empty()
+        && (matches!(head, "<persona-limit-continue />" | "<persona-limit-fallback />")
+            || head.starts_with("<persona-wake>") && title_marker(head, "wake"))
+    {
+        return Some(Prompt::Continuation);
+    }
+    // i18n-ignore: historical usage-limit, wake and scheduled-run templates.
+    if head.starts_with("⏰（Persona 叫你接着做）订阅的用量额度已经重置了") {
+        return Some(Prompt::Continuation);
+    }
+    if head.starts_with('⏰') && crate::cache_window::automatic_prompt(body) {
+        return Some(if head.starts_with("⏰（") {
+            Prompt::Continuation
+        } else {
+            Prompt::Followup
+        });
+    }
+    None
 }
 
 const INTERRUPTED: &str = "已中断"; // i18n-ignore: transcript.InterruptedNotice

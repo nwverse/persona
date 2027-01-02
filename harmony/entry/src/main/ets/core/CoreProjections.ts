@@ -118,6 +118,10 @@ export interface CoreProjectionHooks {
   coreProjectPrefScope?: (input: string) => string;
   coreProjectFileTypesExt?: (input: string) => string;
   coreProjectFileTypes?: (head: Uint8Array) => string;
+  /** Off-thread replay only. These hooks do not replace live server projections or write settings. */
+  coreProjectTimelineHighlights?: (input: string) => string;
+  coreProjectTodoWait?: (input: string) => string;
+  coreProjectOnboarding?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -218,6 +222,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectPrefScope) next.coreProjectPrefScope = source.coreProjectPrefScope;
   if (source.coreProjectFileTypesExt) next.coreProjectFileTypesExt = source.coreProjectFileTypesExt;
   if (source.coreProjectFileTypes) next.coreProjectFileTypes = source.coreProjectFileTypes;
+  if (source.coreProjectTimelineHighlights) next.coreProjectTimelineHighlights = source.coreProjectTimelineHighlights;
+  if (source.coreProjectTodoWait) next.coreProjectTodoWait = source.coreProjectTodoWait;
+  if (source.coreProjectOnboarding) next.coreProjectOnboarding = source.coreProjectOnboarding;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -354,6 +361,9 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectPrefScope) merged.coreProjectPrefScope = hooks.coreProjectPrefScope;
   if (hooks.coreProjectFileTypesExt) merged.coreProjectFileTypesExt = hooks.coreProjectFileTypesExt;
   if (hooks.coreProjectFileTypes) merged.coreProjectFileTypes = hooks.coreProjectFileTypes;
+  if (hooks.coreProjectTimelineHighlights) merged.coreProjectTimelineHighlights = hooks.coreProjectTimelineHighlights;
+  if (hooks.coreProjectTodoWait) merged.coreProjectTodoWait = hooks.coreProjectTodoWait;
+  if (hooks.coreProjectOnboarding) merged.coreProjectOnboarding = hooks.coreProjectOnboarding;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;
@@ -636,6 +646,19 @@ export function projectUsageWindowsOrFallback<T>(input: string, decode: (json: s
 export function projectAgentNamesOrFallback<T>(input: string, decode: (json: string) => T | undefined,
   pureTS: () => T, cache?: BackgroundProjection): T {
   return replayOrFallback(reader(cache, activeHooks.coreProjectAgentNames), input, decode, pureTS);
+}
+
+export function projectTimelineHighlightsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectTimelineHighlights, input, decode, pureTS);
+}
+
+/** A decoded null means the row is not waiting. Only undefined asks for the caller's reader. */
+export function projectTodoWaitOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectTodoWait, input, decode, pureTS);
+}
+
+export function projectOnboardingOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectOnboarding, input, decode, pureTS);
 }
 
 export function projectTodoCountsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {

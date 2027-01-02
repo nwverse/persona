@@ -752,6 +752,36 @@ pub unsafe extern "C" fn persona_core_project_file_types(head: *const u8, length
     .unwrap_or_else(PersonaCoreBytes::empty)
 }
 
+/// Extract compact turn highlights or overlay one cold session's stars.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_timeline_highlights(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::timeline_highlights::project_json) }
+}
+
+/// A non-waiting row returns owned JSON `null`.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_todo_wait(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::todo_wait::project_json) }
+}
+
+/// Replay owner setup without reading or modifying persistent settings.
+///
+/// # Safety
+/// Non-null `input` must be readable and immutable for `length` bytes during the call.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_onboarding(input: *const u8, length: usize) -> PersonaCoreBytes {
+    unsafe { replay_json(input, length, persona_core_domain::onboarding::project_json) }
+}
+
 /// Borrow raw, straight RGBA8 rather than a JSON pixel array. Check the byte budget before making a slice.
 ///
 /// # Safety
