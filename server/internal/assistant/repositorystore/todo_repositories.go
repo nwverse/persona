@@ -12,6 +12,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/bgjob/jobstore"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/frontlane"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/frontlane/claimstore"
 	"github.com/nwverse/persona/server/internal/assistant/externalsourcestore"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
@@ -37,7 +39,11 @@ type kbEventStore = eventstore.Store
 type usageStore = usagestore.Store
 type workflowBudgetStore = budgetstore.Store
 type sentStore = sentstore.Store
+type frontLaneStore = claimstore.Store
 type subStore = substore.Store
+
+// The front lane reaches its claims through the manager's store (assistant/route.go).
+var _ frontlane.Store = (*Store)(nil)
 
 // Store adds repository persistence to the manager's ordinary database store.
 // Embedding preserves every unrelated assistant store capability on the same connection pool.
@@ -51,6 +57,7 @@ type Store struct {
 	*workflowBudgetStore
 	*sentStore
 	*subStore
+	*frontLaneStore
 
 	repoListGen atomic.Uint64
 	repoListMu  sync.RWMutex
@@ -91,7 +98,7 @@ func selectRepoSnapshot(byTodo map[string][]repository.TaskRepository, ids []str
 // New wraps the assistant manager's database without opening another pool.
 func New(database *db.DB) *Store {
 	database.UseTodoState(statestore.Machine{})
-	return &Store{DB: database, Store: externalsourcestore.New(database), bgJobStore: jobstore.New(database), workspaceBoardStore: boardstore.New(database), kbEventStore: eventstore.NewFromDB(database), usageStore: usagestore.NewFromDB(database), workflowBudgetStore: budgetstore.NewFromDB(database), sentStore: sentstore.NewFromDB(database), subStore: substore.NewFromDB(database)}
+	return &Store{DB: database, Store: externalsourcestore.New(database), bgJobStore: jobstore.New(database), workspaceBoardStore: boardstore.New(database), kbEventStore: eventstore.NewFromDB(database), usageStore: usagestore.NewFromDB(database), workflowBudgetStore: budgetstore.NewFromDB(database), sentStore: sentstore.NewFromDB(database), subStore: substore.NewFromDB(database), frontLaneStore: claimstore.New(database)}
 }
 
 // The database carries binding and link provenance alongside the existing wire fields.
