@@ -426,7 +426,7 @@ func TestDispositionConnectorManagedLedgerGrantValidation(t *testing.T) {
 		{"type_wrong_case", []string{"leader"}, "scheduled", mkGrant("LOCAL_REVOCABLE", dispositionLedgerID, "write", 1), validWrite1},
 		{"resource_empty", []string{"leader"}, "scheduled", mkGrant("local_revocable", "", "write", 1), validWrite1},
 		{"resource_mismatch", []string{"leader"}, "scheduled", mkGrant("local_revocable", "other-ledger", "write", 1), validWrite1},
-		{"resource_padded", []string{"leader"}, "scheduled", mkGrant("local_revocable", " "+dispositionLedgerID+" ", "write", 1), validWrite1},
+		{"resource_padded", []string{"leader"}, "scheduled", mkGrant("local_revocable", " " + dispositionLedgerID + " ", "write", 1), validWrite1},
 		{"resource_and_arg_both_wrong", []string{"leader"}, "scheduled", mkGrant("local_revocable", "other-ledger", "write", 1),
 			dispositionArgs{LedgerID: "other-ledger", Decisions: validWrite1.Decisions}},
 		{"op_write_with_undo_grant", []string{"leader"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "undo", 1), validWrite1},
@@ -458,13 +458,9 @@ func TestDispositionConnectorManagedLedgerGrantValidation(t *testing.T) {
 		}},
 		{"grant_valid_but_worker_role", []string{"worker"}, "scheduled", mkGrant("local_revocable", dispositionLedgerID, "write", 1), validWrite1},
 		{"grant_blocks_route_without_scheduled_turn_source", []string{"main"}, nil, mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{
-				Action: "route", CorrectionIDs: []string{e.ID}, Destination: "project", Target: "synth", Landed: "recorded",
-			}}}},
+			dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{Action: "route", CorrectionIDs: []string{e.ID}, Destination: "project", Target: "synth", Landed: "recorded"}}}},
 		{"grant_blocks_route_with_interactive_turn_source", []string{"main"}, "interactive", mkGrant("local_revocable", dispositionLedgerID, "write", 1),
-			dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{
-				Action: "route", CorrectionIDs: []string{e.ID}, Destination: "space", Target: "synth", Landed: "recorded",
-			}}}},
+			dispositionArgs{LedgerID: dispositionLedgerID, Decisions: []dispositionDecision{{Action: "route", CorrectionIDs: []string{e.ID}, Destination: "space", Target: "synth", Landed: "recorded"}}}},
 		{"grant_blocks_route_empty_fields", []string{"main"}, nil, mkGrant("local_revocable", dispositionLedgerID, "write", 1),
 			map[string]any{"ledger_id": dispositionLedgerID, "decisions": []map[string]any{{"action": "route", "correction_ids": []string{e.ID}}}}},
 		{"grant_blocks_destination_without_scheduled", []string{"main"}, nil, mkGrant("local_revocable", dispositionLedgerID, "write", 1),
@@ -604,8 +600,7 @@ func TestDispositionConnectorWithoutManagedLedgerGrantMatchesLegacyByteForByte(t
 		LedgerID: dispositionLedgerID,
 		Decisions: []dispositionDecision{{
 			Action: "route", RuleID: "rule-legacy-route", ExpectedRevision: dispRev(0),
-			CorrectionIDs: []string{"entry-legacy-route"},
-			Destination: "project", Target: "synth-project", Landed: "recorded in project guide",
+			CorrectionIDs: []string{"entry-legacy-route"}, Destination: "project", Target: "synth-project", Landed: "recorded in project guide",
 		}},
 	}
 	mixedBatch := dispositionArgs{
