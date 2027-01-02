@@ -54,13 +54,13 @@ func (c *Component) recurringCallUnattended(ctx context.Context, machine, sessio
 	if c.roundUnderWay(machine, session) {
 		return true
 	}
-	if _, waking := c.host.ActiveExternalWatchWake(machine, session, time.Now()); waking {
+	if _, waking := c.activeExternalWatchWake(machine, session, time.Now()); waking {
 		return true
 	}
 	if c.handedOver(session) {
 		return true
 	}
-	if c.host.IsInboxAgent(session) || c.host.IsInboxModelCall(ctx, machine, session, "") {
+	if c.isInboxAgent(session) || c.isInboxModelCall(ctx, machine, session, "") {
 		return true
 	}
 	if c.pages != nil && c.pages.IsSession(ctx, session) {

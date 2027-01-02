@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
-
+	"github.com/nwverse/persona/server/internal/hub/phonewrite/phonewritestore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -41,11 +41,11 @@ func startPhoneWriteTestLoop(t *testing.T, h *Hub) {
 	})
 }
 
-func enqueuePhoneWriteTest(t *testing.T, h *Hub, title string) db.PhoneWrite {
+func enqueuePhoneWriteTest(t *testing.T, h *Hub, title string) phonewritestore.PhoneWrite {
 	t.Helper()
 	args, _ := json.Marshal(map[string]any{"title": title, "queue_if_offline": true})
 	result := h.callPhone(context.Background(), "phone_reminders_create", args)
-	var row db.PhoneWrite
+	var row phonewritestore.PhoneWrite
 	if result.IsError || json.Unmarshal([]byte(textOf(result)), &row) != nil || row.ID == "" || row.State != "queued" {
 		t.Fatalf("enqueue = %+v, row = %+v", result, row)
 	}
@@ -95,15 +95,15 @@ func answerQueuedPhoneCall(h *Hub, phone *client, call queuedPhoneCall, text str
 	h.onClientMessage(context.Background(), phone, msg)
 }
 
-func phoneWriteState(t *testing.T, h *Hub, id, state string) db.PhoneWrite {
+func phoneWriteState(t *testing.T, h *Hub, id, state string) phonewritestore.PhoneWrite {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
-	var last *db.PhoneWrite
+	var last *phonewritestore.PhoneWrite
 	for {
-		rows, err := h.store.PhoneWrites(ctx)
+		rows, err := h.phoneWriteStore().PhoneWrites(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,7 +138,7 @@ func TestPhoneWriteQueueOptInAndManagement(t *testing.T) {
 	}
 	first := enqueuePhoneWriteTest(t, h, "queued reminder")
 	duplicate := h.callPhone(context.Background(), "phone_reminders_create", json.RawMessage(` { "queue_if_offline": true, "title": "queued reminder" } `))
-	var same db.PhoneWrite
+	var same phonewritestore.PhoneWrite
 	if duplicate.IsError || json.Unmarshal([]byte(textOf(duplicate)), &same) != nil || same.ID != first.ID {
 		t.Fatalf("duplicate = %+v, want %s", duplicate, first.ID)
 	}
@@ -147,14 +147,14 @@ func TestPhoneWriteQueueOptInAndManagement(t *testing.T) {
 	}
 	listed := h.callPhone(context.Background(), "phone_write_queue_list", json.RawMessage(`{}`))
 	var list struct {
-		Items        []db.PhoneWrite `json:"items"`
-		PendingCount int             `json:"pending_count"`
+		Items        []phonewritestore.PhoneWrite `json:"items"`
+		PendingCount int                          `json:"pending_count"`
 	}
 	if listed.IsError || json.Unmarshal([]byte(textOf(listed)), &list) != nil || len(list.Items) != 1 || list.PendingCount != 1 {
 		t.Fatalf("list = %+v", listed)
 	}
 	cancelled := h.callPhone(context.Background(), "phone_write_queue_cancel", json.RawMessage(`{"id":"`+first.ID+`"}`))
-	var row db.PhoneWrite
+	var row phonewritestore.PhoneWrite
 	if cancelled.IsError || json.Unmarshal([]byte(textOf(cancelled)), &row) != nil || row.State != "cancelled" {
 		t.Fatalf("cancel = %+v", cancelled)
 	}
@@ -164,7 +164,7 @@ func TestPhoneWriteQueueOptInAndManagement(t *testing.T) {
 	startPhoneWriteTestLoop(t, h)
 	phone := registerQueuePhone(t, h, "phone_reminders_create")
 	// A new record acts as a barrier: a cancelled earlier record must never precede it.
-	marker, err := h.store.EnqueuePhoneWrite(context.Background(), "after-cancel", "phone_reminders_create", json.RawMessage(`{"title":"marker"}`))
+	marker, err := h.phoneWriteStore().EnqueuePhoneWrite(context.Background(), "after-cancel", "phone_reminders_create", json.RawMessage(`{"title":"marker"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestPhoneWriteQueueOptInAndManagement(t *testing.T) {
 
 func TestPhoneWriteQueueDeliversInOrderAndRecordsResults(t *testing.T) {
 	h := phoneWriteHub(t)
-	rows := []db.PhoneWrite{
+	rows := []phonewritestore.PhoneWrite{
 		enqueuePhoneWriteTest(t, h, "first"),
 		enqueuePhoneWriteTest(t, h, "second"),
 		enqueuePhoneWriteTest(t, h, "third"),
@@ -243,7 +243,7 @@ func TestPhoneWriteQueueUncertainIsNeverRetried(t *testing.T) {
 			if reason == "disconnect" {
 				phone = registerQueuePhone(t, h, "phone_reminders_create")
 			}
-			marker, err := h.store.EnqueuePhoneWrite(context.Background(), "after-uncertain", "phone_reminders_create", json.RawMessage(`{"title":"next"}`))
+			marker, err := h.phoneWriteStore().EnqueuePhoneWrite(context.Background(), "after-uncertain", "phone_reminders_create", json.RawMessage(`{"title":"next"}`))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -263,7 +263,7 @@ func TestPhoneWriteQueueStartupRecoversWithoutReplay(t *testing.T) {
 	h := phoneWriteHub(t)
 	inflight := enqueuePhoneWriteTest(t, h, "already sent")
 	pending := enqueuePhoneWriteTest(t, h, "still queued")
-	if ok, err := h.store.ClaimPhoneWrite(context.Background(), inflight.ID); err != nil || !ok {
+	if ok, err := h.phoneWriteStore().ClaimPhoneWrite(context.Background(), inflight.ID); err != nil || !ok {
 		t.Fatalf("claim = %v, %v", ok, err)
 	}
 	// A second Hub has no memory of the first one's queue or calls.
@@ -305,7 +305,7 @@ func TestPhoneWriteQueueOnlineCallsStripHubOption(t *testing.T) {
 			t.Fatal("online result was not returned")
 		}
 	}
-	rows, err := h.store.PhoneWrites(context.Background())
+	rows, err := h.phoneWriteStore().PhoneWrites(context.Background())
 	if err != nil || len(rows) != 0 {
 		t.Fatalf("online calls were queued: %+v (%v)", rows, err)
 	}
@@ -344,11 +344,11 @@ func TestPhoneWriteQueueAPIRequiresFullAuth(t *testing.T) {
 	if status != http.StatusNotFound {
 		t.Fatalf("missing API cancel = %d", status)
 	}
-	inflight, err := h.store.EnqueuePhoneWrite(context.Background(), "api-inflight", "phone_reminders_create", json.RawMessage(`{"title":"in flight"}`))
+	inflight, err := h.phoneWriteStore().EnqueuePhoneWrite(context.Background(), "api-inflight", "phone_reminders_create", json.RawMessage(`{"title":"in flight"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := h.store.ClaimPhoneWrite(context.Background(), inflight.ID); err != nil || !ok {
+	if ok, err := h.phoneWriteStore().ClaimPhoneWrite(context.Background(), inflight.ID); err != nil || !ok {
 		t.Fatalf("claim = %v, %v", ok, err)
 	}
 	status, _ = call(t, handler, http.MethodPost, "/api/v1/phone/write-queue/"+inflight.ID+"/cancel", "jd_queue_full", "")
@@ -360,16 +360,17 @@ func TestPhoneWriteQueueAPIRequiresFullAuth(t *testing.T) {
 // A blocked queue scan must not hold the registration path or the hub's global lock.
 type stalledPhoneWriteScan struct {
 	Store
+	phoneWriteStore
 	started chan struct{}
 	release chan struct{}
 	once    sync.Once
 }
 
-func (s *stalledPhoneWriteScan) QueuedPhoneWrites(ctx context.Context) ([]db.PhoneWrite, error) {
+func (s *stalledPhoneWriteScan) QueuedPhoneWrites(ctx context.Context) ([]phonewritestore.PhoneWrite, error) {
 	s.once.Do(func() { close(s.started) })
 	select {
 	case <-s.release:
-		return s.Store.QueuedPhoneWrites(ctx)
+		return s.phoneWriteStore.QueuedPhoneWrites(ctx)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -378,7 +379,7 @@ func (s *stalledPhoneWriteScan) QueuedPhoneWrites(ctx context.Context) ([]db.Pho
 func TestPhoneWriteQueueScanDoesNotBlockRegistration(t *testing.T) {
 	h := phoneWriteHub(t)
 	enqueuePhoneWriteTest(t, h, "queued")
-	stalled := &stalledPhoneWriteScan{Store: h.store, started: make(chan struct{}), release: make(chan struct{})}
+	stalled := &stalledPhoneWriteScan{Store: h.store, phoneWriteStore: h.phoneWriteStore(), started: make(chan struct{}), release: make(chan struct{})}
 	h.store = stalled
 	startPhoneWriteTestLoop(t, h)
 	select {
@@ -454,7 +455,7 @@ func TestPhoneWriteQueueRequiresRegisteredProvider(t *testing.T) {
 	if !result.IsError || !strings.Contains(textOf(result), "registered provider") {
 		t.Fatalf("revoked provider write = %+v", result)
 	}
-	rows, err := h.store.PhoneWrites(context.Background())
+	rows, err := h.phoneWriteStore().PhoneWrites(context.Background())
 	if err != nil || len(rows) != 0 {
 		t.Fatalf("unregistered writes persisted: %+v, %v", rows, err)
 	}
@@ -463,7 +464,7 @@ func TestPhoneWriteQueueRequiresRegisteredProvider(t *testing.T) {
 func TestPhoneWriteQueueWaitsForEligibleProvider(t *testing.T) {
 	h := phoneWriteHub(t)
 	ctx := context.Background()
-	calendar, err := h.store.EnqueuePhoneWrite(ctx, "calendar-first", "phone_calendar_create_event", json.RawMessage(`{"title":"calendar"}`))
+	calendar, err := h.phoneWriteStore().EnqueuePhoneWrite(ctx, "calendar-first", "phone_calendar_create_event", json.RawMessage(`{"title":"calendar"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +494,7 @@ func TestPhoneWriteQueueDuplicateAfterReconnectKeepsReceipt(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	result := h.callPhone(ctx, "phone_reminders_create", json.RawMessage(`{"queue_if_offline":true,"title":"pending reminder"}`))
-	var duplicate db.PhoneWrite
+	var duplicate phonewritestore.PhoneWrite
 	if result.IsError || json.Unmarshal([]byte(textOf(result)), &duplicate) != nil || duplicate.ID != row.ID || duplicate.State != "queued" {
 		t.Fatalf("duplicate after reconnect = %+v", result)
 	}
@@ -510,7 +511,7 @@ func TestPhoneWriteQueueDuplicateAfterReconnectKeepsReceipt(t *testing.T) {
 
 func TestGoldenPhoneWriteQueueTools(t *testing.T) {
 	h := newTestHub(t)
-	h.store = newMeshStore()
+	h.store = &primaryQueueStore{meshStore: newMeshStore()}
 	tools := h.withPhoneWriteTools([]proto.Tool{{
 		Name:        "phone_reminders_create",
 		Description: "Create a reminder after confirmation on the phone.",

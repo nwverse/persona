@@ -73,7 +73,11 @@ func TestIsUnattendedAfterRestart(t *testing.T) {
 				{Role: "user", Kind: proto.KindText, Text: "Update dependencies", Source: &proto.MessageSource{Kind: kind}},
 				{Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__task_plan"},
 			}
-			c := New(h) // Only the conversation survived the restart.
+			c := New(h,
+				WithModels(h.Models),
+				WithInboxAccess(h.IsInboxModelCall, nil),
+				WithUnattendedChecks(h.ActiveExternalWatchWake, h.IsInboxAgent),
+			) // Only the conversation survived the restart.
 			if !c.IsUnattended(t.Context(), "box", "chat-1") {
 				t.Fatal("a scheduled turn became attended when the hub forgot the round")
 			}

@@ -16,7 +16,11 @@ import (
 )
 
 func (c *Component) TaskModelBaseline(ctx context.Context, taskID, machine string) (assistantwire.ModelBinding, error) {
-	b, err := c.host.Models().ResolveModel(ctx, models.TaskDefaultPurpose(taskID))
+	m := c.modelsComp()
+	if m == nil {
+		return assistantwire.ModelBinding{}, errModelsUnavailable
+	}
+	b, err := m.ResolveModel(ctx, models.TaskDefaultPurpose(taskID))
 	if err != nil {
 		return b, err
 	}
@@ -26,15 +30,23 @@ func (c *Component) TaskModelBaseline(ctx context.Context, taskID, machine strin
 // TaskModelOn projects the inherited binding onto the execution machine. A local alias on another computer is a
 // different provider even when its name matches Main chat's. The caller applies any explicit task choice afterward.
 func (c *Component) TaskModelOn(ctx context.Context, machine string, b assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
-	return c.host.Models().TaskModelOn(ctx, machine, b)
+	m := c.modelsComp()
+	if m == nil {
+		return b, errModelsUnavailable
+	}
+	return m.TaskModelOn(ctx, machine, b)
 }
 
 // recoverTaskLauncher applies Main chat's launcher recovery to an admitted task on the assistant's own computer.
 // Keep the inherited binding if its launcher returns. A configured substitute runs with its own defaults;
 // otherwise normal task validation still decides whether the original binding can run.
 func (c *Component) recoverTaskLauncher(ctx context.Context, machine string, b assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
+	m := c.modelsComp()
+	if m == nil {
+		return b, errModelsUnavailable
+	}
 	name := strings.TrimPrefix(b.Provider, "launcher.")
-	r := c.host.Models().MainChatFitState(ctx, machine, name, false)
+	r := m.MainChatFitState(ctx, machine, name, false)
 	if r.Fit == models.MainChatFits && !r.Verified && r.DiscoveryErr == nil {
 		// Unlike a conversation turn, a task treats a successfully read catalog without the launcher as absence.
 		if picker, fits, known := c.taskLauncherCatalog(ctx, machine, name); known && !slices.ContainsFunc(picker, func(l assistantwire.ConfiguredLauncher) bool { return l.Name == name }) {
@@ -44,7 +56,7 @@ func (c *Component) recoverTaskLauncher(ctx context.Context, machine string, b a
 	if r.Fit != models.MainChatGone || r.DiscoveryErr != nil {
 		return b, nil // present, refused for another reason, or unknown: normal validation decides
 	}
-	wait, fallbacks := c.host.Models().LauncherRecovery(ctx, machine, name)
+	wait, fallbacks := m.LauncherRecovery(ctx, machine, name)
 	if deadline, ok := ctx.Deadline(); ok {
 		// Leave time for launch validation and dispatch in the same run context.
 		const dispatchReserve = 15 * time.Second
@@ -52,7 +64,7 @@ func (c *Component) recoverTaskLauncher(ctx context.Context, machine string, b a
 	}
 	refresh := r.Transient && wait > 0
 	if refresh {
-		r = c.host.Models().WaitMainChatLauncher(ctx, machine, name, wait)
+		r = m.WaitMainChatLauncher(ctx, machine, name, wait)
 	}
 	if err := ctx.Err(); err != nil {
 		return b, err
@@ -61,14 +73,14 @@ func (c *Component) recoverTaskLauncher(ctx context.Context, machine string, b a
 		return b, nil
 	}
 	if !refresh && r.Launchers == nil {
-		r.Launchers, r.DiscoveryErr = c.host.Models().AssistantLaunchers(ctx, machine)
+		r.Launchers, r.DiscoveryErr = m.AssistantLaunchers(ctx, machine)
 		if r.DiscoveryErr != nil {
 			return b, nil
 		}
 	}
 	d, _ := c.host.Device(ctx, machine)
-	kind := c.host.Models().MainChatLauncherKind(ctx, machine, name)
-	if replacement := c.host.Models().MainChatInstead(ctx, d, name, kind, r.Launchers, fallbacks); replacement != "" {
+	kind := m.MainChatLauncherKind(ctx, machine, name)
+	if replacement := m.MainChatInstead(ctx, d, name, kind, r.Launchers, fallbacks); replacement != "" {
 		return assistantwire.ModelBinding{Provider: models.LauncherProvider(replacement), PermissionMode: b.PermissionMode}, nil
 	}
 	return b, nil
@@ -85,7 +97,11 @@ func (c *Component) recoverUnlistedTaskDefault(ctx context.Context, machine stri
 	if !ok || name == "" {
 		return b, nil
 	}
-	managed, ok := c.host.Models().ManagedNamed(ctx, name)
+	m := c.modelsComp()
+	if m == nil {
+		return b, errModelsUnavailable
+	}
+	managed, ok := m.ManagedNamed(ctx, name)
 	if !ok || managed.Kind == proto.KindFallback {
 		return b, nil // composite providers apply the same check inside their ordered target chain
 	}
@@ -107,7 +123,11 @@ func (c *Component) recoverUnlistedTaskDefault(ctx context.Context, machine stri
 
 // Compare the binding even when the selected computer cannot report a launcher identity.
 func (c *Component) taskExecutionFingerprints(ctx context.Context, machine string, b assistantwire.ModelBinding) (binding, observed string) {
-	prefix := c.host.Models().ModelBindingFingerprint(ctx, b) + "\x00" + machine + "\x00"
+	var base string
+	if m := c.modelsComp(); m != nil {
+		base = m.ModelBindingFingerprint(ctx, b)
+	}
+	prefix := base + "\x00" + machine + "\x00"
 	fingerprint := func(identity models.TaskLauncherIdentity) string {
 		raw, _ := json.Marshal(identity)
 		sum := sha256.Sum256(append([]byte(prefix), raw...))
@@ -131,7 +151,11 @@ func (c *Component) taskObservedLauncher(ctx context.Context, machine, name stri
 }
 
 func (c *Component) readTaskObservedLauncher(ctx context.Context, machine, name string) *models.TaskLauncherIdentity {
-	if list, known := c.host.Models().LaunchersHere(models.WithUnhidden(ctx, name), machine); known {
+	m := c.modelsComp()
+	if m == nil {
+		return nil
+	}
+	if list, known := m.LaunchersHere(models.WithUnhidden(ctx, name), machine); known {
 		for _, l := range list {
 			if l.Name == name {
 				return &models.TaskLauncherIdentity{Agent: l.Agent, Source: proto.CanonicalLauncherSource(l.Source), BaseURL: l.BaseURL, Model: l.Model}

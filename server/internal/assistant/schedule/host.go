@@ -11,6 +11,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +37,11 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+var (
+	errModelsUnavailable  = errors.New("schedule: models collaborator unavailable")
+	errWorkoutUnavailable = errors.New("schedule: workout collaborator unavailable")
+)
+
 // Host is what the schedule takes from the rest of the assistant: the platform's base, and what it asks of the other
 // parts, each the root Service's member or helper it names (docs/server/architecture.md "The assistant root
 // package"). The root's schedule_wire.go implements it.
@@ -45,81 +51,43 @@ type Host interface {
 	platform.SessionLookup
 	platform.Request
 
-	// ActiveExternalWatchWake is the watch of source.Desk's active wake mark (1 uses).
-	ActiveExternalWatchWake(machine string, session string, now time.Time) (assistantwire.ExternalWatchID, bool)
 	// ArchiveQuietScheduledConversation archives a verified fresh-run conversation.
 	// The root implementation owns all safety fences and the activity-aware commit.
 	ArchiveQuietScheduledConversation(ctx context.Context, machine, session string, expectedRev int64, expectedUpdatedAt time.Time) (bool, error)
-	// ArmFanoutWake is Service.armFanoutWake (1 uses).
-	ArmFanoutWake(w DelayedWait, persisted bool)
-	// ArmReceiptRecheck is Service.armReceiptRecheck (1 uses).
-	ArmReceiptRecheck(w DelayedWait, persisted bool)
 	// Ask is Service.ask (1 uses).
 	Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error)
 	// ConfirmOutboundOrErr is Service.confirmOutboundOrErr (2 uses).
 	ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error
 	// CrossSpaceDenied is Service.crossSpaceDenied (6 uses).
 	CrossSpaceDenied(ctx context.Context, callerSpace string, targetSpace string) bool
-	// DefaultPermissionMode is Service.defaultPermissionMode (2 uses).
-	DefaultPermissionMode(ctx context.Context) string
 	// ExitRedact is Service.exitRedact (4 uses).
 	ExitRedact(ctx context.Context, text string, sid string, space string) bool
-	// IsInboxAgent is Service.isInboxAgent (1 uses).
-	IsInboxAgent(sessionID string) bool
-	// IsInboxModelCall is Service.isInboxModelCall (1 uses).
-	IsInboxModelCall(ctx context.Context, machine string, session string, originHint string) bool
-	// IsInternalScheduleCaller is the notify gate's IsInternalScheduleCaller (notifygate.Component) (2 uses).
-	IsInternalScheduleCaller(ctx context.Context, machine string, session string) bool
-	// KeepWorkoutReceipt must succeed before deletion or pruning can remove the upload's deduplication key.
-	KeepWorkoutReceipt(ctx context.Context, t Task) error
-	// KnownMain is Service.knownMain (4 uses).
-	KnownMain(ctx context.Context) (string, bool)
-	// LoadWork is Service.loadWork (1 uses).
-	LoadWork(ctx context.Context) bool
-	// ManagerOriginDecision is Service.managerOriginDecision (1 uses).
-	ManagerOriginDecision(ctx context.Context, machine string, session string, startOrigin string, newConversation bool) (string, bool)
 	// MissingAssistantMachine is Service.missingAssistantMachine (1 uses).
 	MissingAssistantMachine(ctx context.Context) error
-	// Models is the models component itself, Service.models (60 uses of 30 of its methods): a task's model record,
-	// launchers and tiers, and the models' lock (LockModels, UnlockModels) the schedule holds around a task's model
-	// edit, as it did before the move. With Knowledge, it is the one place a component reaches a sibling component.
-	Models() *models.Component
-	// Muted is Service.muted (2 uses).
-	Muted(machineID string, sessionID string) bool
 	// NodeCall calls machine's node directly when a device layer is present, else falls back to Call.
 	NodeCall(ctx context.Context, machine string, method string, params any, out any) error
 	// PrepareSpace is Service.prepareSpace (3 uses).
 	PrepareSpace(ctx context.Context, machine string, space string) (string, error)
-	// PrepareWorkoutRun assembles the report and selects the training chat for its local start day.
-	// Without a fresh report it returns the original task and an empty day.
-	PrepareWorkoutRun(ctx context.Context, t Task) (Task, WorkoutRouting, error)
-	// PublishSessions is Service.publishSessions (1 uses).
-	PublishSessions(machine string)
 	// RedactedNotice is Service.redactedNotice (4 uses).
 	RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string)
-	// RetargetFormerMainTask is Service.retargetFormerMainTask (1 uses).
-	RetargetFormerMainTask(ctx context.Context, t *Task, run *ScheduleRun)
 	// ScheduleFailureTarget is Service.scheduleFailureTarget (2 uses).
 	ScheduleFailureTarget(ctx context.Context, t Task) (string, bool)
 	// SelfSpace is Service.selfSpace (2 uses).
 	SelfSpace(ctx context.Context, self string) (string, bool)
 	// SendModel is Service.sendModel (1 uses).
 	SendModel(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error
-	// SettingsMachineID is Service.settingsMachineID (6 uses).
-	SettingsMachineID(ctx context.Context) string
-	// SnapshotOld is Service.snapshotOld (5 uses).
-	SnapshotOld()
 	// SpaceCwd is Service.spaceCwd (4 uses).
 	SpaceCwd(ctx context.Context, d assistantwire.Device, space string) string
 	// CheckSpaceTaskCwd validates a Space task's optional target directory on machine (1 uses).
 	CheckSpaceTaskCwd(ctx context.Context, machine string, space string, cwd string) error
 	// StartTaskConversation is Service.startTaskConversation (1 uses).
 	StartTaskConversation(ctx context.Context, t Task, text string, ex TaskExecution, newSessionID string) (proto.Session, error)
-	TaskKnowledge(ctx context.Context) (dir string, enabled bool)
-	// TransientTriageOn is Service.transientTriageOn (1 uses).
-	TransientTriageOn(ctx context.Context) bool
-	// WorkEntry is Service.workEntry (2 uses).
-	WorkEntry(k [2]string) (db.SessionWork, bool)
+	// SettingsMachineID is Service.settingsMachineID (6 uses).
+	SettingsMachineID(ctx context.Context) string
+	// KnownMain is Service.knownMain (4 uses).
+	KnownMain(ctx context.Context) (string, bool)
+	// DefaultPermissionMode is Service.defaultPermissionMode (2 uses).
+	DefaultPermissionMode(ctx context.Context) string
 }
 
 // ConversationWaits are the facts and operations of the conversation/relay/dispatch owners that decide whether a
@@ -234,6 +202,26 @@ type Component struct {
 	storeFn       *atomic.Pointer[func() platform.Store]
 	stopping      *atomic.Bool
 	skillOwnerID  string
+	modelsOf      func() *models.Component
+
+	// Explicit one-way / read-only callbacks wired via construction options (not wrapped behind Host).
+	isInboxModelCallFn         func(ctx context.Context, machine, session, originHint string) bool
+	managerOriginDecisionFn    func(ctx context.Context, machine, session, startOrigin string, newConversation bool) (string, bool)
+	isInternalScheduleCallerFn func(ctx context.Context, machine, session string) bool
+	keepWorkoutReceiptFn       func(ctx context.Context, t Task) error
+	prepareWorkoutRunFn        func(ctx context.Context, t Task) (Task, WorkoutRouting, error)
+	taskKnowledgeFn            func(ctx context.Context) (string, bool)
+	activeExternalWatchWakeFn  func(machine, session string, now time.Time) (assistantwire.ExternalWatchID, bool)
+	isInboxAgentFn             func(sessionID string) bool
+	armFanoutWakeFn            func(w DelayedWait, persisted bool)
+	armReceiptRecheckFn        func(w DelayedWait, persisted bool)
+	mutedFn                    func(machineID, sessionID string) bool
+	publishSessionsFn          func(machine string)
+	snapshotOldFn              func()
+	loadWorkFn                 func(ctx context.Context) bool
+	workEntryFn                func(k [2]string) (db.SessionWork, bool)
+	transientTriageOnFn        func(ctx context.Context) bool
+	retargetFormerMainTaskFn   func(ctx context.Context, t *Task, run *ScheduleRun)
 	// Test-only overrides (nil / zero in production).
 	nextFanoutSlot           func(actual map[string]time.Time, waits []DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time
 	lastTurnFn               func(ctx context.Context, machine, sid string) ([]proto.Item, bool)
@@ -323,7 +311,9 @@ func (c *Component) RegisterScriptConsumer(name string, fn func(ctx context.Cont
 func New(h Host, opts ...Option) *Component {
 	c := &Component{host: h}
 	for _, o := range opts {
-		o(c)
+		if o != nil {
+			o(c)
+		}
 	}
 	return c
 }
@@ -331,7 +321,9 @@ func New(h Host, opts ...Option) *Component {
 func NewWithFeatures(host Host, briefing Briefing, pages PageRoutines, push RoutinePush, opts ...Option) *Component {
 	c := &Component{host: host, briefing: briefing, pages: pages, pushRoutine: push}
 	for _, opt := range opts {
-		opt(c)
+		if opt != nil {
+			opt(c)
+		}
 	}
 	return c
 }
@@ -391,6 +383,218 @@ func WithCollaborators(
 		c.titles, c.originsOf, c.relaysOf, c.humanSent = titles, originsOf, relaysOf, humanSent
 		c.guests, c.writerLease, c.inventory, c.storeFn = &guests, writerLease, inventory, storeFn
 		c.stopping, c.skillOwnerID = stopping, skillOwnerID
+	}
+}
+
+// WithModels wires the sibling models component directly onto Component without routing it through Host.
+func WithModels(modelsOf func() *models.Component) Option {
+	return func(c *Component) { c.modelsOf = modelsOf }
+}
+
+// WithInboxAccess wires the inbox/assist/access model-call and manager-origin checks onto Component without routing them
+// through Host (direct package import is prevented by the inbox/ledger -> feed -> schedule cycle).
+// When omitted or nil, isInboxModelCall fails closed (true) and managerOriginDecision fails closed ("", false).
+func WithInboxAccess(
+	isModelCall func(ctx context.Context, machine, session, originHint string) bool,
+	managerOriginDecision func(ctx context.Context, machine, session, startOrigin string, newConversation bool) (string, bool),
+) Option {
+	return func(c *Component) {
+		c.isInboxModelCallFn = isModelCall
+		c.managerOriginDecisionFn = managerOriginDecision
+	}
+}
+
+// WithInternalScheduleCaller wires the caller check that marks internal scheduled tasks (notifygate.Component).
+// When omitted or nil, internalCaller fails closed (returns true).
+func WithInternalScheduleCaller(fn func(ctx context.Context, machine, session string) bool) Option {
+	return func(c *Component) { c.isInternalScheduleCallerFn = fn }
+}
+
+// WithWorkoutCollaborators wires workout upload receipt retention and workout run routing.
+// When omitted or nil, keepWorkoutReceipt fails closed with an error and prepareWorkoutRun rejects workout tasks.
+func WithWorkoutCollaborators(
+	keepReceipt func(ctx context.Context, t Task) error,
+	prepareRun func(ctx context.Context, t Task) (Task, WorkoutRouting, error),
+) Option {
+	return func(c *Component) {
+		c.keepWorkoutReceiptFn = keepReceipt
+		c.prepareWorkoutRunFn = prepareRun
+	}
+}
+
+// WithTaskKnowledge wires the knowledge-base directory readiness probe. When omitted or nil, it fails closed ("", false).
+func WithTaskKnowledge(fn func(ctx context.Context) (string, bool)) Option {
+	return func(c *Component) { c.taskKnowledgeFn = fn }
+}
+
+// WithUnattendedChecks wires the active external-watch wake and inbox-agent checks used by recurringCallUnattended.
+// When omitted or nil, both fail closed (treat the call as unattended).
+func WithUnattendedChecks(
+	activeExternalWatchWake func(machine, session string, now time.Time) (assistantwire.ExternalWatchID, bool),
+	isInboxAgent func(sessionID string) bool,
+) Option {
+	return func(c *Component) {
+		c.activeExternalWatchWakeFn = activeExternalWatchWake
+		c.isInboxAgentFn = isInboxAgent
+	}
+}
+
+// WithDelayedWaitArmers wires the one-way armers for restored fanout-wake and receipt-recheck delayed waits.
+func WithDelayedWaitArmers(
+	armFanoutWake func(w DelayedWait, persisted bool),
+	armReceiptRecheck func(w DelayedWait, persisted bool),
+) Option {
+	return func(c *Component) {
+		c.armFanoutWakeFn = armFanoutWake
+		c.armReceiptRecheckFn = armReceiptRecheck
+	}
+}
+
+// WithRuntimeCallbacks wires one-way runtime notifications and read-only session/work queries onto Component.
+func WithRuntimeCallbacks(
+	muted func(machineID, sessionID string) bool,
+	publishSessions func(machine string),
+	snapshotOld func(),
+	loadWork func(ctx context.Context) bool,
+	workEntry func(k [2]string) (db.SessionWork, bool),
+	transientTriageOn func(ctx context.Context) bool,
+	retargetFormerMainTask func(ctx context.Context, t *Task, run *ScheduleRun),
+) Option {
+	return func(c *Component) {
+		c.mutedFn = muted
+		c.publishSessionsFn = publishSessions
+		c.snapshotOldFn = snapshotOld
+		c.loadWorkFn = loadWork
+		c.workEntryFn = workEntry
+		c.transientTriageOnFn = transientTriageOn
+		c.retargetFormerMainTaskFn = retargetFormerMainTask
+	}
+}
+
+func (c *Component) modelsComp() *models.Component {
+	if c == nil || c.modelsOf == nil {
+		return nil
+	}
+	return c.modelsOf()
+}
+
+func (c *Component) isInboxModelCall(ctx context.Context, machine, session, originHint string) bool {
+	if c == nil || c.isInboxModelCallFn == nil {
+		return true // fail closed: an unwired inbox boundary never vouches that a call is ordinary
+	}
+	return c.isInboxModelCallFn(ctx, machine, session, originHint)
+}
+
+func (c *Component) managerOriginDecision(ctx context.Context, machine, session, startOrigin string, newConversation bool) (string, bool) {
+	if c == nil || c.managerOriginDecisionFn == nil {
+		return "", false // fail closed: unknown origin
+	}
+	return c.managerOriginDecisionFn(ctx, machine, session, startOrigin, newConversation)
+}
+
+func (c *Component) isInternalScheduleCaller(ctx context.Context, machine, session string) bool {
+	if c == nil || c.isInternalScheduleCallerFn == nil {
+		return true // fail closed: treat unknown caller as internal
+	}
+	return c.isInternalScheduleCallerFn(ctx, machine, session)
+}
+
+func (c *Component) keepWorkoutReceipt(ctx context.Context, t Task) error {
+	if c == nil || c.keepWorkoutReceiptFn == nil {
+		if t.WorkoutID == "" {
+			return nil
+		}
+		return errWorkoutUnavailable // fail closed: never delete or prune a workout task without persisting its receipt
+	}
+	return c.keepWorkoutReceiptFn(ctx, t)
+}
+
+func (c *Component) prepareWorkoutRun(ctx context.Context, t Task) (Task, WorkoutRouting, error) {
+	if c == nil || c.prepareWorkoutRunFn == nil {
+		if t.WorkoutID == "" {
+			return t, WorkoutRouting{}, nil
+		}
+		return t, WorkoutRouting{}, errWorkoutUnavailable // fail closed for workout reports
+	}
+	return c.prepareWorkoutRunFn(ctx, t)
+}
+
+func (c *Component) taskKnowledge(ctx context.Context) (string, bool) {
+	if c == nil || c.taskKnowledgeFn == nil {
+		return "", false
+	}
+	return c.taskKnowledgeFn(ctx)
+}
+
+func (c *Component) activeExternalWatchWake(machine, session string, now time.Time) (assistantwire.ExternalWatchID, bool) {
+	if c == nil || c.activeExternalWatchWakeFn == nil {
+		return "", true // fail closed: treat caller as potentially woken by an external watch
+	}
+	return c.activeExternalWatchWakeFn(machine, session, now)
+}
+
+func (c *Component) isInboxAgent(sessionID string) bool {
+	if c == nil || c.isInboxAgentFn == nil {
+		return true // fail closed: treat unknown session as inbox agent
+	}
+	return c.isInboxAgentFn(sessionID)
+}
+
+func (c *Component) armFanoutWake(w DelayedWait, persisted bool) {
+	if c != nil && c.armFanoutWakeFn != nil {
+		c.armFanoutWakeFn(w, persisted)
+	}
+}
+
+func (c *Component) armReceiptRecheck(w DelayedWait, persisted bool) {
+	if c != nil && c.armReceiptRecheckFn != nil {
+		c.armReceiptRecheckFn(w, persisted)
+	}
+}
+
+func (c *Component) isMuted(machineID, sessionID string) bool {
+	if c == nil || c.mutedFn == nil {
+		return false
+	}
+	return c.mutedFn(machineID, sessionID)
+}
+
+func (c *Component) publishSessions(machine string) {
+	if c != nil && c.publishSessionsFn != nil {
+		c.publishSessionsFn(machine)
+	}
+}
+
+func (c *Component) snapshotOld() {
+	if c != nil && c.snapshotOldFn != nil {
+		c.snapshotOldFn()
+	}
+}
+
+func (c *Component) loadWork(ctx context.Context) bool {
+	if c == nil || c.loadWorkFn == nil {
+		return false // fail closed: session work unavailable
+	}
+	return c.loadWorkFn(ctx)
+}
+
+func (c *Component) workEntry(k [2]string) (db.SessionWork, bool) {
+	if c == nil || c.workEntryFn == nil {
+		return db.SessionWork{}, false
+	}
+	return c.workEntryFn(k)
+}
+
+func (c *Component) transientTriageOn(ctx context.Context) bool {
+	if c == nil || c.transientTriageOnFn == nil {
+		return false // fail closed: do not defer settlement assuming triage is enabled
+	}
+	return c.transientTriageOnFn(ctx)
+}
+
+func (c *Component) retargetFormerMainTask(ctx context.Context, t *Task, run *ScheduleRun) {
+	if c != nil && c.retargetFormerMainTaskFn != nil {
+		c.retargetFormerMainTaskFn(ctx, t, run)
 	}
 }
 
