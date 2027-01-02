@@ -860,6 +860,8 @@ test('Part 4: 4-tier priority queue preempts before_seq/backfill with interactiv
     assert.ok(bgOut.items.length > 0 && beforeOut.items.length > 0 && interOut.items.length > 0)
     assert.deepEqual(dispatchOrder, ['interactive', 'before_seq'],
       `interactive (3) must preempt queued before_seq (2), got order: ${JSON.stringify(dispatchOrder)}`)
+    // Stop the rolling-tail watch before the next phase meters all transcripts under agyDir.
+    await runtime.stop()
   }
 
   // 2. Incremental navHighlightIndex + exact wire contract test (all 4 meta_only x highlights combinations + O(delta) append).
