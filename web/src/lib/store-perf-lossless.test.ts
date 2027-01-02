@@ -775,3 +775,48 @@ describe("readTodosByDomains conditional If-None-Match and 304 handling", () => 
     expect(getState().todos.map((t) => t.id)).toEqual(["t-new"]);
   });
 });
+
+describe("the Task Workspace board is read once per list read (#53191)", () => {
+  beforeEach(() => {
+    reset();
+    vi.stubGlobal("localStorage", { getItem: () => "mock-token", setItem: () => {}, removeItem: () => {} });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    resetManagerChoice();
+    reset();
+  });
+
+  it("takes the default manager's scoped board from the list read, and still reads another manager's", async () => {
+    const boards: Array<string | null> = [];
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      const parsed = new URL(url, "http://hub");
+      if (parsed.pathname === "/api/v1/tasks") {
+        return Promise.resolve(Response.json({ tasks: [], counts: { open: 0, closed: 0 } }, { headers: { [TASK_OWNER_ROWS_HEADER]: "1", [TASK_CLOSE_GUARD_HEADER]: "1" } }));
+      }
+      if (parsed.pathname === "/api/v1/modules/task-workspace/board") {
+        const manager = new Headers(init?.headers).get("X-Persona-Manager");
+        boards.push(manager);
+        return Promise.resolve(Response.json(makeBoard([], manager === "mgr-b" ? 4 : 1)));
+      }
+      return Promise.resolve(Response.json({ items: [] }));
+    }));
+    getState().features = [TASK_CONTRACTS_FEATURE, TASK_WORKSPACE_MODULE_FEATURE];
+
+    await refreshTodos();
+    const merged = getState().todoBoard!;
+    expect(boards).toEqual([null]);
+    expect(getState().scopedTodoBoard).toEqual({ manager: "assistant", board: merged });
+    await refreshScopedTodoBoard("assistant", merged);
+    expect(boards).toEqual([null]);
+
+    chooseManager("mgr-b");
+    await refreshScopedTodoBoard("mgr-b", merged);
+    expect(boards).toEqual([null, "mgr-b"]);
+    expect(getState().scopedTodoBoard?.manager).toBe("mgr-b");
+    expect(getState().scopedTodoBoard?.board?.counts.needs_you).toBe(4);
+    // a later list read keeps the other manager's scoped board on screen until its own read replaces it
+    await refreshTodos();
+    expect(getState().scopedTodoBoard?.manager).toBe("mgr-b");
+  });
+});

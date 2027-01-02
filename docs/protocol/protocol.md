@@ -5788,6 +5788,18 @@ Client sequence:
 3. After changes, fetch `since` with identical filters/summary, follow all delta pages, apply upserts/removals, and **only after the last page** advance to the returned target `revision`. Changes arriving meanwhile belong to the next delta.
 4. On 409, reset and reload; on a changed filter, obtain a new first page. A counts checkpoint alone is not a row baseline.
 
+**Unchanged deltas (#53191).** The first page of a `since` read carries a weak `ETag` over its body without the
+`revision` fields (the page's and its counts'), `X-Persona-List-Revision: <revision>` and `Cache-Control: private, no-store`.
+The same delta at a newer revision (the same rows, removals, `added`, total, counts and space order; typically nothing in
+this view changed) has the same tag. A client that sends `If-None-Match` with the tag of the delta it last applied, while
+its checkpoint is still that delta's revision and that delta had one page, gets **304** with the new revision in
+`X-Persona-List-Revision`: it advances its checkpoint and keeps its rows and counts, since applying the same delta again
+would change nothing. A 304 without that header is treated as an invalid page (read a fresh first page). A page read with
+`with_counts=1` also names its counts in `X-Persona-Counts-Tag` (the counts without `revision`); a `since` read that sends
+the tag of the counts it holds in `X-Persona-Counts-Match` gets the page without `counts` while they are the same, and
+keeps its own. First pages and cursor pages are unchanged. Older hubs ignore both request headers and answer 200 as
+before; the web runtime lists (`web/src/lib/session-list.ts`) send them.
+
 #### Lightweight WebSocket negotiation
 
 `hello.features` advertises **`sessions_list`**. A new runtime-list client requests `?features=sessions_list` (may list other features too). When present, it takes precedence over `sessions_delta`:
