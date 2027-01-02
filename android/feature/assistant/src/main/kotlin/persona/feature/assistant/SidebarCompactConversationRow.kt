@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.TextUnit
+import kotlin.math.ceil
 import persona.core.contracts.Session
 import persona.core.designsystem.JDialog
 import persona.core.designsystem.JIcon
@@ -392,10 +393,14 @@ private fun CompactConversationHints(urgent: String?, deferred: String?) {
 /** Characters of a title kept whole beside both hints (the web keeps its titles a floor too, `ROW_TITLE_MIN`). */
 private const val CompactTitleFloor = 4
 
-/** Measured last in the row: takes its place only where [CompactTitleFloor] characters of [titleSize] still fit before it. */
+/**
+ * Takes its place only where [CompactTitleFloor] characters of [titleSize] still fit before it. Measured last in the row, so the
+ * constraints are what the source mark, the urgent count and the gaps before it have left.
+ */
 private fun Modifier.leavingTitleRoom(titleSize: TextUnit) = layout { measurable, constraints ->
     val placeable = measurable.measure(constraints)
-    val title = (titleSize * CompactTitleFloor).roundToPx() + Tokens.Space.s.roundToPx()
+    // One character to pixels, then times the floor: Android scales large sizes less, so four times the sp comes out too narrow.
+    val title = ceil(titleSize.toPx() * CompactTitleFloor).toInt() + Tokens.Space.s.roundToPx()
     if (placeable.width + title <= constraints.maxWidth) layout(placeable.width, placeable.height) { placeable.placeRelative(0, 0) }
     else layout(0, 0) {}
 }

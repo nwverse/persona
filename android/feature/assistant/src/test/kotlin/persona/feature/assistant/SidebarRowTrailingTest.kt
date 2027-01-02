@@ -3,13 +3,16 @@ package persona.feature.assistant
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsNodeInteraction
@@ -23,7 +26,9 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
@@ -55,6 +60,8 @@ import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalChannels
 import persona.core.designsystem.LocalHomeDrawer
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.Status
+import persona.core.designsystem.Tokens
 import persona.core.moduleapi.LocalUIPlacementState
 import persona.core.moduleapi.SecondaryAction
 
@@ -75,7 +82,7 @@ internal fun shownOriginMarks() =
 /** What ends a chat's row in the phone drawer, and the room it leaves the title (#50400). */
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "zh-w360dp-h800dp-xhdpi")
+@Config(sdk = [35], qualifiers = "zh-w480dp-h800dp-xhdpi") // wide enough for every drawer width below
 class SidebarRowTrailingTest {
     @get:Rule val rule = createComposeRule()
 
@@ -109,6 +116,7 @@ class SidebarRowTrailingTest {
     private var style by mutableStateOf(AppStyle.Glass)
     private var dark by mutableStateOf(false)
     private var width by mutableStateOf(DrawerWidth)
+    private var fontScale by mutableFloatStateOf(1f)
 
     private fun showDrawer() {
         rule.setContent {
@@ -117,6 +125,7 @@ class SidebarRowTrailingTest {
                     LocalHomeDrawer provides (style == AppStyle.Glass),
                     LocalUIPlacementState provides placements,
                     LocalChannels provides listOf(HubChannel(id = "feishu", name = "Feishu channel")),
+                    LocalDensity provides Density(LocalDensity.current.density, fontScale),
                 ) {
                     Box(Modifier.testTag("shot").width(width).height(700.dp).background(PersonaTheme.palette.background)) {
                         AssistantDrawer("", {}, groups, active = null, hasMain = true, onEnd = null,
@@ -193,6 +202,65 @@ class SidebarRowTrailingTest {
         }
     }
 
+    /** Large text on a large phone, with the source mark hidden as it is by default and turned on. */
+    @Test fun largeTextKeepsTheTitleWholeBesideBothCounts() {
+        width = LargePhoneDrawer
+        showDrawer()
+        for ((marks, scale) in listOf(UIPlacementEditorState() to 1.3f, shownOriginMarks().value to 1.15f)) {
+            placements.value = marks
+            rule.runOnIdle { fontScale = scale }
+            eachStyle {
+                assertTitleInFull(both)
+                rule.onNode(hasText("待处理 1") and inRow(both), useUnmergedTree = true).assertIsDisplayed()
+                rule.onNode(hasText("已暂缓 2") and inRow(both), useUnmergedTree = true).assertIsNotDisplayed()
+            }
+        }
+    }
+
+    /**
+     * The deferred count shows exactly where the title keeps its four characters after the mark, the urgent count and the gaps,
+     * at every text size. Android scales large text less than small, so the floor has to follow the title's own size.
+     */
+    @Test fun theDeferredCountLeavesTheTitleItsFloorAtEveryTextSize() {
+        val title = "产品研发"
+        var counts by mutableStateOf("" to "")
+        var marked by mutableStateOf(false)
+        var em = 0f
+        var gap = 0f
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale)) {
+                    with(LocalDensity.current) { em = PersonaTheme.type.body.fontSize.toPx(); gap = Tokens.Space.s.toPx() }
+                    Box(Modifier.width(width)) {
+                        SidebarCompactConversationRow(
+                            CompactConversationRowData(both, titleLead = null, titleTopic = title, dotStatus = Status.Idle, emphasized = false,
+                                muted = false, selected = false, compactHint = counts.first, compactDeferredHint = counts.second),
+                            onOpen = {}, openMenu = {}, swipe = null,
+                            accessory = if (marked) ({ Box(Modifier.size(Tokens.Size.markS)) }) else null,
+                        )
+                    }
+                }
+            }
+        }
+        for (words in listOf("待处理 1" to "已暂缓 2", "Needs you 128" to "Can wait 128")) for (scale in listOf(1f, 1.15f, 1.3f, 2f)) {
+            for (mark in listOf(false, true)) {
+                val shown = (240..440 step 2).map { dp ->
+                    rule.runOnIdle { counts = words; fontScale = scale; marked = mark; width = dp.dp }
+                    rule.waitForIdle()
+                    fun size(text: String) = rule.onNodeWithText(text, useUnmergedTree = true).fetchSemanticsNode()
+                    val (name, second) = size(title) to size(words.second)
+                    val case = "$words at ${scale}x, mark $mark, ${dp}dp"
+                    rule.onNodeWithText(words.first, useUnmergedTree = true).assertIsDisplayed()
+                    val room = name.size.width - if (second.layoutInfo.isPlaced) 0f else second.size.width + gap
+                    if (second.layoutInfo.isPlaced) assertTrue("$case: the title keeps $room of ${4 * em}", room >= 4 * em)
+                    else assertTrue("$case: the title would have kept $room of ${4 * em}", room < 4 * em + 1)
+                    second.layoutInfo.isPlaced
+                }
+                assertTrue("$words at ${scale}x, mark $mark covers both outcomes", true in shown && false in shown)
+            }
+        }
+    }
+
     @Test fun whatOpenedAChatFollowsTheSharedPlacement() {
         showDrawer()
         // No hub layout yet, then one that offers the mark: hidden in both, and no channel mark steps in for it.
@@ -231,6 +299,9 @@ class SidebarRowTrailingTest {
     private companion object {
         /** `JShellDrawer` on a 360dp phone (`HomeTokens.drawerFraction`). */
         val DrawerWidth = 295.dp
+
+        /** The same drawer on a 430dp phone. */
+        val LargePhoneDrawer = 352.dp
 
         /** The widest it gets (`HomeTokens.drawerMaximum`). */
         val WidestDrawer = 380.dp
