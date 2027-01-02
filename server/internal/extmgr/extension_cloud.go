@@ -55,6 +55,7 @@ const (
 	codeCloudUnsupported    = "unsupported"
 	codeCloudRefused        = "refused"
 	codeCloudProviderOff    = "provider_off"
+	codeCloudNotConfigured  = "not_configured"
 	codeCloudPluginFailed   = "plugin_failed"
 	codeCloudDeadline       = "deadline"
 	codeCloudNoDatabase     = "no_database"
@@ -106,6 +107,7 @@ type cloudProvider struct {
 	extension     string
 	contribution  wire.CloudProviderID
 	name          string
+	ownName       string // the manifest's name while name is a translation (cloudIn): what a binding keeps
 	vendor        string
 	customActions []wire.CloudCustomAction
 	on            bool
@@ -122,6 +124,47 @@ func (h *Manager) cloudProviders() []cloudProvider {
 			customActions: it.CustomActions, on: on})
 	})
 	return out
+}
+
+// cloudIn is p with its name and its custom actions' words in lang (the package's l10n). What is stored keeps the
+// manifest's own words.
+func (h *Manager) cloudIn(p cloudProvider, lang i18n.Lang) cloudProvider {
+	if h.extensions == nil || h.extensions.reg == nil {
+		return p
+	}
+	ext := h.extensions.reg.Snapshot(p.extension)
+	if ext == nil {
+		return p
+	}
+	it := ext.L10n.CloudHost(lang, extension.CloudHostItem{ID: p.contribution, Name: p.name, Vendor: p.vendor, CustomActions: p.customActions})
+	p.ownName = cmp.Or(p.ownName, p.name)
+	p.name, p.customActions = it.Name, it.CustomActions
+	return p
+}
+
+// cloudSetUp reports whether the user set t up, as its program said when it started: the cloud_hosts it contributes are
+// the ones with credentials or hosts. A program that says nothing of them is taken to offer them all.
+func cloudSetUp(t cloudTarget) bool {
+	res, ok := t.hp.proc.Result()
+	if !ok {
+		return true
+	}
+	raw, ok := res.Contributes["cloud_hosts"]
+	if !ok {
+		return true
+	}
+	var items []struct {
+		ID wire.CloudProviderID `json:"id"`
+	}
+	if json.Unmarshal(raw, &items) != nil {
+		return true
+	}
+	for _, it := range items {
+		if it.ID == t.p.contribution {
+			return true
+		}
+	}
+	return false
 }
 
 // cloudProviderOf is the contribution of ext (followed through renames), on or off.
@@ -240,7 +283,20 @@ func (h *Manager) getCloudBindings(w http.ResponseWriter, r *http.Request) {
 		h.writeCloudErr(w, r, cloudStoreFailure(err))
 		return
 	}
-	writeJSON(w, wire.CloudBindings{Bindings: nonNilBindings(list)})
+	list = slices.Clone(nonNilBindings(list))
+	lang := h.offloadLang(r)
+	for i := range list {
+		list[i] = h.cloudBindingIn(list[i], lang)
+	}
+	writeJSON(w, wire.CloudBindings{Bindings: list})
+}
+
+// cloudBindingIn is b as the apps show it: the provider's name in lang while its extension is installed.
+func (h *Manager) cloudBindingIn(b wire.CloudBinding, lang i18n.Lang) wire.CloudBinding {
+	if p, ok := h.cloudProviderOf(b.Extension, b.Provider); ok {
+		b.ProviderName = h.cloudIn(p, lang).name
+	}
+	return b
 }
 
 // cloudProvidersOn are the providers that are installed and switched on, in the registry's order.
@@ -290,8 +346,13 @@ func (h *Manager) cloudHosts(ctx context.Context, lang i18n.Lang, refresh bool) 
 		go func() {
 			defer wg.Done()
 			t, f := h.cloudTargetOf(p.extension, p.contribution)
-			if f == nil {
+			t.p = h.cloudIn(t.p, lang)
+			if f == nil && cloudSetUp(t) {
 				answers[i].list, f = h.cloudInstanceList(ctx, lang, t, refresh)
+			}
+			// Checked again after the call: a program that was still starting had not said yet what is set up.
+			if t.hp != nil && !cloudSetUp(t) { // no failure: the apps offer to set it up
+				f = cloudFail(http.StatusConflict, codeCloudNotConfigured, cloudErr("not_configured", i18n.Args{"name": t.p.name}))
 			}
 			answers[i].f = f
 		}()
@@ -304,6 +365,7 @@ func (h *Manager) cloudHosts(ctx context.Context, lang i18n.Lang, refresh bool) 
 	var seen []cloudSeenNote
 	for i, p := range providers {
 		a := answers[i]
+		p = h.cloudIn(p, lang)
 		if a.f != nil {
 			out.Problems = append(out.Problems, cloudProblem(p.extension, p.contribution, p.name, a.f, lang))
 			continue
@@ -322,9 +384,13 @@ func (h *Manager) cloudHosts(ctx context.Context, lang i18n.Lang, refresh bool) 
 	return out, nil
 }
 
-// cloudProblem is f as a provider's problem, its error in lang.
+// cloudProblem is f as a provider's problem: its error in lang, with the provider's own reason when it gave one.
 func cloudProblem(ext string, provider wire.CloudProviderID, name string, f *cloudFailure, lang i18n.Lang) wire.CloudProviderProblem {
-	return wire.CloudProviderProblem{Extension: ext, Provider: provider, ProviderName: name, Code: f.code, Error: wire.CloudMessage(i18n.Localize(f.err, lang))}
+	text := i18n.Localize(f.err, lang)
+	if f.detail != "" {
+		text = i18n.T(lang, cloudI18n+"problem_reason", i18n.Args{"error": text, "reason": f.detail})
+	}
+	return wire.CloudProviderProblem{Extension: ext, Provider: provider, ProviderName: name, Code: f.code, Error: wire.CloudMessage(text)}
 }
 
 // cloudInstanceList asks t for every instance (cloud.instances) and re-checks each, dropping a second answer for the

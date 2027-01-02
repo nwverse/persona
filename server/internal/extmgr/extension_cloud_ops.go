@@ -148,7 +148,7 @@ func (h *Manager) cloudCanonical(ext string) string {
 // instance stopped or taken back has none, and the start-and-reconnect compares the address it comes back with against
 // the one it last had (ip_changed).
 func cloudSeen(b wire.CloudBinding, p cloudProvider, inst wire.CloudInstance, now time.Time) wire.CloudBinding {
-	b.ProviderName, b.Vendor, b.DisplayName, b.State, b.SeenAt = p.name, p.vendor, inst.DisplayName, inst.State, now
+	b.ProviderName, b.Vendor, b.DisplayName, b.State, b.SeenAt = cmp.Or(p.ownName, p.name), p.vendor, inst.DisplayName, inst.State, now
 	if len(inst.PublicIps) > 0 {
 		b.PublicIp = inst.PublicIps[0]
 	}
@@ -209,15 +209,17 @@ func (h *Manager) cloudMachineView(ctx context.Context, lang i18n.Lang, m *Machi
 	if b == nil {
 		return wire.CloudMachine{Bound: false}, nil
 	}
-	out := wire.CloudMachine{Bound: true, Binding: b, Recovery: h.cloudRecoveryOf(mid)}
+	shown := h.cloudBindingIn(*b, lang)
+	out := wire.CloudMachine{Bound: true, Binding: &shown, Recovery: h.cloudRecoveryOf(mid)}
 	t, f := h.cloudTargetOf(b.Extension, b.Provider)
+	t.p = h.cloudIn(t.p, lang)
 	if f == nil {
 		var inst wire.CloudInstance
 		if inst, f = h.cloudInstance(ctx, lang, t, wire.CloudInstanceRef{Account: b.Account, ID: b.Instance}, refresh); f == nil {
 			host := cloudHostOf(t.p, inst, mid)
 			out.Host = &host
 			h.cloudNoteSeen(ctx, []cloudSeenNote{{machineID: mid, p: t.p, inst: inst}})
-			seen := cloudSeen(*b, t.p, inst, time.Now().UTC())
+			seen := h.cloudBindingIn(cloudSeen(*b, t.p, inst, time.Now().UTC()), lang)
 			out.Binding = &seen
 			return out, nil
 		}
@@ -234,6 +236,7 @@ func (h *Manager) cloudBind(ctx context.Context, lang i18n.Lang, actor string, m
 		return wire.CloudMachine{}, cloudStoreFailure(errCloudNoDatabase)
 	}
 	t, f := h.cloudTargetOf(in.Extension, in.Provider)
+	t.p = h.cloudIn(t.p, lang)
 	if f != nil {
 		return wire.CloudMachine{}, f
 	}
@@ -268,7 +271,8 @@ func (h *Manager) cloudBind(ctx context.Context, lang i18n.Lang, actor string, m
 	h.cloudAudit(ctx, auditCloudBind, actor, t.p.extension, mid, t.p.contribution, in.Instance, "", "", cloudOutcomeDone)
 	h.logf("cloud: %s bound to an instance of %s/%s", mid, t.p.extension, t.p.contribution)
 	host := cloudHostOf(t.p, inst, mid)
-	return wire.CloudMachine{Bound: true, Binding: &b, Host: &host}, nil
+	shown := h.cloudBindingIn(b, lang)
+	return wire.CloudMachine{Bound: true, Binding: &shown, Host: &host}, nil
 }
 
 // cloudUnbind drops m's binding (none is not an error).
@@ -337,6 +341,7 @@ func (h *Manager) cloudAct(ctx context.Context, lang i18n.Lang, actor string, m 
 		return wire.CloudActionOutcome{}, bad
 	}
 	b, t, f := h.cloudBound(ctx, m)
+	t.p = h.cloudIn(t.p, lang)
 	if f != nil {
 		return wire.CloudActionOutcome{}, f
 	}
@@ -463,6 +468,7 @@ func (h *Manager) cloudAct(ctx context.Context, lang i18n.Lang, actor string, m 
 // snapshot_list.
 func (h *Manager) cloudSnapshots(ctx context.Context, lang i18n.Lang, m *Machine) (wire.CloudSnapshots, *cloudFailure) {
 	b, t, f := h.cloudBound(ctx, m)
+	t.p = h.cloudIn(t.p, lang)
 	if f != nil {
 		return wire.CloudSnapshots{}, f
 	}
