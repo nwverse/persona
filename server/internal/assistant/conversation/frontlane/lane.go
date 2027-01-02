@@ -352,14 +352,14 @@ func (l Lane) Recover(ctx context.Context, conversation string) error {
 }
 
 // Tell puts what was answered or handed to a lead since the last time in front of the owner's message in params, which
-// goes to the conversation. A retry of it is told the same again. title names a lead.
-func Tell(ctx context.Context, st Store, title func(ctx context.Context, lead string) string, conversation string, params map[string]any) error {
+// goes to the conversation. A retry of it is told the same again. The zero Lane tells nothing.
+func (l Lane) Tell(ctx context.Context, conversation string, params map[string]any) error {
 	id, _ := params["client_msg_id"].(string)
 	text, _ := params["text"].(string)
-	if id == "" || strings.HasPrefix(strings.TrimSpace(text), "/") {
+	if l.store == nil || id == "" || strings.HasPrefix(strings.TrimSpace(text), "/") {
 		return nil
 	}
-	told, err := st.TellFrontLane(ctx, conversation, id)
+	told, err := l.store.TellFrontLane(ctx, conversation, id)
 	if err != nil || len(told) == 0 {
 		return err
 	}
@@ -367,7 +367,7 @@ func Tell(ctx context.Context, st Store, title func(ctx context.Context, lead st
 	for _, c := range told {
 		said := prompts.FrontLaneAnswered{Said: c.Said, Answer: c.Answer}
 		if c.Claim == db.FrontLaneLead {
-			said.Lead = title(ctx, c.Lead)
+			said.Lead = l.leads.title(ctx, c.Lead)
 		}
 		answered = append(answered, said)
 	}

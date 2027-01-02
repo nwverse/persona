@@ -372,7 +372,7 @@ func TestTellOfALead(t *testing.T) {
 		t.Fatal(err)
 	}
 	params := map[string]any{"client_msg_id": "m2", "text": "And the other thing"}
-	if err := Tell(t.Context(), st, d.title, "main", params); err != nil {
+	if err := w.lane.Tell(t.Context(), "main", params); err != nil {
 		t.Fatal(err)
 	}
 	if text := params["text"].(string); !strings.Contains(text, "Move the button up\n  Handed to: Website") || !strings.HasSuffix(text, "\nAnd the other thing") {
