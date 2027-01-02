@@ -541,6 +541,13 @@ var movedClusters = []struct {
 		"MailClientSettingScoped", "PutMailClientSettingScoped",
 		"ForInstallation",
 	}},
+	// Lock-test persistence (#34788, #53265): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and removed from hub.Store.
+	{"db", "hub/push/lockteststore", []string{"lock_tests.go"}, []string{
+		"LockTest",
+		"CreateLockTest", "DueLockTests", "NextLockTestDue", "AttemptLockTest",
+		"ReceiveLockTest", "RecoverLockTests", "PruneLockTests",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",
