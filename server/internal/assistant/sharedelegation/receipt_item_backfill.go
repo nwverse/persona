@@ -30,47 +30,50 @@ func BackfillReceiptItemID(ctx context.Context, q db.Querier, machine, session, 
 	return tag.RowsAffected(), nil
 }
 
-// MirrorReceiptItemID copies a logical-root owner receipt onto the physical segment pair that reported an echo.
-// App and channel sends are recorded under the logical root (rootMachine/rootSession), while the share projection
-// loads receipts per physical segment, so a segment ordinal >= 2 would otherwise miss the receipt. The copy carries
-// itemID directly and is write-once per (machine, session, client_msg_id); the root row's item_id is deliberately
-// left untouched for a seg2+ echo so its stem cannot pollute the seg1 root key. The statement runs through db.Querier
-// to keep SQL out of the frozen db root.
-func MirrorReceiptItemID(ctx context.Context, q db.Querier, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) error {
+// segmentMirrorCTE atomically locks the logical-root receipt row with a non-matchable segment sentinel and inserts
+// the physical-segment mirror row carrying the real stem. The root UPDATE is the session-wide write-once lock: only
+// the first claim for a client message (root item_id still empty) proceeds, so a later segment cannot reuse the same
+// receipt. The mirror insert is idempotent on the physical pair's client_msg_id.
+const segmentMirrorCTE = `
+WITH locked AS (
+	UPDATE assistant_share_receipts
+	SET item_id = $7
+	WHERE machine_id = $4 AND session_id = $5 AND client_msg_id = $6 AND item_id = ''
+	RETURNING client_msg_id, owner_typed_text, content_digest, created_at
+)
+INSERT INTO assistant_share_receipts
+	(machine_id, session_id, client_msg_id, item_id, owner_typed_text, content_digest, created_at)
+SELECT $1, $2, client_msg_id, $3, owner_typed_text, content_digest, created_at
+FROM locked
+ON CONFLICT (machine_id, session_id, client_msg_id) DO NOTHING`
+
+// MirrorReceiptItemID writes a seg2+ echo bind: it atomically marks the logical-root row with a segment sentinel and
+// copies the receipt onto the physical segment pair with the real stem. It is best-effort and does not report a win;
+// the CTE itself is the same lock used by fallback claims. The statement runs through db.Querier.
+func MirrorReceiptItemID(ctx context.Context, q db.Querier, rootMachine, rootSession, clientMsgID, itemID, segID, physMachine, physSession string) error {
 	if q == nil || rootMachine == "" || rootSession == "" || physMachine == "" || physSession == "" ||
-		clientMsgID == "" || clientMsgID == assistantshare.FirstTurnReceiptKey || itemID == "" ||
+		clientMsgID == "" || clientMsgID == assistantshare.FirstTurnReceiptKey || itemID == "" || segID == "" ||
 		(rootMachine == physMachine && rootSession == physSession) {
 		return nil
 	}
-	_, err := q.Exec(ctx,
-		`INSERT INTO assistant_share_receipts
-			(machine_id, session_id, client_msg_id, item_id, owner_typed_text, content_digest, created_at)
-		 SELECT $1, $2, client_msg_id, $3, owner_typed_text, content_digest, created_at
-		 FROM assistant_share_receipts
-		 WHERE machine_id = $4 AND session_id = $5 AND client_msg_id = $6
-		 ON CONFLICT (machine_id, session_id, client_msg_id) DO NOTHING`,
-		physMachine, physSession, itemID, rootMachine, rootSession, clientMsgID)
+	sentinel := assistantshare.SegmentClaimSentinel(segID, itemID)
+	_, err := q.Exec(ctx, segmentMirrorCTE,
+		physMachine, physSession, itemID, rootMachine, rootSession, clientMsgID, sentinel)
 	return err
 }
 
-// ClaimSegmentReceiptItemID write-once binds a fallback claim to a later physical segment by inserting the mirror
-// row directly from the logical-root receipt. It returns true only when the mirror row was inserted, so concurrent
-// claims on the same (segment pair, client_msg_id) lose. The root row is not updated for a seg2+ claim, keeping its
-// bare item_id from matching seg1 items.
-func ClaimSegmentReceiptItemID(ctx context.Context, q db.Querier, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) (bool, error) {
+// ClaimSegmentReceiptItemID write-once binds a fallback claim to a later physical segment. It returns true only when
+// the root row was empty and the segment mirror was inserted; a root row already bound (another segment or a real
+// stem) makes the CTE update zero rows and the claim lose.
+func ClaimSegmentReceiptItemID(ctx context.Context, q db.Querier, rootMachine, rootSession, clientMsgID, itemID, segID, physMachine, physSession string) (bool, error) {
 	if q == nil || rootMachine == "" || rootSession == "" || physMachine == "" || physSession == "" ||
-		clientMsgID == "" || clientMsgID == assistantshare.FirstTurnReceiptKey || itemID == "" ||
+		clientMsgID == "" || clientMsgID == assistantshare.FirstTurnReceiptKey || itemID == "" || segID == "" ||
 		(rootMachine == physMachine && rootSession == physSession) {
 		return false, nil
 	}
-	tag, err := q.Exec(ctx,
-		`INSERT INTO assistant_share_receipts
-			(machine_id, session_id, client_msg_id, item_id, owner_typed_text, content_digest, created_at)
-		 SELECT $1, $2, client_msg_id, $3, owner_typed_text, content_digest, created_at
-		 FROM assistant_share_receipts
-		 WHERE machine_id = $4 AND session_id = $5 AND client_msg_id = $6
-		 ON CONFLICT (machine_id, session_id, client_msg_id) DO NOTHING`,
-		physMachine, physSession, itemID, rootMachine, rootSession, clientMsgID)
+	sentinel := assistantshare.SegmentClaimSentinel(segID, itemID)
+	tag, err := q.Exec(ctx, segmentMirrorCTE,
+		physMachine, physSession, itemID, rootMachine, rootSession, clientMsgID, sentinel)
 	if err != nil {
 		return false, err
 	}

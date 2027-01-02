@@ -2,6 +2,7 @@ package conversationhistory
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -37,35 +38,39 @@ func (s *propClaimStore) ClaimOwnerReceiptItemID(_ context.Context, m, sid, cid,
 	return false, nil
 }
 
-func (s *propClaimStore) MirrorReceiptItemID(_ context.Context, _, _, cid, itemID, physM, physS string) error {
-	// The property graph uses unprefixed items, so the segment branch is not exercised here; keep the seam real.
+func (s *propClaimStore) MirrorReceiptItemID(_ context.Context, rootM, rootS, cid, itemID, segID, physM, physS string) error {
 	for _, rows := range s.rows {
 		for i := range rows {
 			r := &rows[i]
-			if r.ClientMsgID == cid {
-				if r.ItemID == "" {
-					r.ItemID = itemID
-				}
-				s.rows[[2]string{physM, physS}] = append(s.rows[[2]string{physM, physS}], *r)
-				return nil
+			if r.MachineID != rootM || r.SessionID != rootS || r.ClientMsgID != cid || r.ItemID != "" {
+				continue
 			}
+			r.ItemID = assistantshare.SegmentClaimSentinel(segID, itemID)
+			s.rows[[2]string{physM, physS}] = append(s.rows[[2]string{physM, physS}], db.AssistantShareReceipt{
+				MachineID: physM, SessionID: physS, ClientMsgID: cid, ItemID: itemID,
+				OwnerTypedText: r.OwnerTypedText, ContentDigest: r.ContentDigest, CreatedAt: r.CreatedAt,
+			})
+			return nil
 		}
 	}
 	return nil
 }
 
-func (s *propClaimStore) ClaimSegmentReceiptItemID(_ context.Context, _, _, cid, itemID, physM, physS string) (bool, error) {
+func (s *propClaimStore) ClaimSegmentReceiptItemID(_ context.Context, rootM, rootS, cid, itemID, segID, physM, physS string) (bool, error) {
 	for _, rows := range s.rows {
 		for i := range rows {
 			r := &rows[i]
-			if r.ClientMsgID != cid {
+			if r.MachineID != rootM || r.SessionID != rootS || r.ClientMsgID != cid {
 				continue
 			}
 			if r.ItemID != "" {
 				return false, nil
 			}
-			r.ItemID = itemID
-			s.rows[[2]string{physM, physS}] = append(s.rows[[2]string{physM, physS}], *r)
+			r.ItemID = assistantshare.SegmentClaimSentinel(segID, itemID)
+			s.rows[[2]string{physM, physS}] = append(s.rows[[2]string{physM, physS}], db.AssistantShareReceipt{
+				MachineID: physM, SessionID: physS, ClientMsgID: cid, ItemID: itemID,
+				OwnerTypedText: r.OwnerTypedText, ContentDigest: r.ContentDigest, CreatedAt: r.CreatedAt,
+			})
 			return true, nil
 		}
 	}
@@ -117,9 +122,9 @@ func TestReceiptPairingGateProperties(t *testing.T) {
 				itemID = "line-already"
 			}
 			channel := rapid.Bool().Draw(rt, "channel")
-			cid := "app-owner"
+			cid := fmt.Sprintf("app-owner-%d", len(rspecs))
 			if channel {
-				cid = "feishu-om-" + phrase[:1]
+				cid = fmt.Sprintf("feishu-om-%d", len(rspecs))
 			}
 			created := base.Add(time.Duration(rapid.IntRange(-60, 900).Draw(rt, "created-sec")) * time.Second)
 			rspecs = append(rspecs, rspec{pair.m, pair.s, pair.scope, cid, digests[phrase], itemID, created})
@@ -139,6 +144,7 @@ func TestReceiptPairingGateProperties(t *testing.T) {
 		}
 
 		receipts := newOwnerReceipts(rows, pairSeg, true)
+		receipts.segmentPairs = map[string][2]string{"seg2": {"m", "s2"}}
 		batch := receipts.NewReceiptBatch(false)
 		batch.SetFallbackEnabled(true)
 

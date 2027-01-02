@@ -28,9 +28,9 @@ type OwnerReceiptClaimStore interface {
 	ClaimOwnerReceiptItemID(ctx context.Context, machine, session, clientMsgID, itemID string) (bool, error)
 	// MirrorReceiptItemID copies the logical-root receipt onto the physical segment pair owning a later-segment
 	// item, so the share projection's per-segment receipt load can verify it without binding the root row's stem.
-	MirrorReceiptItemID(ctx context.Context, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) error
+	MirrorReceiptItemID(ctx context.Context, rootMachine, rootSession, clientMsgID, itemID, segID, physMachine, physSession string) error
 	// ClaimSegmentReceiptItemID write-once inserts that segment mirror and reports whether the claim won.
-	ClaimSegmentReceiptItemID(ctx context.Context, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) (bool, error)
+	ClaimSegmentReceiptItemID(ctx context.Context, rootMachine, rootSession, clientMsgID, itemID, segID, physMachine, physSession string) (bool, error)
 }
 
 // OwnerReceipts is an immutable, read-only lookup built from durable assistant_share_receipts rows for one

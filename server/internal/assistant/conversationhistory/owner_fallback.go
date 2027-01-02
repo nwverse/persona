@@ -236,16 +236,17 @@ func (b *ReceiptBatch) Claim(ctx context.Context, store any) {
 		}
 		// A later-segment item must bind the physical segment mirror, not the logical-root row's bare stem: the
 		// share loader keys the root row to seg1, where the same line number could match a private seg1 turn.
-		physM, physS := row.machineID, row.sessionID
-		if segID, _, ok := proto.ParseSegmentItemID(ob.it.ID); ok {
-			if pair, ok := b.receipts.segmentPairs[segID]; ok {
+		physM, physS, segID := row.machineID, row.sessionID, ""
+		if seg, _, ok := proto.ParseSegmentItemID(ob.it.ID); ok {
+			segID = seg
+			if pair, ok := b.receipts.segmentPairs[seg]; ok {
 				physM, physS = pair[0], pair[1]
 			}
 		}
 		var won bool
 		var err error
 		if physM != row.machineID || physS != row.sessionID {
-			won, err = cs.ClaimSegmentReceiptItemID(ctx, row.machineID, row.sessionID, row.clientMsgID, itemID, physM, physS)
+			won, err = cs.ClaimSegmentReceiptItemID(ctx, row.machineID, row.sessionID, row.clientMsgID, itemID, segID, physM, physS)
 		} else {
 			won, err = cs.ClaimOwnerReceiptItemID(ctx, row.machineID, row.sessionID, row.clientMsgID, itemID)
 		}

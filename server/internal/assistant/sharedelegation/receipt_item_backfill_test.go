@@ -83,3 +83,71 @@ func TestBackfillReceiptItemIDWriteOnce(t *testing.T) {
 		})
 	}
 }
+
+func TestSegmentReceiptMirrorClaimsRootLockOnce(t *testing.T) {
+	dsn := os.Getenv(dbtest.Env)
+	if dsn == "" {
+		t.Skip(dbtest.Env + " not set")
+	}
+	ctx := context.Background()
+	store, err := db.Open(ctx, dsn, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	const rootM, rootS, physM, physS, cid = "box-seg-root", "root-conv", "box-seg-root", "phys-2", "cmsg-seg-1"
+	if ok := RecordAssistantOwnerText(ctx, store, rootM, rootS, cid, "Segment owner text."); !ok {
+		t.Fatal("record root receipt failed")
+	}
+	q := db.NewExecutor(store)
+
+	won, err := ClaimSegmentReceiptItemID(ctx, q, rootM, rootS, cid, "line-42", "seg2", physM, physS)
+	if err != nil || !won {
+		t.Fatalf("first segment claim = (%v, %v), want (true, nil)", won, err)
+	}
+	// A second segment must lose the root lock and must not create another mirror.
+	won, err = ClaimSegmentReceiptItemID(ctx, q, rootM, rootS, cid, "line-99", "seg3", physM, "phys-3")
+	if err != nil || won {
+		t.Fatalf("second segment claim = (%v, %v), want (false, nil)", won, err)
+	}
+
+	rootRows, err := store.AssistantShareReceipts(ctx, rootM, rootS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rootItemID string
+	for _, r := range rootRows {
+		if r.ClientMsgID == cid {
+			rootItemID = r.ItemID
+		}
+	}
+	if rootItemID != assistantshare.SegmentClaimSentinel("seg2", "line-42") {
+		t.Fatalf("root item_id = %q, want segment sentinel", rootItemID)
+	}
+	physRows, err := store.AssistantShareReceipts(ctx, physM, physS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var physItemID string
+	for _, r := range physRows {
+		if r.ClientMsgID == cid {
+			physItemID = r.ItemID
+		}
+	}
+	if physItemID != "line-42" {
+		t.Fatalf("physical mirror item_id = %q, want line-42", physItemID)
+	}
+
+	// Echo mirror is best-effort and shares the same atomic lock semantics.
+	if err := MirrorReceiptItemID(ctx, q, rootM, rootS, cid, "line-77", "seg2", physM, "phys-9"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.AssistantShareReceipts(ctx, physM, "phys-9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(other) != 0 {
+		t.Fatalf("mirror after root lock occupied must not insert: %+v", other)
+	}
+}

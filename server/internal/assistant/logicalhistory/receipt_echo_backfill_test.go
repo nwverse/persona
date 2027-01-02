@@ -53,14 +53,15 @@ type echoMirrorCall struct {
 	rootSession string
 	physMachine string
 	physSession string
+	segID       string
 	clientMsgID string
 	itemID      string
 }
 
-func (s *echoBackfillStore) MirrorReceiptItemID(_ context.Context, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) error {
+func (s *echoBackfillStore) MirrorReceiptItemID(_ context.Context, rootMachine, rootSession, clientMsgID, itemID, segID, physMachine, physSession string) error {
 	call := echoMirrorCall{
 		rootMachine: rootMachine, rootSession: rootSession,
-		physMachine: physMachine, physSession: physSession,
+		physMachine: physMachine, physSession: physSession, segID: segID,
 		clientMsgID: clientMsgID, itemID: itemID,
 	}
 	s.mu.Lock()
@@ -157,8 +158,8 @@ func TestSessionEchoBackfillsReceiptItemIDForAliases(t *testing.T) {
 }
 
 // TestSessionEchoBackfillMirrorsRootBindToPhysicalSegment verifies that an echo from a later physical segment
-// backfills the logical-root receipt and additionally mirrors the bound item id onto that segment's pair, so the
-// share projection's per-segment receipt load can reach it.
+// skips the plain root UPDATE and atomically writes the root sentinel lock plus the physical-segment mirror with the
+// real stem, so the share projection's per-segment receipt load can reach it without polluting seg1 keys.
 func TestSessionEchoBackfillMirrorsRootBindToPhysicalSegment(t *testing.T) {
 	ch := make(chan echoReceiptCall, 8)
 	mirrorCh := make(chan echoMirrorCall, 8)
@@ -186,7 +187,7 @@ func TestSessionEchoBackfillMirrorsRootBindToPhysicalSegment(t *testing.T) {
 	case mirror := <-mirrorCh:
 		want := echoMirrorCall{
 			rootMachine: "mac", rootSession: "root",
-			physMachine: "mac", physSession: "phys-2",
+			physMachine: "mac", physSession: "phys-2", segID: "seg2",
 			clientMsgID: "app-uuid-1", itemID: "line-42",
 		}
 		if mirror != want {
@@ -220,34 +221,52 @@ func TestSessionEchoBackfillIgnoresEmptyLineA2AAndFirstTurn(t *testing.T) {
 
 func TestSessionEchoBackfillIncludesLogicalSegments(t *testing.T) {
 	ch := make(chan echoReceiptCall, 8)
+	mirrorCh := make(chan echoMirrorCall, 8)
 	base := platformtest.NewBase(t)
-	store := &echoBackfillStore{MemStore: base.MemStore(), ch: ch}
+	store := &echoBackfillStore{MemStore: base.MemStore(), ch: ch, mirrorCh: mirrorCh}
 	base.SetStore(store)
 	lc := &db.LogicalConversation{
 		MachineID: "root-mac", SessionID: "logical-root",
 		Segments: []logwire.Segment{
-			{MachineID: "root-mac", SessionID: "seg-phys-1"},
-			{MachineID: "other-mac", SessionID: "seg-phys-2"},
+			{ID: "seg1", MachineID: "root-mac", SessionID: "seg-phys-1"},
+			{ID: "seg2", MachineID: "other-mac", SessionID: "seg-phys-2"},
 		},
 	}
+	store.lc = lc
 	host := echoLogicalHost{fakeHost: fakeHost{FakeBase: base}, lc: lc}
 	svc := &echoBackfillServices{aliases: []string{"server"}}
 	c := New(host, WithDeviceServices(svc), WithHistoryFeedServices(svc))
 
 	c.NodeEvent("server", "session.echo",
-		json.RawMessage(`{"session_id":"phys-1","client_msg_id":"feishu-om-1","line":"line-9"}`))
+		json.RawMessage(`{"session_id":"seg-phys-1","client_msg_id":"feishu-om-1","line":"line-9"}`))
 
-	calls := waitEchoCalls(t, ch, 4)
+	// The root UPDATE is skipped for a later segment; the physical and other segment pairs still get the
+	// best-effort backfill, and the atomic segment mirror is written for the echo's own pair.
+	calls := waitEchoCalls(t, ch, 3)
 	got := map[string]bool{}
 	for _, call := range calls {
 		if call.clientMsgID != "feishu-om-1" || call.itemID != "line-9" {
 			t.Fatalf("bad call %+v", call)
 		}
+		if call.machine == "root-mac" && call.session == "logical-root" {
+			t.Fatalf("seg2 echo must not backfill the root row: %+v", calls)
+		}
 		got[call.machine+"/"+call.session] = true
 	}
-	for _, want := range []string{"server/phys-1", "root-mac/logical-root", "root-mac/seg-phys-1", "other-mac/seg-phys-2"} {
+	for _, want := range []string{"server/seg-phys-1", "root-mac/seg-phys-1", "other-mac/seg-phys-2"} {
 		if !got[want] {
 			t.Fatalf("missing pair %s; calls=%+v", want, calls)
 		}
+	}
+
+	select {
+	case mirror := <-mirrorCh:
+		if mirror.rootMachine != "root-mac" || mirror.rootSession != "logical-root" ||
+			mirror.physMachine != "root-mac" || mirror.physSession != "seg-phys-1" ||
+			mirror.segID != "seg1" || mirror.clientMsgID != "feishu-om-1" || mirror.itemID != "line-9" {
+			t.Fatalf("unexpected mirror %+v", mirror)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("no segment mirror received; mirrors=%+v", store.snapshotMirrors())
 	}
 }

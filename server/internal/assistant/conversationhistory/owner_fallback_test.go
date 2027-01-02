@@ -830,22 +830,23 @@ type mirrorReceiptCall struct {
 	rootSession string
 	physMachine string
 	physSession string
+	segID       string
 	clientMsgID string
 	itemID      string
 }
 
-func (s *claimReceiptStore) MirrorReceiptItemID(_ context.Context, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) error {
+func (s *claimReceiptStore) MirrorReceiptItemID(_ context.Context, rootMachine, rootSession, clientMsgID, itemID, segID, physMachine, physSession string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.mirrors = append(s.mirrors, mirrorReceiptCall{
 		rootMachine: rootMachine, rootSession: rootSession,
-		physMachine: physMachine, physSession: physSession,
+		physMachine: physMachine, physSession: physSession, segID: segID,
 		clientMsgID: clientMsgID, itemID: itemID,
 	})
 	return nil
 }
 
-func (s *claimReceiptStore) ClaimSegmentReceiptItemID(_ context.Context, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) (bool, error) {
+func (s *claimReceiptStore) ClaimSegmentReceiptItemID(_ context.Context, rootMachine, rootSession, clientMsgID, itemID, segID, physMachine, physSession string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, rows := range s.rows {
@@ -857,10 +858,18 @@ func (s *claimReceiptStore) ClaimSegmentReceiptItemID(_ context.Context, rootMac
 			if r.ItemID != "" {
 				return false, nil
 			}
-			// Segment claims bind the mirror pair only; the root row stays unnumbered.
+			// Plan A: root row takes the non-matchable sentinel lock; the physical pair gets the real stem.
+			r.ItemID = assistantshare.SegmentClaimSentinel(segID, itemID)
+			s.rows[[2]string{physMachine, physSession}] = append(
+				s.rows[[2]string{physMachine, physSession}],
+				db.AssistantShareReceipt{
+					MachineID: physMachine, SessionID: physSession, ClientMsgID: clientMsgID,
+					ItemID: itemID, OwnerTypedText: r.OwnerTypedText, ContentDigest: r.ContentDigest,
+					CreatedAt: r.CreatedAt,
+				})
 			s.mirrors = append(s.mirrors, mirrorReceiptCall{
 				rootMachine: rootMachine, rootSession: rootSession,
-				physMachine: physMachine, physSession: physSession,
+				physMachine: physMachine, physSession: physSession, segID: segID,
 				clientMsgID: clientMsgID, itemID: itemID,
 			})
 			return true, nil
@@ -1356,7 +1365,7 @@ func TestReadMessagesFallbackClaimMirrorsRootReceiptToPhysicalSegment(t *testing
 	}
 	want := mirrorReceiptCall{
 		rootMachine: "mac", rootSession: "root",
-		physMachine: "mac", physSession: "phys-2",
+		physMachine: "mac", physSession: "phys-2", segID: "seg2",
 		clientMsgID: "app-1", itemID: "line-post",
 	}
 	if mirrors[0] != want {

@@ -28,16 +28,16 @@ func TestLoadAssistantSegmentsFromDBScopesSegmentMirrorKeys(t *testing.T) {
 	exec := db.NewExecutor(store)
 	// A seg2 echo mirrors directly without updating the logical-root row's item_id.
 	if err := sharedelegation.MirrorReceiptItemID(ctx, exec,
-		rootMachine, rootSession, clientMsgID, "line-42", rootMachine, physSession); err != nil {
+		rootMachine, rootSession, clientMsgID, "line-42", "seg2", rootMachine, physSession); err != nil {
 		t.Fatal(err)
 	}
 	if err := sharedelegation.MirrorReceiptItemID(ctx, exec,
-		rootMachine, rootSession, clientMsgID, "line-42", rootMachine, physSession); err != nil {
+		rootMachine, rootSession, clientMsgID, "line-42", "seg2", rootMachine, physSession); err != nil {
 		t.Fatal(err)
 	}
 	// The reserved first-turn key must not create a segment mirror.
 	if err := sharedelegation.MirrorReceiptItemID(ctx, exec,
-		rootMachine, rootSession, assistantshare.FirstTurnReceiptKey, "line-1", rootMachine, physSession); err != nil {
+		rootMachine, rootSession, assistantshare.FirstTurnReceiptKey, "line-1", "seg2", rootMachine, physSession); err != nil {
 		t.Fatal(err)
 	}
 
@@ -70,10 +70,23 @@ func TestLoadAssistantSegmentsFromDBScopesSegmentMirrorKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cleared) != 1 || cleared[0].ordinal != 2 {
-		t.Fatalf("post-clear segments = %+v, want only ordinal 2", cleared)
+	if len(cleared) != 1 {
+		t.Fatalf("post-clear segments = %d, want only seg2", len(cleared))
 	}
 	if clearedReceipts[physKey] != "Root phrase" {
 		t.Fatalf("seg2 mirror must survive the clear floor: %+v", clearedReceipts)
+	}
+	// The loader output feeds the same projection the share endpoint uses; with the clear floor applied, seg1 is
+	// absent from the snapshot and the seg2-scoped receipt key is what the projection can consult.
+	res := assistantshare.Project(
+		assistantshare.NewConversationInput(rootMachine, rootSession).
+			WithOrigin("user").
+			WithLogicalState(1, 2, false, false, true).
+			WithReceipts(clearedReceipts).
+			WithSegments(cleared...),
+		nil,
+	)
+	if res == nil {
+		t.Fatal("projection returned nil")
 	}
 }

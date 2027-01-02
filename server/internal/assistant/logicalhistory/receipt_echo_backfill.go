@@ -15,7 +15,7 @@ import (
 // The logical component depends on the seam, not on the concrete store.
 type receiptItemBackfillStore interface {
 	BackfillReceiptItemID(ctx context.Context, machine, session, clientMsgID, itemID string) error
-	MirrorReceiptItemID(ctx context.Context, rootMachine, rootSession, clientMsgID, itemID, physMachine, physSession string) error
+	MirrorReceiptItemID(ctx context.Context, rootMachine, rootSession, clientMsgID, itemID, segID, physMachine, physSession string) error
 }
 
 // sessionEchoParams is the subset of the node's transcriptindex.EchoRecord the manager needs for receipt item-id
@@ -82,16 +82,16 @@ func (s *Component) scheduleReceiptItemBackfill(machine string, raw json.RawMess
 		ctx, cancel := context.WithTimeout(runCtx, 3*time.Second)
 		defer cancel()
 		pairs, lc := s.receiptBackfillTargets(ctx, store, machine, p.SessionID)
-		physM, physS := machine, p.SessionID
+		physM, physS, segID := machine, p.SessionID, ""
 		mirrorToSegment := false
 		if lc != nil {
-			physM, physS = echoPhysicalPair(lc, machine, p.SessionID)
+			physM, physS, segID = echoPhysicalPair(lc, machine, p.SessionID)
 			mirrorToSegment = physM != lc.MachineID || physS != lc.SessionID
 		}
 		for _, pair := range pairs {
-			// For a later-segment echo the root receipt must not receive the seg2 bare stem: the share loader keys
-			// the root row to seg1, where the same line number could match a private seg1 turn. Bind the physical
-			// segment mirror below instead; the root row stays item_id-free.
+			// For a later-segment echo the root UPDATE would write the bare seg2 stem onto the root row, which the
+			// share loader keys to seg1. The segment mirror CTE below atomically writes the non-matchable sentinel to
+			// the root row and the real stem only on the physical pair; skip the plain root update here.
 			if mirrorToSegment && pair.machine == lc.MachineID && pair.session == lc.SessionID {
 				continue
 			}
@@ -100,10 +100,10 @@ func (s *Component) scheduleReceiptItemBackfill(machine string, raw json.RawMess
 			}
 		}
 		// App/channel sends are recorded under the logical root. When this echo belongs to a different physical
-		// segment pair, copy the receipt onto that pair with the verified line stem so the share projection's
-		// per-segment receipt load can verify the item. Best-effort; the read-side matcher still works.
+		// segment pair, atomically lock the root row with a segment sentinel and insert the physical mirror with the
+		// verified line stem. Best-effort; the read-side matcher still works.
 		if mirrorToSegment {
-			if err := backfiller.MirrorReceiptItemID(ctx, lc.MachineID, lc.SessionID, p.ClientMsgID, p.Line, physM, physS); err != nil {
+			if err := backfiller.MirrorReceiptItemID(ctx, lc.MachineID, lc.SessionID, p.ClientMsgID, p.Line, segID, physM, physS); err != nil {
 				s.host.Logf("owner receipt segment mirror failed for %s/%s -> %s/%s: %v",
 					lc.MachineID, lc.SessionID, physM, physS, err)
 			}
@@ -111,25 +111,25 @@ func (s *Component) scheduleReceiptItemBackfill(machine string, raw json.RawMess
 	}()
 }
 
-// echoPhysicalPair resolves the canonical physical segment pair that reported an echo for eventSession. A segment
-// machine may be an alias of the event machine; match the session first and prefer an exact machine match.
-func echoPhysicalPair(lc *db.LogicalConversation, eventMachine, eventSession string) (string, string) {
-	aliasMachine := ""
+// echoPhysicalPair resolves the canonical physical segment pair and its segment id for an echo eventSession. A
+// segment machine may be an alias of the event machine; match the session first and prefer an exact machine match.
+func echoPhysicalPair(lc *db.LogicalConversation, eventMachine, eventSession string) (string, string, string) {
+	aliasMachine, aliasSegID := "", ""
 	for _, seg := range lc.Segments {
 		if seg.SessionID != eventSession {
 			continue
 		}
 		if seg.MachineID == eventMachine {
-			return seg.MachineID, seg.SessionID
+			return seg.MachineID, seg.SessionID, seg.ID
 		}
 		if aliasMachine == "" {
-			aliasMachine = seg.MachineID
+			aliasMachine, aliasSegID = seg.MachineID, seg.ID
 		}
 	}
 	if aliasMachine != "" {
-		return aliasMachine, eventSession
+		return aliasMachine, eventSession, aliasSegID
 	}
-	return eventMachine, eventSession
+	return eventMachine, eventSession, ""
 }
 
 // receiptBackfillTargets lists every (machine, session) pair a receipt for this echo may be stored under: the event's
