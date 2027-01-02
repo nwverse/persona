@@ -32,6 +32,23 @@ import { SectionAddView } from "../../../SectionAdd";
 import { createWorkbenchProjection, withNavigationPreferences } from "../projection";
 import { PreviewSidebar } from "./PreviewSidebar";
 import { ChatScene } from "./scenes/ChatScene";
+import { FilesScene } from "./scenes/FilesScene";
+import { TerminalScene } from "./scenes/TerminalScene";
+import {
+  FILE_BROWSER_COPY_PATH,
+  FILE_BROWSER_COPY_TO,
+  FILE_BROWSER_DELETE,
+  FILE_BROWSER_DOWNLOAD,
+  FILE_BROWSER_MOVE,
+  FILE_BROWSER_OPEN,
+  FILE_BROWSER_RENAME,
+  FILE_BROWSER_TOOLBAR_REGION,
+} from "../../../session/files/file-browser-toolbar-placements";
+import {
+  TERMINAL_ACTIONS_REGION,
+  TERMINAL_CLOSE_TAB,
+  TERMINAL_RENAME_TAB,
+} from "../../../terminal/terminal-actions-placements";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -534,5 +551,141 @@ describe("InterfaceLayoutPreview modular lazy scenes", () => {
       );
     });
     expect(host.querySelector('[data-conv-variant="three-column"] [data-preview-three-column-tabs="true"]')).not.toBeNull();
+  });
+
+  it("draws file row operations in the file row menu and not in the browser toolbar or its More menu", async () => {
+    const regionsById = buildEmptyRegions();
+    const onSelectZone = vi.fn();
+    const onSelectItem = vi.fn();
+    const fileRowIds = [
+      FILE_BROWSER_OPEN,
+      FILE_BROWSER_DOWNLOAD,
+      FILE_BROWSER_RENAME,
+      FILE_BROWSER_MOVE,
+      FILE_BROWSER_COPY_TO,
+      FILE_BROWSER_COPY_PATH,
+      FILE_BROWSER_DELETE,
+    ];
+    const browserItems = WORKBENCH_REGIONS.find((r) => r.id === FILE_BROWSER_TOOLBAR_REGION)!.items;
+    const expectedRowLabels = fileRowIds.map((id) => t(browserItems.find((item) => item.id === id)!.titleKey));
+
+    act(() => {
+      root.render(
+        <FilesScene
+          formFactor="regular"
+          regionsById={regionsById}
+          activeRegionId={FILE_BROWSER_TOOLBAR_REGION}
+          focusedItemId={null}
+          showHidden={false}
+          onSelectZone={onSelectZone}
+          onSelectItem={onSelectItem}
+        />,
+      );
+    });
+
+    // None of the 7 row operations appear directly on the browser toolbar (even copy-path which defaults to pinned).
+    const browserZone = host.querySelector<HTMLElement>(`[data-uil-slot="${FILE_BROWSER_TOOLBAR_REGION}"]`)!;
+    for (const id of fileRowIds) {
+      expect(browserZone.querySelector(`[data-ui-placement="${id}"]`)).toBeNull();
+    }
+
+    // Open the browser toolbar's More menu: none of the 7 row operations should appear there.
+    const toolbarMoreBtn = browserZone.querySelector<HTMLButtonElement>(`button[aria-label="${t("settings-ui-layout.item_header_more")}"]`)!;
+    expect(toolbarMoreBtn).not.toBeNull();
+    await act(async () => toolbarMoreBtn.click());
+    const toolbarMoreLabels = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent);
+    expect(toolbarMoreLabels.length).toBeGreaterThan(0);
+    for (const label of expectedRowLabels) {
+      expect(toolbarMoreLabels).not.toContain(label);
+    }
+    await act(async () => toolbarMoreBtn.click());
+
+    // Open the active file row's own menu: all 7 file row operations appear and select their placement entry.
+    const rowMenuBtn = host.querySelector<HTMLButtonElement>(
+      `button[aria-label="${t("files-ops.row_more", { name: "release-plan.md" })}"]`,
+    )!;
+    expect(rowMenuBtn).not.toBeNull();
+    await act(async () => rowMenuBtn.click());
+    const rowMenuItems = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    expect(rowMenuItems.map((el) => el.textContent)).toEqual(expectedRowLabels);
+    await act(async () => rowMenuItems[2]!.click());
+    expect(onSelectItem).toHaveBeenCalledWith(FILE_BROWSER_TOOLBAR_REGION, FILE_BROWSER_RENAME, rowMenuBtn);
+
+    // Hiding a row operation omits it from the row menu unless showHidden (X-Ray) is on.
+    const withHiddenRename = new Map(regionsById);
+    const region = withHiddenRename.get(FILE_BROWSER_TOOLBAR_REGION)!;
+    withHiddenRename.set(FILE_BROWSER_TOOLBAR_REGION, {
+      ...region,
+      items: region.items.map((e) => (e.item.id === FILE_BROWSER_RENAME ? { ...e, visibility: "hidden" } : e)),
+    });
+    act(() => {
+      root.render(
+        <FilesScene
+          formFactor="regular"
+          regionsById={withHiddenRename}
+          activeRegionId={FILE_BROWSER_TOOLBAR_REGION}
+          focusedItemId={null}
+          showHidden={false}
+          onSelectZone={onSelectZone}
+          onSelectItem={onSelectItem}
+        />,
+      );
+    });
+    const rowMenuBtn2 = host.querySelector<HTMLButtonElement>(
+      `button[aria-label="${t("files-ops.row_more", { name: "release-plan.md" })}"]`,
+    )!;
+    await act(async () => rowMenuBtn2.click());
+    const filteredLabels = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent);
+    expect(filteredLabels).not.toContain(t("settings-ui-layout.item_file_rename"));
+    await act(async () => rowMenuBtn2.click());
+  });
+
+  it("draws terminal rename/close tab actions in the tab menu and not in the toolbar or its More menu", async () => {
+    const regionsById = buildEmptyRegions();
+    const onSelectZone = vi.fn();
+    const onSelectItem = vi.fn();
+    const termItems = WORKBENCH_REGIONS.find((r) => r.id === TERMINAL_ACTIONS_REGION)!.items;
+    const renameLabel = t(termItems.find((item) => item.id === TERMINAL_RENAME_TAB)!.titleKey);
+    const closeLabel = t(termItems.find((item) => item.id === TERMINAL_CLOSE_TAB)!.titleKey);
+
+    act(() => {
+      root.render(
+        <TerminalScene
+          formFactor="regular"
+          regionsById={regionsById}
+          activeRegionId={TERMINAL_ACTIONS_REGION}
+          focusedItemId={null}
+          showHidden={false}
+          onSelectZone={onSelectZone}
+          onSelectItem={onSelectItem}
+        />,
+      );
+    });
+
+    // Neither tab action appears directly on the toolbar.
+    const termZone = host.querySelector<HTMLElement>(`[data-uil-slot="${TERMINAL_ACTIONS_REGION}"]`)!;
+    expect(termZone.querySelector(`[data-ui-placement="${TERMINAL_RENAME_TAB}"]`)).toBeNull();
+    expect(termZone.querySelector(`[data-ui-placement="${TERMINAL_CLOSE_TAB}"]`)).toBeNull();
+
+    // Open the terminal toolbar's More menu: neither rename-tab nor close-tab should appear there.
+    const toolbarMoreBtn = termZone.querySelector<HTMLButtonElement>(`button[aria-label="${t("settings-ui-layout.item_header_more")}"]`)!;
+    expect(toolbarMoreBtn).not.toBeNull();
+    await act(async () => toolbarMoreBtn.click());
+    const toolbarMoreLabels = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((el) => el.textContent);
+    expect(toolbarMoreLabels.length).toBeGreaterThan(0);
+    expect(toolbarMoreLabels).not.toContain(renameLabel);
+    expect(toolbarMoreLabels).not.toContain(closeLabel);
+    await act(async () => toolbarMoreBtn.click());
+
+    // Open the active terminal tab's own menu: both rename-tab and close-tab appear and forward selection.
+    const tabMenuBtn = host.querySelector<HTMLButtonElement>(
+      `button[aria-label="${t("terminal-shellpage.tab_actions", { name: "zsh · workspace" })}"]`,
+    )!;
+    expect(tabMenuBtn).not.toBeNull();
+    await act(async () => tabMenuBtn.click());
+    const tabMenuItems = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    expect(tabMenuItems.map((el) => el.textContent)).toEqual([renameLabel, closeLabel]);
+    await act(async () => tabMenuItems[1]!.click());
+    expect(onSelectItem).toHaveBeenCalledWith(TERMINAL_ACTIONS_REGION, TERMINAL_CLOSE_TAB, tabMenuBtn);
   });
 });

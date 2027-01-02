@@ -1,8 +1,18 @@
 // Pure Files & Workspace preview scene for InterfaceLayoutPreview (lazy-loaded on scene selection).
 // Composes real presentational Files atoms (FilesBreadcrumbSegmentFace, FilesEntryRowAtom), IconButton, Menu, and Pill.
+import { useRef, type MouseEvent } from "react";
 import { t } from "../../../../../i18n";
 import { IconButton, Menu, Pill, useMenu } from "../../../../../ui/atoms";
 import { Icon } from "../../../../../ui/icons";
+import {
+  FILE_BROWSER_COPY_PATH,
+  FILE_BROWSER_COPY_TO,
+  FILE_BROWSER_DELETE,
+  FILE_BROWSER_DOWNLOAD,
+  FILE_BROWSER_MOVE,
+  FILE_BROWSER_OPEN,
+  FILE_BROWSER_RENAME,
+} from "../../../../session/files/file-browser-toolbar-placements";
 import {
   filesBreadcrumbChipClass,
   FilesBreadcrumbSegmentFace,
@@ -23,6 +33,19 @@ const SAMPLE_SEGMENTS = [
   { path: "/home/workspace/persona/notes", title: "notes" },
 ] as const;
 
+const SAMPLE_FILE_NAME = "release-plan.md";
+
+// Operations drawn in each file row's own menu (`FileOps.rowItems`), never in the browser toolbar's More menu.
+const FILE_ROW_ACTION_IDS = new Set<string>([
+  FILE_BROWSER_OPEN,
+  FILE_BROWSER_DOWNLOAD,
+  FILE_BROWSER_RENAME,
+  FILE_BROWSER_MOVE,
+  FILE_BROWSER_COPY_TO,
+  FILE_BROWSER_COPY_PATH,
+  FILE_BROWSER_DELETE,
+]);
+
 export function FilesScene({
   formFactor,
   regionsById,
@@ -33,6 +56,7 @@ export function FilesScene({
   onSelectItem,
 }: PreviewSceneCommonProps) {
   const fileBrowserMoreMenu = useMenu();
+  const fileRowRef = useRef<HTMLDivElement>(null);
   const workspaceTabsMoreMenu = useMenu();
   const fileMoreMenu = useMenu();
 
@@ -49,13 +73,32 @@ export function FilesScene({
     onSelectItem,
     workspaceTabsMoreMenu.anchor,
   );
-  const fileBrowserSplit = visibleForBar(fileBrowserRegion.items, showHidden, fileBrowserRegion.limit);
-  const fileBrowserMoreItems = makeMenuItems(
+  const fileBrowserSplit = visibleForBar(
+    fileBrowserRegion.items.filter((entry) => !FILE_ROW_ACTION_IDS.has(entry.item.id)),
+    showHidden,
+    fileBrowserRegion.limit,
+  );
+  const fileBrowserToolbarMoreItems = makeMenuItems(
     "core/files.browser-toolbar",
     fileBrowserSplit.overflow,
     onSelectItem,
     fileBrowserMoreMenu.anchor,
   );
+  const fileRowMenuItems = makeMenuItems(
+    "core/files.browser-toolbar",
+    fileBrowserRegion.items.filter(
+      (entry) => FILE_ROW_ACTION_IDS.has(entry.item.id) && (entry.visibility !== "hidden" || showHidden),
+    ),
+    onSelectItem,
+    fileBrowserMoreMenu.anchor,
+  );
+  const rowMenuOpen = Boolean(fileBrowserMoreMenu.anchor && fileRowRef.current?.contains(fileBrowserMoreMenu.anchor));
+  const fileBrowserMoreItems = rowMenuOpen ? fileRowMenuItems : fileBrowserToolbarMoreItems;
+  const toggleExpanded = (e: MouseEvent<HTMLElement>) => {
+    e.stopPropagation();
+    onSelectZone("core/files.browser-toolbar", null);
+    fileBrowserMoreMenu.openAt(rowMenuOpen ? null : e.currentTarget);
+  };
   // Only the six FileView header actions participate in the preview limit. Port, archive download,
   // archive filter and browser sign-ins are independent tail controls in `projectFilePreviewToolbar`.
   const FILE_PREVIEW_TAIL_IDS = new Set([
@@ -141,23 +184,25 @@ export function FilesScene({
           ))}
           {fileBrowserMoreItems.length > 0 && (
             <>
-              <IconButton
-                icon="more"
-                label={t("settings-ui-layout.item_header_more")}
-                size={24}
-                iconSize={12}
-                active={Boolean(fileBrowserMoreMenu.anchor)}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSelectZone("core/files.browser-toolbar", null);
-                  fileBrowserMoreMenu.open(e);
-                }}
-              />
+              {fileBrowserToolbarMoreItems.length > 0 && (
+                <IconButton
+                  icon="more"
+                  label={t("settings-ui-layout.item_header_more")}
+                  size={24}
+                  iconSize={12}
+                  active={Boolean(fileBrowserMoreMenu.anchor && !rowMenuOpen)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectZone("core/files.browser-toolbar", null);
+                    fileBrowserMoreMenu.open(e);
+                  }}
+                />
+              )}
               {fileBrowserMoreMenu.anchor && (
                 <Menu
                   anchor={fileBrowserMoreMenu.anchor}
                   onClose={fileBrowserMoreMenu.close}
-                  align="right"
+                  align={rowMenuOpen ? "left" : "right"}
                   width={196}
                   items={fileBrowserMoreItems}
                 />
@@ -246,7 +291,37 @@ export function FilesScene({
         {formFactor === "regular" && (
           <div className="flex w-44 shrink-0 flex-col gap-0.5 border-r border-line bg-inset p-2">
             <FilesEntryRowAtom name="docs" dir gitMark="M" />
-            <FilesEntryRowAtom name="release-plan.md" meta="4.2 KB" gitMark="M" active />
+            <div
+              ref={fileRowRef}
+              onContextMenu={
+                fileRowMenuItems.length > 0
+                  ? (e) => {
+                      e.preventDefault();
+                      onSelectZone("core/files.browser-toolbar", null);
+                      fileBrowserMoreMenu.openAt(e.currentTarget);
+                    }
+                  : undefined
+              }
+            >
+              <FilesEntryRowAtom
+                name={SAMPLE_FILE_NAME}
+                meta="4.2 KB"
+                gitMark="M"
+                active
+                trailing={
+                  fileRowMenuItems.length > 0 ? (
+                    <IconButton
+                      icon="more"
+                      label={t("files-ops.row_more", { name: SAMPLE_FILE_NAME })}
+                      size={22}
+                      iconSize={12}
+                      active={rowMenuOpen}
+                      onClick={toggleExpanded}
+                    />
+                  ) : undefined
+                }
+              />
+            </div>
             <FilesEntryRowAtom name="README.md" meta="1.8 KB" />
           </div>
         )}

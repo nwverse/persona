@@ -109,7 +109,7 @@ export function normalizeConversationHeaderVariant(id: PlacementID, variant?: st
 }
 
 /** Shipped online order when no Hub layout is available or entries are not yet adopted in a frozen baseline. */
-const BUNDLED_HEADER_ORDER: readonly PlacementID[] = (() => {
+export const BUNDLED_HEADER_ORDER: readonly PlacementID[] = (() => {
   const keys = Object.keys(placements) as PlacementID[];
   return [...keys.slice(1, 5), keys[0]!, ...keys.slice(5)];
 })();

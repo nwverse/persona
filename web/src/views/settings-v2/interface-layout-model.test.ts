@@ -15,6 +15,18 @@ import {
   sidebarAgentsPlacementBinding, NAV_SEARCH_CHATS, NAV_THEME, SIDEBAR_CONVERSATIONS_REGION, SIDEBAR_HEADER_REGION,
 } from "../sidebar-placements";
 import { messageMorePlacementBinding } from "../chat/message-footer-placements";
+import {
+  BUNDLED_HEADER_ORDER,
+  CONVERSATION_FILES,
+  CONVERSATION_HEADER_REGION,
+  CONVERSATION_LOCATE_IN_SIDEBAR,
+  CONVERSATION_SESSION_OVERVIEW,
+  CONVERSATION_SHARE,
+  CONVERSATION_TASKS,
+  isHeaderPlacementID,
+  projectConversationHeaderPlacements,
+  resolveConversationHeaderPlacements,
+} from "../chat/conversation-header-placements";
 import { projectMeetingAutoJoin } from "../settings/integrations/meeting-auto-join-placements";
 import { tasksDetailToolbarPlacementBinding } from "../tasks/tasks-detail-toolbar-placements";
 import { tasksDirectionOkrPlacementBinding } from "../tasks/tasks-direction-okr-placements";
@@ -354,9 +366,10 @@ describe("released action bindings in Interface layout", () => {
     ];
 
     // Reordering keeps what the page shows, whatever the recommendation offers.
+    // In drawn header order these controls precede tasks, so moving them after tasks performs a real reorder.
     for (const { id, released, resolved: { order, adoptable, visibilityById }, formFactor } of cases) {
       expect(visibilityById.get(id)).toBe(released);
-      const ops = buildAdoptAndReorderOps(snapshot, regionId, order, adoptable, id, tasksId, "before", compactScope, visibilityById);
+      const ops = buildAdoptAndReorderOps(snapshot, regionId, order, adoptable, id, tasksId, "after", compactScope, visibilityById);
       expect(ops).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ op: "adopt_recommendation", confirmed: [{ target: { region_id: regionId, id }, leaf: "binding" }] }),
@@ -910,5 +923,89 @@ describe("Web controls that keep their place", () => {
     const board = region("core/tasks.board-toolbar").items.find((item) => item.id === "module/task-workspace/board-mode")!;
     expect(isAdvancedItem(board)).toBe(true);
     expect(board.management?.route.integrationSub).toBe("builtin_module:task-workspace");
+  });
+});
+
+describe("conversation header list order matches drawn order", () => {
+  const headerDef = WORKBENCH_REGIONS.find((r) => r.id === CONVERSATION_HEADER_REGION)!;
+
+  it.each(["regular", "compact"] as const)("lists bundled header controls in the exact order they are drawn on %s", (formFactor) => {
+    const scope = uIPlacementScope(`web:${formFactor}`);
+    const resolved = resolveWorkbenchRegion(headerDef, undefined, scope, formFactor);
+    const nonProtectedIds = resolved.items.filter(({ item }) => !item.hostProtected).map(({ item }) => item.id);
+    const expectedDrawnOrder = BUNDLED_HEADER_ORDER.filter((id) =>
+      formFactor === "regular" || (id !== CONVERSATION_LOCATE_IN_SIDEBAR && id !== "core/conversation.chat-width"),
+    );
+    expect(nonProtectedIds).toEqual(expectedDrawnOrder);
+    if (formFactor === "compact") {
+      expect(resolved.items[0]?.item.id).toBe("protected/header.back");
+    }
+    expect(resolved.items.at(-1)?.item.id).toBe("protected/header.more");
+
+    const width = formFactor === "compact" ? 390 : 1200;
+    const live = resolveConversationHeaderPlacements(
+      width,
+      nonProtectedIds.filter(isHeaderPlacementID).map((id) => ({ id, onSelect: () => {} })),
+      undefined,
+      formFactor,
+    );
+    const pinnedInList = resolved.items
+      .filter(({ item, visibility }) => !item.hostProtected && visibility === "pinned")
+      .map(({ item }) => item.id);
+    const moreInList = resolved.items
+      .filter(({ item, visibility }) => !item.hostProtected && visibility === "more")
+      .map(({ item }) => item.id);
+    expect(pinnedInList).toEqual(live.toolbar.map((a) => a.key));
+    expect(moreInList).toEqual(live.overflow.map((a) => a.key));
+  });
+
+  it("matches drawn order under partial adoption and custom reorder", () => {
+    const scope = uIPlacementScope("web:regular");
+    const region_id = uIPlacementRegionID(CONVERSATION_HEADER_REGION);
+    const baseline: UIPlacementBucket[] = [{
+      region_id,
+      scope: uIPlacementScope("global"),
+      entries: [CONVERSATION_TASKS, CONVERSATION_FILES, CONVERSATION_SHARE].map((id) => ({
+        id: uIPlacementID(id),
+        visibility: id === CONVERSATION_SHARE ? "more" : "pinned",
+        binding: { hosts: ["web"] },
+      })),
+    }];
+    const overrides: UIPlacementBucket[] = [{
+      region_id,
+      scope,
+      order: [CONVERSATION_SHARE, CONVERSATION_TASKS, CONVERSATION_FILES].map(uIPlacementID),
+    }];
+    const snapshot: PublicPlacements = {
+      layout: {
+        owner: { kind: "hub_public", hub_scope: "test", manager_id: uIPlacementManagerID("owner") },
+        revision: uIPlacementRevision("r1"),
+        baseline,
+        overrides,
+      },
+      recommendation: { digest: "catalog", baseline },
+    };
+
+    const resolved = resolveWorkbenchRegion(headerDef, snapshot, scope, "regular");
+    const nonProtectedIds = resolved.items.filter(({ item }) => !item.hostProtected).map(({ item }) => item.id);
+    const projected = projectConversationHeaderPlacements(snapshot.layout, snapshot.recommendation);
+    const live = resolveConversationHeaderPlacements(
+      1200,
+      nonProtectedIds.filter(isHeaderPlacementID).map((id) => ({ id, onSelect: () => {} })),
+      projected,
+      "regular",
+    );
+    const pinnedInList = resolved.items
+      .filter(({ item, visibility }) => !item.hostProtected && visibility === "pinned")
+      .map(({ item }) => item.id);
+    const moreInList = resolved.items
+      .filter(({ item, visibility }) => !item.hostProtected && visibility === "more")
+      .map(({ item }) => item.id);
+    expect(pinnedInList).toEqual(live.toolbar.map((a) => a.key));
+    expect(moreInList).toEqual(live.overflow.map((a) => a.key));
+    // Unadopted controls keep their drawn positions: locate-in-sidebar and session-overview stay ahead of files/tasks.
+    expect(nonProtectedIds.indexOf(CONVERSATION_LOCATE_IN_SIDEBAR)).toBeLessThan(nonProtectedIds.indexOf(CONVERSATION_SESSION_OVERVIEW));
+    expect(nonProtectedIds.indexOf(CONVERSATION_SESSION_OVERVIEW)).toBeLessThan(nonProtectedIds.indexOf(CONVERSATION_TASKS));
+    expect(resolved.items.at(-1)?.item.id).toBe("protected/header.more");
   });
 });

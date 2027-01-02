@@ -1,7 +1,12 @@
 // Pure Terminal preview scene for InterfaceLayoutPreview (lazy-loaded on scene selection).
 // Composes real TerminalPaneHeaderBar & ShellTabPillAtom shared with ShellTabs / TerminalPanel.
+import { useRef, type MouseEvent } from "react";
 import { t } from "../../../../../i18n";
 import { IconButton, Menu, useMenu } from "../../../../../ui/atoms";
+import {
+  TERMINAL_CLOSE_TAB,
+  TERMINAL_RENAME_TAB,
+} from "../../../../terminal/terminal-actions-placements";
 import { ShellTabPillAtom, TerminalPaneHeaderBar } from "../../../../terminal/TerminalAtoms";
 import {
   createPickItem,
@@ -10,6 +15,11 @@ import {
   visibleForBar,
   type PreviewSceneCommonProps,
 } from "../previewShared";
+
+const SAMPLE_ACTIVE_TAB = "zsh · workspace";
+
+// Tab-level actions drawn in the terminal tab's own menu (`ShellTabs`), never in the toolbar's More menu.
+const TERMINAL_TAB_ACTION_IDS = new Set<string>([TERMINAL_RENAME_TAB, TERMINAL_CLOSE_TAB]);
 
 export function TerminalScene({
   regionsById,
@@ -20,16 +30,36 @@ export function TerminalScene({
   onSelectItem,
 }: PreviewSceneCommonProps) {
   const terminalMoreMenu = useMenu();
+  const activeTabRef = useRef<HTMLDivElement>(null);
   const terminalRegion = regionsById.get("core/terminal.history-and-pane-actions")!;
   const pickItem = createPickItem(onSelectItem);
 
-  const terminalSplit = visibleForBar(terminalRegion.items, showHidden, terminalRegion.limit);
-  const terminalMoreItems = makeMenuItems(
+  const terminalSplit = visibleForBar(
+    terminalRegion.items.filter((entry) => !TERMINAL_TAB_ACTION_IDS.has(entry.item.id)),
+    showHidden,
+    terminalRegion.limit,
+  );
+  const terminalToolbarMoreItems = makeMenuItems(
     "core/terminal.history-and-pane-actions",
     terminalSplit.overflow,
     onSelectItem,
     terminalMoreMenu.anchor,
   );
+  const tabMenuItems = makeMenuItems(
+    "core/terminal.history-and-pane-actions",
+    terminalRegion.items.filter(
+      (entry) => TERMINAL_TAB_ACTION_IDS.has(entry.item.id) && (entry.visibility !== "hidden" || showHidden),
+    ),
+    onSelectItem,
+    terminalMoreMenu.anchor,
+  );
+  const tabMenuOpen = Boolean(terminalMoreMenu.anchor && activeTabRef.current?.contains(terminalMoreMenu.anchor));
+  const terminalMoreItems = tabMenuOpen ? tabMenuItems : terminalToolbarMoreItems;
+  const toggleExpanded = (e: MouseEvent<HTMLElement>) => {
+    e.stopPropagation();
+    onSelectZone("core/terminal.history-and-pane-actions", null);
+    terminalMoreMenu.openAt(tabMenuOpen ? null : e.currentTarget);
+  };
 
   return (
     <div className="uil-real-main-col" data-testid="uil-preview-terminal">
@@ -37,7 +67,38 @@ export function TerminalScene({
         compact={terminalRegion.variant === "compact"}
         leading={
           <nav aria-label={t("lib-terminals.my_terminals")} className="flex min-w-0 items-center gap-1 overflow-x-auto">
-            <ShellTabPillAtom number={1} label="zsh · workspace" active />
+            <div
+              ref={activeTabRef}
+              className="inline-flex shrink-0 items-center"
+              onContextMenu={
+                tabMenuItems.length > 0
+                  ? (e) => {
+                      e.preventDefault();
+                      onSelectZone("core/terminal.history-and-pane-actions", null);
+                      terminalMoreMenu.openAt(e.currentTarget);
+                    }
+                  : undefined
+              }
+            >
+              <ShellTabPillAtom
+                number={1}
+                label={SAMPLE_ACTIVE_TAB}
+                active
+                trailing={
+                  tabMenuItems.length > 0 ? (
+                    <IconButton
+                      icon="more"
+                      label={t("terminal-shellpage.tab_actions", { name: SAMPLE_ACTIVE_TAB })}
+                      size={20}
+                      iconSize={12}
+                      className="mr-1"
+                      active={tabMenuOpen}
+                      onClick={toggleExpanded}
+                    />
+                  ) : undefined
+                }
+              />
+            </div>
             <ShellTabPillAtom number={2} label="dev-server" />
           </nav>
         }
@@ -62,23 +123,25 @@ export function TerminalScene({
             ))}
             {terminalMoreItems.length > 0 && (
               <>
-                <IconButton
-                  icon="more"
-                  label={t("settings-ui-layout.item_header_more")}
-                  size={26}
-                  iconSize={13}
-                  active={Boolean(terminalMoreMenu.anchor)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectZone("core/terminal.history-and-pane-actions", null);
-                    terminalMoreMenu.open(e);
-                  }}
-                />
+                {terminalToolbarMoreItems.length > 0 && (
+                  <IconButton
+                    icon="more"
+                    label={t("settings-ui-layout.item_header_more")}
+                    size={26}
+                    iconSize={13}
+                    active={Boolean(terminalMoreMenu.anchor && !tabMenuOpen)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectZone("core/terminal.history-and-pane-actions", null);
+                      terminalMoreMenu.open(e);
+                    }}
+                  />
+                )}
                 {terminalMoreMenu.anchor && (
                   <Menu
                     anchor={terminalMoreMenu.anchor}
                     onClose={terminalMoreMenu.close}
-                    align="right"
+                    align={tabMenuOpen ? "left" : "right"}
                     width={196}
                     items={terminalMoreItems}
                   />

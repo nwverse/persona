@@ -135,9 +135,11 @@ export function makeMenuItems(
     icon: entry.item.icon,
     danger:
       entry.item.id === "core/conversation.delete" ||
+      entry.item.id === "core/files.delete" ||
       entry.item.id === "core/message.rewind-code" ||
       entry.item.id === "core/message.delete" ||
-      entry.item.id === "core/tasks.delete",
+      entry.item.id === "core/tasks.delete" ||
+      entry.item.id === "core/terminal.close-tab",
     onSelect: () => onSelectItem(regionId, entry.item.id, triggerAnchor),
   }));
 }
