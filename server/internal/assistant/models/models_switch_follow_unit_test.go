@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -23,26 +24,28 @@ type multiStageFollowHost struct {
 	resetFlags   []bool
 }
 
-func (h *multiStageFollowHost) FollowAcrossAgents(context.Context) bool     { return h.acrossAgents }
-func (h *multiStageFollowHost) StoreInstalled() bool                        { return true }
-func (h *multiStageFollowHost) SameConversationMachine(_, a, b string) bool { return a == b }
-func (h *multiStageFollowHost) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
-	return nil
+type multiStageFollowStore struct {
+	platform.Store
+	byKey map[[2]string]*db.LogicalConversation
 }
-func (h *multiStageFollowHost) LogicalLiveTarget(string) (string, string, bool) {
-	return "", "", false
+
+func (s multiStageFollowStore) LogicalConversation(_ context.Context, machine, sid string) (*db.LogicalConversation, error) {
+	return s.byKey[[2]string{machine, sid}], nil
 }
-func (h *multiStageFollowHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+
+func (h *multiStageFollowHost) Store() platform.Store {
+	return multiStageFollowStore{Store: h.roleLaunchTestHost.Store(), byKey: h.byKey}
+}
+func (h *multiStageFollowHost) FollowAcrossAgents(context.Context) bool { return h.acrossAgents }
+func (h *multiStageFollowHost) StoreInstalled() bool                    { return true }
+func (h *multiStageFollowHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	return h.logical, h.byKey, nil
 }
-func (h *multiStageFollowHost) LogicalPickConversation(_ context.Context, machine, sid string) (*db.LogicalConversation, error) {
-	return h.byKey[[2]string{machine, sid}], nil
+func (h *multiStageFollowHost) ReadLogicalIndex(useLastGood bool, _ ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return h.LogicalIndex(useLastGood)
 }
-func (h *multiStageFollowHost) LogicalExecutionMachine(_ context.Context, machine, sid string) string {
-	if m := h.execMachines[[2]string{machine, sid}]; m != "" {
-		return m
-	}
-	return machine
+func (h *multiStageFollowHost) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
+	return nil
 }
 func (h *multiStageFollowHost) LogicalUpdatePick(ctx context.Context, sid string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
 	for i := range h.logical {

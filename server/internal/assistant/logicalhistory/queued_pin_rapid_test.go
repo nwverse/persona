@@ -379,7 +379,7 @@ func (queuedPinModelsHost) Settings(context.Context) models.SettingsView {
 func (queuedPinModelsHost) MachinePending(context.Context, string) bool { return false }
 func (queuedPinModelsHost) DeviceLayer() models.DeviceLayer             { return nil }
 func (queuedPinModelsHost) PhysicalDeviceLayer() models.DeviceLayer     { return nil }
-func (queuedPinModelsHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (queuedPinModelsHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	return nil, nil, nil
 }
 

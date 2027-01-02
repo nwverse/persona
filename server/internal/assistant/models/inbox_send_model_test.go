@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -455,7 +456,6 @@ func TestPrepareInboxSessionSendModelSyncAndDivergence(t *testing.T) {
 		// Wrap host so LogicalPickConversation fails even though modelPicks book is already loaded in memory.
 		errHost := &inboxPickErrHost{Host: s.host, logicalErr: errors.New("logical lookup unavailable")}
 		s.host = errHost
-		s.logicalHistoryFn = func() LogicalHistoryCollaborator { return errHost }
 
 		params := map[string]any{"session_id": "s-logical-err", "text": "retry"}
 		cross, err := s.PrepareInboxSessionSend(ctx, "server", "s-logical-err", params)
@@ -1166,21 +1166,26 @@ func (s *inboxPickErrStore) Setting(ctx context.Context, key string, out any) (b
 	return s.MemStore.Setting(ctx, key, out)
 }
 
-type inboxPickErrHost struct {
-	Host
-	serviceHostStub
+type inboxLogicalErrStore struct {
+	platform.Store
 	logicalErr error
 }
 
-func (h *inboxPickErrHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
-	return nil, nil, nil
-}
-
-func (h *inboxPickErrHost) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
-
-func (h *inboxPickErrHost) LogicalPickConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
-	if h.logicalErr != nil {
-		return nil, h.logicalErr
+func (s inboxLogicalErrStore) LogicalConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
+	if s.logicalErr != nil {
+		return nil, s.logicalErr
+	}
+	if r, ok := s.Store.(logicalConversationReader); ok {
+		return r.LogicalConversation(ctx, machine, sid)
 	}
 	return nil, nil
+}
+
+type inboxPickErrHost struct {
+	Host
+	logicalErr error
+}
+
+func (h *inboxPickErrHost) Store() platform.Store {
+	return inboxLogicalErrStore{Store: h.Host.Store(), logicalErr: h.logicalErr}
 }

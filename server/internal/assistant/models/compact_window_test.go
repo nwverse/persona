@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -200,23 +201,25 @@ func TestCompactWindowModelSwitchPreservationAndPutResolution(t *testing.T) {
 	}
 }
 
-type logicalPickTestHost struct {
-	Host
-	serviceHostStub
+type logicalPickTestStore struct {
+	platform.Store
 	conv *db.LogicalConversation
 }
 
-func (h logicalPickTestHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
-	return nil, nil, nil
-}
-
-func (h logicalPickTestHost) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
-
-func (h logicalPickTestHost) LogicalPickConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
-	if h.conv != nil && h.conv.MachineID == machine && h.conv.SessionID == session {
-		return h.conv, nil
+func (s logicalPickTestStore) LogicalConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
+	if s.conv != nil && s.conv.MachineID == machine && s.conv.SessionID == session {
+		return s.conv, nil
 	}
 	return nil, nil
+}
+
+type logicalPickTestHost struct {
+	Host
+	conv *db.LogicalConversation
+}
+
+func (h logicalPickTestHost) Store() platform.Store {
+	return logicalPickTestStore{Store: h.Host.Store(), conv: h.conv}
 }
 
 func TestCompactWindowSegmentSwitchAndHandoffInheritance(t *testing.T) {
@@ -234,8 +237,7 @@ func TestCompactWindowSegmentSwitchAndHandoffInheritance(t *testing.T) {
 
 	// Simulate logical segment switch (epoch 2 on codex-gw:gpt) keeping the same public session ID "main".
 	origHost := s.host
-	origLogical := s.logicalHistoryFn
-	lh := logicalPickTestHost{
+	s.host = logicalPickTestHost{
 		Host: origHost,
 		conv: &db.LogicalConversation{
 			MachineID: "server",
@@ -247,8 +249,6 @@ func TestCompactWindowSegmentSwitchAndHandoffInheritance(t *testing.T) {
 			},
 		},
 	}
-	s.host = lh
-	s.logicalHistoryFn = func() LogicalHistoryCollaborator { return lh }
 
 	res, err := serveHTTP(ctx, f, assistantwire.HTTPRequest{
 		Method: http.MethodGet,
@@ -270,7 +270,6 @@ func TestCompactWindowSegmentSwitchAndHandoffInheritance(t *testing.T) {
 		t.Fatalf("PutMainCompactWindow after segment switch = %v, want 600000", pSeg["main_compact_window"])
 	}
 	s.host = origHost
-	s.logicalHistoryFn = origLogical
 
 	// Simulate main conversation handoff (new main session ID "main-2"): overrides are carried over.
 	if err := s.InheritCompactWindowOverrides(ctx, "main", "main-2"); err != nil {

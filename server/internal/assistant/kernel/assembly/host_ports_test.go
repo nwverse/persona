@@ -157,14 +157,13 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 	var nonNilRequest platform.Request = struct{ platform.Request }{}
 	fullPorts := func() ModelsPorts {
 		return ModelsPorts{
-			Settings:                func(context.Context) models.SettingsView { return models.SettingsView{} },
-			ConversationMachine:     func(_ context.Context, _, m string) string { return m },
-			LogicalExecutionMachine: func(_ context.Context, m, _ string) string { return m },
-			ExternalScope:           func(context.Context, string, string, models.ModelPick) (bool, bool) { return false, false },
-			ModelPurposeAllowed:     func(context.Context, string) bool { return true },
-			IsVisitorConversation:   func(context.Context, string, string) bool { return false },
-			ModelPickChanged:        func(context.Context, string) {},
-			ReportedModelsChanged:   func(context.Context, string) {},
+			Settings:              func(context.Context) models.SettingsView { return models.SettingsView{} },
+			ConversationMachine:   func(_ context.Context, _, m string) string { return m },
+			ExternalScope:         func(context.Context, string, string, models.ModelPick) (bool, bool) { return false, false },
+			ModelPurposeAllowed:   func(context.Context, string) bool { return true },
+			IsVisitorConversation: func(context.Context, string, string) bool { return false },
+			ModelPickChanged:      func(context.Context, string) {},
+			ReportedModelsChanged: func(context.Context, string) {},
 			SwitchAllConversation: func(_ context.Context, _, sid string) (string, assistantwire.ModelConversationRole, string) {
 				return sid, assistantwire.ModelConversationRoleOther, "assistant"
 			},
@@ -788,23 +787,10 @@ func TestMemoryDreamExplicitPorts(t *testing.T) {
 			HistorySession: func(context.Context, string, string) (proto.Session, bool, bool) {
 				return proto.Session{}, false, false
 			},
-			InboxConfig: func(context.Context, bool) (assistantwire.InboxConfig, error) {
-				return assistantwire.InboxConfig{}, nil
-			},
 			KBWriteFacts: func(context.Context, string, string) (bool, bool, bool, bool, string) {
 				return false, false, false, false, ""
 			},
-			OriginMachineRow: func(context.Context, string, string) (proto.Session, bool, bool, string, bool, error) {
-				return proto.Session{}, false, false, "", false, nil
-			},
-			OriginRecord: func(context.Context, string, *assistantwire.InboxVisibilityConfig) (bool, string, string, bool, bool, bool) {
-				return false, "", "", false, false, false
-			},
 			OriginSpace: func(context.Context, string, func(string) string) (string, string, string) { return "", "", "" },
-			OriginPolicy: func(context.Context, string) (bool, string, bool, error) {
-				return false, "", false, nil
-			},
-			ReadNotedSpaces: func(context.Context, []string) (map[string]string, error) { return nil, nil },
 		}
 	}
 
@@ -821,13 +807,8 @@ func TestMemoryDreamExplicitPorts(t *testing.T) {
 		{"Binding", func(p *MemoryDreamPorts) { p.Binding = nil }},
 		{"ConversationAvailable", func(p *MemoryDreamPorts) { p.ConversationAvailable = nil }},
 		{"HistorySession", func(p *MemoryDreamPorts) { p.HistorySession = nil }},
-		{"InboxConfig", func(p *MemoryDreamPorts) { p.InboxConfig = nil }},
 		{"KBWriteFacts", func(p *MemoryDreamPorts) { p.KBWriteFacts = nil }},
-		{"OriginMachineRow", func(p *MemoryDreamPorts) { p.OriginMachineRow = nil }},
-		{"OriginRecord", func(p *MemoryDreamPorts) { p.OriginRecord = nil }},
 		{"OriginSpace", func(p *MemoryDreamPorts) { p.OriginSpace = nil }},
-		{"OriginPolicy", func(p *MemoryDreamPorts) { p.OriginPolicy = nil }},
-		{"ReadNotedSpaces", func(p *MemoryDreamPorts) { p.ReadNotedSpaces = nil }},
 	} {
 		t.Run("missing_"+tc.name, func(t *testing.T) {
 			p := fullPorts()

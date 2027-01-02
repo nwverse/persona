@@ -55,7 +55,7 @@ func (c *Component) conversationPicks(e modelEvaluator, providers []ModelProvide
 				Provider: LauncherProvider(pick.Launcher), ProviderName: name(LauncherProvider(pick.Launcher)), Model: pick.Model, Effort: pick.Effort,
 			},
 		}
-		execMachine := c.host.LogicalExecutionMachine(ctx, pick.MachineID, sid)
+		execMachine := c.logicalExecutionMachine(ctx, pick.MachineID, sid)
 		if binding, err := e.resolve(purpose, nil); err == nil {
 			launcher, isLauncher := strings.CutPrefix(binding.Provider, "launcher.")
 			targetKind := AssistantKind(c.LauncherAgent(ctx, execMachine, launcher))

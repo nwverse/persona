@@ -40,16 +40,11 @@ func newUnreadTestComponent(h *unreadHost) *Component {
 	)
 }
 
-func (h *unreadHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (h *unreadHost) ReadLogicalIndex(bool, ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	return nil, nil, nil
 }
-func (h *unreadHost) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
-func (h *unreadHost) SameConversationMachine(_, a, b string) bool     { return a == b }
 func (h *unreadHost) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
 	return nil
-}
-func (h *unreadHost) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return nil, nil
 }
 
 func (h *unreadHost) LogicalUpdatePick(_ context.Context, sid string, _ func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {

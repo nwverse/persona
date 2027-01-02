@@ -462,15 +462,11 @@ func (s *Service) models() *models.Component {
 			return models.InboxTriageModelAllowed(ctx, inboxTriageEnabledOf(v), purpose)
 		},
 		ConversationMachine: s.conversationMachine,
-		RootMachine:         func(sid, machine string) string { return s.rootMachine(machine, sid) },
 		ExternalScope: func(ctx context.Context, machine, sid string, pick models.ModelPick) (allowed, starting bool) {
 			return s.externalScope(ctx, machine, sid), s.externalStartScope(ctx, machine, sid, pick)
 		},
-		LogicalExecutionMachine: s.logicalExecutionMachine,
-		MachinePending:          s.machinePending,
-		NewLinkedTodo:           s.newLinkedTodo,
-		NodeSessionsWhere:       s.nodeSessionsWhere,
-		ModelPickChanged:        func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
+		MachinePending:   s.machinePending,
+		ModelPickChanged: func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
 		ReportedModelsChanged: func(context.Context, string) {
 			for _, m := range s.listFleetMachines(true) {
 				s.publishSessions(m.ID)
@@ -509,7 +505,6 @@ func (s *Service) models() *models.Component {
 		),
 		models.WithSchedule(func() models.ScheduleCollaborator { return s.schedule() }),
 		models.WithDevices(func() models.DeviceLayer { return s.devs }),
-		models.WithDesktopNamer(func(machine string, started StartedSession) { s.agentNaming().NameDesktopStart(machine, started) }),
 		models.WithProfileChanged(s.ProfileChanged),
 		models.WithStartEventWrite(s.startEventWrite),
 	))

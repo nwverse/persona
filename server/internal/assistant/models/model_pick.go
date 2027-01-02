@@ -113,7 +113,7 @@ func (s *Component) ModelPicksSet() (map[string]ModelPick, bool) {
 	out := maps.Clone(b.m)
 	b.mu.Unlock()
 	if s.storeInstalled() {
-		rows, _, err := s.logicalIndex()
+		rows, _, err := s.logicalIndex(true)
 		if err != nil {
 			return out, false
 		}
@@ -233,7 +233,7 @@ type pickVersionStore interface {
 
 func (c *Component) PickVersion(ctx context.Context, machine, sid string) (db.PickVersion, error) {
 	if st, ok := c.host.Store().(pickVersionStore); ok {
-		return st.ConversationPickVersion(ctx, c.host.RootMachine(sid, machine), sid)
+		return st.ConversationPickVersion(ctx, c.rootMachine(sid, machine), sid)
 	}
 	return db.PickVersion{}, nil
 }
@@ -271,7 +271,7 @@ func (c *Component) savePicks(ctx context.Context, st platform.Store, sid, machi
 		if err != nil {
 			return err
 		}
-		return writer.PutOriginalConversationPick(ctx, c.host.RootMachine(sid, machine), sid, book, SwitchPick(ctx))
+		return writer.PutOriginalConversationPick(ctx, c.rootMachine(sid, machine), sid, book, SwitchPick(ctx))
 	}
 	return st.PutSetting(ctx, ModelPicksKey, next)
 }
@@ -689,7 +689,7 @@ func (c *Component) PlanModelPick(ctx context.Context, sid, machine string, in p
 			return ModelPick{}, RefusePick(http.StatusBadRequest, i18n.Err("assistant-conversation_segments.visitor_switch_unsupported"))
 		}
 	}
-	launcherMachine := c.host.LogicalExecutionMachine(ctx, machine, sid)
+	launcherMachine := c.logicalExecutionMachine(ctx, machine, sid)
 	external := proto.IsExternalLauncher(in.Launcher)
 	if external {
 		pick, err := c.ResolveExternalPick(ctx, sid, ModelPick{MachineID: machine, Launcher: in.Launcher, Model: in.Model})
@@ -1851,7 +1851,7 @@ func (c *Component) pruneConversationPick(ctx context.Context, sid, machine stri
 		}
 		execMachine := cur.MachineID
 		if hasLogical {
-			execMachine = cmp.Or(c.host.LogicalExecutionMachine(ctx, cur.MachineID, sid), cur.MachineID)
+			execMachine = cmp.Or(c.logicalExecutionMachine(ctx, cur.MachineID, sid), cur.MachineID)
 		}
 		if !match(execMachine, cur.Launcher) {
 			return nil, false
@@ -1888,7 +1888,7 @@ func (c *Component) pruneRemovedLauncherPicks(ctx context.Context, match func(ma
 		LogicalConversations(context.Context) ([]db.LogicalConversation, error)
 	})
 	if hasLogical && c.storeInstalled() {
-		if rows, _, err := c.logicalIndex(); err == nil {
+		if rows, _, err := c.logicalIndex(true); err == nil {
 			for _, lc := range rows {
 				if lc.Deleted {
 					continue

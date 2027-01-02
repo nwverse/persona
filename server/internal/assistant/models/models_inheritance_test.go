@@ -67,7 +67,6 @@ func newInheritanceTestHost(t *testing.T) (*Component, *inheritanceTestHost, *us
 		}}
 	c.host = h
 	c.assistantIDFn = h.AssistantID
-	c.scheduleFn = func() ScheduleCollaborator { return h }
 	putInheritanceSetting(t, st, LaunchersZshrcKey, f.zshrc)
 	key, err := c.SealKey("example-fixture-key")
 	if err != nil {

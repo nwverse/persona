@@ -189,7 +189,7 @@ func (c *Component) activeCompactTarget(ctx context.Context, machine, sid, param
 		}
 	}
 	if model == "" && launcher != "" {
-		execMachine := c.host.LogicalExecutionMachine(ctx, machine, sid)
+		execMachine := c.logicalExecutionMachine(ctx, machine, sid)
 		if m, managed := c.ManagedOn(ctx, execMachine, launcher); managed && strings.TrimSpace(m.Model) != "" {
 			model = strings.TrimSpace(m.Model)
 		} else if isMain {
@@ -251,7 +251,7 @@ func (c *Component) SupportsCompactWindowCap(ctx context.Context, machine, sid, 
 	if launcher == "" || proto.IsExternalLauncher(launcher) {
 		return false
 	}
-	execMachine := c.host.LogicalExecutionMachine(ctx, machine, sid)
+	execMachine := c.logicalExecutionMachine(ctx, machine, sid)
 	if m, managed := c.ManagedOn(ctx, execMachine, launcher); managed {
 		if m.Kind == "api" {
 			return false

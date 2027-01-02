@@ -63,22 +63,11 @@ func newBrokenTestComponent(h *brokenValueHost) *Component {
 	)
 }
 
-func (h *brokenValueHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (h *brokenValueHost) ReadLogicalIndex(bool, ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	return nil, nil, nil
 }
-func (h *brokenValueHost) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
-func (h *brokenValueHost) SameConversationMachine(_, a, b string) bool     { return a == b }
 func (h *brokenValueHost) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
 	return nil
-}
-func (h *brokenValueHost) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return nil, nil
-}
-func (h *brokenValueHost) TaskModelOn(_ context.Context, _ string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
-	return inherited, nil
-}
-func (h *brokenValueHost) TaskTierCandidates(_ context.Context, _, _ string, candidates []assistantwire.TierCandidate, _ bool) ([]assistantwire.TierCandidate, error) {
-	return candidates, nil
 }
 
 func (h *brokenValueHost) LogicalUpdatePick(_ context.Context, sid string, _ func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {

@@ -19,17 +19,13 @@ type modelsPorts struct {
 	AdmissionLauncherGroups  func(ctx context.Context) ([]models.LauncherGroup, bool)
 	ModelPurposeAllowed      func(ctx context.Context, purpose string) bool
 	ConversationMachine      func(ctx context.Context, sid string, machine string) string
-	RootMachine              func(sid, machine string) string
 	ExternalScope            func(ctx context.Context, machine string, sid string, pick models.ModelPick) (allowed, starting bool)
-	LogicalExecutionMachine  func(ctx context.Context, machine string, session string) string
 	MachinePending           func(ctx context.Context, machine string) bool
-	NewLinkedTodo            func(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error)
-	NodeSessionsWhere        func(machine string, keep func(*proto.Session) bool) ([]proto.Session, int)
 	ModelPickChanged         func(ctx context.Context, sid string)
 	ReportedModelsChanged    func(ctx context.Context, launcher string)
 	Settings                 func(ctx context.Context) models.SettingsView
 	SpaceDispatchDefaults    func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput
-	StartResolvedFrom        func(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error)
+	StartResolvedFrom        func(ctx context.Context, startCtx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin, todoTitle, todoNotes, machine, cwd string) (proto.Session, string, error, error)
 	IsVisitorConversation    func(ctx context.Context, machine, sid string) bool
 	SwitchAllConversation    func(ctx context.Context, machine, sid string) (title string, role assistantwire.ModelConversationRole, purpose string)
 	DirectionLeads           func(ctx context.Context) []string
@@ -63,7 +59,6 @@ func requireModelsPorts(base platform.Base, routes platform.Routes, sessions pla
 		portCheck{"Request", request != nil},
 		portCheck{"Settings", p.Settings != nil},
 		portCheck{"ConversationMachine", p.ConversationMachine != nil},
-		portCheck{"LogicalExecutionMachine", p.LogicalExecutionMachine != nil},
 		portCheck{"ExternalScope", p.ExternalScope != nil},
 		portCheck{"ModelPurposeAllowed", p.ModelPurposeAllowed != nil},
 		portCheck{"IsVisitorConversation", p.IsVisitorConversation != nil},
@@ -106,28 +101,12 @@ func (h modelsHost) ConversationMachine(ctx context.Context, sid string, machine
 	return h.modelsPorts.ConversationMachine(ctx, sid, machine)
 }
 
-func (h modelsHost) RootMachine(sid, machine string) string {
-	return h.modelsPorts.RootMachine(sid, machine)
-}
-
 func (h modelsHost) ExternalScope(ctx context.Context, machine string, sid string, pick models.ModelPick) (bool, bool) {
 	return h.modelsPorts.ExternalScope(ctx, machine, sid, pick)
 }
 
-func (h modelsHost) LogicalExecutionMachine(ctx context.Context, machine string, session string) string {
-	return h.modelsPorts.LogicalExecutionMachine(ctx, machine, session)
-}
-
 func (h modelsHost) MachinePending(ctx context.Context, machine string) bool {
 	return h.modelsPorts.MachinePending(ctx, machine)
-}
-
-func (h modelsHost) NewLinkedTodo(ctx context.Context, title string, notes string, machine string, sid string, cwd string, agent string) (string, error) {
-	return h.modelsPorts.NewLinkedTodo(ctx, title, notes, machine, sid, cwd, agent)
-}
-
-func (h modelsHost) NodeSessionsWhere(machine string, keep func(*proto.Session) bool) ([]proto.Session, int) {
-	return h.modelsPorts.NodeSessionsWhere(machine, keep)
 }
 
 func (h modelsHost) ModelPickChanged(ctx context.Context, sid string) {
@@ -146,8 +125,8 @@ func (h modelsHost) SpaceDispatchDefaults(ctx context.Context, space string) ass
 	return h.modelsPorts.SpaceDispatchDefaults(ctx, space)
 }
 
-func (h modelsHost) StartResolvedFrom(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin string) (proto.Session, error) {
-	return h.modelsPorts.StartResolvedFrom(ctx, r, params, origin)
+func (h modelsHost) StartResolvedFrom(ctx context.Context, startCtx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, origin, todoTitle, todoNotes, machine, cwd string) (proto.Session, string, error, error) {
+	return h.modelsPorts.StartResolvedFrom(ctx, startCtx, r, params, origin, todoTitle, todoNotes, machine, cwd)
 }
 
 func (h modelsHost) IsVisitorConversation(ctx context.Context, machine, sid string) bool {

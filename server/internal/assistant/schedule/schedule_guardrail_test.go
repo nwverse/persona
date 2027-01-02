@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -51,8 +50,8 @@ func (guardrailDevices) UsageQuotaDocuments() []devices.UsageQuotaDocument {
 }
 func (*guardrailModelsHost) PhysicalDeviceLayer() models.DeviceLayer { return guardrailDevices{} }
 func (*guardrailModelsHost) Logf(string, ...any)                     {}
-func (h *guardrailModelsHost) TaskModelOn(context.Context, string, assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
-	return assistantwire.ModelBinding{Provider: models.LauncherProvider(h.launcher)}, nil
+func (h *guardrailModelsHost) Settings(context.Context) models.SettingsView {
+	return models.NewSettingsView("mac", "", "mac", h.launcher, "", nil, false)
 }
 
 type guardrailRunHost struct {

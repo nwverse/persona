@@ -14,40 +14,22 @@ import (
 )
 
 type stubLogicalHistoryCollab struct {
-	sameMachine func(session, a, b string) bool
 	adapterPick func(ctx context.Context, machine string, row proto.Session, launcher string) error
-	index       func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
-	liveTarget  func(machine string) (string, string, bool)
-	pickConv    func(ctx context.Context, machine, session string) (*db.LogicalConversation, error)
+	index       func(useLastGood bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error)
 	updatePick  func(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error)
 }
 
-func (s *stubLogicalHistoryCollab) SameConversationMachine(session, a, b string) bool {
-	return s.sameMachine != nil && s.sameMachine(session, a, b)
-}
 func (s *stubLogicalHistoryCollab) LogicalAdapterPick(ctx context.Context, machine string, row proto.Session, launcher string) error {
 	if s.adapterPick == nil {
 		return nil
 	}
 	return s.adapterPick(ctx, machine, row, launcher)
 }
-func (s *stubLogicalHistoryCollab) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (s *stubLogicalHistoryCollab) ReadLogicalIndex(useLastGood bool, _ ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	if s.index == nil {
 		return nil, nil, nil
 	}
-	return s.index()
-}
-func (s *stubLogicalHistoryCollab) LogicalLiveTarget(machine string) (string, string, bool) {
-	if s.liveTarget == nil {
-		return "", "", false
-	}
-	return s.liveTarget(machine)
-}
-func (s *stubLogicalHistoryCollab) LogicalPickConversation(ctx context.Context, machine, session string) (*db.LogicalConversation, error) {
-	if s.pickConv == nil {
-		return nil, nil
-	}
-	return s.pickConv(ctx, machine, session)
+	return s.index(useLastGood)
 }
 func (s *stubLogicalHistoryCollab) LogicalUpdatePick(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
 	if s.updatePick == nil {
@@ -57,23 +39,9 @@ func (s *stubLogicalHistoryCollab) LogicalUpdatePick(ctx context.Context, sessio
 }
 
 type stubScheduleCollab struct {
-	taskModelOn        func(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error)
-	taskTierCandidates func(ctx context.Context, tier, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error)
-	taskViews          func(ctx context.Context) []assistantwire.TaskView
+	taskViews func(ctx context.Context) []assistantwire.TaskView
 }
 
-func (s *stubScheduleCollab) TaskModelOn(ctx context.Context, machine string, inherited assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
-	if s.taskModelOn == nil {
-		return inherited, nil
-	}
-	return s.taskModelOn(ctx, machine, inherited)
-}
-func (s *stubScheduleCollab) TaskTierCandidates(ctx context.Context, tier, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error) {
-	if s.taskTierCandidates == nil {
-		return candidates, nil
-	}
-	return s.taskTierCandidates(ctx, tier, machine, candidates, requireCatalog)
-}
 func (s *stubScheduleCollab) TaskViews(ctx context.Context) []assistantwire.TaskView {
 	if s.taskViews == nil {
 		return nil
@@ -84,6 +52,7 @@ func (s *stubScheduleCollab) TaskViews(ctx context.Context) []assistantwire.Task
 type stubDeviceLayer struct {
 	canonical map[string]string
 	connected map[string]time.Time
+	sessions  map[string][]proto.Session
 }
 
 func (d *stubDeviceLayer) Has(id string) bool { return d.canonical[id] != "" }
@@ -100,6 +69,16 @@ func (d *stubDeviceLayer) Canonical(id string) string {
 	return id
 }
 func (d *stubDeviceLayer) ConnectedAt(id string) time.Time { return d.connected[id] }
+func (d *stubDeviceLayer) SessionsWhere(id string, keep func(*proto.Session) bool) ([]proto.Session, bool) {
+	var out []proto.Session
+	for i := range d.sessions[id] {
+		s := d.sessions[id][i]
+		if keep == nil || keep(&s) {
+			out = append(out, s)
+		}
+	}
+	return out, true
+}
 func (d *stubDeviceLayer) CapacitySnapshot(context.Context) proto.CapacitySnapshot {
 	return proto.CapacitySnapshot{}
 }
@@ -129,7 +108,6 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 			WithLogicalHistory(nil, nil),
 			WithSchedule(nil),
 			WithDevices(nil),
-			WithDesktopNamer(nil),
 			WithProfileChanged(nil),
 			WithStartEventWrite(nil),
 		)},
@@ -170,32 +148,38 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 			if !c.samePhysicalMachine("m1", "m1") || c.samePhysicalMachine("m1", "m2") || c.samePhysicalMachine("", "m1") {
 				t.Fatal("samePhysicalMachine fallback mismatch")
 			}
+			if got := c.rootMachine("s1", "m1"); got != "m1" {
+				t.Fatalf("rootMachine = %q, want m1", got)
+			}
 			if c.sameConversationMachine("s1", "a", "b") {
 				t.Fatal("sameConversationMachine = true, want false")
 			}
-			if err := c.logicalAdapterPick(ctx, "m1", proto.Session{SessionID: "s1"}, "claude"); !errors.Is(err, errLogicalHistoryUnavailable) {
-				t.Fatalf("logicalAdapterPick err = %v, want %v", err, errLogicalHistoryUnavailable)
-			}
-			if rows, idx, err := c.logicalIndex(); rows != nil || idx != nil || !errors.Is(err, errLogicalHistoryUnavailable) {
-				t.Fatalf("logicalIndex = (%v, %v, %v), want (nil, nil, %v)", rows, idx, err, errLogicalHistoryUnavailable)
-			}
-			if target, canon, ok := c.logicalLiveTarget("m1"); target != "" || canon != "" || ok {
-				t.Fatalf("logicalLiveTarget = (%q, %q, %v), want empty/false", target, canon, ok)
+			if got := c.logicalExecutionMachine(ctx, "m1", "s1"); got != "m1" {
+				t.Fatalf("logicalExecutionMachine = %q, want m1", got)
 			}
 			if lc, err := c.logicalPickConversation(ctx, "m1", "s1"); lc != nil || err != nil {
 				t.Fatalf("logicalPickConversation = (%v, %v), want (nil, nil)", lc, err)
 			}
+			if err := c.logicalAdapterPick(ctx, "m1", proto.Session{SessionID: "s1"}, "claude"); !errors.Is(err, errLogicalHistoryUnavailable) {
+				t.Fatalf("logicalAdapterPick err = %v, want %v", err, errLogicalHistoryUnavailable)
+			}
+			if rows, idx, err := c.logicalIndex(false); rows != nil || idx != nil || !errors.Is(err, errLogicalHistoryUnavailable) {
+				t.Fatalf("logicalIndex(false) = (%v, %v, %v), want (nil, nil, %v)", rows, idx, err, errLogicalHistoryUnavailable)
+			}
+			if rows, idx, err := c.logicalIndex(true); rows != nil || idx != nil || !errors.Is(err, errLogicalHistoryUnavailable) {
+				t.Fatalf("logicalIndex(true) = (%v, %v, %v), want (nil, nil, %v)", rows, idx, err, errLogicalHistoryUnavailable)
+			}
+			if target, canon, ok := c.logicalLiveTarget("m1"); target != "" || canon != "" || ok {
+				t.Fatalf("logicalLiveTarget = (%q, %q, %v), want empty/false", target, canon, ok)
+			}
 			if handled, err := c.logicalUpdatePick(ctx, "s1", func(p ModelPick, _ bool) (*ModelPick, bool) { return &p, true }); handled || err != nil {
 				t.Fatalf("logicalUpdatePick = (%v, %v), want (false, nil)", handled, err)
 			}
-			if b, err := c.taskModelOn(ctx, "m1", assistantwire.ModelBinding{Provider: "launcher.claude"}); b != (assistantwire.ModelBinding{}) || !errors.Is(err, errScheduleUnavailable) {
-				t.Fatalf("taskModelOn = (%+v, %v), want zero + %v", b, err, errScheduleUnavailable)
-			}
-			if got, err := c.taskTierCandidates(ctx, "core", "m1", []assistantwire.TierCandidate{{Launcher: "claude"}}, true); got != nil || !errors.Is(err, errScheduleUnavailable) {
-				t.Fatalf("taskTierCandidates = (%+v, %v), want nil + %v", got, err, errScheduleUnavailable)
-			}
 			if views := c.taskViews(ctx); views != nil {
 				t.Fatalf("taskViews = %+v, want nil", views)
+			}
+			if kept := c.nodeSessionsWhere("m1", func(*proto.Session) bool { return true }); kept != nil {
+				t.Fatalf("nodeSessionsWhere = %+v, want nil", kept)
 			}
 			if got := c.DeviceConnectedAt("m1"); !got.IsZero() {
 				t.Fatalf("DeviceConnectedAt = %v, want zero", got)
@@ -214,7 +198,6 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 			}
 
 			// One-way callbacks must safely no-op (including nil write function).
-			c.nameDesktopStart("m1", assistantwire.StartedSession{SessionID: "s1"})
 			c.profileChanged(ctx)
 			c.startEventWrite(nil)
 			ran := false
@@ -235,9 +218,9 @@ func TestDynamicCollaboratorGettersSeeLiveUpdates(t *testing.T) {
 	var currentPhys DeviceLayer
 	var currentLogical LogicalHistoryCollaborator
 	var currentSched ScheduleCollaborator
-	var named []string
 	var profileCalls int
 	var eventWrites int
+	var sawUseLastGood []bool
 
 	c := New(nil,
 		WithDevices(func() DeviceLayer { return currentDevs }),
@@ -246,9 +229,6 @@ func TestDynamicCollaboratorGettersSeeLiveUpdates(t *testing.T) {
 			func() DeviceLayer { return currentPhys },
 		),
 		WithSchedule(func() ScheduleCollaborator { return currentSched }),
-		WithDesktopNamer(func(machine string, started assistantwire.StartedSession) {
-			named = append(named, machine+"/"+string(started.SessionID))
-		}),
 		WithProfileChanged(func(context.Context) { profileCalls++ }),
 		WithStartEventWrite(func(write func()) {
 			eventWrites++
@@ -260,7 +240,7 @@ func TestDynamicCollaboratorGettersSeeLiveUpdates(t *testing.T) {
 	if c.fleetOn() {
 		t.Fatal("fleetOn should be false before devices are assigned")
 	}
-	if _, _, err := c.logicalIndex(); !errors.Is(err, errLogicalHistoryUnavailable) {
+	if _, _, err := c.logicalIndex(true); !errors.Is(err, errLogicalHistoryUnavailable) {
 		t.Fatalf("logicalIndex before wiring = %v, want %v", err, errLogicalHistoryUnavailable)
 	}
 	if views := c.taskViews(ctx); views != nil {
@@ -272,18 +252,15 @@ func TestDynamicCollaboratorGettersSeeLiveUpdates(t *testing.T) {
 	currentDevs = &stubDeviceLayer{
 		canonical: map[string]string{"alias-a": "phys-1", "alias-b": "phys-1"},
 		connected: map[string]time.Time{"alias-a": t1},
+		sessions:  map[string][]proto.Session{"alias-a": {{SessionID: "s1", Launcher: "claude"}}},
 	}
 	currentPhys = &stubDeviceLayer{
 		canonical: map[string]string{"alias-a": "phys-1", "alias-b": "phys-2"},
 	}
 	currentLogical = &stubLogicalHistoryCollab{
-		sameMachine: func(_ string, a, b string) bool { return a == "x" && b == "y" },
-		liveTarget:  func(m string) (string, string, bool) { return m + "-live", "phys-1", true },
-		index: func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+		index: func(useLastGood bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+			sawUseLastGood = append(sawUseLastGood, useLastGood)
 			return []db.LogicalConversation{{MachineID: "m1", SessionID: "s1"}}, nil, nil
-		},
-		pickConv: func(_ context.Context, m, s string) (*db.LogicalConversation, error) {
-			return &db.LogicalConversation{MachineID: m, SessionID: s}, nil
 		},
 		updatePick: func(context.Context, string, func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
 			return true, nil
@@ -293,13 +270,6 @@ func TestDynamicCollaboratorGettersSeeLiveUpdates(t *testing.T) {
 	currentSched = &stubScheduleCollab{
 		taskViews: func(context.Context) []assistantwire.TaskView {
 			return []assistantwire.TaskView{{ID: "morning", Label: "Morning"}}
-		},
-		taskModelOn: func(_ context.Context, _ string, b assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
-			b.Model = "resolved-model"
-			return b, nil
-		},
-		taskTierCandidates: func(_ context.Context, _, _ string, cands []assistantwire.TierCandidate, _ bool) ([]assistantwire.TierCandidate, error) {
-			return cands[:1], nil
 		},
 	}
 
@@ -312,21 +282,21 @@ func TestDynamicCollaboratorGettersSeeLiveUpdates(t *testing.T) {
 	if got := c.DeviceConnectedAt("alias-a"); !got.Equal(t1) {
 		t.Fatalf("DeviceConnectedAt = %v, want %v", got, t1)
 	}
+	if kept := c.nodeSessionsWhere("alias-a", func(s *proto.Session) bool { return s.Launcher == "claude" }); len(kept) != 1 || kept[0].SessionID != "s1" {
+		t.Fatalf("nodeSessionsWhere = %+v, want [s1]", kept)
+	}
 	// Physical device layer overrides logical device layer for samePhysicalMachine.
 	if c.samePhysicalMachine("alias-a", "alias-b") {
 		t.Fatal("samePhysicalMachine should consult live physicalDeviceLayer")
 	}
-	if !c.sameConversationMachine("s1", "x", "y") {
-		t.Fatal("sameConversationMachine should consult live logicalHistory")
+	if rows, _, err := c.logicalIndex(true); err != nil || len(rows) != 1 || rows[0].SessionID != "s1" {
+		t.Fatalf("logicalIndex(true) = (%+v, %v)", rows, err)
 	}
-	if target, canon, ok := c.logicalLiveTarget("m1"); target != "m1-live" || canon != "phys-1" || !ok {
-		t.Fatalf("logicalLiveTarget = (%q, %q, %v)", target, canon, ok)
+	if _, _, err := c.logicalIndex(false); err != nil {
+		t.Fatalf("logicalIndex(false) err = %v", err)
 	}
-	if rows, _, err := c.logicalIndex(); err != nil || len(rows) != 1 || rows[0].SessionID != "s1" {
-		t.Fatalf("logicalIndex = (%+v, %v)", rows, err)
-	}
-	if lc, err := c.logicalPickConversation(ctx, "m1", "s1"); err != nil || lc == nil || lc.SessionID != "s1" {
-		t.Fatalf("logicalPickConversation = (%+v, %v)", lc, err)
+	if len(sawUseLastGood) != 2 || !sawUseLastGood[0] || sawUseLastGood[1] {
+		t.Fatalf("sawUseLastGood = %v, want [true false]", sawUseLastGood)
 	}
 	if handled, err := c.logicalUpdatePick(ctx, "s1", nil); !handled || err != nil {
 		t.Fatalf("logicalUpdatePick = (%v, %v)", handled, err)
@@ -337,19 +307,12 @@ func TestDynamicCollaboratorGettersSeeLiveUpdates(t *testing.T) {
 	if views := c.taskViews(ctx); len(views) != 1 || views[0].ID != "morning" {
 		t.Fatalf("taskViews = %+v", views)
 	}
-	if b, err := c.taskModelOn(ctx, "m1", assistantwire.ModelBinding{Provider: "launcher.claude"}); err != nil || b.Model != "resolved-model" {
-		t.Fatalf("taskModelOn = (%+v, %v)", b, err)
-	}
-	if cands, err := c.taskTierCandidates(ctx, "core", "m1", []assistantwire.TierCandidate{{Launcher: "a"}, {Launcher: "b"}}, false); err != nil || len(cands) != 1 || cands[0].Launcher != "a" {
-		t.Fatalf("taskTierCandidates = (%+v, %v)", cands, err)
-	}
 
-	c.nameDesktopStart("m1", assistantwire.StartedSession{SessionID: "s9"})
 	c.profileChanged(ctx)
 	ran := false
 	c.startEventWrite(func() { ran = true })
-	if len(named) != 1 || named[0] != "m1/s9" || profileCalls != 1 || eventWrites != 1 || !ran {
-		t.Fatalf("callbacks: named=%v profileCalls=%d eventWrites=%d ran=%v", named, profileCalls, eventWrites, ran)
+	if profileCalls != 1 || eventWrites != 1 || !ran {
+		t.Fatalf("callbacks: profileCalls=%d eventWrites=%d ran=%v", profileCalls, eventWrites, ran)
 	}
 
 	// Clearing collaborators dynamically returns to fail-closed immediately.

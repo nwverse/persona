@@ -48,7 +48,7 @@ func desktopStarted(t *testing.T, s *Service, seeded, text string) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		t.Fatal(err)
 	}
-	s.models().StartEnded(context.Background(), p)
+	s.startEnded(context.Background(), p)
 }
 
 // desktopListed is d1's title as the apps' lists get it.

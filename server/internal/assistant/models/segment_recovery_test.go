@@ -35,11 +35,15 @@ func (h segmentHost) TaskViews(ctx context.Context) []assistantwire.TaskView {
 	return tasks
 }
 
-func (h segmentHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (h segmentHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	if h.conv == nil {
 		return nil, nil, nil
 	}
 	return []db.LogicalConversation{*h.conv}, nil, nil
+}
+
+func (h segmentHost) ReadLogicalIndex(useLastGood bool, _ ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return h.LogicalIndex(useLastGood)
 }
 
 func (h segmentHost) Session(_ context.Context, _, sid string) (proto.Session, bool) {
@@ -369,11 +373,15 @@ type changingHost struct {
 	looks  int
 }
 
-func (h *changingHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (h *changingHost) LogicalIndex(useLastGood bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	if h.looks++; h.looks == 2 {
 		h.change(h.conv)
 	}
-	return h.segmentHost.LogicalIndex()
+	return h.segmentHost.LogicalIndex(useLastGood)
+}
+
+func (h *changingHost) ReadLogicalIndex(useLastGood bool, _ ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return h.LogicalIndex(useLastGood)
 }
 
 // The same while the default is over its limit, and the next message is on the default again once it is not. A backup

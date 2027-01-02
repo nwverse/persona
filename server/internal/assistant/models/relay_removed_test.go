@@ -8,8 +8,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,8 +19,8 @@ import (
 // relayedHost has the switched conversation a relayed message is for.
 type relayedHost struct{ segmentHost }
 
-func (h relayedHost) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
-	return h.conv, nil
+func (h relayedHost) Store() platform.Store {
+	return logicalPickTestStore{Store: h.segmentHost.Store(), conv: h.conv}
 }
 
 // relayed relays a message to conversation "chat", which is switched to launcher; own is the launcher that was deleted. typed

@@ -335,10 +335,7 @@ func TestApplyLogicalSegmentDefaultWithAManagedLauncherOutOfScope(t *testing.T) 
 	for want, substitutes := range map[string][]string{"gw-key": {"claude"}, "gw-b": {"claude", "gw-b"}} {
 		s, f := profileFixture(t)
 		f.hello.Models.LauncherRecovery = map[string]assistantwire.LauncherRecovery{"server": {Fallbacks: map[string][]string{"gw-key": substitutes}}}
-		sh := segmentHost{resetHost: resetHost{profileHost{f}}} // no switch is on its way
-		s.host = sh
-		s.logicalHistoryFn = func() LogicalHistoryCollaborator { return sh }
-		s.scheduleFn = func() ScheduleCollaborator { return sh }
+		s.host = segmentHost{resetHost: resetHost{profileHost{f}}} // no switch is on its way
 		setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.claude"})
 		p := map[string]any{"text": "continue"}
 		launcher, _, err := s.ApplyLogicalSegmentDefault(t.Context(), "assistant", "server", "side-own", "server",
@@ -359,6 +356,15 @@ func (s *logicalPruneStore) LogicalConversations(context.Context) ([]db.LogicalC
 	return s.rows, nil
 }
 
+func (s *logicalPruneStore) LogicalConversation(_ context.Context, machine, sid string) (*db.LogicalConversation, error) {
+	for i := range s.rows {
+		if s.rows[i].MachineID == machine && s.rows[i].SessionID == sid {
+			return &s.rows[i], nil
+		}
+	}
+	return nil, nil
+}
+
 type logicalPruneHost struct {
 	*logicalUnlockHost
 	store        *logicalPruneStore
@@ -371,13 +377,17 @@ type logicalPruneHost struct {
 
 func (h *logicalPruneHost) Store() platform.Store { return h.store }
 
-func (h *logicalPruneHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (h *logicalPruneHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	byKey := make(map[[2]string]*db.LogicalConversation, len(h.store.rows))
 	for i := range h.store.rows {
 		lc := &h.store.rows[i]
 		byKey[[2]string{lc.MachineID, lc.SessionID}] = lc
 	}
 	return h.store.rows, byKey, nil
+}
+
+func (h *logicalPruneHost) ReadLogicalIndex(useLastGood bool, _ ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return h.LogicalIndex(useLastGood)
 }
 
 func (h *logicalPruneHost) LogicalUpdatePick(ctx context.Context, session string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {

@@ -25,7 +25,7 @@ import (
 )
 
 // Settings is one snapshot of the assistant's settings, as the policy reads them. The root's Settings implements it
-// directly (the Sup-prefixed getters avoid its field names), read once per call; DirectionMachine and the leader-notes
+// directly (the Sup-prefixed getters avoid its field names), read once per call; DirectionTarget and the leader-notes
 // composition read the same snapshot.
 type Settings interface {
 	// SupMain is the owner's main conversation's id; "" when there is none.
@@ -43,11 +43,54 @@ type Settings interface {
 	SupPolicyFor(role supervisionrole.Role) string
 }
 
+// ConversationIdentity snapshots a conversation's guest status, noted origin and scheduled-task membership.
+// Only this package reads its fields; the root builds one with NewConversationIdentity. Origin reading errors stay
+// separate from the guest-registry error returned by Host.ConversationIdentity so supervision role selection fails
+// closed on unreadable guests without failing on unrelated origin read errors, code-mode guidance refuses on either
+// error, and tone-card resolution leaves the conversation unknown while keeping whichever fact could be read.
+type ConversationIdentity struct {
+	guest       bool
+	origin      string
+	ref         string
+	ext         string
+	originFound bool
+	originErr   error
+	scheduled   bool
+}
+
+// NewConversationIdentity snapshots the guest flag, noted origin fields (and any origin read error), and whether the
+// conversation runs a scheduled task.
+func NewConversationIdentity(guest bool, origin, ref, ext string, originFound bool, originErr error, scheduled bool) ConversationIdentity {
+	return ConversationIdentity{
+		guest:       guest,
+		origin:      origin,
+		ref:         ref,
+		ext:         ext,
+		originFound: originFound,
+		originErr:   originErr,
+		scheduled:   scheduled,
+	}
+}
+
+// ToneResolution is the resolved tone card block for a conversation (tonecards.Component.SessionBlockCleared).
+// Only this package reads its fields; the root builds one with NewToneResolution.
+type ToneResolution struct {
+	block        string
+	owner        string
+	carries      bool
+	ownerCleared bool
+}
+
+// NewToneResolution snapshots the resolved tone card block and its owner state.
+func NewToneResolution(block, owner string, carries, ownerCleared bool) ToneResolution {
+	return ToneResolution{block: block, owner: owner, carries: carries, ownerCleared: ownerCleared}
+}
+
 // Host is what the policy takes from the rest of the assistant (docs/server/architecture.md "The assistant root
-// package"): the settings, the supervisor registry, the to-do book's open supervision, the guests, a direction's
-// machine and notes, the conversations' origins and roles, the node's announcement of tone cards and the tone cards
-// themselves, and the platform.Base method it uses (Session), named here rather than embedding the whole base. No root
-// type is in it. The root's supervision_instructions.go implements it.
+// package"): the settings, the supervisor registry, the to-do book's open supervision and live agent-call authority,
+// the guests, a direction's machine, launch mode and notes, the conversations' origins and roles, the node's
+// announcement of tone cards and the tone cards themselves, and the platform.Base method it uses (Session), named here
+// rather than embedding the whole base. No root type is in it. The root's supervision_instructions.go implements it.
 type Host interface {
 	// Session is one session as its machine lists it; false when there is none.
 	Session(ctx context.Context, machine, id string) (proto.Session, bool)
@@ -62,16 +105,16 @@ type Host interface {
 	SideFacts(ctx context.Context, machine, id string) (openTask, activeNotes bool, err error)
 	// SameMachine says whether a and b name one computer.
 	SameMachine(a, b string) bool
-	// DirectionMachine is the computer hosting conversation id under cfg, a snapshot Settings answered.
-	DirectionMachine(ctx context.Context, cfg Settings, id string) string
-	// IsBackgroundCallerOn says that machine's session is a background supervisor's caller.
-	IsBackgroundCallerOn(ctx context.Context, machine, session string) bool
-	// IsBackgroundSession says that conversation id is a background supervisor.
-	IsBackgroundSession(ctx context.Context, id string) bool
-	// GuestOf says that machine's session is a guest's conversation; an error when the guests cannot be read.
-	GuestOf(ctx context.Context, machine, session string) (bool, error)
-	// LeadIdle says that a send now finds conversation c idle, as its computer lists it (known false: not listed).
-	LeadIdle(c proto.Session, known bool) bool
+	// DirectionTarget reports the computer hosting conversation id under cfg (a snapshot Settings answered) and
+	// whether direction leader id takes the direct prompt profile's launch.
+	DirectionTarget(ctx context.Context, cfg Settings, id string) (machine string, directOn bool)
+	// BackgroundRole reports whether conversation id is a background supervisor session and whether machine's id is
+	// a background supervisor's caller.
+	BackgroundRole(ctx context.Context, machine, id string) (session, caller bool)
+	// ConversationIdentity snapshots whether machine's conversation id is a guest, its noted origin (with any origin
+	// read error carried inside the value), and whether it runs a scheduled task. The returned error is the
+	// guest-registry read error.
+	ConversationIdentity(ctx context.Context, machine, id string) (ConversationIdentity, error)
 	// RecordSupervisionRole keeps role as the one a send to machine's conversation id starts it with.
 	RecordSupervisionRole(ctx context.Context, machine, id string, role supervisionrole.Role) error
 	// WorkingSupervisionRole is the role machine's conversation id runs on now; false when none was recorded.
@@ -79,22 +122,19 @@ type Host interface {
 	// DirectionNotesForSend renders and applies the direction notes for this send, returning the notes block and the
 	// role the notes hold after the atomic notes/role move. The package decides the policy re-selection and append.
 	DirectionNotesForSend(ctx context.Context, id string, idle bool, role supervisionrole.Role) (block string, held supervisionrole.Role, err error)
-	// LeaderDirectOn says that direction leader id takes the direct prompt profile's launch.
-	LeaderDirectOn(ctx context.Context, id string) bool
 	// NodeAnnounced says that machine's node announced capability, as the physical devices know it.
 	NodeAnnounced(machine, capability string) bool
-	// ConversationOriginOf is where conversation id came from, as the manager noted it (found false: not noted); an
-	// error when the notes cannot be read.
-	ConversationOriginOf(ctx context.Context, machine, id string) (origin, ref, ext string, found bool, err error)
-	// RunsScheduledTask says that session is a scheduled task's own conversation.
-	RunsScheduledTask(ctx context.Context, session string) bool
-	// TwinPlace is the Inbox place of conversation sessionID's twin (twin: an Inbox conversation) and its first card;
-	// known false when it has none, busy true while the Inbox's book is held.
-	TwinPlace(sessionID string, twin bool) (place assistantwire.TonePlace, first proto.ToneCardRef, known, busy bool)
 	// ToneRevision is the tone cards' revision; 0 while no set was ever saved.
 	ToneRevision(ctx context.Context) assistantwire.ToneRevision
-	// ToneBlock is the tone card block for the conversation v describes (tonecards.Component.SessionBlockCleared).
-	ToneBlock(ctx context.Context, v tonecards.Session) (block, owner string, carries, ownerCleared bool)
+	// ResolveTone enriches v with the Inbox twin's place and first card when sessionID != "" and twin is true, and
+	// returns the tone card block for v. ok is false when the Inbox book is busy so the twin's card is left alone.
+	ResolveTone(ctx context.Context, sessionID string, twin bool, v tonecards.Session) (ToneResolution, bool)
+	// AgentCallTarget resolves an agent_read/agent_send call's target aliases (applying the same custody filter the
+	// tool handler uses), loads the task ledger, and finds its open or latest closed task, snapshotting the authority
+	// chain. found is false with a nil error when the target cannot be resolved or the agent never carried an
+	// assistant task, in which case the tool's own validation answers. A non-nil error means the ledger could not be
+	// read: the caller must fail closed instead of treating the unknown binding as absent (#41737).
+	AgentCallTarget(ctx context.Context, callerMachine, callerSession, machine, session string) (AgentCallTarget, bool, error)
 }
 
 // Startup marks a manager-authorized start before its conversation id exists: the start's context carries the

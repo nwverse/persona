@@ -267,6 +267,18 @@ export function hostFileTypesExt(input) {
   return project(12, 'file_types_ext', input);
 }
 
+export function hostPreviewHandoff(input) {
+  return project(12, 'preview_handoff', input);
+}
+
+export function hostPlanContinuation(input) {
+  return project(12, 'plan_continuation', input);
+}
+
+export function hostPersonaCards(input) {
+  return project(12, 'persona_cards', input);
+}
+
 export function hostFileTypes(head) {
   if (!(head instanceof Uint8Array)) throw new TypeError('expected a byte probe');
   return send(16, head);

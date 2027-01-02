@@ -150,10 +150,9 @@ type unavailableAdapterHost struct {
 	serviceHostStub
 }
 
-func (unavailableAdapterHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+func (unavailableAdapterHost) ReadLogicalIndex(bool, ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	return nil, nil, nil
 }
-func (unavailableAdapterHost) LogicalLiveTarget(string) (string, string, bool) { return "", "", false }
 
 func (unavailableAdapterHost) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
 	return context.DeadlineExceeded
