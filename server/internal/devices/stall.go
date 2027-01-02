@@ -56,7 +56,10 @@ type callStall struct {
 func (s *callStall) admit(peer *rpc.Peer, activity, now time.Time) (ok bool, trial uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.peer != peer || s.until.IsZero() {
+	if s.peer != peer { // reads go out on a new connection now: it starts without misses or a stall
+		s.peer, s.misses, s.until, s.openedAt, s.trial = peer, 0, time.Time{}, time.Time{}, 0
+	}
+	if s.until.IsZero() {
 		return true, 0
 	}
 	if activity.After(s.openedAt) {
@@ -77,6 +80,7 @@ func (s *callStall) admit(peer *rpc.Peer, activity, now time.Time) (ok bool, tri
 // whose connection closed counts neither way. Only two misses change the stall: the one that opens it from none,
 // and the outstanding trial's, which opens it again for twice as long. A read that was already out when the stall
 // opened and runs out of time afterwards is ignored, so a batch of them neither stretches the stall nor sends probes.
+// A read that went out on a connection reads no longer use (admit moved on to another) changes nothing either.
 // opened reports a stall (re)opened by this call, for backoff.
 func (s *callStall) note(peer *rpc.Peer, start time.Time, trial uint64, err error, activity, now time.Time) (opened bool, backoff time.Duration) {
 	if peer == nil {
@@ -87,8 +91,11 @@ func (s *callStall) note(peer *rpc.Peer, start time.Time, trial uint64, err erro
 	answered := err == nil || isNodeAnswer(err)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.peer != peer {
-		s.peer, s.misses, s.until, s.openedAt, s.trial = peer, 0, time.Time{}, time.Time{}, 0
+	switch {
+	case s.peer == nil:
+		s.peer = peer
+	case s.peer != peer:
+		return false, 0 // a superseded connection: its outcome says nothing about the current one
 	}
 	isTrial := trial != 0 && trial == s.trial
 	if isTrial {

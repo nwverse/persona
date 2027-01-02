@@ -283,3 +283,29 @@ func TestStallCountsRelayedDeadlinesAsMisses(t *testing.T) {
 		t.Fatal("relayed deadlines did not open the stall")
 	}
 }
+
+// Review on #53332: a read from the old connection that finishes after the new one opened a stall must not take the
+// stall over. The first version adopted the old peer, cleared the new stall, and reads waited out their deadlines again.
+func TestStallIgnoresOutcomesFromASupersededConnection(t *testing.T) {
+	var s callStall
+	old, fresh := rpc.New("h", io.Discard), rpc.New("h", io.Discard)
+	var quiet time.Time
+	at := time.Unix(1000, 0)
+	if ok, _ := s.admit(old, quiet, at); !ok {
+		t.Fatal("first read refused")
+	}
+	for i := 0; i < stallMissLimit; i++ { // the new connection stalls
+		if ok, _ := s.admit(fresh, quiet, at); !ok {
+			t.Fatal("read on the new connection refused before its stall")
+		}
+		s.note(fresh, at, 0, context.DeadlineExceeded, quiet, at)
+	}
+	for _, err := range []error{nil, context.DeadlineExceeded, &rpc.Error{Code: "not_found"}} {
+		if opened, _ := s.note(old, at, 0, err, quiet, at.Add(time.Second)); opened {
+			t.Fatalf("the old connection's %v opened a stall", err)
+		}
+		if ok, _ := s.admit(fresh, quiet, at.Add(time.Second)); ok {
+			t.Fatalf("the old connection's %v ended the new connection's stall", err)
+		}
+	}
+}

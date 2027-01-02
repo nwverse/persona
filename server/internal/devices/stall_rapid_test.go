@@ -57,8 +57,11 @@ func (sm *stallModel) send(t *rapid.T) {
 	act := sm.activity(sm.cur)
 	// reference admission
 	r := &sm.m
+	if r.peer != sm.cur { // admit moves on to the connection reads go out on; the next backoff is kept
+		*r = stallRef{peer: sm.cur, next: r.next}
+	}
 	want, wantTrial := true, false
-	if r.peer == sm.cur && r.open {
+	if r.open {
 		switch {
 		case act.After(r.openedAt):
 			*r = stallRef{peer: sm.cur}
@@ -154,8 +157,11 @@ func (sm *stallModel) finishAt(t *rapid.T, i, outcome int) {
 	}
 	act := sm.activity(rd.peer)
 	r := &sm.m
-	if r.peer != rd.peer {
-		*r = stallRef{peer: rd.peer, next: r.next}
+	if r.peer != rd.peer { // a read from a superseded connection: nothing changes, whatever its outcome
+		if opened, _ := sm.s.note(sm.peers[rd.peer], rd.start, rd.trial, err, act, sm.now); opened {
+			t.Fatalf("a read from a superseded connection (outcome %d) opened a stall", outcome)
+		}
+		return
 	}
 	isTrial := rd.trial != 0 && r.trialOut && rd.trial == r.trialID
 	if isTrial {
@@ -211,6 +217,7 @@ func (sm *stallModel) reconnect(t *rapid.T) {
 	if ok, _ := sm.s.admit(sm.peers[sm.cur], sm.activity(sm.cur), sm.now); !ok {
 		t.Fatal("a new connection inherited a stall")
 	}
+	sm.m = stallRef{peer: sm.cur, next: sm.m.next}
 }
 
 func (sm *stallModel) tick(t *rapid.T) {
