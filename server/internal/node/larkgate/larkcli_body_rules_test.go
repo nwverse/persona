@@ -346,8 +346,10 @@ func TestRapidLarkCLISplitTerminatedAndFlagValueInvariants(t *testing.T) {
 		if injectUnknown {
 			unk := rapid.SampledFrom([]string{"--future", "-z.", "-zq.", "-hz", "--labels"}).Draw(t, "unk")
 			unknownShort = !strings.HasPrefix(unk, "--")
-			follow := rapid.SampledFrom([]string{"--json", "--data={\"perm\":\"view\"}", "--output"}).Draw(t, "unkFollow")
-			preOpts = append(preOpts, unk, follow)
+			// Each stays complete whether or not the unknown flag takes its first token, so the options after it keep
+			// their own values.
+			follow := rapid.SampledFrom([][]string{{"--json"}, {"--data={\"perm\":\"view\"}"}, {"--output", "--json"}}).Draw(t, "unkFollow")
+			preOpts = append(append(preOpts, unk), follow...)
 		}
 
 		dashDashPos := rapid.IntRange(0, 3).Draw(t, "dashDashPos")
