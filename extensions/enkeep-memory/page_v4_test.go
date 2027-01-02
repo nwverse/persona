@@ -194,7 +194,7 @@ func TestV4PagesBothLanguages(t *testing.T) {
 	}
 	// The per-facet list still carries the detailed notes and the old wording.
 	_, facetZH := render(t, a, page{Tab: tabFacets, Facet: string(entry.Interaction)}, "zh-Hans")
-	for _, want := range []string{"没有 Agent 会话"} {
+	for _, want := range []string{"没有编程与任务会话"} {
 		if !strings.Contains(facetZH, want) {
 			t.Errorf("the facet list does not say %q", want)
 		}

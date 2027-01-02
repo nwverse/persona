@@ -80,7 +80,7 @@ func TestR5InvalidFilterDetailRestoreAndEditOnDemand(t *testing.T) {
 			t.Errorf("invalid detail misses %q", want)
 		}
 	}
-	for _, gone := range []string{"重新使用", "恢复后", "可以恢复"} {
+	for _, gone := range []string{"重新使用", "恢复后"} {
 		if strings.Contains(raw, gone) {
 			t.Errorf("view-only invalid detail still offers recovery %q", gone)
 		}

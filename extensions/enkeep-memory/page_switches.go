@@ -102,7 +102,7 @@ func switchRow(t tr, set map[string]entry.SwitchSetting, key, title, note string
 		def = entry.Defaults[base]
 	}
 	sub := t.f("当前：%s · 默认：%s", "now: %s · default: %s", onOff(t, cur), onOff(t, def))
-	out := []wire.Component{{Type: wire.ComponentRow, Key: "k:" + key, Title: key + " " + title, Subtitle: sub,
+	out := []wire.Component{{Type: wire.ComponentRow, Key: "k:" + key, Title: title, Subtitle: sub,
 		Control: &wire.RowControl{Kind: "switch", Name: "sw:" + key, On: cur == "on", Action: wire.Action{ID: "switch"}}}}
 	for _, c := range []string{whoSet(t, set, key), note} {
 		if c != "" {

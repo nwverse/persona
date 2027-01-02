@@ -152,7 +152,7 @@ func (a *app) ledgerPageCtx(ctx context.Context, t tr, st *store.State) *wire.Vi
 		))
 	}
 	if len(ruleRows) == 0 {
-		ruleRows = append(ruleRows, empty(t.s("账本里还没有规则：随着日常纠正、防误读边界沉淀或导入种子，规则会按 Clock A 自动入账。",
+		ruleRows = append(ruleRows, empty(t.s("账本里还没有规则：随着日常纠正、易误解边界沉淀或导入种子，规则会按 Clock A 自动入账。",
 			"No rules in the ledger yet: corrections, anti-misread guardrails, and seeds accumulate here on Clock A.")))
 	}
 	v.Sections = append(v.Sections, wire.Section{

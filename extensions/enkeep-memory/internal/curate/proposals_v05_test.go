@@ -71,7 +71,7 @@ func TestTier1PersonCardAutoWritebackAndCircuitBreaker(t *testing.T) {
 		t.Fatalf("2 consecutive Undos MUST trip person_card auto-apply circuit breaker")
 	}
 	warnings := c.ProfileWarnings()
-	if !strings.Contains(strings.Join(warnings, "\n"), "自动写回") {
+	if !strings.Contains(strings.Join(warnings, "\n"), "自动同步") {
 		t.Fatalf("expected circuit breaker notice in ProfileWarnings, got %v", warnings)
 	}
 

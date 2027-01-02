@@ -537,7 +537,7 @@ func TestShadowAcceptOnlyRecordsVerdict(t *testing.T) {
 	for _, p := range c.St.S.Proposals {
 		if p.Kind == "remove_alias" {
 			msg, err := c.Decide(ctx, p.ID, "accept", "")
-			if err != nil || !strings.Contains(msg, "影子期") || p.Verdict != "right" {
+			if err != nil || !strings.Contains(msg, "试运行期") || p.Verdict != "right" {
 				t.Fatalf("shadow accept: %q %v %+v", msg, err, p)
 			}
 		}

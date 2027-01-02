@@ -446,7 +446,7 @@ func missingFor(t tr, st *store.State, f entry.Facet) string {
 	switch f {
 	case entry.Interaction, entry.Tools:
 		if !s3 {
-			parts = append(parts, t.s("没有 编程与任务会话：只从助手对话里学", "no agent sessions: learning from the assistant chats only"))
+			parts = append(parts, t.s("没有编程与任务会话：只从助手对话里学", "no agent sessions: learning from the assistant chats only"))
 		}
 	case entry.Judgement:
 		if !s3 && !s8 {
