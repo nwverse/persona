@@ -12,10 +12,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -68,7 +66,7 @@ class HttpPushGradingRepository private constructor(
         dispatcher: CoroutineDispatcher = Dispatchers.Default,
         knownTodoIdsProvider: () -> Set<String> = { emptySet() },
     ) : this(
-        execute = fixedExecutor(baseUrl, token, client),
+        execute = fixedHubJsonExecutor(baseUrl, token, client),
         isCurrent = isCurrent,
         dispatcher = dispatcher,
         knownTodoIdsProvider = knownTodoIdsProvider,
@@ -103,7 +101,7 @@ class HttpPushGradingRepository private constructor(
     }
 
     override suspend fun attentionMode(manager: String?): AttentionStatusResponse? = try {
-        read(call(AttentionPath, "GET", headers = managerHeaders(manager)), AttentionStatusResponse.serializer())
+        read(call(AttentionPath, "GET", headers = optionalManagerHeaders(manager)), AttentionStatusResponse.serializer())
     } catch (failure: HubFailure) {
         if (failure.isMissingRoute()) null else throw failure
     }
@@ -114,13 +112,13 @@ class HttpPushGradingRepository private constructor(
     ): AttentionStatusResponse {
         val payload = JsonCodec.encodeToString(AttentionUpdateRequest.serializer(), request).toRequestBody(JsonMediaType)
         return read(
-            call(AttentionPath, "PUT", body = payload, headers = managerHeaders(manager)),
+            call(AttentionPath, "PUT", body = payload, headers = optionalManagerHeaders(manager)),
             AttentionStatusResponse.serializer(),
         )
     }
 
     override suspend fun urgentCallRing(manager: String?): UrgentCallRingStatus? = try {
-        val obj = readObject(call(UrgentCallPath, "GET", headers = managerHeaders(manager)))
+        val obj = readObject(call(UrgentCallPath, "GET", headers = optionalManagerHeaders(manager)))
         decodeUrgentCallRingStatus(obj)
     } catch (failure: HubFailure) {
         if (failure.isMissingRoute()) null else throw failure
@@ -136,7 +134,7 @@ class HttpPushGradingRepository private constructor(
             put("ring_computers", ringComputers)
         }
         val obj = readObject(
-            call(UrgentCallPath, "PUT", body = merged.toJsonBody(), headers = managerHeaders(manager)),
+            call(UrgentCallPath, "PUT", body = merged.toJsonBody(), headers = optionalManagerHeaders(manager)),
         )
         return decodeUrgentCallRingStatus(obj) ?: UrgentCallRingStatus(
             ringComputers = ringComputers,
@@ -147,7 +145,7 @@ class HttpPushGradingRepository private constructor(
 
     override suspend fun workspaceAttentionPrefs(manager: String?): WorkspaceAttentionPrefsResponse? = try {
         read(
-            call(WorkspaceAttentionPrefsPath, "GET", headers = managerHeaders(manager)),
+            call(WorkspaceAttentionPrefsPath, "GET", headers = optionalManagerHeaders(manager)),
             WorkspaceAttentionPrefsResponse.serializer(),
         )
     } catch (failure: HubFailure) {
@@ -164,7 +162,7 @@ class HttpPushGradingRepository private constructor(
                 WorkspaceAttentionPrefsPath,
                 "PUT",
                 body = body.toJsonBody(),
-                headers = managerHeaders(manager),
+                headers = optionalManagerHeaders(manager),
             ),
             WorkspaceAttentionPrefsResponse.serializer(),
         )
@@ -211,14 +209,7 @@ class HttpPushGradingRepository private constructor(
         }
     }
 
-    private suspend fun readObject(text: String): JsonObject = decode {
-        if (text.isBlank()) return@decode JsonObject(emptyMap())
-        try {
-            JsonCodec.parseToJsonElement(text) as? JsonObject ?: throw HubFailure(HubError.Protocol)
-        } catch (e: SerializationException) {
-            throw HubFailure(HubError.Protocol, cause = e)
-        }
-    }
+    private suspend fun readObject(text: String): JsonObject = decode { parseHubJsonObject(text) }
 
     private suspend fun <T> decode(block: () -> T): T = withContext(dispatcher) {
         checkScope()
@@ -236,11 +227,6 @@ class HttpPushGradingRepository private constructor(
     private fun HubFailure.isWorkspaceUnavailable(): Boolean =
         status == 404 || status == 405 || status == 501 || status == 503
 
-    private fun managerHeaders(manager: String?): Map<String, String> {
-        val trimmed = manager?.trim().orEmpty()
-        return if (trimmed.isEmpty()) emptyMap() else mapOf(ManagerHeader to trimmed)
-    }
-
     private fun JsonObject.toJsonBody(): RequestBody = toString().toRequestBody(JsonMediaType)
 
     companion object {
@@ -250,27 +236,5 @@ class HttpPushGradingRepository private constructor(
         private const val UrgentCallPath = "/api/v1/assistant/urgent-call"
         private const val WorkspaceAttentionPrefsPath = "/api/v1/modules/task-workspace/attention-prefs"
         private val JsonMediaType = "application/json; charset=utf-8".toMediaType()
-
-        private fun fixedExecutor(
-            baseUrl: String,
-            token: String,
-            client: OkHttpClient,
-        ): suspend (String, String, RequestBody?, Map<String, String>) -> Response {
-            val base = baseUrl.toHttpUrl()
-            val http = client.newBuilder()
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .retryOnConnectionFailure(false)
-                .build()
-            return { path, method, body, headers ->
-                val url = base.hubUrl(path)
-                val builder = Request.Builder()
-                    .url(url)
-                    .header("Authorization", "Bearer $token")
-                    .method(method, body)
-                headers.forEach { (k, v) -> builder.header(k, v) }
-                http.newCall(builder.build()).awaitResponse()
-            }
-        }
     }
 }

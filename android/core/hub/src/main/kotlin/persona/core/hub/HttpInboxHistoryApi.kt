@@ -6,16 +6,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
@@ -83,7 +80,7 @@ class HttpInboxHistoryApi private constructor(
         defaultMachineIdProvider: () -> String? = { null },
         invalidations: Flow<Unit> = emptyFlow(),
     ) : this(
-        execute = fixedExecutor(baseUrl, token, client),
+        execute = fixedHubJsonExecutor(baseUrl, token, client),
         pushGrading = HttpPushGradingRepository(
             baseUrl = baseUrl,
             token = token,
@@ -112,7 +109,7 @@ class HttpInboxHistoryApi private constructor(
     ): InboxHistoryFetchResult<AssistantNotificationsResponse> = try {
         val safeLimit = limit.coerceIn(1, 500)
         val path = pathOf("api", "v1", "assistant", "notifications", query = mapOf("limit" to safeLimit.toString()))
-        val obj = readObject(call(path, "GET", headers = managerHeaders(manager)))
+        val obj = readObject(call(path, "GET", headers = optionalManagerHeaders(manager)))
         val raw = obj["notifications"] as? JsonArray ?: JsonArray(emptyList())
         val records = decode {
             raw.mapNotNull { element ->
@@ -134,7 +131,7 @@ class HttpInboxHistoryApi private constructor(
         val state = if (handled) AssistantNotificationAck.HANDLED else AssistantNotificationAck.UNHANDLED
         val body = buildJsonObject { put("state", state) }.toString().toRequestBody(JsonMediaType)
         val path = pathOf("api", "v1", "assistant", "notifications", cleanId, "ack")
-        val text = call(path, "POST", body = body, headers = managerHeaders(manager))
+        val text = call(path, "POST", body = body, headers = optionalManagerHeaders(manager))
         if (text.isBlank()) return null
         return decode {
             runCatching {
@@ -164,14 +161,7 @@ class HttpInboxHistoryApi private constructor(
         }
     }
 
-    private suspend fun readObject(text: String): JsonObject = decode {
-        if (text.isBlank()) return@decode JsonObject(emptyMap())
-        try {
-            JsonCodec.parseToJsonElement(text) as? JsonObject ?: throw HubFailure(HubError.Protocol)
-        } catch (e: SerializationException) {
-            throw HubFailure(HubError.Protocol, cause = e)
-        }
-    }
+    private suspend fun readObject(text: String): JsonObject = decode { parseHubJsonObject(text) }
 
     private suspend fun <T> decode(block: () -> T): T = withContext(dispatcher) {
         checkScope()
@@ -185,11 +175,6 @@ class HttpInboxHistoryApi private constructor(
     }
 
     private fun HubFailure.isMissingRoute(): Boolean = status == 404 || status == 405
-
-    private fun managerHeaders(manager: String?): Map<String, String> {
-        val trimmed = manager?.trim().orEmpty()
-        return if (trimmed.isEmpty()) emptyMap() else mapOf(ManagerHeader to trimmed)
-    }
 
     private fun pathOf(vararg segments: String, query: Map<String, String> = emptyMap()): String {
         val url = HttpUrl.Builder()
@@ -205,27 +190,5 @@ class HttpInboxHistoryApi private constructor(
 
     companion object {
         private val JsonMediaType = "application/json; charset=utf-8".toMediaType()
-
-        private fun fixedExecutor(
-            baseUrl: String,
-            token: String,
-            client: OkHttpClient,
-        ): suspend (String, String, RequestBody?, Map<String, String>) -> Response {
-            val base = baseUrl.toHttpUrl()
-            val http = client.newBuilder()
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .retryOnConnectionFailure(false)
-                .build()
-            return { path, method, body, headers ->
-                val url = base.hubUrl(path)
-                val builder = Request.Builder()
-                    .url(url)
-                    .header("Authorization", "Bearer $token")
-                    .method(method, body)
-                headers.forEach { (k, v) -> builder.header(k, v) }
-                http.newCall(builder.build()).awaitResponse()
-            }
-        }
     }
 }
