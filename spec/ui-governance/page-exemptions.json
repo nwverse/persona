@@ -401,8 +401,8 @@
     },
     {
       "client": "apple",
-      "root": "apple/Persona/Features/InlineQuote/",
-      "rationale": "Body of the iOS standalone quote-editor modal sheet (InlineCustomCommentModal), matching apple/Persona/Views/Rewind/, apple/Persona/Views/Photos/, and apple/Persona/Features/PeopleLookup/. The directory holds only that modal editor body: all conversation and composer controls—including transcript selection menus, highlight-tap triggers, composer quote chips, chat hosts, and Labs switches (ChatView.swift, MessageViews.swift, MessageMenu.swift, MessageLift.swift, CommentCards.swift, InlineCommentViews.swift, LabsSettingsView.swift)—stay outside in governed directories, the root path matches no protected shell or conversation pattern, no file under it carries any SHARED_SYMBOLS, and slots.json registers no host under it."
+      "root": "apple/Persona/Views/InlineQuoteModal/",
+      "rationale": "Body of the iOS standalone quote-editor modal sheet (InlineCustomCommentModal), matching apple/Persona/Views/Rewind/ and apple/Persona/Views/Photos/. The directory holds only that standalone modal editor sheet: all conversation and composer controls—including transcript selection menus, highlight-tap triggers, composer quote cards, chat hosts, and Labs switches (ChatView.swift, MessageViews.swift, MessageMenu.swift, MessageLift.swift, CommentCards.swift, InlineCommentViews.swift, LabsSettingsView.swift)—stay outside in governed directories, no highlight-action popover or composer chip lives here, the root path matches no protected shell or conversation pattern, no file under it carries any SHARED_SYMBOLS, and slots.json registers no host under it."
     },
     {
       "client": "web",
