@@ -22,6 +22,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -65,6 +66,37 @@ func TestInboxCodexStartupKeyKeepsOrigin(t *testing.T) {
 		if got := n.assistantOrigin(id); got != originInbox {
 			t.Fatalf("assistantOrigin(%q)=%q, want inbox", id, got)
 		}
+	}
+}
+
+// The manager matches a retried tool call to its receipt by the origin attested with each try (mcpdedup authzDigest). The
+// sides it restricts keep theirs over a node restart, when no process record is left to ask. "user" does not last: the
+// manager attests it with the start alone (ManagerOriginDecision), and mcpdedup takes it for the empty origin.
+func TestAssistantOriginAcrossNodeRestart(t *testing.T) {
+	for _, tc := range []struct{ started, nextSend, want string }{
+		{started: "inbox", nextSend: "inbox", want: "inbox"},
+		{started: "aside", nextSend: "aside", want: "aside"},
+		{started: "user", nextSend: "", want: ""},
+	} {
+		t.Run(tc.started, func(t *testing.T) {
+			before := recordtest.New(nil)
+			send := func(origin string, resume bool) {
+				before.PrepareSend("conversation", "claude", "/work", "/work", recordwire.SendExecution{},
+					recordwire.SendOrigin{Origin: origin, Known: true}, resume)
+			}
+			restarted := func() *Node { return &Node{state: recordtest.New(recordtest.All(before))} }
+			send(tc.started, false)
+			if got := (&Node{state: before}).assistantOrigin("conversation"); got != tc.started {
+				t.Fatalf("origin in the first turn = %q, want %q", got, tc.started)
+			}
+			if got := restarted().assistantOrigin("conversation"); got != tc.started {
+				t.Fatalf("origin after a restart in the first turn = %q, want %q", got, tc.started)
+			}
+			send(tc.nextSend, true)
+			if got := restarted().assistantOrigin("conversation"); got != tc.want {
+				t.Fatalf("origin after the next send and a restart = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
