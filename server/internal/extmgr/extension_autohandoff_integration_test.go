@@ -18,21 +18,14 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/autohandoff"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// autoHandoffHub builds a test Manager with the store-backed registry and the
-// standard fixture built-in registered with the automatic handoff policy.
-// marketHub already started the manager against an empty standard set; the
-// helper replaces the registry with one carrying the fixture and starts its
-// runtime. Load always runs. With persist true (the default) the helper makes
-// the first owner switch so the fixture has a real finalized row; false keeps
-// the fresh memory-only slot.
+// autoHandoffHub builds a store-backed Manager with the fixture registered for automatic handoff; persist true makes the owner's first switch so it has a finalized row, false keeps it memory-only.
 func autoHandoffHub(t *testing.T, auto bool, persist ...bool) (*Manager, string, *extension.Registry, *extensionStore) {
 	t.Helper()
 	h, phone, _ := marketHub(t)
-	// The standard fixture declares storage keys; its program requires the
-	// same in-memory storage adapter the lifecycle tests use.
 	initial, err := json.Marshal(storage.NewState())
 	if err != nil {
 		t.Fatal(err)
@@ -47,7 +40,6 @@ func autoHandoffHub(t *testing.T, auto bool, persist ...bool) (*Manager, string,
 	desc.AutoHandoff = auto
 	reg, ctx := restartWithBuiltin(t, h, standardID, desc), t.Context()
 	if len(persist) == 0 || persist[0] {
-		// A fresh standard built-in writes no default row; an owner switch is the first valid modification.
 		if err := reg.SetEnabled(ctx, standardID, false, "test"); err != nil {
 			t.Fatal(err)
 		}
@@ -59,8 +51,7 @@ func autoHandoffHub(t *testing.T, auto bool, persist ...bool) (*Manager, string,
 	return h, phone, reg, storeBase
 }
 
-// settingsForTest reads the persisted upgrade settings through the same load
-// path the loop uses.
+// settingsForTest reads persisted upgrade settings through the loop's load path.
 func (u *extensionUpgrades) settingsForTest(ctx context.Context) (extensionUpgradeSettings, error) {
 	if err := u.load(ctx); err != nil {
 		return extensionUpgradeSettings{}, err
@@ -70,8 +61,7 @@ func (u *extensionUpgrades) settingsForTest(ctx context.Context) (extensionUpgra
 	return u.settings.clone(), nil
 }
 
-// publishFixtureMarket stages dir as the official signed market and returns
-// its market id and the resolved record/entry.
+// publishFixtureMarket stages dir as the official signed market and returns its id and entry.
 func publishFixtureMarket(t *testing.T, h *Manager, phone, dir string) (string, extension.MarketRecord, *extension.MarketEntry) {
 	t.Helper()
 	mid := stageOfficialVoice(t, h, phone, dir)
@@ -82,8 +72,7 @@ func publishFixtureMarket(t *testing.T, h *Manager, phone, dir string) (string, 
 	return mid, rec, entry
 }
 
-// fixtureMarketDir writes a publishable official package of version v whose
-// program re-enters this test binary as the run-fixture built-in program.
+// fixtureMarketDir writes an official package of version v whose program re-enters this binary as run-fixture.
 func fixtureMarketDir(t *testing.T, v string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -103,8 +92,6 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// ---- Group 1: what is off, uninstalled or opted out stays ----
-
 func TestAutoHandoffZeroSilentInstall(t *testing.T) {
 	ctx := t.Context()
 	for _, tc := range []struct {
@@ -123,7 +110,6 @@ func TestAutoHandoffZeroSilentInstall(t *testing.T) {
 			}, eligible: false},
 		{name: "uninstalled shell", auto: true, persist: true,
 			setup: func(t *testing.T, h *Manager, reg *extension.Registry, store *extensionStore) {
-				// An uninstalled shell persists InstalledAt with UpdatedAt zero.
 				store.mu.Lock()
 				row := store.rows[standardID]
 				row.UpdatedAt = time.Time{}
@@ -132,9 +118,7 @@ func TestAutoHandoffZeroSilentInstall(t *testing.T) {
 			}, eligible: false},
 		{name: "module switch off", auto: true, persist: true,
 			setup: func(t *testing.T, h *Manager, reg *extension.Registry, store *extensionStore) {
-				// HoldModule is keyed by the extension/module identity the
-				// eligibility predicate reads; production standard extensions
-				// use the same id for both.
+				// HoldModule is keyed by the same id the eligibility predicate reads.
 				reg.HoldModule(standardID, true)
 			}, eligible: false},
 	} {
@@ -164,10 +148,7 @@ func TestAutoHandoffZeroSilentInstall(t *testing.T) {
 	}
 }
 
-// ---- Built-ins the owner never changed ----
-
-// The package of a built-in that was never saved continues the installation that was running: what the built-in owned
-// stays with it. It is saved as it stands on the way, and the owner is told once.
+// An unsaved built-in's package continues the running installation and is saved as it stands; the owner is told once.
 func TestAutoHandoffNeverChanged(t *testing.T) {
 	ctx := t.Context()
 	h, phone, _ := unsavedBuiltinHub(t, true)
@@ -183,7 +164,6 @@ func TestAutoHandoffNeverChanged(t *testing.T) {
 		s, err := h.extensionUpgrades().settingsForTest(ctx)
 		return err == nil && s.Last[standardID].Kind == "upgraded"
 	})
-	// Rolling back returns to the compiled built-in, still on, and this version is not tried again.
 	if _, err := h.rollbackExtension(ctx, standardID, "test"); err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +173,7 @@ func TestAutoHandoffNeverChanged(t *testing.T) {
 	}
 }
 
-// Nothing is saved or installed when the package asks for more, or automatic upgrades are off.
+// Nothing is saved/installed when the package asks for more or auto-upgrades are off.
 func TestAutoHandoffNeverChangedStillWaits(t *testing.T) {
 	for _, tc := range []struct {
 		name, state string
@@ -234,8 +214,7 @@ func (s *unreadableRowsStore) Extensions(ctx context.Context) ([]extension.Recor
 	return s.standardStore.Extensions(ctx)
 }
 
-// A store that cannot be read does not say that the built-in was never saved, or still is: it is blocked, nothing is
-// saved and its program keeps running.
+// An unreadable store fails closed (blocked); nothing is saved and the program keeps running.
 func TestAutoHandoffUnreadableStore(t *testing.T) {
 	for _, saved := range []bool{false, true} {
 		ctx := t.Context()
@@ -265,8 +244,7 @@ func TestAutoHandoffUnreadableStore(t *testing.T) {
 	}
 }
 
-// The owner switches it off while the package is on its way: it stays off and built in. A package the hub refuses
-// leaves the built-in on, saved as it stood.
+// An owner switch-off mid-handoff leaves it off and built in; a refused package leaves it on as it stood.
 func TestAutoHandoffNeverChangedFailsClosed(t *testing.T) {
 	for _, off := range []bool{true, false} {
 		h, phone, _ := unsavedBuiltinHub(t, true)
@@ -295,31 +273,46 @@ func TestAutoHandoffNeverChangedFailsClosed(t *testing.T) {
 	}
 }
 
-// The official package takes the row over by itself once the market can be read, when the owner had it on and it asks
-// for nothing more. Otherwise the row stays as it was; the owner is told once of one that asks for more.
+// The official package takes the row over unattended only when it is on and asks for nothing more; otherwise the row stays and the owner is told once.
 func TestOrphanAdoptedAutomatically(t *testing.T) {
 	ctx := t.Context()
 	same := func(t *testing.T) string { return fixtureMarketDir(t, "9.9.9") }
+	off := func(r *extension.Registry, _ *extensionUpgrades) error {
+		return r.SetEnabled(ctx, standardID, false, "test")
+	}
+	badPackage := func(t *testing.T) string {
+		dir := fixtureMarketDir(t, "9.9.9")
+		editManifest(t, dir, func(m map[string]any) {
+			ui := m["contributes"].(map[string]any)["ui"].([]any)
+			m["contributes"].(map[string]any)["ui"] = []any{ui[1]} // drop the frozen "home" contribution
+		})
+		return dir
+	}
 	for _, tc := range []struct {
-		name  string
-		dir   func(*testing.T) string
-		set   func(*extension.Registry, *extensionUpgrades) error
-		state string
-		taken bool
+		name    string
+		dir     func(*testing.T) string
+		set     func(*extension.Registry, *extensionUpgrades) error
+		state   string
+		taken   bool
+		consent bool
 	}{
-		{"on", same, nil, upgradeAvailable, true},
-		{"asks for more", moreNetworkDir, nil, upgradeNeedsConsent, false},
-		{"off", same, func(r *extension.Registry, _ *extensionUpgrades) error {
-			return r.SetEnabled(ctx, standardID, false, "test")
-		}, "", false},
+		{"on", same, nil, upgradeAvailable, true, false},
+		{"asks for more", moreNetworkDir, nil, upgradeNeedsConsent, false, false},
+		{"off", same, off, "", false, false},
 		{"automatic upgrades off", same, func(_ *extension.Registry, u *extensionUpgrades) error {
 			return u.change(ctx, func(s *extensionUpgradeSettings) { s.Off = []string{standardID} })
-		}, upgradeOff, false},
+		}, upgradeOff, false, false},
+		{"retired entry needs consent", same, nil, upgradeNeedsConsent, false, true},
+		{"retired consent switched off", same, off, "", false, true},
+		{"retired consent incompatible package", badPackage, nil, upgradeIncompatible, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, phone, reg, store := autoHandoffHub(t, true)
 			if tc.set != nil && tc.set(reg, h.extensionUpgrades()) != nil {
 				t.Fatal("not set")
+			}
+			if tc.consent {
+				consentRetired(t, standardID)
 			}
 			reg = restartWithBuiltin(t, h, standardID, builtinext.StandardExtension{})
 			before, u := store.rows[standardID], h.extensionUpgrades()
@@ -329,7 +322,22 @@ func TestOrphanAdoptedAutomatically(t *testing.T) {
 			if u.upgrade(ctx); !unchanged() {
 				t.Fatal("changed without a market")
 			}
-			publishFixtureMarket(t, h, phone, tc.dir(t))
+			_, rec, entry := publishFixtureMarket(t, h, phone, tc.dir(t))
+			if tc.consent {
+				if h.builtinAutoMarketUpgrade(rec, entry) {
+					t.Fatal("auto upgrade must refuse consent orphan")
+				}
+				up, _, _, found := u.candidate(reg.Orphan(standardID))
+				if (tc.state == "" && found) || (tc.state != "" && (!found || up.State != tc.state)) {
+					t.Fatalf("consent orphan %+v found=%v want %q", up, found, tc.state)
+				}
+				if tc.state == upgradeNeedsConsent {
+					d := i18n.T(i18n.ZhHans, "hub-extension_autoupgrade.handoff_individual")
+					if !up.individual || up.Detail != d || len(reviewShown(t, h, phone, "").HandoffReview) != 0 {
+						t.Fatalf("consent orphan %+v", up)
+					}
+				}
+			}
 			if ups := reviewShown(t, h, phone, "").Upgrades; (len(ups) == 0) != (tc.state == "") || len(ups) > 0 && ups[0].State != tc.state {
 				t.Fatalf("listed as %+v, want %q", ups, tc.state)
 			}
@@ -352,7 +360,13 @@ func TestOrphanAdoptedAutomatically(t *testing.T) {
 	}
 }
 
-// ---- Group 3: version semantics ----
+func consentRetired(t *testing.T, id string) {
+	t.Helper()
+	saved := extension.RetiredBuiltinsSnapshotForTest()
+	has := func(x string) bool { _, ok := builtinext.LookupProgram(x); return ok }
+	extension.SetRetiredBuiltins(map[string]extension.RetiredBuiltin{id: extension.NewRetiredBuiltin(json.RawMessage(`{"id":"` + id + `"}`)).WithConsentRequired()}, has)
+	t.Cleanup(func() { extension.SetRetiredBuiltins(saved, has) })
+}
 
 func TestAutoHandoffFirstHandoffSkipsVersionOrdering(t *testing.T) {
 	h, phone, reg, _ := autoHandoffHub(t, true)
@@ -368,7 +382,6 @@ func TestAutoHandoffFirstHandoffSkipsVersionOrdering(t *testing.T) {
 		t.Fatalf("candidate = %+v (mid %s)", up, mid)
 	}
 
-	// After cutover the same row follows ordinary SemVer ordering: 0.9.0 is not newer.
 	row := p.Record
 	row.Source = extension.SourceInstalled
 	row.BuiltinPredecessor = true
@@ -381,15 +394,11 @@ func TestAutoHandoffFirstHandoffSkipsVersionOrdering(t *testing.T) {
 	}
 }
 
-// ---- Groups 2/3 end-to-end: real subprocess handoff, skip and retry ----
-
 func TestAutoHandoffFullCyclePersistenceAndRetry(t *testing.T) {
 	ctx := t.Context()
 	h, phone, reg, _ := autoHandoffHub(t, true)
 	h.startExtensions(ctx)
-	// The fixture is activation_events=on_call, so its process exists in the
-	// stopped state until a call holds it; the market successor is rewritten to
-	// on_startup and comes up running.
+	// The on_call fixture is stopped until a call holds it; the market successor is rewritten to on_startup.
 	waitLong(t, "builtin fixture runtime created", func() bool {
 		hp := h.extensions.get(standardID)
 		return hp != nil && hp.proc != nil
@@ -417,9 +426,7 @@ func TestAutoHandoffFullCyclePersistenceAndRetry(t *testing.T) {
 		return err == nil && s.Last[standardID].Kind == "upgraded"
 	})
 
-	// An automatic rollback performs the registry rollback (back to the
-	// compiled built-in) and then records the verdict; the withdrawn version
-	// is skipped, and the skip survives a fresh settings load.
+	// Automatic rollback restores the compiled built-in and records the verdict; the skip survives reload.
 	key := reg.SnapshotExact(standardID).Record.StorageKey()
 	if _, err := reg.Rollback(ctx, standardID, "hub"); err != nil {
 		t.Fatalf("rollback after handoff: %v", err)
@@ -442,7 +449,6 @@ func TestAutoHandoffFullCyclePersistenceAndRetry(t *testing.T) {
 		t.Fatalf("skipped version must persist across reload: %+v ok=%v", up, ok)
 	}
 
-	// The user's own rollback records the distinct reason.
 	u.rolledBackByUser(ctx, standardID, "2.0.0")
 	u3 := h.extensionUpgrades()
 	u3.loaded = false
@@ -452,8 +458,6 @@ func TestAutoHandoffFullCyclePersistenceAndRetry(t *testing.T) {
 		t.Fatalf("user rollback reason missing: %+v", up)
 	}
 
-	// A successful official market refresh clears a SourceBuiltin slot's
-	// failed marker even though the built-in row has no market origin.
 	u.mu.Lock()
 	if u.failed == nil {
 		u.failed = map[string]string{}
@@ -475,8 +479,6 @@ func TestAutoHandoffFullCyclePersistenceAndRetry(t *testing.T) {
 	}
 }
 
-// ---- Group 4: honest rollback/restore accounting ----
-
 func TestWatchUpgradeManualNilProcessDoesNotRollBack(t *testing.T) {
 	h, _, reg, _ := autoHandoffHub(t, true)
 	id := standardID
@@ -492,9 +494,7 @@ func TestWatchUpgradeManualNilProcessDoesNotRollBack(t *testing.T) {
 	}
 }
 
-// The unattended path must never report a missing/failed instance as success:
-// with no committable installed row the rollback commit fails and the verdict
-// is watchRollbackFailed, which watched() turns into a persistent slot block.
+// The unattended path never reports a missing/failed instance as success; a failed rollback commit becomes a persistent slot block.
 func TestWatchUpgradeAutomaticNilProcessRollbackFailureIsHonest(t *testing.T) {
 	h, _, reg, _ := autoHandoffHub(t, true)
 	id := standardID
@@ -559,10 +559,7 @@ func TestWatchedBlockPersistsAndPrecedesAvailability(t *testing.T) {
 	}
 }
 
-// A manual (owner-triggered) upgrade whose watch confirms success must clear a
-// persistent Blocked marker left by an earlier rollback/restore failure, just as
-// the automatic confirmed path and an explicit rollback do. Otherwise the stale
-// block keeps suppressing later automatic upgrades.
+// A manual upgrade whose watch confirms success clears an earlier persistent Blocked marker, like the automatic and explicit-rollback paths.
 func TestWatchedManualConfirmedClearsBlocked(t *testing.T) {
 	ctx := t.Context()
 	h, _, reg, _ := autoHandoffHub(t, true)
@@ -579,7 +576,6 @@ func TestWatchedManualConfirmedClearsBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Manual retry: no inflight marker, and the committed row is already at to.
 	u.watched(ctx, id, "1.0.0", to, watchConfirmed, "")
 	s, err := u.settingsForTest(ctx)
 	if err != nil {

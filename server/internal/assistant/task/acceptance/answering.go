@@ -328,7 +328,7 @@ func (b *Book) Replied(ctx context.Context, task string, reply DecisionAgentRepl
 		return Ask{}, false, false, ErrStore
 	}
 	a := b.asks[task]
-	if a == nil || !a.answerable(t) || !reply.At.After(a.AskedAt) || a.IsFindingDrop() || reply.FromSupervisor && a.Held() {
+	if a == nil || !a.answerable(t) || !reply.At.After(a.AskedAt) || reply.FromSupervisor && a.Held() {
 		return Ask{}, false, false, nil
 	}
 	if a.AgentReply == nil {

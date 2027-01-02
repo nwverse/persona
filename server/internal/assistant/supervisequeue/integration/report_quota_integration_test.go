@@ -216,11 +216,6 @@ func TestReportToSupervisorRejectedCallsDoNotBurnQuotaAndRateLimitIsStructured(t
 			wantParts: []string{"criteria: number must be between"},
 		},
 		{
-			name:      "late rejection findings on ordinary task",
-			payload:   `{"kind":"done","text":"found issue","findings":[{"id":"f1","summary":"bug","next":"fix","source":"log"}]}`,
-			wantParts: []string{"multi_issue_report"},
-		},
-		{
 			name:      "late rejection unlinked delivery_pr",
 			payload:   `{"kind":"done","text":"opened PR","delivery_pr":"https://github.com/example/repo/pull/99"}`,
 			wantParts: []string{"delivery_pr association failed"},
@@ -350,43 +345,4 @@ func TestReportDigestHeldWhenSessionGetHasUncodedUsageLimit(t *testing.T) {
 			t.Fatalf("held supervision queue len = %d, want 1", q)
 		}
 	})
-}
-
-func TestQueuedReportRejectionReachesSupervisorOnce(t *testing.T) {
-	st, report := reportClient(t)
-	args := map[string]any{"kind": "progress", "text": "Review complete", "findings": []any{map[string]string{"id": "f1"}},
-		"report_id": "10000000-0000-4000-8000-000000000007", "reported_at": time.Now().UTC(), "report_todo_id": "other"}
-	submit := func() proto.ToolResult { raw, _ := json.Marshal(args); return report(string(raw)) }
-	if res := submit(); !res.IsError || st.reportCount() != 0 {
-		t.Fatal("rejection crossed a task boundary")
-	}
-	args["report_todo_id"] = "todo_agy_quota"
-	st.failReceipt.Store(true)
-	if res := submit(); res.ErrorKind != proto.ToolErrorUnavailable || st.reportCount() != 1 {
-		t.Fatalf("lost notice confirmation must be retryable: %+v", res)
-	}
-	st.failReceipt.Store(false)
-	for range 2 {
-		if res := submit(); !res.IsError || res.ErrorKind != proto.ToolErrorInvalidArguments || !strings.Contains(res.Content[0].Text, "findings") || st.reportCount() != 1 {
-			t.Fatalf("replay did not return a single actionable rejection: %+v, notices=%d", res, st.reportCount())
-		}
-	}
-	st.mu.Lock()
-	row := st.reports[0]
-	st.mu.Unlock()
-	if row.Conversation != "main-conv" || !strings.Contains(string(row.Body), "findings") || !strings.Contains(string(row.Body), "Review complete") {
-		t.Fatalf("missing supervisor notice: %+v", row)
-	}
-	delete(args, "findings")
-	args["criteria"] = []any{map[string]any{"artifacts": "proof"}}
-	args["report_id"] = "10000000-0000-4000-8000-000000000009"
-	if res := submit(); res.ErrorKind != proto.ToolErrorInvalidArguments || !strings.Contains(res.Content[0].Text, "criteria[1].artifacts") || st.reportCount() != 2 {
-		t.Fatalf("legacy decode rejection did not reach supervisor: %+v", res)
-	}
-	delete(args, "criteria")
-	args["kind"] = "blocked"
-	args["report_id"] = "10000000-0000-4000-8000-000000000008"
-	if res := submit(); res.IsError || st.reportCount() != 3 {
-		t.Fatalf("corrected report lost: %+v, feed size=%d", res, st.reportCount())
-	}
 }

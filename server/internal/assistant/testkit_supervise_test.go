@@ -338,48 +338,6 @@ func doneReply(text string) taskDoneReply {
 	return taskDoneReply{TaskDoneReply: prompts.TaskDoneReply{Machine: "desk", Ask: "Fix the login retry", Text: text}}
 }
 
-func findingTask(t *testing.T, st Store) (*Service, todobook.Todo) {
-	t.Helper()
-	s, _, todo := findingTaskWithHub(t, st)
-	return s, todo
-}
-
-func findingTaskWithHub(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo) {
-	t.Helper()
-	return findingTaskWithOpts(t, st, Options{})
-}
-
-func findingTaskWithOpts(t *testing.T, st Store, opts Options) (*Service, *fakeHub, todobook.Todo) {
-	t.Helper()
-	s, f := newQuietServiceWithOpts(t, st, shortSuperviseTimings, opts)
-	holdDigest(s)
-	raw := json.RawMessage(`{"tasks":[{"title":"Investigate request problems","prompt":"Find and classify each error.","goal":"A list of findings","machine":"box","cwd":"/code/app","readonly":true,"multi_issue_report":true}]}`)
-	planAndStart(t, s, "conv1", raw)
-	waitFor(t, "investigation Agent linked", func() bool { return len(onlyTodo(s).Agents) == 1 })
-	todo := onlyTodo(s)
-	failSupervisionIf(t, todo.Supervision == nil || todo.Supervision.Investigation == nil || todo.Supervision.Investigation.Version != 0, "explicit plan did not opt in: %+v", todo.Supervision)
-	return s, f, todo
-}
-
-func reportFindings(t *testing.T, s *Service, todo todobook.Todo, findings []todobook.InvestigationFinding) *todobook.InvestigationFindings {
-	t.Helper()
-	raw, err := json.Marshal(map[string]any{"kind": "done", "text": "Investigation report is ready.", "findings": findings})
-	requireSupervisionOK(t, err)
-	worker := todo.Agents[0]
-	requireSupervisionOK(t, supervisionEditError(s.reportToSupervisor(context.Background(), worker.MachineID, worker.SessionID, raw, time.Now())))
-	return todoNow(s, todo.ID).Supervision.Investigation
-}
-
-func confirmTestFindings(s *Service, id string, version uint64, dispositions ...todobook.FindingDisposition) (string, error) {
-	return reviewErr(s, id, map[string]any{
-		"verdict": reviewFindings, "findings_review": todobook.FindingReview{Version: version, Dispositions: dispositions},
-	})
-}
-
-var (
-	investigateLogs = todobook.InvestigationFinding{ID: "logs", Summary: "Missing detailed log", Next: "Diagnose the missing log", Source: "report#logs"}
-)
-
 func (e *todoEventEnv) reports(at time.Time, stuckToo bool) []assistantwire.LeaderReportEvent {
 	e.t.Helper()
 	e.s.leaderReportsSync(context.Background(), at, stuckToo)

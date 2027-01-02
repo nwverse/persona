@@ -16,7 +16,6 @@ import (
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
@@ -1142,25 +1141,6 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if err != nil {
 		return "", reject(err)
 	}
-	readonly, err := s.readonlyStage(ctx, t.ID)
-	if err != nil {
-		return "", err
-	}
-	var findings []todobook.InvestigationFinding
-	if a.Findings != nil {
-		if err := supervisequeue.AdmitInvestigationOptIn(a, readonly, t.Supervision != nil && t.Supervision.Investigation != nil); err != nil {
-			return "", reject(err)
-		}
-		findings, err = cleanInvestigationFindings(*a.Findings)
-		if err != nil {
-			return "", reject(err)
-		}
-	}
-	if a.Kind == supervisequeue.UpReportDone {
-		if err := gate.RequireReport(readonly && supervised, t.Supervision != nil && !t.Supervision.Investigation.UnreportedEmpty(), a.Findings != nil); err != nil {
-			return "", reject(err)
-		}
-	}
 	if s.rolePipelineOn(ctx) && (a.Kind == supervisequeue.UpReportDone || a.Kind == supervisequeue.UpReportBlocked) {
 		// A collaboration pipeline's stage receipt (role_pipeline.go). The stage's contract decides whether this
 		out := s.rolePipelineReport(ctx, t, machine, session, string(a.Kind), a.Head, a.ArtifactRef, a.Verdict, text, a.Evidence, nil, now)
@@ -1211,17 +1191,6 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 		if err != nil {
 			return "", err
-		}
-	}
-	// A blocked update may add findings, but cannot declare a clean completion.
-	if a.Findings != nil && (a.Kind == supervisequeue.UpReportDone || len(findings) != 0) {
-		version, err := s.recordInvestigationFindings(ctx, t, SessionRef{MachineID: machine, SessionID: session}, findings, now)
-		if err != nil {
-			return "", err
-		}
-		if version > 0 && (len(findings) > 0 || t.Supervision != nil && t.Supervision.Investigation != nil && len(t.Supervision.Investigation.Items) > 0) {
-			fullReport = fmt.Sprintf("Investigation findings version %d; review the list on the to-do before parking or closing.\n%s", version, fullReport)
-			text = clip(fullReport, 2000)
 		}
 	}
 	if err := s.recordCriterionReports(ctx, t, machine, session, reports, now.UTC()); err != nil {

@@ -97,6 +97,10 @@ export interface CoreProjectionHooks {
   coreProjectMeetingEcho?: (input: string) => string;
   coreProjectMeetingTranscriptionProblems?: (input: string) => string;
   coreProjectCapabilityMatrix?: (input: string) => string;
+  /** Optional snapshot checks only. Never deliver or authorize from a replay. */
+  coreProjectSpeakersAlign?: (input: string) => string;
+  coreProjectAgentHighlights?: (input: string) => string;
+  coreProjectTodoPush?: (input: string) => string;
   coreProjectPeopleLookupBounds?: (input: string) => string;
   coreProjectMainChatBackground?: (input: string) => string;
   coreProjectOnboardPresets?: (input: string) => string;
@@ -189,6 +193,9 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
     next.coreProjectMeetingTranscriptionProblems = source.coreProjectMeetingTranscriptionProblems;
   }
   if (source.coreProjectCapabilityMatrix) next.coreProjectCapabilityMatrix = source.coreProjectCapabilityMatrix;
+  if (source.coreProjectSpeakersAlign) next.coreProjectSpeakersAlign = source.coreProjectSpeakersAlign;
+  if (source.coreProjectAgentHighlights) next.coreProjectAgentHighlights = source.coreProjectAgentHighlights;
+  if (source.coreProjectTodoPush) next.coreProjectTodoPush = source.coreProjectTodoPush;
   if (source.coreProjectPeopleLookupBounds) next.coreProjectPeopleLookupBounds = source.coreProjectPeopleLookupBounds;
   if (source.coreProjectMainChatBackground) next.coreProjectMainChatBackground = source.coreProjectMainChatBackground;
   if (source.coreProjectOnboardPresets) next.coreProjectOnboardPresets = source.coreProjectOnboardPresets;
@@ -302,6 +309,12 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (echo) merged.coreProjectMeetingEcho = echo;
   if (problems) merged.coreProjectMeetingTranscriptionProblems = problems;
   if (capabilities) merged.coreProjectCapabilityMatrix = capabilities;
+  const speakers = optionalReplay(() => hooks.coreProjectSpeakersAlign);
+  const highlights = optionalReplay(() => hooks.coreProjectAgentHighlights);
+  const todoPush = optionalReplay(() => hooks.coreProjectTodoPush);
+  if (speakers) merged.coreProjectSpeakersAlign = speakers;
+  if (highlights) merged.coreProjectAgentHighlights = highlights;
+  if (todoPush) merged.coreProjectTodoPush = todoPush;
   const people = optionalReplay(() => hooks.coreProjectPeopleLookupBounds);
   const background = optionalReplay(() => hooks.coreProjectMainChatBackground);
   const presets = optionalReplay(() => hooks.coreProjectOnboardPresets);
@@ -515,6 +528,18 @@ export function projectMeetingTranscriptionProblemsOrFallback<T>(input: string, 
 export function projectCapabilityMatrixOrFallback<T>(input: string, decode: (json: string) => T | undefined,
   pureTS: () => T): T {
   return replayOrFallback(activeHooks.coreProjectCapabilityMatrix, input, decode, pureTS);
+}
+
+export function projectSpeakersAlignOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectSpeakersAlign, input, decode, pureTS);
+}
+
+export function projectAgentHighlightsOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectAgentHighlights, input, decode, pureTS);
+}
+
+export function projectTodoPushOrFallback<T>(input: string, decode: (json: string) => T | undefined, pureTS: () => T): T {
+  return replayOrFallback(activeHooks.coreProjectTodoPush, input, decode, pureTS);
 }
 
 export function projectPeopleLookupBoundsOrFallback<T>(input: string, decode: (json: string) => T | undefined,
