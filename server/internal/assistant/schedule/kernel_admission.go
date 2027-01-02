@@ -77,7 +77,6 @@ func (sc *Schedule) commitDue(ctx context.Context, store admissionStore, batch d
 	}
 	doc.Revision++
 	doc.Waits = append(doc.Waits, pending...)
-	dropEditedTaskGrants(sc.Tasks, batch.tasks)
 	expected := map[string]int64{TasksKey: sc.tasksRev, DelayedWaitsKey: revision}
 	values := map[string]any{TasksKey: batch.tasks, DelayedWaitsKey: doc}
 	var runs []ScheduleRun

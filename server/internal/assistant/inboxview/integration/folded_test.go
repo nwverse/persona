@@ -71,8 +71,8 @@ func TestInboxFoldedOmitList(t *testing.T) {
 
 	full := get("")
 	wantStatus := map[string]string{
-		"noise": record.StatusNoise, "action": assistant.StatusAction, "fyi": assistant.StatusFYI,
-		"untriaged": assistant.StatusAction, "to file": "",
+		"noise": record.StatusNoise, "action": record.StatusAction, "fyi": record.StatusFYI,
+		"untriaged": record.StatusAction, "to file": "",
 	}
 	var kept []json.RawMessage
 	for _, raw := range full.Items {
@@ -172,7 +172,7 @@ func TestInboxFoldedOmitDelta(t *testing.T) {
 	if !delta.Delta || len(delta.Removed) != 1 || delta.Removed[0].ID != visible.ID || len(delta.Items) != 1 {
 		t.Fatalf("folding delta: %+v", delta)
 	}
-	if added := readFoldedRow(t, delta.Items[0]); added.Title != out.Title || added.DoneAt != nil || added.Status != assistant.StatusFYI {
+	if added := readFoldedRow(t, delta.Items[0]); added.Title != out.Title || added.DoneAt != nil || added.Status != record.StatusFYI {
 		t.Fatalf("unfolded row: %s", delta.Items[0])
 	}
 	if next := get(omit, full.Cursor); next.Delta || len(next.Removed) != 0 || next.Cursor != delta.Cursor || !reflect.DeepEqual(next.Items, delta.Items) {

@@ -19,6 +19,7 @@ interface MockSocket {
 
 const sockets = vi.hoisted(() => ({ list: [] as MockSocket[] }));
 const capability = vi.hoisted(() => ({ remoteBrowserCookies: true as boolean | undefined }));
+const machineCaps = vi.hoisted(() => ({ capabilities: undefined as string[] | undefined }));
 const placementState = vi.hoisted(() => ({
   previewSignins: "hidden" as "hidden" | "pinned" | "more",
   previewPort: "pinned" as "pinned" | "more" | "hidden",
@@ -90,12 +91,17 @@ vi.mock("../../lib/store", async (original) => {
     ...real.getState(),
     sessions: {},
     get machines() {
-      return [{ id: "m1", name: "MacBook", online: true, preview_url: true, remote_browser_cookies: capability.remoteBrowserCookies }];
+      return [{
+        id: "m1", name: "MacBook", online: true, preview_url: true,
+        remote_browser_cookies: capability.remoteBrowserCookies,
+        ...(machineCaps.capabilities ? { capabilities: machineCaps.capabilities } : {}),
+      }];
     },
   };
   return { ...real, useStore: <T,>(select: (s: typeof state) => T): T => select(state) };
 });
 
+import { api, ApiError } from "../../lib/api";
 import { t } from "../../i18n";
 import { PreviewPanel } from "./PreviewPanel";
 
@@ -122,8 +128,10 @@ beforeEach(() => {
   sockets.list = [];
   phoneScope = false;
   capability.remoteBrowserCookies = true;
+  machineCaps.capabilities = undefined;
   placementState.previewSignins = "hidden";
   placementState.previewPort = "pinned";
+  vi.mocked(api).mockClear();
   window.history.replaceState(null, "", "/");
   sessionStorage.clear();
   localStorage.clear();
@@ -494,5 +502,288 @@ describe("PreviewPanel remote URL mode", () => {
     expect(urlURL.searchParams.get("url")).toBe("https://example.com/app");
     expect(urlURL.searchParams.get("port")).toBeNull();
     expect(urlURL.searchParams.get("path")).toBeNull();
+  });
+
+  it("offers one-click real-browser handoff on a blocked custom app scheme and posts open-url with the http(s) origin", async () => {
+    act(() => root.render(<PreviewPanel key="handoff-blocked" mid="m1" sid="s1" cwd="" url="https://docs.example.com/start" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    const first = sockets.list[0];
+    await act(async () => {
+      first.open();
+      first.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      first.message({
+        t: "blocked", code: "link_url_invalid", error: "invalid link URL", host: "applink",
+        url: "lark://applink/client/open?url=https%3A%2F%2Fexample.com",
+        handoff_eligible: true, handoff_reason: "custom_scheme", handoff_url: "https://docs.example.com/start",
+      });
+    });
+    await flush();
+    const bar = host.querySelector('[data-preview-bar="blocked"]');
+    expect(bar?.getAttribute("data-preview-handoff-reason")).toBe("custom_scheme");
+    expect(bar?.getAttribute("data-preview-handoff-eligible")).toBe("true");
+    expect(bar?.textContent).toContain(t("preview.handoff_custom_blocked"));
+    const button = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("preview.handoff_open_browser"));
+    expect(button).toBeTruthy();
+    await act(async () => button!.click());
+    await flush();
+    const call = vi.mocked(api).mock.calls.find(([path]) => String(path).includes("/open-url")) as
+      [string, { method: string; json: { url: string; request_id: string } }] | undefined;
+    expect(call?.[0]).toBe("/machines/m1/open-url");
+    expect(call?.[1].method).toBe("POST");
+    expect(call?.[1].json.url).toBe("https://docs.example.com/start");
+    expect(call?.[1].json.request_id).toMatch(/^handoff_[0-9a-f]{24}$/);
+    expect(Object.keys(call?.[1].json ?? {}).sort()).toEqual(["request_id", "url"]);
+    expect(host.querySelector('[data-preview-handoff-status="opened"]')).not.toBeNull();
+    expect(host.textContent).toContain(t("preview.handoff_opened"));
+  });
+
+  it("handles in-flight, error, retry and a fresh request_id per click", async () => {
+    let rejectFirst: (error: unknown) => void = () => {};
+    vi.mocked(api).mockImplementationOnce(() => new Promise((_, reject) => { rejectFirst = reject; }) as never);
+    act(() => root.render(<PreviewPanel key="handoff-retry" mid="m1" sid="s1" cwd="" url="https://docs.example.com/start" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    const socket = sockets.list[0];
+    await act(async () => {
+      socket.open();
+      socket.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      socket.message({
+        t: "blocked", code: "link_url_invalid", error: "invalid link URL",
+        handoff_eligible: true, handoff_reason: "custom_scheme", handoff_url: "https://docs.example.com/start",
+      });
+    });
+    await flush();
+    const findButton = () => [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("preview.handoff_open_browser"));
+    const button = findButton();
+    expect(button).toBeTruthy();
+    await act(async () => button!.click());
+    await flush();
+    expect(host.querySelector('[data-preview-handoff-status="sending"]')).not.toBeNull();
+    const sendingButton = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("preview.handoff_opening"));
+    expect(sendingButton).toBeTruthy();
+    expect((sendingButton as HTMLButtonElement).disabled).toBe(true);
+    expect(vi.mocked(api).mock.calls.filter(([path]) => String(path).includes("/open-url"))).toHaveLength(1);
+
+    await act(async () => { rejectFirst(new ApiError(503, "node offline", { code: "offline" })); });
+    await flush();
+    const alert = host.querySelector('[data-preview-handoff-status="error"] [role="alert"]');
+    expect(alert?.textContent).toContain(t("preview.handoff_open_failed", { error: "" }).split(":")[0]!);
+
+    const retry = findButton();
+    expect(retry).toBeTruthy();
+    await act(async () => retry!.click());
+    await flush();
+    const calls = vi.mocked(api).mock.calls.filter(([path]) => String(path).includes("/open-url")) as
+      [string, { json: { url: string; request_id: string } }][];
+    expect(calls).toHaveLength(2);
+    expect(calls[0][1].json.request_id).not.toBe(calls[1][1].json.request_id);
+    expect(calls[0][1].json.url).toBe("https://docs.example.com/start");
+    expect(host.querySelector('[data-preview-handoff-status="opened"]')).not.toBeNull();
+  });
+
+  it("does not offer handoff for dangerous schemes or when handoff_url is not strict http(s)", async () => {
+    act(() => root.render(<PreviewPanel key="handoff-danger" mid="m1" sid="s1" cwd="" url="https://docs.example.com/start" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    const socket = sockets.list[0];
+    await act(async () => {
+      socket.open();
+      socket.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      socket.message({ t: "blocked", code: "link_url_invalid", error: "invalid link URL", handoff_eligible: false, url: "javascript:alert(1)" });
+    });
+    await flush();
+    expect(host.querySelector('[data-preview-bar="blocked"]')?.textContent).toContain(t("preview.blocked_invalid"));
+    expect(host.querySelector("[data-preview-handoff-open]")).toBeNull();
+    expect([...host.querySelectorAll("button")].some((b) => b.textContent?.trim() === t("preview.handoff_open_browser"))).toBe(false);
+
+    await act(async () => {
+      socket.message({
+        t: "blocked", code: "link_url_invalid", error: "invalid link URL",
+        handoff_eligible: true, handoff_reason: "custom_scheme", handoff_url: "lark://applink/client/open",
+      });
+    });
+    await flush();
+    expect(host.querySelector('[data-preview-handoff-eligible="false"]')).not.toBeNull();
+    expect(host.querySelector("[data-preview-handoff-open]")).toBeNull();
+    expect([...host.querySelectorAll("button")].some((b) => b.textContent?.trim() === t("preview.handoff_open_browser"))).toBe(false);
+
+    await act(async () => {
+      socket.message({
+        t: "page", url: "https://applink.larkoffice.com/client/open", title: "App", loading: false, back: false, forward: false,
+        handoff_reason: "app_link", handoff_url: "javascript:alert(1)", handoff_host: "applink.larkoffice.com",
+      });
+    });
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')).toBeNull();
+    expect(host.querySelector("[data-preview-handoff-open]")).toBeNull();
+  });
+
+  it("shows a dismissible non-blocking handoff banner for applink.larkoffice.com and opens it in the real browser", async () => {
+    act(() => root.render(<PreviewPanel key="handoff-applink" mid="m1" sid="s1" cwd="" url="https://docs.example.com/start" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    const socket = sockets.list[0];
+    const applink = "https://applink.larkoffice.com/client/moments/detail?postId=7000000000000000001";
+    await act(async () => {
+      socket.open();
+      socket.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      socket.message({
+        t: "page", url: applink, title: "Lark", loading: false, back: false, forward: false,
+        handoff_reason: "app_link", handoff_url: applink, handoff_host: "applink.larkoffice.com",
+      });
+    });
+    await flush();
+    expect(socket.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>).some((m) => m.t === "nav" && m.url === applink)).toBe(false);
+    const bar = host.querySelector('[data-preview-bar="handoff"]');
+    expect(bar?.getAttribute("data-preview-handoff-reason")).toBe("app_link");
+    expect(bar?.getAttribute("data-preview-handoff-host")).toBe("applink.larkoffice.com");
+    expect(bar?.textContent).toContain(t("preview.handoff_app_link"));
+    const button = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("preview.handoff_open_browser"));
+    expect(button).toBeTruthy();
+    await act(async () => button!.click());
+    await flush();
+    const call = vi.mocked(api).mock.calls.find(([path]) => String(path).includes("/open-url")) as
+      [string, { json: { url: string; request_id: string } }] | undefined;
+    expect(call?.[1].json.url).toBe(applink);
+    expect(call?.[1].json.request_id).toMatch(/^handoff_[0-9a-f]{24}$/);
+    expect(host.querySelector('[data-preview-handoff-status="opened"]')).not.toBeNull();
+
+    const dismiss = host.querySelector('[data-preview-bar="handoff"] button[aria-label="' + t("preview.dismiss") + '"]') as HTMLButtonElement | null;
+    expect(dismiss).not.toBeNull();
+    await act(async () => dismiss!.click());
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')).toBeNull();
+  });
+
+  it("shows the sso_device_binding banner, clears it on a normal page, and hides the action on an older node", async () => {
+    machineCaps.capabilities = ["preview_url_v1"];
+    act(() => root.render(<PreviewPanel key="handoff-sso" mid="m1" sid="s1" cwd="" url="https://docs.example.com/start" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    const socket = sockets.list[0];
+    const sso = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=example";
+    await act(async () => {
+      socket.open();
+      socket.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      socket.message({
+        t: "page", url: sso, title: "Sign in", loading: false, back: false, forward: false,
+        handoff_reason: "sso_device_binding", handoff_url: sso, handoff_host: "login.microsoftonline.com",
+      });
+    });
+    await flush();
+    const bar = host.querySelector('[data-preview-bar="handoff"]');
+    expect(bar?.getAttribute("data-preview-handoff-reason")).toBe("sso_device_binding");
+    expect(bar?.textContent).toContain(t("preview.handoff_sso_device_binding"));
+    expect(host.querySelector("[data-preview-handoff-open]")).toBeNull();
+    expect([...host.querySelectorAll("button")].some((b) => b.textContent?.trim() === t("preview.handoff_open_browser"))).toBe(false);
+
+    machineCaps.capabilities = undefined;
+    await act(async () => {
+      socket.message({ t: "page", url: "https://docs.example.com/next", title: "Next", loading: false, back: false, forward: false });
+    });
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')).toBeNull();
+  });
+
+  it("keeps a dismissed handoff banner dismissed until navigation or a new blocked event changes context", async () => {
+    act(() => root.render(<PreviewPanel key="handoff-dismiss" mid="m1" sid="s1" cwd="" url="https://docs.example.com/start" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    const socket = sockets.list[0];
+    const applink = "https://applink.larkoffice.com/client/moments/detail?postId=1";
+    const feishu = "https://applink.feishu.cn/client/moments/detail?postId=1";
+    const pageEvent = (url: string, hostname: string, reason = "app_link") => ({
+      t: "page", url, title: "App", loading: false, back: false, forward: false,
+      handoff_reason: reason, handoff_url: url, handoff_host: hostname,
+    });
+    const dismiss = () =>
+      host.querySelector('[data-preview-bar="handoff"] button[aria-label="' + t("preview.dismiss") + '"]') as HTMLButtonElement | null;
+    await act(async () => {
+      socket.open();
+      socket.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      socket.message(pageEvent(applink, "applink.larkoffice.com"));
+    });
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')).not.toBeNull();
+    await act(async () => dismiss()!.click());
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')).toBeNull();
+
+    // Repeated page events for the same URL and host do not resurrect the dismissed banner.
+    await act(async () => {
+      socket.message(pageEvent(applink, "applink.larkoffice.com"));
+      socket.message(pageEvent(applink, "applink.larkoffice.com"));
+    });
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')).toBeNull();
+
+    // Leaving the handoff host resets the dismissal so a later visit can show the banner again.
+    await act(async () => socket.message({ t: "page", url: "https://docs.example.com/next", title: "Next", loading: false, back: false, forward: false }));
+    await flush();
+    await act(async () => socket.message(pageEvent(applink, "applink.larkoffice.com")));
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')).not.toBeNull();
+    await act(async () => dismiss()!.click());
+    await flush();
+
+    // A different handoff host reappears even while the previous dismissal is remembered.
+    await act(async () => socket.message(pageEvent(feishu, "applink.feishu.cn")));
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')?.getAttribute("data-preview-handoff-host")).toBe("applink.feishu.cn");
+    await act(async () => dismiss()!.click());
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')).toBeNull();
+
+    // A new blocked event clears the dismissal memory, so the same handoff page shows the banner again.
+    await act(async () => socket.message({ t: "blocked", code: "link_url_invalid", error: "invalid link URL", url: "lark://applink/client/open" }));
+    await flush();
+    expect(host.querySelector('[data-preview-bar="blocked"]')).not.toBeNull();
+    await act(async () => socket.message(pageEvent(feishu, "applink.feishu.cn")));
+    await flush();
+    expect(host.querySelector('[data-preview-bar="handoff"]')?.getAttribute("data-preview-handoff-host")).toBe("applink.feishu.cn");
+  });
+
+  it("forwards allow_private_network on open-url for an already authorized private preview", async () => {
+    act(() => root.render(<PreviewPanel key="handoff-private-on" mid="m1" sid="s1" cwd="" url="http://10.0.0.5/admin" allowPrivateNetwork onClose={() => {}} />));
+    await flush();
+    const socket = sockets.list[0];
+    expect(new URL(socket.url).searchParams.get("allow_private_network")).toBe("1");
+    const applink = "https://applink.larkoffice.com/client/moments/detail?postId=2";
+    await act(async () => {
+      socket.open();
+      socket.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      socket.message({
+        t: "page", url: applink, title: "Lark", loading: false, back: false, forward: false,
+        handoff_reason: "app_link", handoff_url: applink, handoff_host: "applink.larkoffice.com",
+      });
+    });
+    await flush();
+    const button = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("preview.handoff_open_browser"));
+    expect(button).toBeTruthy();
+    await act(async () => button!.click());
+    await flush();
+    const call = vi.mocked(api).mock.calls.find(([path]) => String(path).includes("/open-url")) as
+      [string, { json: { url: string; request_id: string; allow_private_network?: boolean } }] | undefined;
+    expect(call?.[1].json.allow_private_network).toBe(true);
+    expect(Object.keys(call?.[1].json ?? {}).sort()).toEqual(["allow_private_network", "request_id", "url"]);
+  });
+
+  it("keeps allow_private_network off on open-url when private access was not authorized", async () => {
+    act(() => root.render(<PreviewPanel key="handoff-private-off" mid="m1" sid="s1" cwd="" url="https://docs.example.com/start" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    const socket = sockets.list[0];
+    const applink = "https://applink.larkoffice.com/client/moments/detail?postId=3";
+    await act(async () => {
+      socket.open();
+      socket.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      socket.message({
+        t: "page", url: applink, title: "Lark", loading: false, back: false, forward: false,
+        handoff_reason: "app_link", handoff_url: applink, handoff_host: "applink.larkoffice.com",
+      });
+    });
+    await flush();
+    const button = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("preview.handoff_open_browser"));
+    expect(button).toBeTruthy();
+    await act(async () => button!.click());
+    await flush();
+    const call = vi.mocked(api).mock.calls.find(([path]) => String(path).includes("/open-url")) as
+      [string, { json: Record<string, unknown> }] | undefined;
+    expect(call?.[1].json).not.toHaveProperty("allow_private_network");
+    expect(Object.keys(call?.[1].json ?? {}).sort()).toEqual(["request_id", "url"]);
   });
 });

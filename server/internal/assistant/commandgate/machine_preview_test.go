@@ -1,8 +1,9 @@
 package commandgate
 
 import (
-	"github.com/nwverse/persona/server/internal/proto"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestAssistantLarkForOtherMachinePreservesPreviewWithoutCredentials(t *testing.T) {

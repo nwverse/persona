@@ -146,7 +146,7 @@ type Fold struct {
 	Files  []string `json:"files,omitempty"`
 	Errors int      `json:"errors,omitempty"`
 	Tools  []string `json:"tool_names,omitempty"`
-	Known  bool     `json:"-"` // Errors and Tools were given
+	Known  bool     `json:"known,omitempty"` // Errors and Tools were given
 }
 
 // InteractionsQuery pages the ask_user history. Since and Before require hub paging support: until then the hub gives only the newest

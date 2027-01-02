@@ -616,8 +616,10 @@ func LarkCallOutwardWrite(gates []proto.CommandGate, c LarkCall) bool {
 		return false
 	}
 	if c.CLI && c.Method == "CLI" {
-		if r := LarkGateRules(); r != nil && r.CLIBotActor(c.Args) {
-			return false
+		if r := LarkGateRules(); r != nil {
+			if bot, _ := r.Actor(c.Args); bot {
+				return false
+			}
 		}
 	}
 	return true

@@ -69,8 +69,8 @@ var HubOwn = []string{"cmd/persona-hub", "internal/hub", "internal/hubcli", "int
 // browsercookieswire is the stdlib-only cookie and storage-state wire record contract linked by internal/proto and
 // internal/browsercookies; it pulls in no manager business package.
 // nodegraphwire is the stdlib-only contract of the L0 Node & Connection graph (its types, sentinel errors and the
-// well-formedness checks every store runs): the shared database's NodeGraphStore uses it, and the graph kernel
-// (internal/nodegraph, application) stays out of the hub.
+// well-formedness checks every store runs); the graph kernel (internal/nodegraph) and its Postgres store
+// (internal/nodegraph/pgstore) stay out of the hub.
 // bgjobwire is the contract for read-only background job observations and supervision records (importing sdk/go/wire and
 // internal/wireids), shared by internal/db (which persona-hub links) and the manager.
 // extension/negotiation is the stdlib-only wire capability negotiation contract linked via internal/extension.

@@ -49,7 +49,7 @@ func (e *Engine) Matches(kind, id, query string, limit int) []Match {
 				return
 			}
 		} else {
-			raw, err = os.ReadFile(p)
+			raw, err = e.Store.readFileOpened(p)
 		}
 		if err != nil {
 			return
@@ -128,7 +128,7 @@ func (e *Engine) Matches(kind, id, query string, limit int) []Match {
 						}
 					}
 				}
-				if t, _, ok := e.find.text(p, gen); !ok || !t.matchesWords(t.raw, ws, false) {
+				if t, _, ok := e.find.textWithStore(e.Store, p, gen); !ok || !t.matchesWords(t.raw, ws, false) {
 					continue
 				}
 				look(p, true)
@@ -211,7 +211,7 @@ func (e *Engine) Day(chatID, day string) (msgs []DayMessage, prev, next string, 
 		return msgs, prev, next, err
 	}
 	var c Chat
-	ok, err := readJSON(s.entityPath(KindChat, chatID), &c)
+	ok, err := s.readCodecJSON(s.entityPath(KindChat, chatID), &c)
 	if err != nil || !ok {
 		return msgs, prev, next, nil
 	}

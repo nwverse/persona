@@ -289,6 +289,13 @@ func (Hub) PerPageBoundedDay() {}
 
 func (h Hub) List(ctx context.Context, kind string) ([]wire.KBEntry, error) {
 	t0 := time.Now()
+	if kind == "people" {
+		var cached []wire.KBEntry
+		if LoadSourceCheckpoint(ctx, "kb.list:people", &cached) && len(cached) > 0 {
+			return cached, nil
+		}
+	}
+	total := 0
 	out, pages, err := RunSource(ctx, "kb.list:"+kind, kind != "people", func(c context.Context) (items []wire.KBEntry, err error) {
 		for offset := 0; ; {
 			if err = CheckYield(c); err != nil {
@@ -300,6 +307,7 @@ func (h Hub) List(ctx context.Context, kind string) ([]wire.KBEntry, error) {
 			if rerr != nil {
 				return items, mapErr(rerr)
 			}
+			total = r.Total
 			items = append(items, r.Items...)
 			if r.NextOffset == nil || *r.NextOffset <= offset {
 				return dedupe(items), nil
@@ -307,6 +315,9 @@ func (h Hub) List(ctx context.Context, kind string) ([]wire.KBEntry, error) {
 			offset = *r.NextOffset
 		}
 	})
+	if err == nil && kind == "people" && len(out) > 0 && total == len(out) {
+		SaveSourceCheckpoint(ctx, "kb.list:people", out)
+	}
 	Logf(ctx, "source=kb.list:%s count=%d pages=%d elapsed=%.2fs", kind, len(out), pages, time.Since(t0).Seconds())
 	return out, err
 }
@@ -315,12 +326,27 @@ func (h Hub) List(ctx context.Context, kind string) ([]wire.KBEntry, error) {
 // transcript.md remains available as a fallback when minutes, recap, and summary are all absent.
 const RecordingRecentChars = 16000
 
+func nonEmptyPeopleDetail(d wire.KBDetail) bool {
+	var meta map[string]any
+	_ = json.Unmarshal(d.Meta, &meta)
+	return len(meta) > 0 || d.Summary != "" || d.Recent != ""
+}
+
 func (h Hub) Get(ctx context.Context, kind, id string) (wire.KBDetail, error) {
+	if kind == "people" {
+		var cached wire.KBDetail
+		if LoadSourceCheckpoint(ctx, "kb.get:people:"+id, &cached) {
+			return cached, nil
+		}
+	}
 	recent := 0
 	if kind == "recordings" {
 		recent = RecordingRecentChars
 	}
 	r, err := h.H.KBGet(ctx, wire.KBGetParams{Kind: kind, ID: id, RecentChars: &recent})
+	if err == nil && kind == "people" && nonEmptyPeopleDetail(r.Detail) {
+		SaveSourceCheckpoint(ctx, "kb.get:people:"+id, r.Detail)
+	}
 	return r.Detail, mapReadErr(err)
 }
 
@@ -530,9 +556,17 @@ func invalidParams(err error) bool {
 }
 
 func (h Hub) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {
+	key := "kb.day:" + chat + ":" + day
+	var cached wire.KBDayResult
+	if LoadSourceCheckpoint(ctx, key, &cached) {
+		return cached, nil
+	}
 	r, err := RunRPC(ctx, "kb.day", true, func(c context.Context) (wire.KBDayResult, error) {
 		return h.H.KBDay(c, wire.KBDayParams{ID: chat, Day: day})
 	})
+	if err == nil && len(r.Messages) > 0 && r.SentOrigin == "available" {
+		SaveSourceCheckpoint(ctx, key, r)
+	}
 	return r, mapReadErr(err)
 }
 

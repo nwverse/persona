@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -37,17 +36,24 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 					shortTurnRetries(t, time.Nanosecond)
 					ctx := context.Background()
 					var st Store
-					if boundary == "closure" {
-						st = todoTestDB(t)
+					var serviceStore Store
+					var activityStore *reviewActivityStore
+					if boundary != "guard" {
+						database := todoTestDB(t)
+						activityStore = &reviewActivityStore{DB: database}
+						serviceStore = overrideDB(database, activityStore)
+						if boundary == "closure" {
+							st = database
+						}
 					}
-					s, f := newQuietServiceOn(t, st)
+					s, f := newQuietServiceOn(t, serviceStore)
 					// Inspect queued review effects, without a digest timer racing the assertions.
 					s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 					f.mu.Lock()
 					f.judge = `{"verdict":"done","reason":"The result is checked."}`
 					f.mu.Unlock()
-					var todo Todo
-					var lead TodoAgent
+					var todo todobook.Todo
+					var lead todobook.TodoAgent
 					if worker {
 						leader := startTaskLeader(t, s, f)
 						lead = leader.Agents[0]
@@ -64,7 +70,7 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 						waitFor(t, "the task's Agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 						todo = onlyTodo(s)
 						if verdict == todobook.ReviewAccepted {
-							if _, err := s.recordInvestigationFindings(ctx, todo, SessionRef{MachineID: todo.Agents[0].MachineID, SessionID: todo.Agents[0].SessionID}, []investigationFinding{}, time.Now()); err != nil {
+							if _, err := s.recordInvestigationFindings(ctx, todo, SessionRef{MachineID: todo.Agents[0].MachineID, SessionID: todo.Agents[0].SessionID}, []todobook.InvestigationFinding{}, time.Now()); err != nil {
 								t.Fatal(err)
 							}
 							todo = onlyTodo(s)
@@ -78,9 +84,9 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 					}
 					review := func(v, note string) error {
 						args := map[string]any{"todo_id": todo.ID, "verdict": v, "note": note}
-						var checks []ReviewCheck
+						var checks []todobook.ReviewCheck
 						for _, criterion := range todo.Supervision.DoneWhen {
-							checks = append(checks, ReviewCheck{Criterion: criterion, Met: true, Evidence: "Checked"})
+							checks = append(checks, todobook.ReviewCheck{Criterion: criterion, Met: true, Evidence: "Checked"})
 						}
 						args["checks"] = checks
 						raw, _ := json.Marshal(args)
@@ -132,28 +138,25 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 					if boundary == "guard" {
 						markActive()
 					}
-					var lock *sync.Mutex
-					method := "updateSupervisionGuardedWithClose"
-					if boundary == "ledger" {
-						lock = &s.supervise.writeMu
-					} else if boundary == "closure" {
-						lock = &s.todos.writing
-					}
-					if lock != nil {
-						lock.Lock()
-					}
-					unlock := sync.OnceFunc(func() {
-						if lock != nil {
-							lock.Unlock()
+					var gate *commitGate
+					if activityStore != nil {
+						gate = newCommitGate(t)
+						if boundary == "ledger" {
+							activityStore.beforeLedger = gate.enter
+							activityStore.beforeCommit = gate.enter
+						} else {
+							activityStore.beforeCommit = gate.enter
 						}
-					})
+					}
 					finished := make(chan error, 1)
 					go func() {
 						finished <- review(verdict, "Review the checked result.")
 						close(finished)
 					}()
 					defer func() {
-						unlock()
+						if gate != nil {
+							gate.unlock()
+						}
 						select {
 						case <-finished:
 						case <-time.After(5 * time.Second):
@@ -161,20 +164,11 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 						}
 						turnsQuiet(t, s, todo.ID)
 					}()
-					if lock != nil {
-						waitFor(t, "the review's write boundary", func() bool {
-							for _, stack := range goroutineStacks() {
-								if strings.Contains(stack, "[sync.Mutex.Lock]") &&
-									strings.Contains(stack, "(*Service)."+method) &&
-									strings.Contains(stack, "testReviewActivityRetry") {
-									return true
-								}
-							}
-							return false
-						})
+					if gate != nil {
+						gate.waitEntered(t)
 						markActive()
+						gate.unlock()
 					}
-					unlock()
 					select {
 					case err := <-finished:
 						if err == nil || !strings.Contains(err.Error(), "cannot be closed") {

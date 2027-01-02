@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -372,19 +371,19 @@ func TestModulesRowKnowledgeUIAlsoSwitchesOffTheHistoryImport(t *testing.T) {
 // kbSentLedgerStore is a store with a sent-as-user ledger: the rows it was given, by connector and time.
 type kbSentLedgerStore struct {
 	*kbStore
-	rows   []db.SentAsUser
+	rows   []connectorwire.SentAsUser
 	fail   bool   // the ledger does not answer
 	onRead func() // runs as the ledger is read
 }
 
-func (st *kbSentLedgerStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error) {
+func (st *kbSentLedgerStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
 	if st.onRead != nil {
 		st.onRead()
 	}
 	if st.fail {
 		return nil, errors.New("ledger unavailable")
 	}
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, row := range st.rows {
 		if row.Connector == connector && !row.At.Before(since) && row.At.Before(until) {
 			out = append(out, row)
@@ -409,7 +408,7 @@ func sentLedgerDay(t *testing.T, s *Service, st *kbSentLedgerStore) assistantwir
 	if err := e.Store.AppendMessages(chat, []kb.Line{{At: at, Sender: owner, Text: "sent from Persona"}, {At: at.Add(time.Minute), Sender: owner, Text: "typed by hand"}}); err != nil {
 		t.Fatal(err)
 	}
-	st.rows = []db.SentAsUser{{ID: 7, At: at.Add(10 * time.Second), Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: "sent from Persona"}}
+	st.rows = []connectorwire.SentAsUser{{ID: 7, At: at.Add(10 * time.Second), Connector: "example", Target: json.RawMessage(`{"chat":"thread"}`), Text: "sent from Persona"}}
 	params, _ := json.Marshal(assistantwire.KBDayParams{ID: assistantwire.KBEntityID(chat.ID), Day: at.Format("2006-01-02")})
 	out, ok, err := s.knowledge.Request(context.Background(), assistantwire.MethodKBExtensionDay, params)
 	if err != nil || !ok {

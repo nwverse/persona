@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
@@ -77,15 +78,13 @@ func (s *Service) inboxTwinChangedCall(ctx context.Context, change assistantwire
 		return assistantwire.InboxAck{}, err
 	}
 	if !change.Enabled {
-		b.debounceWake.Stop()
-		b.autoStartWake.Stop()
-		b.deliveryWake.Stop()
+		b.timing.StopAll()
 		s.releaseInboxAgents(ctx)
 	}
 	if change.GroupDebounceSeconds != nil || change.DMDebounceSeconds != nil || change.ActiveChatCooldownSeconds != nil {
-		clearInboxDebouncesForCfg(ctx, s, cfg, time.Now())
+		s.inbox.timing.ClearDebounces(ctx, cfg, time.Now())
 	}
-	reconcileInboxAutoStarts(ctx, s)
+	s.inbox.timing.Reconcile(ctx)
 	s.handInbox(ctx)
 	return assistantwire.InboxAck{}, nil
 }
@@ -108,7 +107,7 @@ func (s *Service) handPass(ctx context.Context) {
 	b := &s.inbox
 	s.forwardInboxToTodos(ctx)
 	s.linkInboxTaskURLs(ctx)
-	s.checkInboxFollowUps(ctx, cfg, time.Now())
+	s.inbox.CheckFollowUps(ctx, cfg, time.Now())
 	if !cfg.Enabled {
 		s.releaseInboxAgents(ctx)
 		return
@@ -118,8 +117,8 @@ func (s *Service) handPass(ctx context.Context) {
 	}
 	now := time.Now()
 	s.sweepInboxAgents(ctx, cfg, now)
-	clearInboxDebouncesForCfg(ctx, s, cfg, now)
-	checkInboxAutoAgents(ctx, s, now, false)
+	s.inbox.timing.ClearDebounces(ctx, cfg, now)
+	s.inbox.timing.Check(ctx, now, false)
 	s.inbox.replyPolicy.GateQueue(ctx, policy, now.Add(-inboxreconcile.AgentMaxAge(cfg.MaxAgeHours)))
 	// The legacy queue gate runs in startInboxAgents below; filter escalated rows under b.mu while escalating so held/blocked
 	// items stay out of task judging and supervision without racing concurrent inbox writes.
@@ -132,7 +131,7 @@ func (s *Service) handPass(ctx context.Context) {
 			// A link to a task that was closed, with no one task carrying it on (superviseInbox would have moved it
 			// there), is no link: the judge picks again among the open ones.
 			if !fresh && todo != "" {
-				t, ok := s.todoNow(todo)
+				t, ok := s.book().Now(todo)
 				fresh = !ok || !taskOpen(t)
 			}
 			if fresh && s.linkTaskFor(ctx, ref, tasks, w) {
@@ -143,7 +142,7 @@ func (s *Service) handPass(ctx context.Context) {
 	// A failed row gives the event back its old state: the next pass escalates it again.
 	s.inbox.SaveWrites(ctx, escalated, "its escalation")
 	if len(escalated) > 0 {
-		syncInboxDebounceWake(s, cfg, time.Now())
+		s.inbox.timing.SyncDebounceWake(cfg, time.Now())
 	}
 	if len(linked) > 0 {
 		s.forwardInboxToTodos(ctx) // newly judged input uses the same destination and receipt as an exact link
@@ -152,13 +151,13 @@ func (s *Service) handPass(ctx context.Context) {
 	s.deliverPending(ctx)
 	s.startInboxAgents(ctx, cfg)
 	nowEnd := time.Now()
-	syncInboxDebounceWake(s, cfg, nowEnd)
-	syncInboxDeliveryWake(s, cfg, nowEnd)
+	s.inbox.timing.SyncDebounceWake(cfg, nowEnd)
+	s.inbox.timing.SyncDeliveryWake(cfg, nowEnd)
 }
 
 // releaseInboxAgents returns unfinished twin work to the user even while promotion and starts are disabled.
 func (s *Service) releaseInboxAgents(ctx context.Context) {
-	s.inbox.deliveryWake.Stop()
+	s.inbox.timing.StopDelivery()
 	s.inbox.ReleaseAgents(ctx, time.Now())
 }
 
@@ -185,7 +184,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 	// Tests and internal callers may start a queue pass without a preceding handPass. Apply the same fresh visibility
 	// configuration as reply-policy admission, so a newly listed stored chat cannot start or keep an AI session.
 	s.inboxAccess().Quarantine(ctx, fullCfg.Visibility)
-	clearInboxDebouncesForCfg(ctx, s, fullCfg.Agent, now, only...)
+	s.inbox.timing.ClearDebounces(ctx, fullCfg.Agent, now, only...)
 	var among func(id, last string) bool
 	if len(only) > 0 {
 		among = func(id, last string) bool { return slices.Contains(only, source.NewMove(id, last)) }
@@ -303,7 +302,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		s.publish(ctx) // the hub knows the agents' conversations (no finished push for them)
 	}
 	if len(only) == 0 {
-		syncInboxDebounceWake(s, fullCfg.Agent, time.Now())
+		s.inbox.timing.SyncDebounceWake(fullCfg.Agent, time.Now())
 	}
 }
 
@@ -415,7 +414,7 @@ func (s *Service) sweepInboxAgents(ctx context.Context, cfg InboxAgentConfig, no
 		return s.judgeInboxTurn(ctx, t, cfg, now)
 	})
 	for _, n := range notices {
-		sendInboxAutoAgentNotification(ctx, s, n)
+		s.inbox.timing.Notify(ctx, n)
 	}
 	if len(timeouts) > 0 {
 		go func(ctx context.Context) {
@@ -573,7 +572,7 @@ func (s *Service) inboxSuggestedTasks(ctx context.Context, itemID, confirmedTodo
 		if t := linked[taskID]; t != nil {
 			return *t, true
 		}
-		if t, ok := s.todoNow(taskID); ok && !t.Cancelled() && !isAskTodo(t.ID) && !t.IsConcern() && t.ItemType != db.ItemTypePersonal {
+		if t, ok := s.book().Now(taskID); ok && !t.Cancelled() && !isAskTodo(t.ID) && !t.IsConcern() && t.ItemType != db.ItemTypePersonal {
 			return inboxreconcile.SuggestedInboxTask(t.ID, t.Title, t.DoneAt != nil), true
 		}
 		return prompts.InboxTask{}, false
@@ -669,7 +668,7 @@ func (s *Service) recordInboxAgentStops(ctx context.Context, sess proto.Session)
 		s.tellSoon(ctx, it)
 	}
 	for _, n := range told.Notify() {
-		sendInboxAutoAgentNotification(ctx, s, n)
+		s.inbox.timing.Notify(ctx, n)
 	}
 	return told.Saved()
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devices/usagestore"
@@ -191,7 +192,7 @@ type selfCheckTestStore struct {
 	nsCards       []db.NorthStarCard
 	nsErr         error
 	modelUsage    map[string]db.ModelUsage
-	sentAsUser    []db.SentAsUser
+	sentAsUser    []connectorwire.SentAsUser
 }
 
 func (s *selfCheckTestStore) MarkConfirmationNotified(context.Context, string, time.Time, time.Time, string) error {
@@ -222,8 +223,8 @@ func (s *selfCheckTestStore) NorthStarCards(_ context.Context, since, until time
 func (s *selfCheckTestStore) WorkEventsBetween(context.Context, time.Time, time.Time, []string) ([]db.WorkEvent, error) {
 	return nil, nil
 }
-func (s *selfCheckTestStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]db.SentAsUser, error) {
-	var out []db.SentAsUser
+func (s *selfCheckTestStore) SentAsUsersForArchive(_ context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
+	var out []connectorwire.SentAsUser
 	for _, row := range s.sentAsUser {
 		if (connector == "" || row.Connector == connector) && !row.At.Before(since) && row.At.Before(until) {
 			out = append(out, row)
@@ -405,10 +406,10 @@ func answerOutboundPrepare(h *fakeHost, scopes map[string]assistantwire.InboxOut
 	}
 }
 
-func makeSentRow(at time.Time, connector, action, chat, identity, throughKind, scenario, outcome string) db.SentAsUser {
+func makeSentRow(at time.Time, connector, action, chat, identity, throughKind, scenario, outcome string) connectorwire.SentAsUser {
 	target, _ := json.Marshal(map[string]string{"chat": chat, "identity": identity})
 	through, _ := json.Marshal(map[string]string{"kind": throughKind, "scenario": scenario, "outcome": outcome})
-	return db.SentAsUser{At: at, Connector: connector, Action: action, Target: target, LetThrough: through}
+	return connectorwire.SentAsUser{At: at, Connector: connector, Action: action, Target: target, LetThrough: through}
 }
 
 func approxEqual(a, b, eps float64) bool { return math.Abs(a-b) <= eps }

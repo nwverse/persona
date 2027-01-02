@@ -2036,8 +2036,8 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   signatures. Its tests are the component's, on a `platformtest.FakeBase`; the root keeps only the test of that source's
   held push (`TestSuppressedCategoryZeroPushRecordedInNotificationsLog`), and `TestAllAssistantPushesTagCardSource`
   reads the component's files too.
-- **The conversation attention** is `assistant/convattention` (#7891): the main conversation's silent-round unread
-  cache (`persona_settings` `assistant.conversation_attention.v2`), the bounded scan of the conversation's tail that
+- **The conversation attention** is `assistant/convattention` (#7891): the silent-round unread
+  cache (`persona_settings` `assistant.conversation_attention.v3`), the bounded scan of the conversation's tail that
   classifies a finished revision off the node's read loop (#16214), and the main row's decoration from the cached
   verdict. `conversation_attention.go` moved with the codemod (`server/scripts/assistant_extract/convattention.map`
   has the replay command). The cache is the component's; the root reaches it through `s.conversationAttention()`,

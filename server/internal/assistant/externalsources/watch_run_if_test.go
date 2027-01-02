@@ -171,7 +171,7 @@ func TestWatchRESTResumeWithRunIfRequiresOwnerDevice(t *testing.T) {
 		UpdatedAt: now,
 	}
 	h := newWatchHost(t, store)
-	routes := externalWatchRoutes{service: New(h)}
+	routes := externalWatchRoutes{service: New(h, h.options()...)}
 
 	doResume := func(id string, headers map[string]string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, w.ExternalWatchesPath+"/"+id+"/resume", nil)

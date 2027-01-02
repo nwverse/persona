@@ -156,6 +156,34 @@ fn bounded_forward_round_trips_and_runs() {
 }
 
 #[test]
+fn nested_and_adjacent_forward_tokens_preserve_literal_text() {
+    for depth in [1, 2, 3, 32, 257] {
+        let nested = format!(
+            "{}body{}",
+            "<persona-context>".repeat(depth),
+            "</persona-context>".repeat(depth)
+        );
+        let message =
+            format!("<persona-context kind='forward' title='&amp;lt;&#39;&#x1F980;'>{nested}</persona-context>tail");
+        let read = forward(json!({"operation":"read", "message":message}));
+        assert_eq!(read["blocks"][0]["title"], "&lt;'🦀");
+        assert_eq!(read["blocks"][0]["text"], nested);
+        assert_eq!(read["rest"], "tail");
+    }
+    for before in ["", "<", "< / ", "é&", "&lt;", "🦀\n"] {
+        for after in [">", "_", "x", "7", "-", "", "<x>", "&lt;", "🦀"] {
+            let suffix = format!(" / PeRsoNa-context{after}");
+            let text = format!("{before}<{suffix}");
+            let xml = forward(json!({"operation":"write", "blocks":[block("id", "", &text)]}));
+            let angle = if matches!(after, "_" | "x" | "7") { "<" } else { "&lt;" };
+            assert!(xml.as_str().unwrap().contains(&format!("\n{before}{angle}{suffix}\n")));
+            let read = forward(json!({"operation":"read", "message":xml}));
+            assert_eq!(read["blocks"][0]["text"], text);
+        }
+    }
+}
+
+#[test]
 fn budgets_in_code_points_and_stable_missing_picks() {
     assert_eq!((forward::EACH, forward::TOTAL, forward::MOST), (20000, 60000, 30));
     for count in 1..=30 {
@@ -263,6 +291,47 @@ fn bounded_calendar_rounding_and_cutovers() {
         classify("2026-04-01T00:00:00.000000001Z", "2026-04-01T00:00:45Z", &fixed),
         Some(TimeForm::JustNow)
     );
+}
+
+#[test]
+fn validated_wire_days_and_fraction_precision() {
+    use persona_core::state::utc_timestamp;
+    for (day, next) in [
+        ("0000-02-29", "0000-03-01"),
+        ("1969-12-31", "1970-01-01"),
+        ("2000-02-29", "2000-03-01"),
+        ("9999-12-30", "9999-12-31"),
+    ] {
+        let end = format!("{next}T00:00:00Z");
+        let midnight = utc_timestamp(&end).unwrap();
+        let at = format!("{day}t23:59:59.999999999999z");
+        assert_eq!(utc_timestamp(&at), Some(midnight - 1));
+        assert_eq!(
+            classify(&at, &end, &Calendar::Timestamps {}),
+            Some(TimeForm::Date {
+                date: day.into(),
+                shows_year: day[..4] != next[..4],
+            })
+        );
+        for precision in 1..=18 {
+            let digits = "1".repeat(precision);
+            let fraction = "111111111"[..precision.min(9)].parse::<i128>().unwrap()
+                * 10i128.pow(9u32.saturating_sub(precision as u32));
+            let timestamp = format!("{next}T00:00:00.{digits}+00:00");
+            assert_eq!(utc_timestamp(&timestamp), Some(midnight + fraction));
+            assert!(utc_timestamp(&timestamp.replace('+', "x+")).is_none());
+        }
+    }
+    for raw in [
+        "1900-02-29T00:00:00Z",
+        "2026-12-31T24:00:00Z",
+        "0000-01-01T00:00:00+24:00",
+        "2026-12-31T23:59:60Z",
+        "2026-12-31T23:59:59.Z",
+        "2026-12-31T23:59:59.01-01:60",
+    ] {
+        assert!(utc_timestamp(raw).is_none());
+    }
 }
 
 #[test]

@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -27,7 +28,7 @@ func TestRunnerRuntimeOfCoversExternalAdapters(t *testing.T) {
 		runnerRuntimeClaude:               true,
 		externalRuntime("acme"):           true,
 		externalRuntimePrefix:             false,
-		agyCompanionRuntime:               false, // a companion is restored by companionRestorers, not as a conversation
+		agy.CompanionRuntime:              false, // a companion is restored by companionRestorers, not as a conversation
 		"codex-not-registered-for-runner": false,
 	} {
 		rt := runnerRuntimeOf(name)
@@ -41,7 +42,7 @@ func TestRunnerRuntimeOfCoversExternalAdapters(t *testing.T) {
 }
 
 func TestExternalAdapterStateRoundTripsAndRefusesOthers(t *testing.T) {
-	record, err := json.Marshal(runnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "fast")})
+	record, err := json.Marshal(nodeassistant.RunnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "fast")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +67,7 @@ func TestExternalAdapterStateRoundTripsAndRefusesOthers(t *testing.T) {
 		t.Fatalf("wire %v", wire)
 	}
 
-	other, _ := json.Marshal(runnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "slow")})
+	other, _ := json.Marshal(nodeassistant.RunnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "slow")})
 	edit := func(f func(*externalAdapterState)) []byte {
 		s := externalAdapterState{Schema: externalAdapterStateSchema, Protocol: proto.ExternalAdapterProtocol,
 			Adapter: "acme", Target: "fast", Revision: "r7", Record: record}
@@ -98,7 +99,7 @@ func TestExternalRunnerRefusesWithoutItsTarget(t *testing.T) {
 	if _, err := (externalRunner{}).handOff(t.TempDir(), testProc(agentexec.ProcessStart{ID: "external-no-target"}), 0); err == nil {
 		t.Fatal("handed over without a recorded target")
 	}
-	record, _ := json.Marshal(runnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "fast")})
+	record, _ := json.Marshal(nodeassistant.RunnerRecord{Conv: "c1", Launcher: proto.ExternalLauncherName("acme", "fast")})
 	blob, err := encodeExternalAdapterState(externalAdapterTarget{protocol: proto.ExternalAdapterProtocol, adapter: "acme",
 		target: "fast"}, record)
 	if err != nil {
@@ -129,31 +130,28 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	dir := t.TempDir()
 	marks := filepath.Join(dir, "marks")
 	data := agyCompanionTestDir(t)
-	oldFind, oldCmd, oldProbe := findAgyExecutable, agyBridgeCommand, agyBridgeProbeEvery
-	t.Cleanup(func() { findAgyExecutable, agyBridgeCommand, agyBridgeProbeEvery = oldFind, oldCmd, oldProbe })
-	agyBridgeProbeEvery = 10 * time.Millisecond
-	findAgyExecutable = func() string { return "/opt/agent/bin/agy" }
-	agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
+	prog := testAgyProgram{}
+	prog.probe = 10 * time.Millisecond
+	prog.find = func() string { return "/opt/agent/bin/agy" }
+	prog.command = func(context.Context, companions.Run, string, string) (*exec.Cmd, error) {
 		return markedUntilTerm(marks, "start"), nil
 	}
 
-	host := NewRuntimeHost("test", data, filepath.Join(dir, "runtime.sock"))
-	host.setAgyBridge(true)
+	host := prog.host("test", data, filepath.Join(dir, "runtime.sock"))
+	enableAgy(host, true)
 	stopped := false
 	defer func() {
 		if !stopped {
-			host.setAgyBridge(false)
+			enableAgy(host, false)
 		}
 	}()
 	waitFor(t, "the companion started", func() bool { return slices.Equal(starts(marks), []string{"start"}) })
-	instance := host.builtinAgyInstance()
+	instance := host.companions.AgyStatus().Instance()
 	var conv string
 	waitFor(t, "the companion supervised", func() bool {
-		host.agy().mu.Lock()
-		pid := host.agy().pid
-		host.agy().mu.Unlock()
+		pid := host.companions.AgyStatus().PID()
 		liveCompanions.Range(func(k, v any) bool {
-			if c := v.(*hostedCompanion); c.runner.Runtime() == agyCompanionRuntime && c.runner.Meta().ChildPID == pid && pid > 0 {
+			if c := v.(*hostedCompanion); c.runner.Runtime() == agy.CompanionRuntime && c.runner.Meta().ChildPID == pid && pid > 0 {
 				conv = k.(string)
 				return false
 			}
@@ -176,7 +174,7 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 		t.Fatalf("handed over %v, released %v", entries, release)
 	}
 	e := entries[0]
-	if string(e.Conv) != conv || !e.Companion || e.Runtime != agyCompanionRuntime || e.ChildPID < 2 {
+	if string(e.Conv) != conv || !e.Companion || e.Runtime != agy.CompanionRuntime || e.ChildPID < 2 {
 		t.Fatalf("companion entry %+v", e)
 	}
 	state, err := agy.DecodeCompanionState(e.AdapterBlob)
@@ -186,7 +184,7 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	if state.Instance != instance || state.Socket != host.dialPath() || state.AgyBin != "/opt/agent/bin/agy" {
 		t.Fatalf("companion state %+v", state)
 	}
-	host.setAgyBridge(false)
+	enableAgy(host, false)
 	stopped = true
 	if health, err := noderunner.Probe(t.Context(), data, conv); err != nil || !health.Alive {
 		t.Fatalf("the companion after its bridge stopped: %+v %v", health, err)
@@ -206,19 +204,17 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 		runnerHandover.pending, runnerHandover.adopting = savedPending, savedAdopting
 		runnerHandover.Unlock()
 	})
-	next := NewRuntimeHost("test", data, filepath.Join(dir, "runtime.sock"))
+	next := prog.host("test", data, filepath.Join(dir, "runtime.sock"))
 	next.autoCompanions = true
 	wake := make(chan struct{}, 1)
 	next.ctx, next.socketCheck = t.Context(), wake
-	next.setAgyBridge(true)
-	defer next.setAgyBridge(false)
-	next.agy().mu.Lock()
-	expected, expectedInstance, expectedPID := next.agy().expected, next.agy().instance, next.agy().pid
-	next.agy().mu.Unlock()
-	if expected != conv || expectedInstance != instance || expectedPID != e.ChildPID || !next.reconnectingAgy([]int{e.ChildPID}) {
+	enableAgy(next, true)
+	defer enableAgy(next, false)
+	expected, expectedInstance, expectedPID := next.companions.AgyStatus().Expected(), next.companions.AgyStatus().Instance(), next.companions.AgyStatus().PID()
+	if expected != conv || expectedInstance != instance || expectedPID != e.ChildPID || !next.companions.ReconnectingAgy([]int{e.ChildPID}) {
 		t.Fatalf("expected companion %q %q %d", expected, expectedInstance, expectedPID)
 	}
-	time.Sleep(10 * agyBridgeProbeEvery) // sleep-ok: proves no launch happens while the generation is being taken over
+	time.Sleep(10 * testProbe) // sleep-ok: proves no launch happens while the generation is being taken over
 	if got := starts(marks); !slices.Equal(got, []string{"start"}) {
 		t.Fatalf("the bridge launched a companion while the generation was being taken over: %v", got)
 	}
@@ -238,15 +234,13 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 		_, ok := liveCompanions.Load(conv)
 		return ok
 	})
-	next.agy().mu.Lock()
-	gotInstance, gotPID, gotExpected := next.agy().instance, next.agy().pid, next.agy().expected
-	next.agy().mu.Unlock()
+	gotInstance, gotPID, gotExpected := next.companions.AgyStatus().Instance(), next.companions.AgyStatus().PID(), next.companions.AgyStatus().Expected()
 	if gotInstance != instance || gotPID != e.ChildPID || gotExpected != "" {
 		t.Fatalf("supervising %q pid %d expected %q", gotInstance, gotPID, gotExpected)
 	}
 	select {
 	case <-wake:
-	case <-time.After(companionHelloGrace + 2*time.Second):
+	case <-time.After(7 * time.Second):
 		t.Fatal("the adopted companion did not request a socket check while waiting for hello")
 	}
 	if got := starts(marks); !slices.Equal(got, []string{"start"}) {
@@ -254,7 +248,7 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	}
 
 	// Without a successor, its bridge stopping releases it.
-	next.setAgyBridge(false)
+	enableAgy(next, false)
 	waitFor(t, "the companion released", func() bool { return slices.Equal(starts(marks), []string{"start", "stopped"}) })
 	if _, ok := liveCompanions.Load(conv); ok {
 		t.Fatal("a released companion is still listed for the next hot exit")
@@ -267,14 +261,14 @@ func TestRestoreAgyCompanionWithoutABridgeFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := sessionhost.Hosted{Conv: "agyc-00000000", Runtime: agyCompanionRuntime, Companion: true, AdapterBlob: blob}
+	e := sessionhost.Hosted{Conv: "agyc-00000000", Runtime: agy.CompanionRuntime, Companion: true, AdapterBlob: blob}
 	if err := restoreAgyCompanion(t.Context(), &Node{}, e, nil); err == nil {
 		t.Fatal("restored without a runtime host")
 	}
 	host := testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
 	host.autoCompanions = true
-	if err := restoreAgyCompanion(t.Context(), &Node{runtimeHost: host}, e, nil); err == nil {
-		t.Fatal("restored without a running bridge")
+	if err := restoreAgyCompanion(t.Context(), &Node{runtimeHost: host}, e, &runnerHostStream{}); err == nil || err.Error() != "the Antigravity bridge is not running" {
+		t.Fatalf("restore without a running bridge: %v", err)
 	}
 	e.AdapterBlob = []byte(`{"schema":"persona.agy-companion/v1"}`)
 	if err := restoreAgyCompanion(t.Context(), &Node{runtimeHost: host}, e, nil); err == nil {

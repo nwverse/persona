@@ -5,10 +5,11 @@ package assistant
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 )
 
 // A task from the main conversation whose directory does not exist on its computer: the agent never starts. The main

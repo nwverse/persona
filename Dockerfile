@@ -52,6 +52,7 @@ COPY web/ ./
 COPY browser-extension/ /src/browser-extension/
 COPY server/go.mod server/go.sum /src/server/
 COPY server/extensions/ /src/server/extensions/
+COPY extensions/imessage/ /src/extensions/imessage/
 COPY sdk/go/ /src/sdk/go/
 COPY server/internal/passwordpake/ /src/server/internal/passwordpake/
 COPY server/cmd/password-wasm/ /src/server/cmd/password-wasm/
@@ -88,6 +89,7 @@ COPY sdk/go/ /src/sdk/go/
 COPY server/go.mod server/go.sum ./
 # The local replacements in server/go.mod must be present when Go resolves the module graph.
 COPY server/extensions/ /src/server/extensions/
+COPY extensions/imessage/ /src/extensions/imessage/
 RUN go mod download
 COPY server/ ./
 COPY --from=web /src/web/dist/ internal/hub/webdist/

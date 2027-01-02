@@ -383,6 +383,8 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 				return m.residentRestartBarrier(ctx, peer, *b.RestartBarrier)
 			}
 			ctx = context.WithValue(ctx, stateLoadConnKey{}, c)
+		} else if method == nodeproto.MethodModelRelayDial {
+			ctx = context.WithValue(ctx, modelRelayPeerKey{}, peer)
 		}
 		return m.onRequest(ctx, method, params)
 	}
@@ -398,8 +400,8 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 			peer.SuspendCalls()
 			m.nodeUpdateHandoverLocked(params)
 		}
+		m.d.bumpSessionsSeq(m.cfg.ID)
 		m.mu.Unlock()
-		m.d.bumpSessionsSeq()
 	}
 	var lanesLate atomic.Int32
 	lanesLateLog := func() {
@@ -423,7 +425,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 			}
 		}
 		replay := m.d.takeReplay(ictx, m.cfg.ID)
-		features := []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility, nodeproto.NetTunnel, nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing, nodeproto.SessionListPatch, nodeproto.StopLossSync, nodeproto.StopLossFallbackSeq, nodeproto.NotifyFirstTry, nodeproto.QueuedInternal, assistantwire.NodeGoalWait, assistantwire.ManagerFeatureGoalSync}
+		features := []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility, nodeproto.NetTunnel, nodeproto.ModelRelay, nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing, nodeproto.SessionListPatch, nodeproto.StopLossSync, nodeproto.StopLossFallbackSeq, nodeproto.NotifyFirstTry, nodeproto.QueuedInternal, assistantwire.NodeGoalWait, assistantwire.ManagerFeatureGoalSync}
 		m.mu.Lock()
 		warmLocal := via == "local" && m.warmLocked(time.Now())
 		m.mu.Unlock()
@@ -561,8 +563,8 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 			delete(m.unsettled, id)
 		}
 	}
+	m.d.bumpSessionsSeq(m.cfg.ID)
 	m.mu.Unlock()
-	m.d.bumpSessionsSeq()
 	c.routeMu.Unlock()
 	m.fenceCapabilityManifest(!nodeHas(c.info, nodeproto.MachineCapabilityManifest))
 	if via == "ssh" && p.src != nil && p.src != m {
@@ -928,6 +930,7 @@ func pathName(d *Devices, p *nodePath) string {
 }
 func (m *Machine) detach(err error, planned bool) {
 	m.netOnDetach()
+	m.d.modelRelayCutMachine(m, "machine disconnected")
 	// The connection is gone: drop its filter accounting so a reconnect to an older node that omits the field
 	// cannot leave the previous connection's hidden counts on the chip.
 	m.clearPersonaFilterCounts()
@@ -967,8 +970,8 @@ func (m *Machine) detach(err error, planned bool) {
 			m.recordDeltaLocked(SessionDelta{full: true})
 		}
 	}
+	m.d.bumpSessionsSeq(m.cfg.ID)
 	m.mu.Unlock()
-	m.d.bumpSessionsSeq()
 	m.fenceCapabilityManifest(false)
 	if warm {
 		m.slog().Info("disconnected; holding warm grace", slog.String("event", "warm_disconnect"), slog.String("machine_id", m.cfg.ID), slog.Duration("grace", m.reconnectGrace), slog.Any("reason", err))
@@ -996,8 +999,8 @@ func (m *Machine) markOffline(err error) {
 	if err != nil {
 		m.err, m.dialErrAt = err.Error(), time.Now()
 	}
+	m.d.bumpSessionsSeq(m.cfg.ID)
 	m.mu.Unlock()
-	m.d.bumpSessionsSeq()
 	m.d.logf("[%s] offline: %v", m.cfg.ID, err)
 	if err != nil {
 		m.tellLinks(false, err.Error())

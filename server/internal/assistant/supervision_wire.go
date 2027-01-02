@@ -162,7 +162,7 @@ type supervisionHost struct {
 var _ supervision.Host = supervisionHost{}
 
 func (h supervisionHost) TodoNow(id string) (title, priority string, ok bool) {
-	t, ok := h.s.todoNow(id)
+	t, ok := h.s.book().Now(id)
 	if !ok {
 		return "", "", false
 	}

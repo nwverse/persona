@@ -145,7 +145,7 @@ func TestSupervisorChoiceUndeliveredLeavesCardWaiting(t *testing.T) {
 
 // keptChoice is an owner's exact choice typed in conversation conv1 whose send did not go in at once: the hub's
 // failed notice, then the hub keeping the same message for the manager to send later (hub/send.go).
-func keptChoice(t *testing.T, s *Service, todo Todo, id string) string {
+func keptChoice(t *testing.T, s *Service, todo todobook.Todo, id string) string {
 	t.Helper()
 	want := askOf(s, todo.ID).Options[1].Label
 	spokeOnBus(t, s, supervisorRef(), want, id)
@@ -746,17 +746,17 @@ func TestSupervisorChoiceBeingSettledBeatsTheDefault(t *testing.T) {
 // The sweep, and the reap it runs (the kept message is gone, which otherwise ends a kept choice), leave it alone.
 func TestSupervisorChoiceOfAKeptMessageBeingSettledBeatsTheDefault(t *testing.T) {
 	cases := map[string]struct {
-		keep func(t *testing.T, s *Service, f *fakeHub, todo Todo, want string)
+		keep func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, want string)
 		in   func(s *Service)
 	}{
 		"sent by the manager": {
-			keep: func(t *testing.T, s *Service, f *fakeHub, todo Todo, want string) {
+			keep: func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, want string) {
 				keptChoice(t, s, todo, "msg-kept")
 			},
 			in: func(s *Service) { s.undeliveredSend(context.Background(), "conv1") },
 		},
 		"found in the conversation": {
-			keep: func(t *testing.T, s *Service, f *fakeHub, todo Todo, want string) {
+			keep: func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, want string) {
 				spokeOnBus(t, s, supervisorRef(), want, "msg-kept")
 				sentNotice(s, supervisorRef(), "msg-kept", assistantwire.ConversationUnknown)
 				keepUnknown(t, s, "msg-kept", want, time.Now().Add(-time.Minute))
@@ -945,7 +945,7 @@ func withSettleClock(s *Service) *settleClock {
 
 // retryDeliveredSettles: the retry of the owner's choice, on its way past the keep grace, holds the default (also
 // past the deadline), and its delivered notice settles the owner's option.
-func retryDeliveredSettles(t *testing.T, s *Service, f *fakeHub, c *settleClock, todo Todo, id, want string, sent int) {
+func retryDeliveredSettles(t *testing.T, s *Service, f *fakeHub, c *settleClock, todo todobook.Todo, id, want string, sent int) {
 	t.Helper()
 	if !s.supervisorSettlePending(todo.ID, c.now()) {
 		t.Fatal("the retried choice stopped holding the default on its way")

@@ -628,49 +628,6 @@ internal class SpatialAssistantRoutinesCoordinator(
         }
     }
 
-    fun revokeTaskStartGrant(
-        taskId: String,
-        kind: String? = null,
-        expectedHubGen: Long? = null,
-    ) {
-        val cleanId = SpatialAssistantRoutinesModel.normalizeEntityId(taskId)
-        if (cleanId == null) {
-            emitValidationError(expectedHubGen, SpatialAssistantRoutinesErrorKind.NotFound)
-            return
-        }
-        launchMutation(
-            expectedHubGen = expectedHubGen,
-            precondition = { st ->
-                val target = st.assistantRoutines.tasks.firstOrNull { it.id == cleanId }
-                when {
-                    !st.assistantRoutines.tasksSupported -> SpatialAssistantRoutinesErrorKind.Unsupported
-                    target == null -> SpatialAssistantRoutinesErrorKind.NotFound
-                    target.startGrant == null || target.startGrant!!.kinds.isEmpty() -> SpatialAssistantRoutinesErrorKind.NotFound
-                    else -> null
-                }
-            },
-        ) { ctx ->
-            if (ctx.demoMode) {
-                applyMutationResultAndFinish(ctx, SpatialAssistantRoutinesNoticeKind.TaskStartGrantRevoked) { r ->
-                    r.copy(
-                        tasks = r.tasks.map { task ->
-                            if (task.id == cleanId) task.copy(startGrant = null) else task
-                        },
-                    )
-                }
-                return@launchMutation
-            }
-            val api = ctx.api ?: run {
-                finishError(ctx, SpatialAssistantRoutinesErrorKind.Unsupported, null)
-                return@launchMutation
-            }
-            val updated = api.revokeTaskStartGrant(cleanId, kind)
-            applyMutationResultAndFinish(ctx, SpatialAssistantRoutinesNoticeKind.TaskStartGrantRevoked) { r ->
-                r.copy(tasks = r.tasks.map { if (it.id == updated.id) updated else it })
-            }
-        }
-    }
-
     fun pauseWatch(
         watchId: String,
         expectedHubGen: Long? = null,

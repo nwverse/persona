@@ -166,6 +166,11 @@ fn path(root: &str, segments: &[&str], pairs: &[(&str, &str)]) -> Result<String,
     Ok(result)
 }
 
+/// A Persona Link item uses the same escaped session path as a page link, without a scroll target.
+pub(crate) fn session_path(machine: &MachineID, session: &SessionID, at: &str) -> Result<String, &'static str> {
+    path("/s", &[machine.as_str(), session.as_str()], &[("at", at)])
+}
+
 fn build(page: &Page) -> Result<String, &'static str> {
     match page {
         Page::Persona {} => Ok("/persona".into()),
@@ -182,7 +187,7 @@ fn build(page: &Page) -> Result<String, &'static str> {
         ),
         Page::Session {
             machine, session, at, ..
-        } => path("/s", &[machine.as_str(), session.as_str()], &[("at", at)]),
+        } => session_path(machine, session, at),
         Page::Agents {} => Ok("/agents".into()),
         Page::Inbox {} => Ok("/inbox".into()),
         Page::InboxItem { id, manager } => path("/inbox", &[id.as_str()], &[("manager", manager)]),

@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -238,9 +239,9 @@ func TestSessionStateAndAbsenceSensitiveCallers(t *testing.T) {
 		e.f.answerNode(devicewire.MethodSessionsExists, func(string, json.RawMessage) (any, error) {
 			return map[string]any{"exists": true}, nil
 		})
-		todo := Todo{
+		todo := todobook.Todo{
 			ID:     "todo_unknown_active",
-			Agents: []TodoAgent{{MachineID: "box", SessionID: liveID}},
+			Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: liveID}},
 		}
 		if !e.s.todoHasActiveAgent(context.Background(), todo) {
 			t.Fatal("todoHasActiveAgent returned false when linked agent state is unknown")
@@ -256,9 +257,9 @@ func TestSessionStateAndAbsenceSensitiveCallers(t *testing.T) {
 		e.f.answerNode(devicewire.MethodSessionsExists, func(string, json.RawMessage) (any, error) {
 			return map[string]any{"exists": true}, nil
 		})
-		todo := Todo{
+		todo := todobook.Todo{
 			ID:     "todo_reach_unknown",
-			Agents: []TodoAgent{{MachineID: "box", SessionID: liveID}},
+			Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: liveID}},
 		}
 		_, reached := e.s.taskAgentsReached(context.Background(), todo)
 		if reached {
@@ -345,9 +346,9 @@ func TestStopContinuedTaskAgentsRefusesUnknownUnlistedSession(t *testing.T) {
 				return map[string]any{"ok": true}, nil
 			})
 
-			todo := Todo{
+			todo := todobook.Todo{
 				ID:     "todo_live_unknown",
-				Agents: []TodoAgent{{MachineID: "server", SessionID: liveID}},
+				Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: liveID}},
 			}
 			stopped, err := e.s.stopContinuedTaskAgents(context.Background(), todo)
 			if err == nil {
@@ -399,11 +400,11 @@ func TestTaskPlanContinuesAndManualRetryRefuseWhenAgentStateUnknown(t *testing.T
 			closeCalls.Add(1)
 			return map[string]any{"ok": true}, nil
 		})
-		putTodo(e.s, Todo{
+		putTodo(e.s, todobook.Todo{
 			ID:     "todo_cont_unknown",
 			Title:  "Investigate issue",
 			Origin: "m1",
-			Agents: []TodoAgent{{MachineID: "box", SessionID: liveID}},
+			Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: liveID}},
 		})
 
 		args, _ := json.Marshal(map[string]any{
@@ -435,7 +436,7 @@ func TestTaskPlanContinuesAndManualRetryRefuseWhenAgentStateUnknown(t *testing.T
 		ft.d.mu.Unlock()
 		ft.d.setSessions("mac", nil)
 
-		cur := Todo{ID: "todo_retry_unlisted", Title: "Retry worktree task", DoneAt: new(time.Now().UTC().Add(-time.Minute))}
+		cur := todobook.Todo{ID: "todo_retry_unlisted", Title: "Retry worktree task", DoneAt: new(time.Now().UTC().Add(-time.Minute))}
 		task := PlanTask{TodoID: cur.ID, Title: cur.Title, Machine: "mac", Cwd: "/wt/dedicated-branch", Workspace: &TaskWorkspace{Mode: workspaceNew}}
 		_, reconciled, err := ft.s.reconcileBeforeManualRetry(context.Background(), "plan_retry", 0, cur, &task,
 			Device{ID: "mac", Name: "Mac", Online: true, Reachable: true}, retryWith{})
@@ -463,9 +464,9 @@ func TestTaskPlanContinuesAndManualRetryRefuseWhenAgentStateUnknown(t *testing.T
 		ft.d.mu.Unlock()
 		ft.d.setSessions("mac", nil)
 
-		todo := Todo{
+		todo := todobook.Todo{
 			ID:     "todo_unlisted_conn",
-			Agents: []TodoAgent{{MachineID: "mac", SessionID: "claude-unlisted-9999"}},
+			Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "claude-unlisted-9999"}},
 		}
 		stopped, err := ft.s.stopContinuedTaskAgents(context.Background(), todo)
 		if !errors.Is(err, errAgentStateUnknown) || len(stopped) != 0 {

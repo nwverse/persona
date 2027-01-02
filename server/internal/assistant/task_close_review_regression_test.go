@@ -173,9 +173,13 @@ func TestTaskJudgmentActivityHoldDoesNotBlockStartRemedy(t *testing.T) {
 func TestLegacyTaskReportsWithoutWaitingForAViewer(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	ctx := t.Context()
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Supervision = nil
-	s.todos.mu.Unlock()
+	ledger := seedSupervisionCopy(t, s, todo.ID)
+	{
+		ledger = todobook.Supervision{}
+	}
+	if _, _, err := seedSupervisionValue(ctx, s, todo.ID, ledger); err != nil {
+		t.Fatal(err)
+	}
 	todo = todoNow(s, todo.ID)
 	setTaskViewer(t, s, "box", "s1", true)
 	e := takeReportingTurn(t, s, f, todo, "legacy-result", 10)
@@ -241,10 +245,8 @@ func testClosedTaskRetirementRechecksAfterStop(t *testing.T, closeTerminal bool)
 				if ok, err := s.reviewDoneTodo(ctx, todo.ID, "Closed", true); err != nil || !ok {
 					t.Fatalf("close: %v %v", ok, err)
 				}
-				s.todos.mu.Lock()
 				old := time.Now().Add(-time.Hour)
-				s.todos.todos[todo.ID].DoneAt = &old
-				s.todos.mu.Unlock()
+				bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &old })
 				finished := make(chan struct{})
 				go func() {
 					defer close(finished)

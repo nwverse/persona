@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -164,11 +165,11 @@ func (s *Service) originMachines(ctx context.Context, ids []string) map[string]s
 func (s *Service) spaceKeep(ctx context.Context, v Settings) ([]SessionRef, bool) {
 	s.spaceBackfillScanSoon(v)
 	seen := map[SessionRef]bool{}
-	for _, p := range s.todos.parties() {
-		if !p.open {
+	for _, p := range s.book().SessionRefs() {
+		if !p.Open() {
 			continue
 		}
-		for _, ref := range []string{p.origin, p.supervisor} {
+		for _, ref := range []string{p.Origin(), p.Supervisor()} {
 			if machine, sid, ok := parseLeaderRef(ref); ok {
 				seen[SessionRef{MachineID: s.canonical(machine), SessionID: sid}] = true
 			}
@@ -268,9 +269,9 @@ func (s *Service) spaceBackfillScan(ctx context.Context, v Settings) bool {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false // tried again with a later profile
 	}
-	todos := map[string]todoParties{}
-	for _, p := range s.todos.parties() {
-		todos[p.todo] = p
+	todos := map[string]todobook.SessionRefFact{}
+	for _, p := range s.book().SessionRefs() {
+		todos[p.ID()] = p
 	}
 	ids := slices.Sorted(func(yield func(string) bool) {
 		for id := range todos {
@@ -287,8 +288,8 @@ func (s *Service) spaceBackfillScan(ctx context.Context, v Settings) bool {
 	var open, done []string
 	for _, id := range ids {
 		p := todos[id]
-		refs := append([]string{p.origin, p.supervisor}, feed[id]...)
-		if p.open {
+		refs := append([]string{p.Origin(), p.Supervisor()}, feed[id]...)
+		if p.Open() {
 			open = append(open, refs...)
 		} else {
 			done = append(done, refs...)

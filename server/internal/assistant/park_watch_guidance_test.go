@@ -10,9 +10,9 @@ import (
 )
 
 func TestParkWaitReadingExternalEventsOnlyRemind(t *testing.T) {
-	v := &Supervision{}
-	parkwatchtest.CheckReminderOnly(t, v.NextParkReading, &v.Reviews, newTestService(t, newFakeHub()).parkedEntry, func(p Parked, r *parkWaitReading) (TaskReview, int) {
-		return TaskReview{Verdict: todobook.ReviewParked, Reason: p.Reason, Evidence: p.Evidence, WaitReading: r}, r.Count
+	v := &todobook.Supervision{}
+	parkwatchtest.CheckReminderOnly(t, v.NextParkReading, &v.Reviews, newTestService(t, newFakeHub()).parkedEntry, func(p todobook.Parked, r *todobook.ParkWaitReading) (todobook.TaskReview, int) {
+		return todobook.TaskReview{Verdict: todobook.ReviewParked, Reason: p.Reason, Evidence: p.Evidence, WaitReading: r}, r.Count
 	})
 }
 

@@ -25,7 +25,10 @@ build() { # package output
   else
     eval "$(python3 scripts/persona_config.py env)"
     local d=".cache/persona-test-$(basename "$PWD")"
+    ssh "$PERSONA_HUB_SSH" "mkdir -p ~/$d/server ~/$d/sdk/go ~/$d/extensions/imessage"
     rsync -a --delete --exclude bin server/ "$PERSONA_HUB_SSH":"$d/server/"
+    rsync -a --delete sdk/go/ "$PERSONA_HUB_SSH":"$d/sdk/go/"
+    rsync -a --delete extensions/imessage/ "$PERSONA_HUB_SSH":"$d/extensions/imessage/"
     ssh "$PERSONA_HUB_SSH" "cd ~/$d/server && GOOS=$(uname -s | tr A-Z a-z) GOARCH=$(uname -m | sed s/x86_64/amd64/) \
       CGO_ENABLED=0 /usr/local/go/bin/go test -c -tags herdrlive -o /tmp/persona-$$-$(basename "$2") $1"
     scp -q "$PERSONA_HUB_SSH:/tmp/persona-$$-$(basename "$2")" "$2"

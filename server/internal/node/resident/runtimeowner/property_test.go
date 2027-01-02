@@ -95,7 +95,7 @@ func TestDirectoryLifecycleProperties(t *testing.T) {
 
 		checkInvariants := func() {
 			// 1. Peers() and Ready() contain ONLY active connections, and every active connection appears.
-			peers := dir.Peers()
+			peers := dir.Candidates()
 			ready := dir.Ready()
 			var wantActive []*Conn
 			for _, c := range conns {
@@ -215,9 +215,9 @@ func TestDirectoryLifecycleProperties(t *testing.T) {
 				hello.Caps.Workspaces = true
 				hello.Caps.EnforceReadonly = enforceCap
 
-				var preemptFn func(runtimewire.Hello, bool) bool
+				var preemptFn *HelloClaim
 				if preempt {
-					preemptFn = func(runtimewire.Hello, bool) bool { return true }
+					preemptFn = &HelloClaim{replacements: dir.Candidates()}
 				}
 				stale, _, err := dir.RegisterHello(pc.conn, hello, nil, preemptFn)
 				switch pc.state {
@@ -287,11 +287,11 @@ func TestDirectoryLifecycleProperties(t *testing.T) {
 				}
 
 			case 3: // Retire an active peer (sorted by Serial so rapid shrinking is deterministic).
-				peers := dir.Peers()
+				peers := dir.Candidates()
 				if len(peers) == 0 {
 					continue
 				}
-				slices.SortFunc(peers, func(a, b Peer) int {
+				slices.SortFunc(peers, func(a, b CandidateView) int {
 					if a.Conn().Serial() < b.Conn().Serial() {
 						return -1
 					}
@@ -301,7 +301,7 @@ func TestDirectoryLifecycleProperties(t *testing.T) {
 					return 0
 				})
 				p := peers[rapid.IntRange(0, len(peers)-1).Draw(rt, "retire_peer")]
-				if !dir.Retire(p) {
+				if !dir.RetireOutdated(p) {
 					rt.Fatal("Retire returned false for live Peer")
 				}
 				for _, pc := range conns {

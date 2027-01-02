@@ -99,6 +99,31 @@ func TestStandardBuiltinInstallation(t *testing.T) {
 	}
 }
 
+func TestFromRowClearsMemoryOnlyBuiltin(t *testing.T) {
+	registry := NewRegistry(t.TempDir(), newMemStore(), nil, 0)
+	dir := registry.installedDir("kit", "1.0.0")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ManifestFile), []byte(filterManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ext := registry.fromRow(Record{
+		ID:                "kit",
+		Source:            SourceInstalled,
+		Version:           "1.0.0",
+		Manifest:          json.RawMessage(filterManifest),
+		Enabled:           true,
+		memoryOnlyBuiltin: true,
+	})
+	if ext.Problem != "" {
+		t.Fatalf("fromRow problem: %s", ext.Problem)
+	}
+	if ext.Record.MemoryOnlyBuiltin() {
+		t.Fatal("fromRow kept memoryOnlyBuiltin=true on a persisted row")
+	}
+}
+
 func (s *memStore) Extensions(context.Context) ([]Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

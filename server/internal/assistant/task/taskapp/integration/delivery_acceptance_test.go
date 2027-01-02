@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -57,17 +58,17 @@ func TestSupervisedDeliveryToolsRequireReview(t *testing.T) {
 		t.Fatalf("accepted review left the task open: %+v, %v", row, err)
 	}
 	ledger, err := database.ListTodoSupervision(ctx)
-	var reviews []assistant.TaskReview
+	var reviews []todobook.TaskReview
 	if err == nil && len(ledger) == 1 {
 		err = json.Unmarshal(ledger[0].Reviews, &reviews)
 	}
-	if err != nil || len(ledger) != 1 || !slices.ContainsFunc(reviews, func(r assistant.TaskReview) bool { return recordsUncheckedPR(r, delivery) }) {
+	if err != nil || len(ledger) != 1 || !slices.ContainsFunc(reviews, func(r todobook.TaskReview) bool { return recordsUncheckedPR(r, delivery) }) {
 		t.Fatalf("accepted review did not record the unchecked delivery: %+v, %v", ledger, err)
 	}
 }
 
 // recordsUncheckedPR reports whether review is an acceptance that kept pr as a pull or merge request Persona could not read.
-func recordsUncheckedPR(review assistant.TaskReview, pr string) bool {
+func recordsUncheckedPR(review todobook.TaskReview, pr string) bool {
 	return review.Verdict == "accepted" && review.DeliveryVerification != nil &&
 		slices.ContainsFunc(review.DeliveryVerification.Checks, func(c assistantwire.DeliveryCheck) bool {
 			return c.Kind == assistantwire.DeliveryCheckPR && c.URL == pr && c.Status == assistantwire.DeliveryUnverified &&
@@ -85,7 +86,7 @@ func TestLegacyOwnerPassUnsupportedDeliveryHost(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	asked := now.Format(time.RFC3339)
 	mustSeedSetting(t, database.CreateTodo(ctx, db.TodoRow{ID: task, Title: "Verify the change", Origin: "owner", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}))
-	reviews, err := json.Marshal([]assistant.TaskReview{{At: now, Verdict: "accepted", UserCheck: true}})
+	reviews, err := json.Marshal([]todobook.TaskReview{{At: now, Verdict: "accepted", UserCheck: true}})
 	mustSeedSetting(t, err)
 	mustSeedSetting(t, database.PutTodoSupervision(ctx, db.TodoSupervisionRow{TodoID: task, Supervisor: "owner", State: "user_check", Reviews: reviews, UpdatedAt: now}))
 	mustSeedSetting(t, store.PutSetting(ctx, "assistant.acceptance", map[string]any{task: map[string]string{"asked_at": asked}}))

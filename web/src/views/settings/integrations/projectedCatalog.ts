@@ -1,7 +1,9 @@
 import { t } from "../../../i18n";
-import type {
-  DecodedCapabilityAvailability, DecodedCapabilityCatalogItem, DecodedCapabilityRef,
+import {
+  isExtensionProviderMissing,
+  type DecodedCapabilityAvailability, type DecodedCapabilityCatalogItem, type DecodedCapabilityRef,
 } from "../../../lib/capabilities-catalog";
+export { isExtensionProviderMissing };
 import type { IntegrationCategoryID } from "../../../lib/capabilities-catalog-wire";
 import type {
   IntegrationAvailability, IntegrationCatalogItem, IntegrationFilterCapability, IntegrationKind,
@@ -203,13 +205,44 @@ export function projectedCatalogItem(item: IntegrationCatalogItem): IntegrationI
   };
 }
 
+/**
+ * True when a catalog-only `builtin_extension` module was rejected at load time (no standalone extension exists
+ * to inspect). Detail routing keeps this failure on `BuiltinModuleDetail` so the user sees the load-failure reason
+ * and module recovery switch instead of hitting a missing `/extensions/<id>` record.
+ */
+export function isBuiltinExtensionLoadFailed(item: {
+  origin?: string;
+  module_lifecycle?: {
+    enabled?: boolean;
+    compiled?: boolean;
+    loaded?: boolean;
+    restart_required?: boolean;
+    reason?: string;
+  };
+  effective?: {
+    reason_code?: string;
+    provider_missing?: boolean;
+  };
+}): boolean {
+  const lifecycle = item.module_lifecycle;
+  return item.origin === "builtin_extension" &&
+    Boolean(lifecycle?.compiled) &&
+    !lifecycle?.loaded &&
+    !lifecycle?.restart_required &&
+    Boolean(lifecycle?.reason) &&
+    item.effective?.reason_code === "module_load_failed";
+}
+
 /** Translates a pure `/api/v1/assistant/capabilities` item into the unified Settings catalog row. */
 export function capabilityCatalogItem(item: DecodedCapabilityCatalogItem): IntegrationItem {
   const { ref, origin, availability, categories, tier, module_lifecycle, contributions } = item;
   const { id, manager } = ref;
   const view = projectedIntegrationView(ref);
   const sourceState = view.kind === "source" ? view.state : undefined;
-  const status = projectionStatus(availability, ref);
+  const providerMissing = isExtensionProviderMissing(item);
+  const status = providerMissing
+    ? { text: t("settings-integrations.status_not_installed"), tone: "idle" as const }
+    : projectionStatus(availability, ref);
   const isBuiltinOrigin = origin === "builtin_module" || origin === "builtin_service" || origin === "builtin_extension" ||
     (origin === "standalone_connector" && Boolean(module_lifecycle?.compiled));
   const moduleId = module_lifecycle?.module_id ?? (ref.kind === "builtin_module" ? id : undefined);
@@ -243,7 +276,9 @@ export function capabilityCatalogItem(item: DecodedCapabilityCatalogItem): Integ
     statusText: status.text,
     tone: status.tone,
     subtitle,
-    alertTone: status.tone === "red" || status.tone === "orange" ? status.tone : undefined,
+    alertTone: providerMissing
+      ? undefined
+      : status.tone === "red" || status.tone === "orange" ? status.tone : undefined,
   };
 }
 

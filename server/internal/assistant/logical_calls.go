@@ -817,23 +817,14 @@ func (s *Service) NodeEvent(machine, event string, raw json.RawMessage) bool {
 // logicalhistory.map's header. visibleSegments and PhysicalHistoryCall serve files of the to-do, task and supervise
 // lane (#19908: supervise_owner_result.go, todo_context_snapshot.go) until that lane can name the component, and
 // visibleSegments also conversations_switch_fresh_segment_test.go, whose import of the component would add a root
-// test line. PhysicalHistoryCall, logicalHistoryPage and logicalFullItem serve the topics component's adapter
-// (kernel/assembly/topics.go), and logicalPageLimit, a one-line copy over histguard's, the root's topics test
-// (conversation_topics_test.go), until those files are next edited.
+// test line. logicalPageLimit, a one-line copy over histguard's, serves the root's topics test
+// (conversation_topics_test.go) until that file is next edited.
 func visibleSegments(c *db.LogicalConversation) []logwire.Segment {
 	return logicalhistory.VisibleSegments(c)
 }
 
 func (s *Service) PhysicalHistoryCall(ctx context.Context, machine, method string, p any, out any) error {
 	return s.logicalHistory().PhysicalCall(ctx, machine, method, p, out)
-}
-
-func (s *Service) logicalHistoryPage(ctx context.Context, st logicalhistory.LogicalConversationStore, c *db.LogicalConversation, p historyParams) (historyPage, error) {
-	return s.logicalHistory().Page(ctx, st, c, p)
-}
-
-func (s *Service) logicalFullItem(ctx context.Context, c *db.LogicalConversation, method string, p historyParams) (json.RawMessage, error) {
-	return s.logicalHistory().FullItem(ctx, c, method, p)
 }
 
 func logicalPageLimit(p historyParams) int {
@@ -1070,7 +1061,7 @@ func (s *Service) segmentTodos(ctx context.Context, sid, machine, summary string
 	if hidden == nil {
 		return receipts
 	}
-	todos := s.todos.segmentTasks(sid, hidden)
+	todos := s.book().SegmentTasks(sid, hidden)
 	waits := truth.Read(ctx, waitHost{s, todos, machine, sid, nil, hidden, nil})
 	waits.AuditSummary(summary, s.logf)
 	var ptrs []segmentrotate.OpenTodoPointer

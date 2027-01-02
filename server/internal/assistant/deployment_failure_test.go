@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -78,15 +79,9 @@ func TestDeploymentFailureUnownedDoesNotWake(t *testing.T) {
 			case "other-machine":
 				machine = "other"
 			case "released":
-				s.todos.mu.Lock()
-				at := time.Now()
-				s.todos.todos[string(f.TodoID)].Agents[0].ReleasedAt = &at
-				s.todos.mu.Unlock()
+				bookReleaseFirstAgent(s, string(f.TodoID))
 			case "done":
-				s.todos.mu.Lock()
-				at := time.Now()
-				s.todos.todos[string(f.TodoID)].DoneAt = &at
-				s.todos.mu.Unlock()
+				bookEditRow(s, string(f.TodoID), func(t *todobook.Todo) { at := time.Now(); t.DoneAt = &at })
 			}
 			if status, err := s.reportDeploymentFailure(context.Background(), machine, f, time.Now()); err != nil || status != "unowned" {
 				t.Fatalf("%s %v", status, err)

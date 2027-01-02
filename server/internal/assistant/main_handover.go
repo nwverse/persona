@@ -30,11 +30,12 @@ func (s *Service) handOverMainTasks(ctx context.Context, from, to string) int {
 	}
 	at = at.Truncate(time.Millisecond).Add(-time.Millisecond)
 	moved := 0
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool {
-		return taskOpen(*t) && (t.Origin == from || t.Supervision != nil && t.Supervision.Supervisor == from)
-	}) {
-		heldBy := func(v *Supervision) bool { return v.Supervisor == from || v.Supervisor == "" && t.Origin == from }
-		if s.handOverTask(ctx, t, from, to, at, heldBy) {
+	var transferTasks []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		transferTasks = s.book().MainTransfer(ctx, from)
+	}
+	for _, t := range transferTasks {
+		if s.handOverTask(ctx, t, from, to, at) {
 			moved++
 		}
 	}
@@ -196,7 +197,7 @@ func (s *Service) retargetFormerMainTask(ctx context.Context, t *schedule.Task, 
 // from, its supervisor when heldBy says the ledger is from's. Its card goes to the new conversation with its supervision
 // (a leader keeps the card it has, and a task "Move to…" already moved has its card there). False when nothing moved
 // (a write failed: the next pass tries again).
-func (s *Service) handOverTask(ctx context.Context, t Todo, from, to string, at time.Time, heldBy func(*Supervision) bool) bool {
+func (s *Service) handOverTask(ctx context.Context, t todobook.Todo, from, to string, at time.Time) bool {
 	// Move the owner and admit its review together, as an explicit task move does.
 	s.supervise.routingMu.Lock()
 	defer s.supervise.routingMu.Unlock()
@@ -206,26 +207,23 @@ func (s *Service) handOverTask(ctx context.Context, t Todo, from, to string, at 
 			s.logf("task %s: hand over to the main conversation: origin: %v", t.ID, err)
 			return false
 		}
-		s.todos.setOrigin(t.ID, to) // the stored row moved; memory follows
+		s.book().SetOrigin(t.ID, to) // the stored row moved; memory follows
 		s.todosChanged(ctx)
 		moved = true
 	}
 	if t.Supervision != nil {
-		pending := false
-		v, changed, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
-			if !heldBy(v) {
-				return false // a leader's, or moved meanwhile
-			}
-			v.Supervisor = to
-			pending = v.StateOf(t) == todobook.ReviewPending
-			return true
-		})
+		out, changed, pending, err := s.book().MoveMainSupervisor(ctx, t, from, to, s.supervisionDB(), s.todoDB() != nil)
+		if err == nil && changed {
+			s.ledgerCommitEffects(ctx, t.ID, out)
+			s.notifyLedgerProgress(out.Progress())
+		}
 		switch {
 		case err != nil:
 			s.logf("task %s: hand over to the main conversation: %v", t.ID, err)
 		case changed:
+			v := out.Ledger()
 			moved, supervised = true, true
-			if cur, ok := s.todoNow(t.ID); ok && cur.Supervision != nil {
+			if cur, ok := s.book().Now(t.ID); ok && cur.Supervision != nil {
 				if terr := s.transferPendingAsks(ctx, cur); terr != nil {
 					s.logf("task %s: transfer pending signals from %s to %s: %v", t.ID, short(from), short(to), terr)
 				}

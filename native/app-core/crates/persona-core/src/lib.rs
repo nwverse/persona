@@ -8,15 +8,21 @@ mod compat;
 mod fold_input;
 mod markdown_syntax;
 mod projection_input;
-#[cfg(any(feature = "chat-search", feature = "session-search"))]
+#[cfg(any(feature = "agent-bots", feature = "chat-search", feature = "session-search"))]
 mod search_card;
 mod todo;
+#[cfg(any(feature = "agent-bots", feature = "session-search"))]
+mod visible_text;
+
+#[cfg(feature = "agent-bots")]
+pub mod agent_bots;
 
 pub mod agent_names;
 // Generated from schema/wire/agent-view.schema.json by scripts/gen/extension_schema.py; kept byte for byte.
 #[rustfmt::skip]
 pub mod agent_view_wire;
 pub mod answer;
+pub mod attention;
 pub mod background_fold;
 pub mod cache_format;
 pub mod cache_window;
@@ -34,9 +40,11 @@ pub mod file_types;
 pub mod fold_changes;
 pub mod fold_sources;
 pub mod forward;
+pub mod graph_layout;
 #[rustfmt::skip]
 pub mod ids_wire;
 pub mod inbox;
+pub mod inbox_sources;
 pub mod injected;
 pub mod input_clip;
 pub mod item;
@@ -45,13 +53,18 @@ pub mod link_routing;
 pub mod look_colors;
 #[cfg(feature = "markdown")]
 pub mod markdown;
+pub mod minutes_wait;
 pub mod model_names;
 pub mod navigation;
 pub mod needs_you;
 pub mod permission_title;
 pub mod pref_scope;
+pub mod prompt_cache;
+pub mod provider_import_link;
 pub mod recents;
 pub mod reply_language;
+pub mod rewind_edit;
+pub mod session_info;
 #[cfg(feature = "session-search")]
 pub mod session_search;
 pub mod side_fold;
@@ -76,3 +89,4 @@ pub mod viewed_images;
 pub mod wire_envelope;
 
 pub use item::Item;
+pub use projection_input::REPLAY_LIMIT;

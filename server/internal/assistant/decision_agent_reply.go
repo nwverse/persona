@@ -46,8 +46,8 @@ func (s *Service) hookPromptAllowsDecision(ctx context.Context, r SessionRef, at
 
 // priorDecisionReply anchors the scan to the Agent's actual question, within this task's current round.
 // The reviewer can quote it when the card's reason paraphrases it.
-func (s *Service) priorDecisionReply(ctx context.Context, t Todo, question string) *acceptance.DecisionAgentReply {
-	ag := lastAgent(t)
+func (s *Service) priorDecisionReply(ctx context.Context, t todobook.Todo, question string) *acceptance.DecisionAgentReply {
+	ag := todobook.LastAgent(t)
 	if ag.SessionID == "" || ag.ReleasedAt != nil || ag.DismissedAt != nil || t.AgentAborted(ag.MachineID, ag.SessionID) {
 		return nil
 	}
@@ -112,7 +112,7 @@ func decisionTranscriptReply(items []proto.Item, since time.Time) *acceptance.De
 
 // decisionReplyTurnEnded handles only a human reply and the structured closeout of that same turn.
 // It hands verification back to the supervisor without closing the task.
-func (s *Service) decisionReplyTurnEnded(ctx context.Context, t Todo, last proto.Session, items []proto.Item, answer string) bool {
+func (s *Service) decisionReplyTurnEnded(ctx context.Context, t todobook.Todo, last proto.Session, items []proto.Item, answer string) bool {
 	block := closeout.DeliveryBlock(answer)
 	c, _, ok := closeout.Parse(block)
 	if !ok || c.Status != proto.CloseoutDone {
@@ -121,7 +121,7 @@ func (s *Service) decisionReplyTurnEnded(ctx context.Context, t Todo, last proto
 	id := t.ID
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
-	t, ok = s.todoNow(id)
+	t, ok = s.book().Now(id)
 	if !ok || t.DoneAt != nil || s.ActiveTodoOf(last.MachineID, last.SessionID) != id {
 		return false
 	}
@@ -165,14 +165,11 @@ func (s *Service) decisionReplyTurnEnded(ctx context.Context, t Todo, last proto
 }
 
 func (s *Service) handBackAgentDecision(ctx context.Context, id string, a acceptance.Ask) {
-	_, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		r := triageLatestReview(v)
-		if v.State != todobook.ReviewNeedsUser || r == nil || r.At.After(a.AskedAt) || r.Verdict != todobook.ReviewNeedsUser {
-			return false
-		}
-		v.State = todobook.ReviewPending
-		return true
-	})
+	out, _, err := s.book().HandBackAgentDecision(ctx, id, a.AskedAt, s.supervisionDB(), s.todoDB() != nil)
+	if err == nil {
+		s.ledgerCommitEffects(ctx, id, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
 	if err != nil {
 		s.logf("task %s: hand handled decision back to supervisor: %v", id, err)
 	}
@@ -181,9 +178,9 @@ func (s *Service) handBackAgentDecision(ctx context.Context, id string, a accept
 }
 
 // keepPriorDecisionReply records a resolved round without posting an owner ask, under the caller's action lock.
-func (s *Service) keepPriorDecisionReply(ctx context.Context, t Todo, decision reviewDecision, reply *acceptance.DecisionAgentReply, asked time.Time) (string, error) {
+func (s *Service) keepPriorDecisionReply(ctx context.Context, t todobook.Todo, decision reviewDecision, reply *acceptance.DecisionAgentReply, asked time.Time) (string, error) {
 	id := t.ID
-	cur, ok := s.todoNow(id)
+	cur, ok := s.book().Now(id)
 	r := triageLatestReview(cur.Supervision)
 	if !ok || cur.DoneAt != nil || r == nil || !r.At.Equal(asked) || (&acceptance.Ask{AskedAt: asked}).Stale(taskFacts(cur)) {
 		return "", fmt.Errorf("the task's review changed while checking the Agent conversation")
@@ -227,14 +224,14 @@ func (s *Service) agentDecisionSpoke(ctx context.Context, r SessionRef, at time.
 	if id == "" {
 		return
 	}
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	state := t.Supervision.StateOf(t)
 	if !ok || t.DoneAt != nil || state != todobook.ReviewUserCheck && state != todobook.ReviewNeedsUser {
 		return // input can only answer a round that is already waiting on the owner
 	}
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
-	t, ok = s.todoNow(id)
+	t, ok = s.book().Now(id)
 	if ok && t.Supervision.StateOf(t) == todobook.ReviewUserCheck {
 		if !s.accept.Concerns(ctx, id, at, taskFacts(t)) {
 			return
@@ -287,11 +284,11 @@ func (s *Service) agentDecisionSpoke(ctx context.Context, r SessionRef, at time.
 
 // Letters refer to displayed order; labels match in full, ignoring only whitespace and punctuation.
 // A letter and a normalized label pointing at different options are ambiguous, not a choice.
-func exactDecisionOption(text string, options []DecisionOption) string {
+func exactDecisionOption(text string, options []todobook.DecisionOption) string {
 	return matchDecisionOption(text, options, true)
 }
 
-func matchDecisionOption(text string, options []DecisionOption, allowLetters bool) string {
+func matchDecisionOption(text string, options []todobook.DecisionOption, allowLetters bool) string {
 	labels := make([]string, len(options))
 	for i, o := range options {
 		labels[i] = o.Label
@@ -324,7 +321,7 @@ func (s *Service) signalSupervisorDecisionReply(ctx context.Context, id string, 
 	}
 	g := supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigDecisionReply, Key: a.ReplyKey(),
 		At: r.At, Machine: r.MachineID, Session: r.SessionID}
-	if t, ok := s.todoNow(id); ok && t.Supervision != nil {
+	if t, ok := s.book().Now(id); ok && t.Supervision != nil {
 		lead := t.Supervision.Supervisor
 		if lead != "" && lead != s.settings(ctx).Main {
 			g.To = lead
@@ -385,7 +382,7 @@ func (s *Service) agentDecisionPrompt(machine, session string, p map[string]any)
 	var settle func()
 	settle = func() {
 		_ = s.ensureTodosLoaded(context.Background())
-		t, ok := s.todoNow(s.ActiveTodoOf(machine, session))
+		t, ok := s.book().Now(s.ActiveTodoOf(machine, session))
 		if state := t.Supervision.StateOf(t); ok && t.DoneAt == nil && (state == todobook.ReviewNeedsUser || state == todobook.ReviewUserCheck) {
 			allow, seen := s.hookPromptAllowsDecision(context.Background(), r, at)
 			if !(allow && seen) && time.Since(at) < hookPromptSyncWait {

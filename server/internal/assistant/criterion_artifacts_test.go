@@ -9,13 +9,14 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCriterionArtifactsCaptureObservedHead(t *testing.T) {
-	task := Todo{PRStatus: &stages.TodoPRStatus{URL: "https://github.com/example/demo/pull/12", HeadOID: "observed-head"}}
+	task := todobook.Todo{PRStatus: &stages.TodoPRStatus{URL: "https://github.com/example/demo/pull/12", HeadOID: "observed-head"}}
 	input := []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: task.PRStatus.URL}}
 	got, err := cleanCriterionArtifacts(task, "", input)
 	if err != nil || got[0].HeadOid != "observed-head" {
@@ -49,7 +50,7 @@ func TestCriterionArtifactsAgentReviewAndClone(t *testing.T) {
 	if todoNow(s, task.ID).Supervision.Criteria[0].Artifacts[0].Build != "build-1" {
 		t.Fatal("artifact aliases live ledger")
 	}
-	got.ApplyChecks([]ReviewCheck{{Criterion: task.Supervision.DoneWhen[0], Met: true, Artifacts: []assistantwire.CriterionArtifact{artifact}}}, at, "supervisor:conv1")
+	got.ApplyChecks([]todobook.ReviewCheck{{Criterion: task.Supervision.DoneWhen[0], Met: true, Artifacts: []assistantwire.CriterionArtifact{artifact}}}, at, "supervisor:conv1")
 	if got.Criteria[0].Artifacts[0].Build != "build-1" || got.Criteria[0].By != "supervisor:conv1" {
 		t.Fatal("review evidence lost")
 	}
@@ -89,7 +90,7 @@ func TestCriterionArtifactsThroughReportingTools(t *testing.T) {
 	}
 	waitsForReview(t, s, f, task.ID, "Preview is ready")
 	args := rolloutDecision()
-	args["checks"] = []ReviewCheck{{Criterion: task.Supervision.DoneWhen[0], Met: true, Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindDeploy, Build: "build-reviewed"}}}}
+	args["checks"] = []todobook.ReviewCheck{{Criterion: task.Supervision.DoneWhen[0], Met: true, Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindDeploy, Build: "build-reviewed"}}}}
 	if _, err = reviewErr(s, task.ID, args); err != nil {
 		t.Fatal(err)
 	}

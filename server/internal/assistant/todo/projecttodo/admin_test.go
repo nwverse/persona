@@ -14,26 +14,28 @@ import (
 	"strings"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-func adminEnv(t *testing.T) (*fakeHost, *http.ServeMux, *db.DB) {
+func adminEnv(t *testing.T) (*fakeHost, *http.ServeMux, *db.DB, *todobook.Book) {
 	t.Helper()
 	d := openCopy(t, false)
-	h, mux := adminEnvOn(t, d)
-	return h, mux, d
+	h, mux, b := adminEnvOn(t, d)
+	return h, mux, d, b
 }
 
-func adminEnvOn(t *testing.T, d *db.DB) (*fakeHost, *http.ServeMux) {
+func adminEnvOn(t *testing.T, d *db.DB) (*fakeHost, *http.ServeMux, *todobook.Book) {
 	t.Helper()
 	d.SetProjectTodoNotesKey([]byte("fictitious-isolated-test-key-not-a-secret"))
-	h := &fakeHost{d: d, rows: map[string]db.TodoRow{}}
+	h := &fakeHost{d: d}
 	mux := http.NewServeMux()
 	reg := func(p string, fn http.HandlerFunc) { mux.HandleFunc(p, fn) }
-	Routes(h, reg)
-	AdminRoutes(h, reg)
-	return h, mux
+	b := ptTestBook(d)
+	Routes(h, b, reg)
+	AdminRoutes(h, b, reg)
+	return h, mux, b
 }
 
 func adminDo(t *testing.T, mux *http.ServeMux, role, method, path string, body any) (int, map[string]any) {
@@ -68,7 +70,7 @@ func TestAdminTableMatchesWireList(t *testing.T) {
 }
 
 func TestAdminLifecycle(t *testing.T) {
-	h, mux, d := adminEnv(t)
+	h, mux, d, b := adminEnv(t)
 	ctx := context.Background()
 	ok := func(code int, out map[string]any) map[string]any {
 		t.Helper()
@@ -95,7 +97,7 @@ func TestAdminLifecycle(t *testing.T) {
 	ok(adminDo(t, mux, "full", "POST", "/"+sc+"/freeze", map[string]any{"freeze": freeze, "s_sha": sSha}))
 	ad := ok(adminDo(t, mux, "full", "POST", "/"+sc+"/adopt", map[string]any{"key": "ledger-issue:1", "title": "entry one", "f_sha": freeze.FSha, "s_sha": sSha}))
 	todoID := dig(ad, "result", "todo_id").(string)
-	if r, present := h.row(todoID); !present || r.Title != "entry one" {
+	if r, present := b.ProjectHeader(todoID); !present || r.Title != "entry one" {
 		t.Fatal("adopt not in memory")
 	}
 	again := ok(adminDo(t, mux, "full", "POST", "/"+sc+"/adopt", map[string]any{"key": "ledger-issue:1", "title": "entry one", "f_sha": freeze.FSha, "s_sha": sSha}))
@@ -118,7 +120,7 @@ func TestAdminLifecycle(t *testing.T) {
 	op := ok(adminDo(t, mux, "full", "POST", "/"+sc+"/open-delivery", map[string]any{"entry_evidence_sha": db.Sha256Hex([]byte("entry"))}))
 	gen := int64(op["generation"].(float64))
 	// One create through the same mux, as the writer.
-	e := ptEnv{h: h, mux: mux, d: d, scope: &db.ProjectTodoScope{ActiveBinding: writer.BindingID}, writer: writer}
+	e := ptEnv{h: h, book: b, mux: mux, d: d, scope: &db.ProjectTodoScope{ActiveBinding: writer.BindingID}, writer: writer}
 	code, out := e.do(t, &e.writer, "POST", "/todos", map[string]any{"op_id": "00000000-0000-4000-8000-000000000031", "generation": gen,
 		"source_type": "ledger-issue", "source_id": "3", "origin_ref": db.Sha256Hex([]byte("biz-3")), "title": "three"})
 	if code != 200 || dig(out, "op", "outcome") != "created" {

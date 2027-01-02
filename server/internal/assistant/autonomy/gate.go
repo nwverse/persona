@@ -440,9 +440,6 @@ func evaluatePersonaSettingsCard(ix proto.Interaction, tainted, keepsTier bool, 
 			if strings.EqualFold(key, settings.OutboundUserConfirmKey) {
 				return "", "outbound_user_confirm_owner_approval_required"
 			}
-			if strings.EqualFold(key, settings.HideDispatchedAgentsKey) {
-				return "", "hide_dispatched_agents_owner_approval_required"
-			}
 		}
 		if strings.EqualFold(key, permissions.PermissionTierKey) {
 			val := bytes.TrimSpace(it.Value)

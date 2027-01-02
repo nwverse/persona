@@ -25,7 +25,7 @@ func init() {
 
 // newTunnels is this connection's tunnels, once n.peer and n.streams are its own.
 func (n *Node) newTunnels() *netdiag.Tunnels {
-	return netdiag.NewTunnels(n.dir, n.logger.Printf, n.streams, n.peer, n.managerNetTunnel.Load, new(net.Dialer).DialContext)
+	return netdiag.NewTunnelsWithModelRelay(n.dir, n.logger.Printf, n.streams, n.peer, n.managerNetTunnel.Load, new(net.Dialer).DialContext, n.resident.ModelRelay(), n.managed.SetModelRelay)
 }
 
 // serveNetSock handles net.* requests on node.sock before serveSock's cancel-on-byte goroutine runs,

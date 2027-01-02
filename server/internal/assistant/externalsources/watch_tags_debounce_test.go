@@ -86,7 +86,7 @@ func TestWatchSourceCreateListAndViewWithTagsAndDebounce(t *testing.T) {
 	}
 
 	// 3) HTTP view exposes Tags, DebounceSeconds, and formatted MatchSummary.
-	c := New(h)
+	c := New(h, h.options()...)
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, w.ExternalWatchesPath, nil)
 	externalWatchRoutes{service: c}.list(rr, req, store)

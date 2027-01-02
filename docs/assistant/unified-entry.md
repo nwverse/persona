@@ -35,11 +35,11 @@ The prototype is the UI and interaction standard; compare screen by screen durin
   | Auto-start | Read-only: research, read code to answer a question | `task_plan` queues dispatch with `permission: bypassPermissions` for Claude, agy on its Antigravity companion, and a Paseo provider whose approval is Auto Accept (#8141), `plan` for Codex, and no mode for TRAE CLI and omp (#7559); pi, cursor and agy in a terminal have no read-only mode, so `task_plan` refuses the task (#8316). The first prompt carries the read-only constraint. The plan card collapses to "Started N tasks" |
   | Plan first | Change code, start multiple Agents, first start in this project | Show a plan card in the chat, with editable labels for each item; start only after "Start" |
 
-- **A supervisor's own plan starts at once** (decision rights, 2026-11-23): a plan from the main conversation or a direction's lead is that supervisor's own release, so it starts without a card, read-only or writable, whether or not you asked for that very task; `user_requested` then only records where the work came from. This also applies in scheduled follow-up and check-in rounds running inside the main conversation or a direction lead's own conversation. It still waits for your Start when an item needs you: a request gate, a track whose rules confirm every hand-off (health), or an item whose `owner_step` says it spends money (`money`), speaks outward as you (`outward`) or takes an irreversible step you have not agreed to (`irreversible`). Such a card's push is counted as that kind of the six in the card ledger (`plan_money`, `plan_outward`, `plan_irreversible`). Standalone scheduled tasks and ordinary conversations follow the rules below.
+- **A supervisor's own plan starts at once** (decision rights, 2026-11-23): a plan from the main conversation or a direction's lead is that supervisor's own release, so it starts without a card, read-only or writable, whether or not you asked for that very task; `user_requested` then only records where the work came from. This also applies in scheduled follow-up and check-in rounds running inside the main conversation or a direction lead's own conversation. It still waits for your Start when an item needs you: a request gate, a track whose rules confirm every hand-off (health), or an item whose `owner_step` says it spends money (`money`), speaks outward as you (`outward`) or takes an irreversible step you have not agreed to (`irreversible`). Such a card's push is counted as that kind of the six in the card ledger (`plan_money`, `plan_outward`, `plan_irreversible`). Standalone scheduled tasks (also while supervising work they handed out, "A scheduled task's own trusted round" below) and ordinary conversations follow the rules below.
 - Tasks you explicitly request in the chat (a direct instruction, "have an Agent do it," "go ahead and start," #2559) also start directly. Persona sets `user_requested: true` for that `task_plan` item, and the card shows progress only. A direction's lead's own plan starts at once also after a hand-over of your quoted words was sent to it (decision rights; "Across a relay": **Start in a lead after a hand-over**).
   Inferred tasks you did not request still wait for Start. If any item in a plan needs to wait, the whole plan waits. "Start tasks I request in chat directly" under Settings › Assistant (`assistant.start_requested_tasks`, on by default) can disable this.
 - The plan card offers "Start These Directly," remembered per "computer × repository (or directory) × read-only / file changes." Similar tasks no longer ask. Stored in settings `tasks.trust`; entries can be viewed and deleted in Settings.
-  Current hubs compute the open plan's optional `start` presentation wherever the plan is read: its `reason` says why Start is still required, and `remember` lists only the zero-based writable task indexes not already covered by `tasks.trust`. iOS and web draw the checkbox only for `start_authorization` with at least one such index. A hard owner/request/continuation/outbound gate, an unknown future reason, or a plan whose work is already covered offers no ineffective checkbox; withdrawing an offer also stops a previously ticked local choice from being submitted. This filtering does not withdraw the separate scheduled-task grant. Start itself and its authorization checks are unchanged. A hub without `start`, or a legacy plan whose gate is ambiguous without the hub-owned `confirm_outbound` decision and cannot be classified without another model call, keeps the legacy offer.
+  Current hubs compute the open plan's optional `start` presentation wherever the plan is read: its `reason` says why Start is still required, and `remember` lists only the zero-based writable task indexes not already covered by `tasks.trust`. iOS and web draw the checkbox only for `start_authorization` with at least one such index. A hard owner/request/continuation/outbound gate, an unknown future reason, or a plan whose work is already covered offers no ineffective checkbox; withdrawing an offer also stops a previously ticked local choice from being submitted. This filtering does not change the schedule owner-trust fingerprint. Start itself and its authorization checks are unchanged. A hub without `start`, or a legacy plan whose gate is ambiguous without the hub-owned `confirm_outbound` decision and cannot be classified without another model call, keeps the legacy offer.
   An entry covers its directory and every directory under it (#8095, `assistant/task_trust_scope.go`). Directories are compared as the computer
   names them: `~` is its home, extra and trailing slashes and `.` / `..` are cleaned, and the home as its links resolve (`home_real` in
   `node.info`) is the home as the node names it, so `/home/me/x` and `/data/home/me/x` are one directory when `/home/me` links there. An entry
@@ -1707,7 +1707,7 @@ carries the report/card entries kept for it (conversation relays stay for the to
 (`server/internal/assistant/a2ahop/inturn.go`, `server/internal/assistant/inturn`, `server/internal/assistant/relaypriority/conv_inturn.go`). A
 dispatched task's end notice names the conversation supervising it.
 
-#### Repeated card burst coalescing and fail-closed circuit breaker
+#### Repeated card burst coalescing and supervisor notification
 
 **Audience: people who run long-lived Agents and supervisors through Persona.** When a looping Agent repeatedly triggers
 similar permission or ask cards within one task or session, `server/internal/assistant/cardburst` groups requests by
@@ -1716,19 +1716,17 @@ similar permission or ask cards within one task or session, `server/internal/ass
 method flags (`-X DELETE`, `-rf`, `--force`, redirections, command substitutions), and gate markers (`DecisionClass`,
 `OutwardWrite`, `Secret`, `Fields`, `Private`, `GatedCommand`) so distinct or higher-risk actions are never conflated.
 
-- **Coalescing (3rd–5th matching card in a 5-minute window)**: the card still appears in the apps for manual review
-  (never auto-allowed), carrying a repeat note with the burst count, while duplicate phone pushes, channel alerts, and
-  repeated supervisor wake relays are suppressed (`card_burst_coalesced`).
-- **Fail-closed circuit breaker (6th+ matching card in a 5-minute window, 3-minute cooldown)**: hook-waited permission
-  and plan requests are immediately denied fail-closed (`Allow: false` / `Approve: false`) with a clear summary naming
-  the repeat count, normalized pattern, latest sample, and cooldown (`card_burst_tripped`), stopping card storms without
-  ever granting permission. Announce-only permission or plan ingresses (such as node-listed Codex cards) and question,
-  screen, or elicitation bursts keep notifications and supervisor wakes suppressed while remaining manually answerable
-  (never auto-allowed).
-- **Never refused on the owner's behalf (#23403)**: a permission or plan card only the owner may allow
+- **Coalescing (3rd+ matching card in a 5-minute window)**: the card still appears in the apps for manual review
+  (never auto-allowed or auto-denied), carrying a repeat note with the burst count, while duplicate phone pushes, channel
+  alerts, and repeated supervisor wake relays are suppressed (`card_burst_coalesced`).
+- **Supervisor notice (6th+ matching card)**: cards are no longer refused automatically. The threshold card stays pending
+  and is routed to the supervisor once per notice cycle (`card_burst_supervisor_notice`); later duplicates keep folding
+  into the same pattern. Hook-waited permission and plan requests remain answerable by the owner or supervisor instead
+  of receiving a synthesized denial.
+- **Owner-only cards stay owner decisions (#23403)**: a permission or plan card only the owner may allow
   (`ownercard.Approval`: it sends, replies or comments in their name, spends money, deletes, is an owner action, or asks
-  for a form or a secret) never trips the breaker. Past the threshold it stays coalesced: the card is shown with its
-  repeat note and duplicate alerts are folded, so the owner still decides it.
+  for a form or a secret) is never answered on the owner's behalf. Its burst is still merged and, at the threshold, the
+  supervisor is notified without any refusal or approval; the owner decides the card.
 - **Outward sends keep their recipient (#23404)**: the pattern of an outward-send permission card adds a hash of where
   it goes, so sends to different chats or people never count as one repeated request and their repeat note and folded
   pushes never mix recipients. The text stays out: repeated sends to one place still coalesce. The manager's own message
@@ -1736,8 +1734,8 @@ method flags (`-X DELETE`, `-rf`, `--force`, redirections, command substitutions
   outward card in its tool-input fields except the content (text, body, subject, attachments) and per-call keys.
 - **Clean reset and non-interference**: different tools, different risk classes, different interaction kinds, and
   different tasks or sessions are unaffected. Explicit approval or answering a card resets that pattern's burst state
-  immediately, and open breakers reset automatically once the cooldown window expires; denials, cancellations, and
-  expirations keep the burst count so sequential retry storms of denied commands still trip fail-closed.
+  immediately, and the notice cycle expires after its cooldown; denials, cancellations, and expirations keep the burst
+  count so sequential retry storms are still visible.
 
 #### Agents' cards to the owner (#20354, #22285)
 
@@ -1935,7 +1933,7 @@ Assistant-dispatched tasks (`task_plan`, `agent_start`, and `agent_send` with a 
 - **Switch**: `agent_tasks` in the assistant's settings (`GET/PUT /api/v1/assistant`, `persona_settings` key `assistant.agent_tasks`, approved on the phone), **off by default**. It controls the legacy manually linked user-to-do supervision below; assistant-dispatched tasks do not depend on it. Supervising a manual to-do costs model calls the user pays for, so it remains the user's choice. To-dos that already have a supervisor keep it when the switch goes off.
 - **`agent_start` from any chat** makes the quiet to-do at once, as from the main chat (`origin` the calling chat, its card in that chat, title from the prompt), also when `main_tasks_quiet` is off. A reporting chat's start (#3192) is unchanged.
 - **An app's New Agent** (`POST /api/v1/sessions` without `todo_id`) is not automatically adopted, even after a turn edits files or runs commands. The owner can explicitly put it under a leader, or main can deliberately adopt it with `agent_supervise`; an ordinary turn end creates no to-do and no second card (#5732).
-- **Left alone**: Agents the user starts by hand in a terminal (not `started_by_persona`), assistant conversations, sessions an agent runtime or another source lists, a review's reviewer, archived sessions, and an Agent that is or ever was on a to-do (a closed task's Agent stays that task's: an accepted one reopens when its Agent works again, a cancelled one stays closed). An assistant conversation is told by more than the row's `assistant` flag, which is true only in this manager's directory as the computer's home names it (#10801): a headless row in any manager's assistant or health directory (another manager's, left on a computer that moved here) and every conversation this manager's assistant started (the main chat, the background supervisor, any with a noted origin: the apps' new chats, `POST /api/v1/assistant/conversations`, a channel's or an extension's `/agent`, scheduled tasks, guests) are left alone, and `agent_supervise`, `agent_send` with a task and the other adoptions refuse them (`assistantsConversation`).
+- **Left alone**: Agents the user starts by hand in a terminal (not `started_by_persona`), assistant conversations, sessions an agent runtime or another source lists, a review's reviewer, archived sessions, and an Agent that is or ever was on a to-do (a closed task's Agent stays that task's: an accepted one stays closed when its Agent works on its own or for another conversation, or when the owner writes in that Agent's chat; it reopens by hand or for more work sent for that task after the acceptance, `docs/assistant/todos.md` "State calculation rules". A cancelled one stays closed until it is reopened by hand). An assistant conversation is told by more than the row's `assistant` flag, which is true only in this manager's directory as the computer's home names it (#10801): a headless row in any manager's assistant or health directory (another manager's, left on a computer that moved here) and every conversation this manager's assistant started (the main chat, the background supervisor, any with a noted origin: the apps' new chats, `POST /api/v1/assistant/conversations`, a channel's or an extension's `/agent`, scheduled tasks, guests) are left alone, and `agent_supervise`, `agent_send` with a task and the other adoptions refuse them (`assistantsConversation`).
 - **Supervisor**: assistant-dispatched work belongs to its planning direction or space supervisor, or eligible live side conversation; main is the fallback when the dispatching conversation cannot supervise. Explicit transfers and task-leader workers retain their assigned supervisor. A legacy user-created to-do linked to an Agent gets main when the switch is on. An app-opened manual Agent gets no ledger merely because it did work.
 - **A to-do the user made** gets a supervisor when an Agent is linked to it (`PUT /api/v1/todos/{id}/agents/{mid}/{sid}`, a start or message with `todo_id`): the ledger's `supervisor` only, no `done_when`. It stays the user's: not quiet, `origin` empty, closed only by the user (the done judge still skips it, and `task_review` and `agent_supervise` still refuse it); the supervisor gets its signals (stopped unfinished, waiting for an answer, stalled) and its Agent's reports.
 - **`report_to_supervisor` has a receiver** for an Agent on any open to-do: an ordinary to-do without a supervisor gets one on the first report (as above, no `done_when`). An active reporting chat's task (#3192) stays unsupervised, but its Agent's report returns through that chat's own machine and notice queue, without a ledger that would change its quiet notices or stop behavior; an expired reporting registration falls back to the ordinary main-chat supervisor. A question with `urgent:false` waits in the reporting chat's own feed without waking it, not in the main briefing queue. "Nobody receives this" remains for an Agent on no to-do, and for a stopped reporting chat whose notices stay suppressed.
@@ -2027,7 +2025,7 @@ Table `task_plans`: `id`, `conversation`, `tasks` (JSON: each item's `title`, `n
 `state` (`open` / `started` / `dismissed`), `created_at`, `updated_at`. A task also carries its brief's fields (`goal`, `out_of_bounds`,
 `continues`, `continues_why`, `started_why`, and the hub's `brief`): "Briefs" above.
 
-- MCP tool `task_plan` (assistant only): accepts a task list. From the main conversation or a direction's lead, start directly unless an item has a request gate or an `owner_step`, or the track confirms every hand-off ("A supervisor's own plan starts at once" above). Elsewhere, start directly if every item is read-only, `user_requested` (with `assistant.start_requested_tasks` enabled; not in a direction's lead that a hand-over of the owner's quoted words was sent into, until the owner next writes there), covered by a `tasks.trust` entry (its directory or one above it), or, in a round the hub started for a scheduled task, covered by that scheduled task's own start grant ("A scheduled task's own start grant" below); otherwise save an `open` plan and emit chat activity.
+- MCP tool `task_plan` (assistant only): accepts a task list. From the main conversation or a direction's lead, start directly unless an item has a request gate or an `owner_step`, or the track confirms every hand-off ("A supervisor's own plan starts at once" above). Elsewhere, start directly if every item is read-only, `user_requested` (with `assistant.start_requested_tasks` enabled; not in a direction's lead that a hand-over of the owner's quoted words was sent into, until the owner next writes there), covered by a `tasks.trust` entry (its directory or one above it), or, in a clean round the hub started for an owner-subscribed scheduled task, verified as that task's own run and without outside content ("A scheduled task's own trusted round" below); otherwise save an `open` plan and emit chat activity.
   Return the plan ID and each task's state (text). Automatic dispatch is reported as queued, not as proof of an Agent start. An omitted or empty `machine_policy` is treated as fixed for launcher health, quota refusal and placement health (including old saved plans without the field); only explicit `flexible` performs ordinary rerouting. The policy survives storage, card edits and retry. Fixed tasks fail on their own target and can retry there after health recovery. Under `dynamic_slots: "on"` and `spill: "on_refusal"`, a newly saved plan whose policy is omitted can use the separate refusal-spill path; `spill: "proactive"` additionally moves such portable work before its first claim when a fully compatible healthy candidate has at least two more dynamic free slots. Explicit `fixed` and plans that already persist `fixed` (including pre-upgrade defaults) cannot use either spill path; local `existing`, prepared, Space and other pinned work never spills, and all candidate constraints still apply.
 
   `assistant.admission` also accepts `dynamic_slots` (`off`, `shadow` by default, or `on`), `spill` (`off` by default, `on_refusal`, or `proactive`, active only with dynamic slots on), and `repo_paths` (repository remote to computer id/name to absolute checkout path). Optional per-computer `external_signals` set freshness and the host low-watermark threshold for node-reported heavy-task peak and parent-memory summaries; node-local signal paths never pass through the Hub, and missing, stale or older-node samples fail open. Recommendation headroom exposes the resolved `free_slots` estimate. See `docs/server/launcher-health.md`, “Dynamic slots, spill and repository paths” and “Optional external memory signals”, for path validation, matching and the full compatibility contract.
@@ -2037,8 +2035,7 @@ Table `task_plans`: `id`, `conversation`, `tasks` (JSON: each item's `title`, `n
   Start. The dispatch instructs the Agent to check the approved scope before acting and report differences to its supervisor.
 - `POST /api/v1/task-plans/{id}/start`: may include user-edited fields. Create a to-do per task (`origin`, `plan_id`), then start its Agent (`startSession` with `todo_id`). An owner API client can set `close_tab_on_accept: true` on a new task in `tasks` (see `docs/assistant/todos.md` "Close a task's tab after acceptance").
   With `remember: true`, record this kind (`machine|<repository or folder>|read-or-edit`, "Start These Directly" above) in `tasks.trust`.
-  With `schedule_grant: true` on a plan a scheduled task's round made, add the same kind to that scheduled task's start grant (below).
-  Both options are ignored for plans with an irreversible step. `POST …/dismiss` closes an unstarted plan.
+  `remember` is ignored for a plan with an irreversible step. `POST …/dismiss` closes an unstarted plan.
 - The proposing conversation can use `task_plan_withdraw` with a one-sentence reason (#6739). An open plan becomes
   `dismissed`. Both withdrawal and owner dismissal on a partially started plan skip only the remaining
   `permission_deferred` tasks. The plan stays `started` and keeps its existing assignments. The withdrawal event
@@ -2054,46 +2051,58 @@ Table `task_plans`: `id`, `conversation`, `tasks` (JSON: each item's `title`, `n
 - A plan made in a round the hub started for a scheduled task names it: each task's `schedule` (its id) and `schedule_title`, the hub's alone (a tool call's or an edit's are dropped). Never in the health space.
 - `ultracode` (#12): the assistant sets it per task, as on `agent_start`, rather than writing the word into the prompt; the Agent starts with Claude Code's ultracode on (`session.start` `ultracode: true`). On start, `true` / `false` from the card overrides it and leaving it out keeps the assistant's choice.
 
-### A scheduled task's own start grant
+### A scheduled task's own trusted round
 
-A round the hub starts for a scheduled task (a routine, a follow-up, Run now) has no message from the owner, so a
-writable task it hands out used to wait on its card however much the owner wanted the schedule to do that work
-(#8045). The owner's consent to a schedule is now recorded on the schedule itself (`assistant/schedule/schedule_grant.go`):
+A round the hub starts for an owner-subscribed scheduled task (a routine or follow-up whose own run conversation is
+the task's, with no wake-on, inbox source or space) starts its writable tasks without an extra authorization
+(#51797): the schedule itself is the owner's standing request. Three server checks decide this:
 
-- **Set**: only by the owner, on the card of one of that schedule's own rounds: "Let “<scheduled task>” start these by
-  itself" (`schedule_grant: true` on Start). Each writable task's kind, as "Start These Directly" names it (computer +
-  repository or folder + edit, resolved once admission fixed the folder that runs), is added to the task's
-  `start_grant`. No tool call (`schedule_routine`, `schedule_followup`, `task_plan`), no app body (`PUT` / `POST` on
-  the task) and no Start that is not the owner's sets or widens it, and it is not added to `tasks.trust`. The plan keeps
-  the schedule as its round had it (`schedule_basis`): a Start after the schedule changed grants nothing.
-- **Only for schedules that read nothing from outside**: a schedule whose runs get the briefing's facts (Inbox
-  matters), the north star's report or a saved state note (an earlier run wrote it), that runs into the conversation it
-  came from, or that is in the health space never offers or uses one.
-- **Only in a clean round**: a schedule with a grant starts each round in a new conversation of its own, under an id
-  the hub picks before it starts (Claude Code only: another agent picks its own id, so its rounds are never clean and
-  their cards don't offer a grant), and that conversation's context leaves out the live snapshot (Lark messages,
-  calendar, the Inbox matters followed, agents' lines: `Context`). The assistant's own instructions and memory in its
-  directory still load, as in every conversation of the assistant's. An automatic retry of a failed round goes on in
-  that round's conversation, not a clean one, so what it plans asks. `task_plan` there starts a writable task whose kind
-  the grant covers (as a remembered kind covers its folder tree) without the card only when the hub noted the round as
-  it sent it (in memory, so not after a hub restart), the turn began with that schedule's own prompt written after
-  that, and the whole conversation, as its machine reads it, is that prompt and the agent's own work with Persona's
-  own tools that read nothing from outside (`grantSafeTools`: planning, listing computers and repositories,
-  `notify_user`, Claude Code's `ToolSearch` and `TodoWrite`), ending with this `task_plan` call: the round's first
-  (a second one's answer names other work, which may come from outside). Mail, Inbox, web pages, shell commands,
-  files (the knowledge base included), agent transcripts, a relayed message or a picture keep the card, and so does
-  anything the hub cannot read or tell (a node that does not say the page is whole).
-- **`user_requested` in a round**: a round the hub started has no message of the owner's, so `task_plan` ignores
-  `user_requested` in a turn a scheduled task started, with or without a grant: while the hub has a round under way in
-  that conversation, or when its latest turn began with a scheduled prompt (after a hub restart too). An owner who
-  writes into that turn gets the card. A direction's lead that a hand-over of the owner's quoted words was sent into
-  ignores it the same way until the owner next writes there ("Across a relay": **Start in a lead after a hand-over**); the check
-  sits next to this one in `task_plan`.
-- **Everything else keeps the card**: other scheduled tasks' rounds, every turn the hub did not start for that
-  schedule, kinds outside the grant.
-- **Lifetime**: no expiry. It holds while the schedule's prompt, target (the computer and conversation its runs go
-  to), space, `facts` and `report` are the ones it was given under; editing any of them drops it, and so does deleting
-  the task. The scheduled task's page lists the kinds with Remove (`DELETE /api/v1/assistant/tasks/{id}/start-grant`).
+- **Owner-attested configuration fingerprint.** The hub writes a fingerprint of the prompt and run location (run
+  computer, working directory, conversation and space; not the model or effort) when the owner creates the task or
+  saves its definition from their own signed-in device (`requestrole.OwnPersonFullDevice`; the hub's master token, a
+  pairing code, an extension or an answer-only device may edit the task but never confirms it), or when a tool create/edit happens in a turn the hub verifies as
+  owner-initiated and free of external content (`verifiedOwnerTurn` plus the current-turn content check; the
+  model-supplied `user_requested` field is not evidence). Runtime compares the stored fingerprint with the current
+  configuration. The fingerprint is stored under the legacy `start_grant` JSON key, is hub-only (never accepted from
+  a client body and never projected to clients), and replaces the old kind-based grant list. Tasks without a
+  fingerprint (including every pre-change task and old kind grants) wait for the owner's Start; the next owner
+  prompt/location save attests them. A prompt or run-location change made by a turn that read external content does
+  not update the fingerprint, so the changed task waits.
+- **Conversation free of the live snapshot since its first turn.** The transcript does not show the snapshot (chats,
+  Inbox, other Agents' work), so the hub settles this when the conversation starts, for a manual run and an automatic
+  one alike, by the Agent type the launcher runs rather than its name (`schedule/schedule_run_proof.go`). Claude Code
+  takes an id the hub registered first; Codex opens an empty thread, which reads no context, and the hub registers it
+  before the prompt. Other Agents start as usual and keep their conversation, and their tasks wait for Start. So does a
+  conversation the node gave another id or Agent than asked, which the task does not keep. A proven conversation never
+  gets the snapshot, nor the recovery content a node asks for after compacting it, and a launcher whose type cannot be read now starts nothing but keeps the snapshot out. Each save
+  of the task list lets a trusted task go of any conversation that ran without that trust or proof (the first owner
+  save, another prompt or location, facts or a state note removed, an earlier definition restored, or another title,
+  since the prompts already in the conversation carry the old one), so a kept
+  conversation is still proven after a hub restart without further stored state.
+- **Whole-conversation content check.** The hub reads the whole conversation (failing closed when coverage is
+  incomplete) and rejects any turn that read web, mail, Inbox, chat/agent-transcript or other external content,
+  carries a relayed/injected source, or contains a non-text item in the run conversation. Reading local files or
+  running local shell commands is not external content. An automatic retry of a failed round stays the schedule's own
+  turn and is judged by the same check.
+
+`user_requested` still counts for nothing in a scheduled round: the source, not the field, authorizes the start.
+Other tasks' rounds and every turn the hub did not start for that schedule keep the card. Even a trusted round still
+waits for the owner's Start on `owner_step` irreversible, outward or spending tasks.
+
+Work the schedule handed out is supervised from its run conversation, which gives that conversation a supervisor's role.
+The role lets it review and message its tasks. It does not start plans there: unless the owner wrote the current turn,
+a conversation that began as a scheduled task's run starts writable work only as an ordinary conversation may (the
+three checks above, or a directory the owner trusted), whether the schedule, a supervision message, another
+conversation or a reminder woke it, and also after the task moved to a new conversation (`UnattendedRunConversation`).
+An unreadable origin record counts as such a run. A plan that continues an earlier task goes the same way: the Start
+given to that task does not cover the next plan. Main, direction leads, the background
+supervisor, ordinary side conversations and a conversation the owner linked to a schedule (`session_id`) are unchanged.
+
+An unanswered permission card does not answer itself: the next occurrence may move to a fresh conversation once,
+keeping the old card and notifying once per wait. If that switched conversation also stops on a permission card and
+both cards remain unanswered, later occurrences are recorded as skipped without opening a third conversation and
+without another reminder; after either card is handled, normal behavior resumes. The bound is persisted with the
+task and survives restart.
 
 ### Chat activity
 

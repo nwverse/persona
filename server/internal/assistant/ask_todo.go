@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -49,17 +50,17 @@ func (s *Service) ownQuestionExpired(ix proto.Interaction) bool {
 }
 
 // askExpired opens the to-do ask_user ix becomes now that its card expired (or finds the one it became already).
-func (s *Service) askExpired(ctx context.Context, ix proto.Interaction) (Todo, error) {
+func (s *Service) askExpired(ctx context.Context, ix proto.Interaction) (todobook.Todo, error) {
 	s.autopull.ObserveCard(ix, "expired", proto.Resolution{})
 	return s.questionTodo(ctx, ix, prompts.AskTodoNotes(s.lang(ctx), s.location(ctx), ix))
 }
 
-func (s *Service) questionTodo(ctx context.Context, ix proto.Interaction, notes string) (Todo, error) {
+func (s *Service) questionTodo(ctx context.Context, ix proto.Interaction, notes string) (todobook.Todo, error) {
 	b := &s.askTodos
 	b.LockCreation()
 	defer b.UnlockCreation()
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return Todo{}, err
+		return todobook.Todo{}, err
 	}
 	id := askTodoID(ix)
 	questions := askround.Questions(ix)
@@ -69,9 +70,9 @@ func (s *Service) questionTodo(ctx context.Context, ix proto.Interaction, notes 
 	}
 	rec := askround.TodoRecord(ix, questions, questionOwnerSource(ix), deadline)
 	if err := s.keepAskTodo(ctx, rec); err != nil {
-		return Todo{}, fmt.Errorf("keep its record: %w", err) // a to-do whose answer could go nowhere after a restart is not made
+		return todobook.Todo{}, fmt.Errorf("keep its record: %w", err) // a to-do whose answer could go nowhere after a restart is not made
 	}
-	if t, ok := s.todoNow(id); ok {
+	if t, ok := s.book().Now(id); ok {
 		return t, nil
 	}
 	title := clip(oneLine(questions[0]), askTitleRunes)
@@ -79,10 +80,10 @@ func (s *Service) questionTodo(ctx context.Context, ix proto.Interaction, notes 
 		LifecycleProtected: rec.Protected || rec.ProtectedBy(ix)}) // no origin: it is no task
 	var pg *pgconn.PgError
 	if errors.As(err, &pg) && pg.Code == "23505" { // another assistant on the store made it a moment ago
-		return Todo{ID: id, Title: title}, nil
+		return todobook.Todo{ID: id, Title: title}, nil
 	}
 	if err != nil {
-		return Todo{}, err
+		return todobook.Todo{}, err
 	}
 	if s.briefingOn() {
 		if _, queued, _ := s.laterQueue(ctx, id, ix.MachineID, ix.SessionID, prompts.QuestionLine(ix), time.Now()); !queued {
@@ -121,7 +122,7 @@ func (s *Service) AskTodoStillOpen(ctx context.Context, id string) (open, known 
 	if s.ensureTodosLoaded(ctx) != nil {
 		return true, false
 	}
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	return ok && t.DoneAt == nil && t.CancelledAt == nil, true
 }
 
@@ -219,7 +220,7 @@ func (s *Service) relayToAskerMsg(ctx context.Context, a askTodo, msg relay.Mess
 // question, is open and was not answered yet, the call is claimed now; it goes to the conversation that asked, and the
 // to-do closes in the background. One its asker closed with nothing told yet still hears it (#18759).
 func (s *Service) askTodoDecided(ctx context.Context, row db.TodoDecisionRow) {
-	t, ok := s.todoNow(row.TodoID)
+	t, ok := s.book().Now(row.TodoID)
 	if a, asked := s.askTodoOf(ctx, row.TodoID); !ok || t.DoneAt != nil && !(asked && !a.AskerClosedAt.IsZero() && a.AnsweredAt.IsZero() && a.DroppedAt.IsZero()) {
 		return
 	}
@@ -258,7 +259,7 @@ func (s *Service) returnAskTodoAnswer(a askTodo, title string, choices []askChoi
 // askTodoTopicAnswer is the message a reply in the topic of to-do t hands its conversation when t came from a question
 // not answered yet: the claim is made (ok) and the caller sends it, then settles the claim (settleAskClaim) and, sent,
 // closes the to-do.
-func (s *Service) askTodoTopicAnswer(ctx context.Context, t Todo, text string) (string, bool) {
+func (s *Service) askTodoTopicAnswer(ctx context.Context, t todobook.Todo, text string) (string, bool) {
 	if t.DoneAt != nil {
 		return "", false
 	}
@@ -324,7 +325,7 @@ func (s *Service) userWroteSince(ctx context.Context, machine, session string, a
 func (s *Service) snapshotAskedLines(ctx context.Context, max int, withChecks bool) ([]prompts.SnapshotAsked, int) {
 	now := time.Now()
 	return askround.SnapshotAskTodoBook(ctx, s, &s.askTodos, s.location(ctx), now, max,
-		func(id string) bool { t, ok := s.todoNow(id); return ok && t.DoneAt == nil && t.CancelledAt == nil },
+		func(id string) bool { t, ok := s.book().Now(id); return ok && t.DoneAt == nil && t.CancelledAt == nil },
 		func(a askTodo) bool {
 			return withChecks && s.userWroteSince(ctx, string(a.MachineID), string(a.SessionID), a.AskedAt)
 		}, withChecks)
@@ -359,7 +360,7 @@ func (h askerCloseHost) NotifyDropped(ctx context.Context, id, title string) {
 }
 func (h askerCloseHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
 func (h askerCloseHost) TodoClosedOrMissing(id string) bool {
-	cur, ok := h.s.todoNow(id)
+	cur, ok := h.s.book().Now(id)
 	return !ok || cur.DoneAt != nil
 }
 func (h askerCloseHost) Decisions(ctx context.Context, id string) ([]db.TodoDecisionRow, error) {

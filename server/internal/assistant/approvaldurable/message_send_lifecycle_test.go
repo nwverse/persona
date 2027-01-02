@@ -14,6 +14,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -25,7 +26,7 @@ type lifecycleMemStore struct {
 	rows           map[string]db.PreparedApprovalLifecycle
 	records        map[string]*db.InteractionRecord
 	logical        map[[2]string]*db.LogicalConversation
-	sent           []db.SentAsUser
+	sent           []connectorwire.SentAsUser
 	finishedRoutes []string
 	getLCErr       error
 	getRecErr      error
@@ -244,8 +245,8 @@ func (s *lifecycleMemStore) FinishConversationInteraction(_ context.Context, id 
 	return nil
 }
 
-func (s *lifecycleMemStore) SentAsUsersForInteractions(_ context.Context, ids []string, _ time.Time) ([]db.SentAsUser, error) {
-	var out []db.SentAsUser
+func (s *lifecycleMemStore) SentAsUsersForInteractions(_ context.Context, ids []string, _ time.Time) ([]connectorwire.SentAsUser, error) {
+	var out []connectorwire.SentAsUser
 	for _, row := range s.sent {
 		for _, id := range ids {
 			if strings.Contains(string(row.LetThrough), id) {
@@ -365,7 +366,7 @@ func TestClassifyEndedMessageSendAndCoalescingAndSelfView(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 
 	// Already sent reads outbound_event_id from row, envelope fallback, or SentAsUsersForInteractions fallback.
-	st.sent = []db.SentAsUser{{
+	st.sent = []connectorwire.SentAsUser{{
 		LetThrough: json.RawMessage(`{"interaction_id":"ix_sent_ledger","outbound_event_id":"obe_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`),
 	}}
 	for _, tc := range []struct {

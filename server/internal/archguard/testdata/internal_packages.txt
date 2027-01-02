@@ -417,6 +417,7 @@ internal/devicecontrol legacy
 internal/devices legacy
 internal/devicewire legacy
 internal/dialogwire legacy
+internal/directionid core-capability domain-neutral opaque id of a direction, shared by the seat store, the module ports and the task book so that none can take a conversation id for it (issue-52733)
 internal/entityref legacy
 internal/errreport legacy
 internal/execpoolhost legacy

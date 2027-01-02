@@ -8,12 +8,12 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
 )
 
 // ErrInvalidTargetAlias is returned when a scoped target key or alias edge fails closed.
-var ErrInvalidTargetAlias = db.ErrInvalidTargetAlias
+var ErrInvalidTargetAlias = sentstore.ErrInvalidTargetAlias
 
 // ErrTargetAliasStoreUnavailable is returned when the configured store does not persist target aliases.
 var ErrTargetAliasStoreUnavailable = errors.New("outbound target alias store is unavailable")
@@ -21,17 +21,17 @@ var ErrTargetAliasStoreUnavailable = errors.New("outbound target alias store is 
 const maxScopedTokenBytes = 256
 
 type targetAliasStore interface {
-	UpsertOutboundTargetAlias(ctx context.Context, edge db.OutboundTargetAlias) (connectorwire.AliasStatus, bool, error)
-	ExpandOutboundTargetAliases(ctx context.Context, accountScope string, kind connectorwire.TargetKind, connector, target, thread string) ([]db.OutboundTargetAliasEndpoint, error)
+	UpsertOutboundTargetAlias(ctx context.Context, edge sentstore.OutboundTargetAlias) (connectorwire.AliasStatus, bool, error)
+	ExpandOutboundTargetAliases(ctx context.Context, accountScope string, kind connectorwire.TargetKind, connector, target, thread string) ([]sentstore.OutboundTargetAliasEndpoint, error)
 }
 
 type defaultAccountAliasStore interface {
-	ExpandOutboundTargetAliasesForDefaultAccount(ctx context.Context, kind connectorwire.TargetKind, connector, target, thread string) ([]db.OutboundTargetAlias, error)
+	ExpandOutboundTargetAliasesForDefaultAccount(ctx context.Context, kind connectorwire.TargetKind, connector, target, thread string) ([]sentstore.OutboundTargetAlias, error)
 }
 
 var (
-	_ targetAliasStore         = (*db.DB)(nil)
-	_ defaultAccountAliasStore = (*db.DB)(nil)
+	_ targetAliasStore         = (*sentstore.Store)(nil)
+	_ defaultAccountAliasStore = (*sentstore.Store)(nil)
 )
 
 // TargetKey is the canonical scoped destination key (account_scope, target_kind, connector, target_id, thread_id).
@@ -158,19 +158,19 @@ func (c *Component) RecordTargetAlias(ctx context.Context, edge TargetAliasEdge)
 	if err != nil {
 		return "", false, err
 	}
-	st, ok := c.host.Store().(targetAliasStore)
+	st, ok := c.sentStore().(targetAliasStore)
 	if !ok {
 		return "", false, ErrTargetAliasStoreUnavailable
 	}
-	return st.UpsertOutboundTargetAlias(ctx, db.OutboundTargetAlias{
+	return st.UpsertOutboundTargetAlias(ctx, sentstore.OutboundTargetAlias{
 		AccountScope: canon.accountScope,
 		Kind:         canon.kind,
-		Left: db.OutboundTargetAliasEndpoint{
+		Left: sentstore.OutboundTargetAliasEndpoint{
 			Connector: canon.left.connector,
 			Target:    canon.left.target,
 			Thread:    canon.left.thread,
 		},
-		Right: db.OutboundTargetAliasEndpoint{
+		Right: sentstore.OutboundTargetAliasEndpoint{
 			Connector: canon.right.connector,
 			Target:    canon.right.target,
 			Thread:    canon.right.thread,
@@ -187,7 +187,7 @@ func (c *Component) ExpandTargetAliases(ctx context.Context, target TargetKey) (
 		return nil, ErrInvalidTargetAlias
 	}
 	out := []TargetKey{target}
-	st, ok := c.host.Store().(targetAliasStore)
+	st, ok := c.sentStore().(targetAliasStore)
 	if !ok {
 		return out, nil
 	}
@@ -220,7 +220,7 @@ func (c *Component) ExpandTargetAliasesSymmetric(ctx context.Context, target Tar
 	if target.accountScope != "default" {
 		return out, nil
 	}
-	st, ok := c.host.Store().(defaultAccountAliasStore)
+	st, ok := c.sentStore().(defaultAccountAliasStore)
 	if !ok {
 		return out, nil
 	}
@@ -229,7 +229,7 @@ func (c *Component) ExpandTargetAliasesSymmetric(ctx context.Context, target Tar
 		return nil, err
 	}
 	nonDefaultAcct := ""
-	filtered := make([]db.OutboundTargetAlias, 0, len(rows))
+	filtered := make([]sentstore.OutboundTargetAlias, 0, len(rows))
 	for _, row := range rows {
 		if row.Kind != target.kind {
 			continue
@@ -253,7 +253,7 @@ func (c *Component) ExpandTargetAliasesSymmetric(ctx context.Context, target Tar
 		filtered = append(filtered, row)
 	}
 	for _, row := range filtered {
-		for _, ep := range [2]db.OutboundTargetAliasEndpoint{row.Left, row.Right} {
+		for _, ep := range [2]sentstore.OutboundTargetAliasEndpoint{row.Left, row.Right} {
 			peer := NewTargetKey(row.AccountScope, row.Kind, ep.Connector, ep.Target, ep.Thread)
 			if !peer.Valid() || peer.Kind() != target.kind || peer.IsThreadScoped() != target.IsThreadScoped() {
 				continue

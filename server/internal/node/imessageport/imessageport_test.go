@@ -38,3 +38,14 @@ func TestLegacyReader(t *testing.T) {
 		t.Fatalf("denial returned content or lost its RPC code: %v %v", out, err)
 	}
 }
+
+func TestPrivacyContext(t *testing.T) {
+	if _, _, ok := Privacy(t.Context()); ok {
+		t.Fatal("plain context unexpectedly had privacy attribution")
+	}
+	ctx := WithPrivacy(t.Context(), "", "/Applications/Terminal.app")
+	via, program, ok := Privacy(ctx)
+	if !ok || via != "" || program != "/Applications/Terminal.app" {
+		t.Fatalf("Privacy() = (%q, %q, %v), want (\"\", \"/Applications/Terminal.app\", true)", via, program, ok)
+	}
+}

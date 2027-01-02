@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/todohandoff"
@@ -26,7 +27,7 @@ const (
 )
 
 type todoHandoffBuildInput struct {
-	todo           Todo
+	todo           todobook.Todo
 	source         todoPredecessorInfo
 	brief          *briefs.TaskBrief
 	targetMachine  string
@@ -206,7 +207,7 @@ func (s *Service) enrichHandoffWorkspace(ctx context.Context, h *TodoContextHand
 	todohandoff.AddWorkspace(h, data, rev)
 }
 
-func (s *Service) todoRerunPrompt(ctx context.Context, todo Todo) (string, error) {
+func (s *Service) todoRerunPrompt(ctx context.Context, todo todobook.Todo) (string, error) {
 	if todo.PlanID != "" {
 		plan, err := s.loadPlan(ctx, todo.PlanID)
 		if err != nil && !errors.Is(err, errPlanNotFound) {
@@ -226,7 +227,7 @@ func (s *Service) todoRerunPrompt(ctx context.Context, todo Todo) (string, error
 
 // A linked session can predate its to-do or have been reused. Its first input qualifies only when
 // task-scoped words independently match the exact, complete opening. Never substitute a later turn.
-func (s *Service) archivedTodoRerunPrompt(ctx context.Context, todo Todo) string {
+func (s *Service) archivedTodoRerunPrompt(ctx context.Context, todo todobook.Todo) string {
 	idx, ok := gates.PickUniqueFirstAgent(len(todo.Agents), func(i int) (string, string, string, time.Time) {
 		a := todo.Agents[i]
 		return a.MachineID, a.SessionID, a.StartError, a.LinkedAt

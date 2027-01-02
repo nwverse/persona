@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -132,7 +133,7 @@ func (s *Service) dismissAgentSendReplyTarget(self string, ref SessionRef, at ti
 
 // dismissAgentSendReplyWaitsForTodo retires reply waits and pending supervisequeue.SigAgentSendReplies wakes for
 // todoID. When self is empty (closed/deleted to-do), every supervisor's waits on todoID are retired.
-func (s *Service) dismissAgentSendReplyWaitsForTodo(self, todoID string, at time.Time, agents ...TodoAgent) {
+func (s *Service) dismissAgentSendReplyWaitsForTodo(self, todoID string, at time.Time, agents ...todobook.TodoAgent) {
 	if todoID == "" {
 		return
 	}

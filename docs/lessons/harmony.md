@@ -1,5 +1,23 @@
 # HarmonyOS client lessons
 
+## A text prefix is not a text file (#52927)
+
+The archive preview checks every byte for NUL. A validated script probe can skip only the prefix it
+examined, never the remaining bytes. Copy just that prefix from the supplied view before task transfer;
+a subarray still shares the caller's buffer. Test a changed suffix after an identical cached prefix.
+
+## Pass the original instant and both calendar days (#52883)
+
+At 44,500 ms the client rounds to 45 seconds before selecting the form. The native reader still selects
+`just_now`. Never round the request to force agreement. Key by both exact instants and both host-resolved
+days, and admit only a response that matches the complete local form, including the year flag.
+
+## A file icon cannot choose a preview (#52757)
+
+The shared `sheet` kind includes both CSV and spreadsheets. MIME can even select a notebook for a CSV name.
+Check the entire kind/color pair against the local preview choice before reuse. Key the slot by name, MIME
+and text flag even though only the name goes to the worker. Leave text, binary and edit permissions local.
+
 ## Check the cold fold before reusing native line counts (#52366)
 
 For two changed lines separated by an unchanged line, the local edit estimate can count three replacements

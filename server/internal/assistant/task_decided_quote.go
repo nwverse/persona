@@ -18,14 +18,14 @@ import (
 
 type chatTerminationRoundKey struct{}
 
-func terminationRoundCurrent(t Todo, askedAt time.Time) bool {
+func terminationRoundCurrent(t todobook.Todo, askedAt time.Time) bool {
 	r := triageLatestReview(t.Supervision)
 	return t.DoneAt == nil && t.Supervision.StateOf(t) == todobook.ReviewNeedsUser &&
 		r != nil && r.Verdict == todobook.ReviewNeedsUser && !r.At.After(askedAt) &&
 		(t.ReopenedAt == nil || !askedAt.Before(*t.ReopenedAt))
 }
 
-func (s *Service) cancelFromChatDecision(ctx context.Context, t Todo, a acceptance.Ask, machine, self, choice, said string) (string, error) {
+func (s *Service) cancelFromChatDecision(ctx context.Context, t todobook.Todo, a acceptance.Ask, machine, self, choice, said string) (string, error) {
 	source := strings.TrimPrefix(ownerChatDecisionProof(ctx).SourceMessage, ownerChatDecisionPrefix)
 	quote, err := s.resolveQuote(ctx, self, cmp.Or(source, said))
 	if err != nil || quote == nil || quote.Part || quote.Truncated || !decisionformat.EndsTask(quote.Text) || quote.At.Before(a.AskedAt.Truncate(time.Microsecond)) {
@@ -58,11 +58,11 @@ func ownerChatDecisionProof(ctx context.Context) db.TodoDecisionRow {
 
 // verifiedChatCancellation never treats a relayed reason as owner input. New
 // decisions name a hub-verified quote; old relays must reread the actual source.
-func (s *Service) verifiedChatCancellation(ctx context.Context, t Todo, d db.TodoDecisionRow) bool {
+func (s *Service) verifiedChatCancellation(ctx context.Context, t todobook.Todo, d db.TodoDecisionRow) bool {
 	if d.Source != db.DecisionManual || d.SourceMachine == "" || d.SourceSession == "" || strings.TrimSpace(d.Reason) == "" {
 		return false
 	}
-	supervisor := cmp.Or(supervisorOf(t), t.Origin)
+	supervisor := cmp.Or(todobook.SupervisorOf(t), t.Origin)
 	if d.SourceSession != supervisor && !s.isMain(ctx, d.SourceSession) {
 		return false
 	}

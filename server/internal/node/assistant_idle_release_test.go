@@ -20,7 +20,7 @@ import (
 // there; a side conversation's record never applies one.
 func TestIdleReleasePolicyComesFromTheMainRecord(t *testing.T) {
 	n, p, _ := idleCompactFixture(t)
-	if got := n.assistantReleases([]string{p.ID()}); len(got) != 0 {
+	if got := nodeassistant.ReleaseWindows(n.state, []string{p.ID()}); len(got) != 0 {
 		t.Fatalf("a policy without release fields gave %+v", got)
 	}
 	policy := idleCompactPolicy
@@ -32,11 +32,11 @@ func TestIdleReleasePolicyComesFromTheMainRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := nodeassistant.NewReleaseWindow(45*time.Minute, 200000)
-	if got := n.assistantReleases([]string{p.ID(), "unknown"}); len(got) != 1 || got[p.ID()] != want {
+	if got := nodeassistant.ReleaseWindows(n.state, []string{p.ID(), "unknown"}); len(got) != 1 || got[p.ID()] != want {
 		t.Fatalf("release policy from the record: %+v, want %+v", got, want)
 	}
 	recordtest.Edit(n.state, p.ID(), func(st *recordtest.Row) bool { st.IsMain = false; return true })
-	if got := n.assistantReleases([]string{p.ID()}); len(got) != 0 {
+	if got := nodeassistant.ReleaseWindows(n.state, []string{p.ID()}); len(got) != 0 {
 		t.Fatalf("a side conversation's record applied a release policy: %+v", got)
 	}
 }

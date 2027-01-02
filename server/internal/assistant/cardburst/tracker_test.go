@@ -11,27 +11,24 @@ import (
 	"pgregory.net/rapid"
 )
 
-func TestTrackerStormCoalescesThenTripsFailClosed(t *testing.T) {
+func TestTrackerStormCoalescesThenNotifiesSupervisor(t *testing.T) {
 	now := time.Date(2026, 12, 5, 1, 0, 0, 0, time.UTC)
 	tr := NewWith(5*time.Minute, 3*time.Minute, 3, 6, func() time.Time { return now })
 
 	const scope = "task:todo_storm_1"
-	justTrippedCount := 0
+	justNoticedCount := 0
 	for i := 1; i <= 125; i++ {
 		now = now.Add(time.Second)
 		ix := bashPermission(fmt.Sprintf("ix-%d", i), "sess-1", fmt.Sprintf("curl -sL https://example.com/item/%d -o /tmp/item-%d.dat", i, i))
 		v := tr.Observe(scope, ix)
 		switch {
 		case i <= 2:
-			if !v.AllowNormal() || v.SuppressNotification() || v.Tripped() {
-				t.Fatalf("card %d: expected normal verdict, got coalesced=%v tripped=%v", i, v.Coalesced(), v.Tripped())
-			}
-			if _, ok := v.FailClosedResolution(ix); ok {
-				t.Fatalf("card %d: normal card must not produce fail-closed resolution", i)
+			if !v.AllowNormal() || v.SuppressNotification() || v.NoticeOpen() {
+				t.Fatalf("card %d: expected normal verdict, got coalesced=%v notice=%v", i, v.Coalesced(), v.NoticeOpen())
 			}
 		case i <= 5:
-			if !v.Coalesced() || !v.SuppressNotification() || v.Tripped() {
-				t.Fatalf("card %d: expected coalesced verdict, got coalesced=%v tripped=%v", i, v.Coalesced(), v.Tripped())
+			if !v.Coalesced() || !v.SuppressNotification() || v.NoticeOpen() {
+				t.Fatalf("card %d: expected coalesced verdict, got coalesced=%v notice=%v", i, v.Coalesced(), v.NoticeOpen())
 			}
 			if !strings.Contains(v.CoalesceNote(), fmt.Sprintf("%dx", i)) {
 				t.Fatalf("card %d: coalesce note %q missing count", i, v.CoalesceNote())
@@ -40,29 +37,26 @@ func TestTrackerStormCoalescesThenTripsFailClosed(t *testing.T) {
 				t.Fatalf("card %d: expected ShouldSuppressNotification true with count %d, got ok=%v count=%d", i, i, ok, sv.Count())
 			}
 		default:
-			if !v.Tripped() || !v.SuppressNotification() {
-				t.Fatalf("card %d: expected tripped verdict", i)
+			if !v.SuppressNotification() {
+				t.Fatalf("card %d: duplicate notifications stay folded", i)
 			}
-			if sv, ok := tr.ShouldSuppressNotification(ix.ID); !ok || !sv.Tripped() || sv.Count() != i {
-				t.Fatalf("card %d: expected ShouldSuppressNotification true while tripped with count %d, got ok=%v tripped=%v count=%d", i, i, ok, sv.Tripped(), sv.Count())
+			if i == 6 {
+				if !v.JustNoticed() || !v.NoticeOpen() {
+					t.Fatalf("card %d: the sixth similar card notifies the supervisor once", i)
+				}
+			} else if v.JustNoticed() {
+				t.Fatalf("card %d: supervisor notice must fire once per cycle", i)
 			}
-			if v.JustTripped() {
-				justTrippedCount++
+			if sv, ok := tr.ShouldSuppressNotification(ix.ID); !ok || sv.Count() != i {
+				t.Fatalf("card %d: expected folded verdict with count %d, got ok=%v count=%d", i, i, ok, sv.Count())
 			}
-			res, ok := v.FailClosedResolution(ix)
-			if !ok {
-				t.Fatalf("card %d: expected fail-closed resolution for permission", i)
-			}
-			if res.Allow == nil || *res.Allow {
-				t.Fatalf("card %d: SECURITY VIOLATION: breaker must fail closed with Allow=false, got %+v", i, res.Allow)
-			}
-			if !strings.Contains(res.Message, "fail-closed") || !strings.Contains(res.Message, fmt.Sprintf("item-%d.dat", i)) {
-				t.Fatalf("card %d: denial message missing fail-closed explanation or latest sample: %q", i, res.Message)
+			if v.JustNoticed() {
+				justNoticedCount++
 			}
 		}
 	}
-	if justTrippedCount != 1 {
-		t.Fatalf("expected JustTripped exactly once across 125-card storm, got %d", justTrippedCount)
+	if justNoticedCount != 1 {
+		t.Fatalf("expected JustNoticed exactly once across 125-card storm, got %d", justNoticedCount)
 	}
 }
 
@@ -82,33 +76,13 @@ func TestTrackerNeverAutoAllowsAnyKind(t *testing.T) {
 			ix := base
 			ix.ID = fmt.Sprintf("%s-%d", base.ID, i)
 			v := tr.Observe("session:s1", ix)
-			res, ok := v.FailClosedResolution(ix)
-			if res.Allow != nil && *res.Allow {
-				t.Fatalf("kind %s card %d: never allowed to auto-allow", ix.Kind, i)
-			}
-			if res.Approve != nil && *res.Approve {
-				t.Fatalf("kind %s card %d: never allowed to auto-approve plan", ix.Kind, i)
-			}
+			// The tracker never answers a card: it only folds duplicate alerts and notifies the supervisor.
 			if i >= 3 {
-				if !v.Tripped() {
-					t.Fatalf("kind %s card %d: expected breaker tripped", ix.Kind, i)
+				if !v.Coalesced() || !v.SuppressNotification() {
+					t.Fatalf("kind %s card %d: expected coalesced fold", ix.Kind, i)
 				}
-				switch ix.Kind {
-				case proto.IxPermission:
-					if !ok || res.Allow == nil || *res.Allow {
-						t.Fatalf("permission must fail closed with Allow=false")
-					}
-				case proto.IxPlan:
-					if !ok || res.Approve == nil || *res.Approve || res.Feedback == "" {
-						t.Fatalf("plan must fail closed with Approve=false and Feedback")
-					}
-				default:
-					if ok {
-						t.Fatalf("kind %s must not synthesize bogus allow/deny resolution; only suppress noise", ix.Kind)
-					}
-					if !v.SuppressNotification() {
-						t.Fatalf("kind %s must still suppress notifications while tripped", ix.Kind)
-					}
+				if i == 3 && !v.JustNoticed() {
+					t.Fatalf("kind %s card %d: threshold card should notify once", ix.Kind, i)
 				}
 			}
 		}
@@ -123,17 +97,17 @@ func TestTrackerDoesNotInterfereWithDistinctPatternsOrScopes(t *testing.T) {
 	for i := 1; i <= 4; i++ {
 		tr.Observe("task:A", bashPermission(fmt.Sprintf("a-%d", i), "s1", fmt.Sprintf("curl https://example.com/%d", i)))
 	}
-	if !tr.Observe("task:A", bashPermission("a-check", "s1", "curl https://example.com/99")).Tripped() {
+	if !tr.Observe("task:A", bashPermission("a-check", "s1", "curl https://example.com/99")).NoticeOpen() {
 		t.Fatal("expected task:A curl GET to be tripped")
 	}
 
 	// 1. Different tool on same task A -> unaffected.
 	if v := tr.Observe("task:A", proto.Interaction{ID: "w1", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Write"}); !v.AllowNormal() {
-		t.Fatalf("different tool on same task must be unaffected, got coalesced=%v tripped=%v", v.Coalesced(), v.Tripped())
+		t.Fatalf("different tool on same task must be unaffected, got coalesced=%v tripped=%v", v.Coalesced(), v.NoticeOpen())
 	}
 	// 2. Higher-risk command on same task A -> unaffected.
 	if v := tr.Observe("task:A", bashPermission("del1", "s1", "curl -X DELETE https://example.com/99")); !v.AllowNormal() {
-		t.Fatalf("distinct HTTP method on same task must be unaffected, got coalesced=%v tripped=%v", v.Coalesced(), v.Tripped())
+		t.Fatalf("distinct HTTP method on same task must be unaffected, got coalesced=%v tripped=%v", v.Coalesced(), v.NoticeOpen())
 	}
 	// 3. Question interaction on same task A -> unaffected.
 	if v := tr.Observe("task:A", proto.Interaction{
@@ -169,7 +143,7 @@ func TestTrackerResetOnApprovalAndWindowExpiryButNotOnDenial(t *testing.T) {
 			if tr.OnResolved(scope, ix, proto.Resolution{Allow: &deny}, "resolved") {
 				t.Fatalf("card %d: denial must not reset burst state", i)
 			}
-		} else if !v.Tripped() {
+		} else if !v.NoticeOpen() {
 			t.Fatalf("card 5 after repeated denials must trip fail-closed breaker")
 		}
 	}
@@ -179,7 +153,7 @@ func TestTrackerResetOnApprovalAndWindowExpiryButNotOnDenial(t *testing.T) {
 		t.Fatal("expected positive approval resolution to reset tripped breaker")
 	}
 	if v := tr.Observe(scope, bashPermission("after-approve", "s1", "curl https://restricted.example.com/100")); !v.AllowNormal() {
-		t.Fatalf("expected normal verdict right after positive approval reset, got coalesced=%v tripped=%v", v.Coalesced(), v.Tripped())
+		t.Fatalf("expected normal verdict right after positive approval reset, got coalesced=%v tripped=%v", v.Coalesced(), v.NoticeOpen())
 	}
 
 	// Trip again and verify automatic clean reset after cooldown expires.
@@ -187,7 +161,7 @@ func TestTrackerResetOnApprovalAndWindowExpiryButNotOnDenial(t *testing.T) {
 		now = now.Add(2 * time.Second)
 		tr.Observe(scope, bashPermission(fmt.Sprintf("again-%d", i), "s1", fmt.Sprintf("curl https://restricted.example.com/%d", 100+i)))
 	}
-	if !tr.Observe(scope, bashPermission("still-open", "s1", "curl https://restricted.example.com/200")).Tripped() {
+	if !tr.Observe(scope, bashPermission("still-open", "s1", "curl https://restricted.example.com/200")).NoticeOpen() {
 		t.Fatal("expected breaker open before cooldown elapses")
 	}
 	now = now.Add(3*time.Minute + time.Second)
@@ -223,13 +197,7 @@ func TestTrackerConcurrentSafety(t *testing.T) {
 				ix := bashPermission(fmt.Sprintf("w%d-i%d", worker, i), fmt.Sprintf("s%d", worker%3),
 					fmt.Sprintf("curl -s https://example.com/res/%d", i))
 				v := tr.Observe(scope, ix)
-				if v.Tripped() {
-					res, ok := v.FailClosedResolution(ix)
-					if !ok || res.Allow == nil || *res.Allow {
-						t.Errorf("concurrent tripped verdict failed open: ok=%v res=%+v", ok, res)
-						return
-					}
-				}
+				_ = v.JustNoticed
 				_, _ = tr.ShouldSuppressNotification(ix.ID)
 				if i%15 == 0 {
 					tr.OnResolved(scope, ix, proto.Resolution{Allow: &allow}, "resolved")
@@ -304,28 +272,23 @@ func TestTrackerAnnounceOnlyTrippedPermissionAndPlanStaySuppressed(t *testing.T)
 						t.Fatalf("card %d: normal card must not be suppressed", i)
 					}
 				case i <= 5:
-					if !v.Coalesced() || v.Tripped() {
+					if !v.Coalesced() || v.NoticeOpen() {
 						t.Fatalf("card %d: expected coalesced (not tripped)", i)
 					}
 					if sv, sup := tr.ShouldSuppressNotification(ix.ID); !sup || !sv.Coalesced() || sv.Count() != i {
 						t.Fatalf("card %d: expected coalesced suppression count=%d, got sup=%v count=%d", i, i, sup, sv.Count())
 					}
 				default:
-					if !v.Tripped() || !v.SuppressNotification() {
+					if !v.NoticeOpen() || !v.SuppressNotification() {
 						t.Fatalf("card %d: expected tripped verdict", i)
 					}
 					// Announce-only ingresses rely on ShouldSuppressNotification(ix.ID) after Observe.
 					sv, sup := tr.ShouldSuppressNotification(ix.ID)
-					if !sup || !sv.Tripped() || sv.Count() != i {
-						t.Fatalf("card %d: announce-only tripped card must remain suppressed; got sup=%v tripped=%v count=%d", i, sup, sv.Tripped(), sv.Count())
+					if !sup || !sv.NoticeOpen() || sv.Count() != i {
+						t.Fatalf("card %d: announce-only tripped card must remain suppressed; got sup=%v tripped=%v count=%d", i, sup, sv.NoticeOpen(), sv.Count())
 					}
-					// Fail-closed helper must still refuse (never auto-allow).
-					res, ok := v.FailClosedResolution(ix)
-					if !ok {
-						t.Fatalf("card %d: expected deterministic fail-closed resolution", i)
-					}
-					tc.checkDeny(t, res)
-					// Withdrawing a tripped announce-only card drops its ID entry without resetting the open breaker.
+					// The card stays pending and merged; nothing is answered on the owner's behalf.
+					// Withdrawing a threshold announce-only card drops its ID entry without resetting the notice cycle.
 					tr.OnFinished(ix.ID)
 					if _, still := tr.ShouldSuppressNotification(ix.ID); still {
 						t.Fatalf("card %d: OnFinished should release per-ID entry", i)
@@ -359,7 +322,7 @@ func TestTrackerTrackedIDsBoundedAndPruned(t *testing.T) {
 		now = now.Add(time.Second)
 		ix := bashPermission(fmt.Sprintf("hook-denied-%d", i), "sess-1", fmt.Sprintf("curl -s https://example.com/item/%d", i))
 		v := tr.Observe(scope, ix)
-		if i >= 6 && !v.Tripped() {
+		if i >= 6 && !v.NoticeOpen() {
 			t.Fatalf("card %d: expected tripped verdict", i)
 		}
 	}
@@ -374,7 +337,7 @@ func TestTrackerTrackedIDsBoundedAndPruned(t *testing.T) {
 	now = now.Add(6 * time.Minute)
 	fresh := bashPermission("after-expiry", "sess-1", "curl -s https://example.com/fresh")
 	if v := tr.Observe(scope, fresh); !v.AllowNormal() {
-		t.Fatalf("expected fresh card after expiry to be normal, got coalesced=%v tripped=%v", v.Coalesced(), v.Tripped())
+		t.Fatalf("expected fresh card after expiry to be normal, got coalesced=%v tripped=%v", v.Coalesced(), v.NoticeOpen())
 	}
 	tr.mu.Lock()
 	countAfterPrune := len(tr.byID)
@@ -413,8 +376,8 @@ func TestTrackerNeverRefusesCardsOnlyTheOwnerMayDecide(t *testing.T) {
 				t.Fatalf("%s: ownercard.Approval does not reserve card %d for the owner", name, i)
 			}
 			v := tr.Observe(scope, ix)
-			if res, ok := v.FailClosedResolution(ix); v.Tripped() || ok {
-				t.Fatalf("%s card %d: refused on the owner's behalf: tripped=%v resolution=%+v", name, i, v.Tripped(), res)
+			if i == 6 && !v.JustNoticed() {
+				t.Fatalf("%s card %d: threshold should notify the supervisor once", name, i)
 			}
 			if i >= 3 && (!v.Coalesced() || !strings.Contains(v.CoalesceNote(), fmt.Sprintf("%dx", i))) {
 				t.Fatalf("%s card %d: want a coalesced card with its repeat note, got coalesced=%v note=%q", name, i, v.Coalesced(), v.CoalesceNote())
@@ -425,8 +388,8 @@ func TestTrackerNeverRefusesCardsOnlyTheOwnerMayDecide(t *testing.T) {
 		now = now.Add(time.Second)
 		ix := bashPermission(fmt.Sprintf("curl-%d", i), "s1", fmt.Sprintf("curl -sL https://example.com/item/%d -o /tmp/item-%d.dat", i, i))
 		v := tr.Observe(scope, ix)
-		if res, ok := v.FailClosedResolution(ix); i == 6 && (!ok || res.Allow == nil || *res.Allow) {
-			t.Fatalf("ordinary storm beside owner cards: card 6 must still fail closed, got ok=%v resolution=%+v", ok, res)
+		if i == 6 && !v.JustNoticed() {
+			t.Fatalf("ordinary storm beside owner cards: card 6 must notify the supervisor once")
 		}
 	}
 }
@@ -469,15 +432,15 @@ func TestTrackerSeparatesOwnerDecidesAndOrdinaryCardsWithSameShape(t *testing.T)
 		for i := 1; i <= 5; i++ {
 			now = now.Add(time.Second)
 			v := tr.Observe(scope, ownerBash(fmt.Sprintf("own-%d", i)))
-			if v.Tripped() {
+			if v.NoticeOpen() {
 				t.Fatalf("owner card %d must never trip breaker", i)
 			}
 		}
 		now = now.Add(time.Second)
 		v := tr.Observe(scope, ordinaryBash("ord-1"))
-		if !v.AllowNormal() || v.Tripped() || v.Count() != 1 {
+		if !v.AllowNormal() || v.NoticeOpen() || v.Count() != 1 {
 			t.Fatalf("first ordinary card must not trip breaker after owner-only cards: normal=%v tripped=%v count=%d",
-				v.AllowNormal(), v.Tripped(), v.Count())
+				v.AllowNormal(), v.NoticeOpen(), v.Count())
 		}
 	})
 
@@ -487,8 +450,8 @@ func TestTrackerSeparatesOwnerDecidesAndOrdinaryCardsWithSameShape(t *testing.T)
 		for i := 1; i <= 8; i++ {
 			now = now.Add(time.Second)
 			v := tr.Observe(scope, ordinaryBash(fmt.Sprintf("ord-%d", i)))
-			if i >= 6 && (!v.Tripped() || v.Count() != i) {
-				t.Fatalf("ordinary card %d: expected tripped count=%d, got tripped=%v count=%d", i, i, v.Tripped(), v.Count())
+			if i >= 6 && (!v.NoticeOpen() || v.Count() != i) {
+				t.Fatalf("ordinary card %d: expected tripped count=%d, got tripped=%v count=%d", i, i, v.NoticeOpen(), v.Count())
 			}
 		}
 		now = now.Add(time.Second)
@@ -498,8 +461,8 @@ func TestTrackerSeparatesOwnerDecidesAndOrdinaryCardsWithSameShape(t *testing.T)
 		}
 		now = now.Add(time.Second)
 		vOrd := tr.Observe(scope, ordinaryBash("ord-9"))
-		if !vOrd.Tripped() || vOrd.Count() != 9 {
-			t.Fatalf("ordinary card 9 after interleaved owner card: expected tripped count=9, got tripped=%v count=%d", vOrd.Tripped(), vOrd.Count())
+		if !vOrd.NoticeOpen() || vOrd.Count() != 9 {
+			t.Fatalf("ordinary card 9 after interleaved owner card: expected tripped count=9, got tripped=%v count=%d", vOrd.NoticeOpen(), vOrd.Count())
 		}
 	})
 
@@ -532,8 +495,8 @@ func TestTrackerLeavesASharedCodexCardToItsOwner(t *testing.T) {
 		ix := bashPermission(fmt.Sprintf("codex-%d", i), "s1", "curl https://example.com/1")
 		ix.Agent = "codex"
 		v := tr.Observe("session:s1", ix)
-		if _, refused := v.FailClosedResolution(ix); refused || i >= 3 && !(v.Tripped() && v.SuppressNotification()) {
-			t.Fatalf("card %d: refused %v, tripped %v, quiet %v", i, refused, v.Tripped(), v.SuppressNotification())
+		if i >= 3 && !(v.NoticeOpen() && v.SuppressNotification()) {
+			t.Fatalf("card %d: notice %v, folded %v", i, v.NoticeOpen(), v.SuppressNotification())
 		}
 	}
 }
@@ -545,7 +508,7 @@ func TestTrackerBackwardClockStep(t *testing.T) {
 		const scope = "task:clock-open"
 		for i := 1; i <= 3; i++ {
 			v := tr.Observe(scope, bashPermission(fmt.Sprintf("open-%d", i), "s1", "curl -s https://example.com/a"))
-			if i == 3 && !v.Tripped() {
+			if i == 3 && !v.NoticeOpen() {
 				t.Fatal("expected breaker to trip on 3rd hit")
 			}
 		}
@@ -553,7 +516,7 @@ func TestTrackerBackwardClockStep(t *testing.T) {
 		// Step clock backward by 2 hours.
 		now = now.Add(-2 * time.Hour)
 		v := tr.Observe(scope, bashPermission("open-4", "s1", "curl -s https://example.com/a"))
-		if !v.Tripped() {
+		if !v.NoticeOpen() {
 			t.Fatal("expected breaker to stay open immediately after backward clock step")
 		}
 		if v.CooldownRemaining() > 3*time.Minute {
@@ -563,9 +526,9 @@ func TestTrackerBackwardClockStep(t *testing.T) {
 		// Advancing 3 minutes from the stepped clock must reset the breaker instead of locking out for 2h3m.
 		now = now.Add(3 * time.Minute)
 		vAfter := tr.Observe(scope, bashPermission("open-5", "s1", "curl -s https://example.com/a"))
-		if !vAfter.AllowNormal() || vAfter.Tripped() {
+		if !vAfter.AllowNormal() || vAfter.NoticeOpen() {
 			t.Fatalf("expected breaker to reset after 3m cooldown, got normal=%v tripped=%v remaining=%v",
-				vAfter.AllowNormal(), vAfter.Tripped(), vAfter.CooldownRemaining())
+				vAfter.AllowNormal(), vAfter.NoticeOpen(), vAfter.CooldownRemaining())
 		}
 	})
 
@@ -620,7 +583,7 @@ func TestRapidCardburstClockStepInvariants(t *testing.T) {
 			scope := fmt.Sprintf("task:s%d", rapid.IntRange(0, 2).Draw(rt, "scope"))
 			ix := bashPermission(fmt.Sprintf("ix-%d", i), "sess", "curl -s https://example.com/x")
 			v := tr.Observe(scope, ix)
-			if v.Tripped() && (v.CooldownRemaining() <= 0 || v.CooldownRemaining() > cooldown) {
+			if v.NoticeOpen() && (v.CooldownRemaining() <= 0 || v.CooldownRemaining() > cooldown) {
 				rt.Fatalf("step %d: CooldownRemaining=%v out of (0, %v]", i, v.CooldownRemaining(), cooldown)
 			}
 			for _, snap := range tr.BreakerSnapshots(now) {
@@ -715,7 +678,7 @@ func TestTrackerShouldSuppressNonOwnerRelay(t *testing.T) {
 		ix := makeReadCard(i)
 		v := tr.Observe(scope, ix)
 		if !v.Coalesced() {
-			t.Fatalf("card %d: expected coalesced verdict, got coalesced=%v tripped=%v", i, v.Coalesced(), v.Tripped())
+			t.Fatalf("card %d: expected coalesced verdict, got coalesced=%v tripped=%v", i, v.Coalesced(), v.NoticeOpen())
 		}
 		if sv, sup := tr.ShouldSuppressNonOwnerRelay(ix.ID, false); !sup || !sv.Coalesced() || sv.Count() != i {
 			t.Fatalf("card %d: expected suppression for auto-releasing route, got sup=%v count=%d", i, sup, sv.Count())
@@ -725,20 +688,29 @@ func TestTrackerShouldSuppressNonOwnerRelay(t *testing.T) {
 		}
 	}
 
-	// Hits 6..7: tripped -> ALWAYS suppress non-owner relay (both heldThroughExpiry=false and true)
-	// so announce-only or non-fail-closed cards cannot storm the reviewer once the breaker opens.
-	for i := 6; i <= 7; i++ {
-		ix := makeReadCard(i)
-		v := tr.Observe(scope, ix)
-		if !v.Tripped() {
-			t.Fatalf("card %d: expected tripped verdict", i)
-		}
-		if sv, sup := tr.ShouldSuppressNonOwnerRelay(ix.ID, false); !sup || !sv.Tripped() {
-			t.Fatalf("card %d: tripped card must suppress when heldThroughExpiry=false", i)
-		}
-		if sv, sup := tr.ShouldSuppressNonOwnerRelay(ix.ID, true); !sup || !sv.Tripped() {
-			t.Fatalf("card %d: tripped card must suppress even when heldThroughExpiry=true", i)
-		}
+	// Hit 6 crosses the threshold: the supervisor is notified once, so its relay is not suppressed.
+	ix6 := makeReadCard(6)
+	v6 := tr.Observe(scope, ix6)
+	if !v6.JustNoticed() {
+		t.Fatal("card 6 must mark the one-time supervisor notice")
+	}
+	if _, sup := tr.ShouldSuppressNonOwnerRelay(ix6.ID, false); sup {
+		t.Fatal("the threshold card must reach the supervisor")
+	}
+	if _, sup := tr.ShouldSuppressNonOwnerRelay(ix6.ID, true); sup {
+		t.Fatal("the threshold card must reach the supervisor on held routes too")
+	}
+	// Hit 7 folds duplicates: suppressed on auto-releasing routes, still relayed on held-through-expiry routes.
+	ix7 := makeReadCard(7)
+	v7 := tr.Observe(scope, ix7)
+	if v7.JustNoticed() {
+		t.Fatal("the notice fires only once per cycle")
+	}
+	if _, sup := tr.ShouldSuppressNonOwnerRelay(ix7.ID, false); !sup {
+		t.Fatal("duplicate card 7 must suppress on auto-releasing routes")
+	}
+	if _, sup := tr.ShouldSuppressNonOwnerRelay(ix7.ID, true); sup {
+		t.Fatal("held-through-expiry duplicate must not skip the relay (deadlock fallback)")
 	}
 
 	// Positive resolution resets the bucket and clears tracked suppression state cleanly.
@@ -775,23 +747,18 @@ func TestRapidShouldSuppressNonOwnerRelayInvariants(t *testing.T) {
 				Questions: []proto.Question{{Question: fmt.Sprintf("Question %d?", i)}},
 			}
 			v := tr.Observe("session:host-a\x00sess-1", ix)
-			if res, ok := v.FailClosedResolution(ix); ok {
-				if (res.Allow != nil && *res.Allow) || (res.Approve != nil && *res.Approve) {
-					rt.Fatalf("step %d: FailClosedResolution must never auto-allow", i)
-				}
-			}
 
 			_, baseSup := tr.ShouldSuppressNotification(ix.ID)
 			_, nonOwnerSup := tr.ShouldSuppressNonOwnerRelay(ix.ID, heldThroughExpiry)
 
-			if !heldThroughExpiry && nonOwnerSup != baseSup {
+			if v.JustNoticed() && nonOwnerSup {
+				rt.Fatalf("step %d: threshold card must notify the supervisor once", i)
+			}
+			if !heldThroughExpiry && nonOwnerSup != baseSup && !v.JustNoticed() {
 				rt.Fatalf("step %d: heldThroughExpiry=false must match ShouldSuppressNotification (%v vs %v)", i, nonOwnerSup, baseSup)
 			}
-			if heldThroughExpiry && v.Coalesced() && nonOwnerSup {
-				rt.Fatalf("step %d: heldThroughExpiry=true coalesced card must never suppress relay (deadlock invariant)", i)
-			}
-			if v.Tripped() && !nonOwnerSup {
-				rt.Fatalf("step %d: tripped breaker must always suppress non-owner relay (storm invariant)", i)
+			if heldThroughExpiry && v.Coalesced() && nonOwnerSup && !v.JustNoticed() {
+				rt.Fatalf("step %d: heldThroughExpiry=true coalesced card must not suppress relay (deadlock invariant)", i)
 			}
 			if v.AllowNormal() && nonOwnerSup {
 				rt.Fatalf("step %d: normal card must never suppress non-owner relay", i)

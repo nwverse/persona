@@ -23,6 +23,7 @@ var movedClusters = []struct {
 	filePrefixes   []string
 	names          []string
 }{
+	{"node", "node/runtimehost/companions", []string{"kirobridge", "opencodebridge", "agybridge", "agydesktopbridge"}, []string{"companionHello", "companionAdmission", "kiroBridge", "opencodeBridge", "agyBridge", "agyDesktopBridge", "replacesInstance"}},
 	{"node", "node/clipshare", []string{"clipshare"}, nil},
 	{"node", "modules/phone-extra/nodeiphone", []string{"iphone"}, nil}, // moved on into the phone-extra module (#14258)
 	{"node", "node/nodekit", nil, nil},                                  // helpers shared by the clusters: no file prefix, names only
@@ -404,6 +405,43 @@ var movedClusters = []struct {
 		"PutUsageBackfill", "PutUsageBackfillZst",
 		"UsageDirectionSpans", "UsageBucketsRange", "UsageSessionShardsRange", "DeleteUsageSessionShardsBefore",
 	}},
+	// L0 NodeGraph persistence (#34788, #52878): nodes, connections, and nodegraph_signals extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d) and db.BeginTxWithOptions, removing internal/nodegraphwire
+	// and (*DB).NodeGraph() from internal/db.
+	{"db", "nodegraph/pgstore", []string{"nodegraph"}, []string{
+		"NodeGraphStore", "NodeGraph",
+		"GetGraphNode", "ListGraphNodes", "UpsertGraphNode",
+		"ListGraphConnections", "PutGraphConnection", "RemoveGraphConnection", "RemoveGraphConnections", "GraphGrantEdges",
+		"CommitGraph", "ClaimDueSignals", "RetrySignalAfter", "DiscardSignal", "ListGraphSignals",
+	}},
+	// Workflow budget ledgers, session watermarks, and global spending-cap windows (#34788, #52879): extracted out
+	// of internal/db onto db.Executor / db.NewExecutor(d) and package-level db.WriterLeaseInfo /
+	// db.CheckWriterLeaseEpochTx helpers.
+	{"db", "workflowbudget/budgetstore", []string{"workflow_budgets"}, []string{
+		"ErrWorkflowBudgetCompleted",
+		"WorkflowBudgetScope", "WorkflowBudgetReserveParams", "WorkflowUsageParams", "WorkflowBudgetResult",
+		"ReserveWorkflowBudget", "RecordWorkflowUsage", "ReconcileWorkflowSessionUsage",
+		"ReleaseWorkflowReservation", "LoadWorkflowBudget", "ListWorkflowBudgets", "ResumeWorkflowBudget",
+		"LoadSpendCapWindow", "SpendCapWriter",
+		"UpsertSpendCapWindow", "UpsertSpendCapWindowAtEpoch", "UpsertSpendCapWindows",
+	}},
+	// Outbound target aliases and the sent-as-user ledger (#34788, #52939): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and db.FencedWriteTx, removing internal/connectorwire from internal/db.
+	{"db", "connector/sentstore", []string{"outbound_aliases", "sent_as_user"}, []string{
+		"ErrInvalidTargetAlias",
+		"SentAsUser", "SentAsUserDefault", "SentAsUserMost",
+		"OutboundTargetAliasEndpoint", "OutboundTargetAlias", "CanonicalizeOutboundTargetAlias",
+		"SendFactTargetFilter", "SendFactQuery", "MergeSentAsUserTargetAddOnly",
+		"UpsertOutboundTargetAlias", "ExpandOutboundTargetAliases",
+		"ExpandOutboundTargetAliasesForDefaultAccount", "ListOutboundTargetAliases",
+		"RecordSentAsUser", "RecordSentAsUserIntent",
+		"SetSentAsUserOutcome", "SetSentAsUserResult", "SetSentAsUserSettlement", "SetSentAsUserSettlementSeq",
+		"ReconcilePendingSentAsUser",
+		"SentAsUsers", "SentAsUsersForInteractions", "SentAsUsersForArchive",
+		"HasSentAsUserMessage", "PruneSentAsUser", "SentAsUserByID", "MarkSentAsUserRecalled",
+		"PendingSentAsUsers", "PendingSentAsUsersAfter", "CurrentSentAsUserSeq",
+		"QuerySendFacts", "SentAsUserWatermark",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",
@@ -438,7 +476,7 @@ var movedClusters = []struct {
 	// availability and health files that stay too are named in scripts/assistant_extract/schedule.map.
 	{"assistant", "assistant/schedule", []string{"schedule.go", "schedule_briefing_preflight", "schedule_cas",
 		"schedule_check", "schedule_consent", "schedule_cron", "schedule_delivery", "schedule_dispatch", "schedule_execution",
-		"schedule_failure_notices", "schedule_grant", "schedule_input", "schedule_limit_retry", "schedule_model",
+		"schedule_failure_notices", "schedule_rounds", "schedule_input", "schedule_limit_retry", "schedule_model",
 		"schedule_push", "schedule_quiet", "schedule_skip_next", "schedule_space", "schedule_state", "schedule_streak",
 		"schedule_tier", "schedule_todo.go", "schedule_wake_on", "delayed_waits"}, nil},
 	// The availability component (#24055): the owner's wait for a reply, what the rounds are spent on, the queue

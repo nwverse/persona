@@ -5,12 +5,13 @@ package assistant
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -52,7 +53,7 @@ func withMainConversation(t *testing.T, s *Service, f *fakeHub) {
 }
 
 // failingStartTodo is a to-do the main conversation (conv1) supervises, with its failed start signal.
-func failingStartTodo(t *testing.T, s *Service) (Todo, supervisequeue.Signal) {
+func failingStartTodo(t *testing.T, s *Service) (todobook.Todo, supervisequeue.Signal) {
 	t.Helper()
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, "甲", "做甲", "conv1", "")
@@ -63,10 +64,10 @@ func failingStartTodo(t *testing.T, s *Service) (Todo, supervisequeue.Signal) {
 
 // reviewWaitingTodo is a to-do the main conversation (conv1) supervises that waits for its review, with its review
 // signal. Reviews have no handling of their own between gathering and delivery (failed starts do: start_remedy.go).
-func reviewWaitingTodo(t *testing.T, s *Service) (Todo, supervisequeue.Signal) {
+func reviewWaitingTodo(t *testing.T, s *Service) (todobook.Todo, supervisequeue.Signal) {
 	t.Helper()
 	todo, _ := failingStartTodo(t, s)
-	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })))
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewPending; return true })))
 	return todo, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "r1", Detail: "做完了"}
 }
 

@@ -163,13 +163,18 @@ func Relaying(ctx context.Context) bool {
 	return ok
 }
 
-// Asked is err, what came of asking a computer for a launcher's engine. When the computer did not answer, a relayed message
-// waits for it: nothing is known of its launchers.
+// Asked is err, what came of asking a computer for a launcher's engine or for its list. When the computer did not answer, a
+// relayed message waits for it: nothing is known of its launchers. It stays so when the computer answers the next question,
+// or the message would go to a launcher that only takes the place of the one that was not answered for.
 func Asked(ctx context.Context, err error) error {
-	if r, ok := ctx.Value(relayingKey{}).(*relaying); ok && err != nil && !definiteRefusal(err) {
+	r, ok := ctx.Value(relayingKey{}).(*relaying)
+	if !ok {
+		return err
+	}
+	if err != nil && !definiteRefusal(err) {
 		r.unreachable = err
 	}
-	return err
+	return cmp.Or(err, r.unreachable)
 }
 
 // definiteRefusal reports whether err is an answer: of the hub, or of a computer that was reached.
@@ -188,8 +193,8 @@ func (c *Component) Relay(ctx context.Context, machine, sid, purpose string, sup
 			follows := purpose == PurposeMain || purpose == PurposeSupervise || followsDefault || c.FollowsDefaults(ctx, machine, sid)
 			look := &relaying{}
 			handled, err := typed(context.WithValue(WithLauncherPurpose(ctx, "assistant"), relayingKey{}, look), machine, sid, next, c.host.Lang(ctx), true, follows)
-			if err != nil && look.unreachable != nil {
-				return rpc.NotSent(look.unreachable) // nothing is known of the launchers there
+			if look.unreachable != nil {
+				return rpc.NotSent(look.unreachable) // whatever was chosen: nothing is known of the launchers there
 			}
 			if err != nil {
 				return c.relayHeld(ctx, pick.Launcher, err)

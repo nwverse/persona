@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -350,7 +351,7 @@ func lifecycleLinks(set repository.TaskSet) map[string]repository.TaskLink {
 	return out
 }
 
-func lifecycleClosedTask(t *testing.T, s *Service, prs ...string) Todo {
+func lifecycleClosedTask(t *testing.T, s *Service, prs ...string) todobook.Todo {
 	t.Helper()
 	todo, err := s.createPlainTodo(t.Context(), "closed delivery", "", db.TodoEdit{})
 	mustDo(t, err)
@@ -358,13 +359,11 @@ func lifecycleClosedTask(t *testing.T, s *Service, prs ...string) Todo {
 		s.setTaskStage(t.Context(), todo.ID, "review", pr)
 	}
 	doneAt := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
-	s.todos.mu.Lock()
-	todo = *s.todos.todos[todo.ID]
+	todo = *todoRowsForTest(s)[todo.ID]
 	todo.DoneAt = &doneAt
 	todo.DoneBy = db.DoneByReview
-	todo.Supervision = &Supervision{Supervisor: fupSup}
-	s.todos.todos[todo.ID] = &todo
-	s.todos.mu.Unlock()
+	todo.Supervision = &todobook.Supervision{Supervisor: fupSup}
+	putTodoAt(s, todo.ID, todo)
 	return todo
 }
 
@@ -477,7 +476,7 @@ func TestPRLifecycleFollowupsFilterReferencesAndRemoved(t *testing.T) {
 		delivery  = "https://github.com/o/r/pull/523"
 		merged    = "https://github.com/o/r/pull/524"
 	)
-	newFixture := func(t *testing.T) (*Service, *prLifecycleStore, Todo) {
+	newFixture := func(t *testing.T) (*Service, *prLifecycleStore, todobook.Todo) {
 		st := newPRLifecycleStore()
 		s, _ := newQuietServiceOn(t, st)
 		s.deploy.forge = &statusForge{status: stages.TodoPRStatus{State: "open", HeadOID: "head-1", Conflicts: true}}
@@ -548,10 +547,8 @@ func TestPRLifecycleFollowupsFilterReferencesAndRemoved(t *testing.T) {
 			CreatedAt: todo.CreatedAt, UpdatedAt: todo.UpdatedAt, Origin: todo.Origin,
 		}}}
 		restarted, _ := newQuietServiceOn(t, reload)
-		restarted.todos.mu.Lock()
-		restarted.todos.loaded = false
-		restarted.todos.todos = nil
-		restarted.todos.mu.Unlock()
+		resetColdBookForTest(restarted)
+		clearTodoRowsForTest(restarted)
 		stale := restarted.stalePRFollowups(ctx, time.Now().UTC())
 		if len(stale) != 1 || stale[0].PRURL != delivery {
 			t.Fatalf("stale follow-ups before inventory load = %+v; want only delivery", stale)
