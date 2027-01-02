@@ -1,6 +1,7 @@
 package assistantwire
 
 import (
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -36,6 +37,53 @@ const (
 
 // Agent says whether t is a coding agent.
 func (t ChatTarget) Agent() bool { return t.Kind == ChatAgent }
+
+// ChatThread is a message the bot posted for a target, or a group-topic conversation binding.
+// Its field names and tags preserve the persisted bot-state format.
+type ChatThread struct {
+	Target ChatTarget `json:"target"`
+	Title  string     `json:"title,omitempty"`
+	At     time.Time  `json:"at"`
+	// Chat-level channel routes keep their top-level reply positions while the built-in owns the bot.
+	ChatRoots []ChannelAnchor `json:"chat_roots,omitempty"`
+}
+
+// TopicBindingForSession returns the canonical Feishu topic key bound to exactly this persona conversation.
+// Entries older than keep (a zero At is undated legacy state) are expired.
+//
+// Background auto-delivery accepts only the canonical omt_ topic key: an om_ root-message alias is either a
+// historical alias of a topic or the root of a scheduled group card, and the persisted map has no reliable
+// root-to-topic parent link after a rebind. A root-only binding therefore fails closed rather than risking a post
+// into a replaced or unrelated topic. Multiple group chats or multiple canonical topics are ambiguous and fail closed.
+func TopicBindingForSession(sessions map[string]*ChatThread, machine, session string, now time.Time, keep time.Duration) (chatID, threadID string, ok bool) {
+	if machine == "" || session == "" {
+		return "", "", false
+	}
+	type binding struct{ chat, thread string }
+	var canonical []binding
+	chats := map[string]bool{}
+	for key, t := range sessions {
+		if t == nil || t.Target.Kind != ChatPersona || t.Target.MachineID != machine || t.Target.SessionID != session {
+			continue
+		}
+		if !t.At.IsZero() && now.Sub(t.At) > keep {
+			continue
+		}
+		chat, thread, found := strings.Cut(key, "/")
+		if !found || chat == "" || thread == "" || strings.Contains(thread, "/") ||
+			strings.HasPrefix(chat, "v2:") || strings.HasPrefix(thread, "om_") ||
+			chat != strings.TrimSpace(chat) || thread != strings.TrimSpace(thread) {
+			// Malformed keys and root-message aliases are not canonical destinations for background delivery.
+			continue
+		}
+		chats[chat] = true
+		canonical = append(canonical, binding{chat: chat, thread: thread})
+	}
+	if len(chats) != 1 || len(canonical) != 1 {
+		return "", "", false
+	}
+	return canonical[0].chat, canonical[0].thread, true
+}
 
 // ChatResolved is a target as it is now: the machine and conversation, and what to call it. IsNew: no conversation
 // yet, the message starts one.

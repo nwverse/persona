@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/spacework"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -101,42 +102,77 @@ func PushTold(parent context.Context, p NotifyPort, machine, session, title, bod
 	return out, nil
 }
 
+// TopicDestinationSource is the owning channel module's authorized destination for an exact conversation.
+type TopicDestinationSource interface {
+	AuthorizedTopicDestination(ctx context.Context, machine, session, space string) (chatID, threadID string, ok bool)
+}
+
+// SpaceTopicForSession is the neutral gate that turns a background turn into an explicit topic destination: a
+// non-main conversation without a scheduled task and with space provenance. The channel module owns binding lookup,
+// vendor key parsing and live group/space authorization; Core only consumes the authorized destination. Scheduled
+// deliveries keep their existing path, and a missing destination never authorizes a DM fallback.
+func SpaceTopicForSession(ctx context.Context, source TopicDestinationSource, machine, session, task string, main bool, sess proto.Session) (chatID, threadID string, ok bool) {
+	space := spacework.SpaceOf(sess)
+	if main || task != "" || space == "" || source == nil {
+		return "", "", false
+	}
+	if sess.MachineID != "" {
+		machine = sess.MachineID
+	}
+	return source.AuthorizedTopicDestination(ctx, machine, session, space)
+}
+
 // MirrorChecked sends a finished turn to the plugin channels whose sync/push feature is on, unless a push already
-// reached them or the turn is the channel's own message. It is the moved body of extensionMirrorChecked.
+// reached them or the turn is the channel's own message. It is the moved body of extensionMirrorChecked. Explicit
+// space-topic mirrors use the native Lark path and the module-authorized destination; the generic plugin mirror never
+// reads the built-in bot state.
 func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, quietCleared bool) {
 	parent := ctx // each channel's send gets its own time from the fan-out parent
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	var to []channel.View
-	for _, v := range p.TextChannels(ctx) {
+	// No plugin channel with sync/pushes enabled: skip every session and privacy lookup on the hot path.
+	channels := p.TextChannels(ctx)
+	eligible := false
+	for _, v := range channels {
 		if v.Capabilities.Push && (FeatureOn(v, channel.FeatureSync) || FeatureOn(v, channel.FeaturePushes)) {
-			to = append(to, v)
+			eligible = true
+			break
 		}
 	}
-	if len(to) == 0 {
+	if !eligible {
 		return
 	}
 	main := p.IsMainOn(ctx, machine, session)
 	task, group := p.TaskOfConversation(ctx, machine, session)
 	if !main && task == "" {
-		return
+		return // an ordinary background turn has no plugin mirror, before any session/privacy lookup
 	}
 	if !quietCleared && p.QuietTaskTurn(ctx, machine, session) {
 		return
 	}
 	sess, ok := p.Session(ctx, machine, session)
-	if !ok || sess.WokeByTask && !main || p.MirrorRedact(ctx, sess) {
+	if !ok || p.MirrorRedact(ctx, sess) {
 		return // the runs of a space that redacts stay off the channels (track_registry.go)
 	}
 	if p.TransientRetryTurn(ctx, machine, sess) {
 		return
 	}
+	if sess.WokeByTask && !main {
+		return
+	}
+
 	asked, answer, turn, ok := p.LastTurn(ctx, machine, session)
 	if !ok {
 		return
 	}
 	var ids []string
-	for _, v := range to {
+	for _, v := range channels {
+		if !v.Capabilities.Push {
+			continue
+		}
+		if !(FeatureOn(v, channel.FeatureSync) || FeatureOn(v, channel.FeaturePushes)) {
+			continue
+		}
 		switch {
 		case v.ID == group:
 			continue // an explicit group target never becomes a private copy
@@ -157,13 +193,19 @@ func MirrorChecked(ctx context.Context, p NotifyPort, machine, session string, q
 		return
 	}
 	l := p.BotLang(ctx)
-	head := i18n.T(l, "assistant-channels_plugin.main_chat")
-	if !main {
+	head := ""
+	if main {
+		head = i18n.T(l, "assistant-channels_plugin.main_chat")
+		if q := MirrorQuestion(asked); q != "" {
+			head += i18n.T(l, "assistant-channels_plugin.asked_elsewhere", i18n.Args{"asked": q})
+		}
+	} else if task != "" {
 		head = i18n.T(l, "assistant-channels_plugin.scheduled_task", i18n.Args{"task": task})
-	} else if q := MirrorQuestion(asked); q != "" {
-		head += i18n.T(l, "assistant-channels_plugin.asked_elsewhere", i18n.Args{"asked": q})
 	}
-	text := head + "\n\n" + answer
+	text := answer
+	if head != "" {
+		text = head + "\n\n" + answer
+	}
 	FanOut(parent, ids, func(ctx context.Context, id string) {
 		if turn == "" {
 			_ = p.Tell(ctx, id, "", text, channel.OutPush)

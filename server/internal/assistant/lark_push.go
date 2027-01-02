@@ -106,14 +106,19 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 	if task == "" {
 		task = s.taskOfConversation(ctx, machine, session)
 	}
-	group := !main && schedule.IsFeishuDelivery(delivery)
+	scheduledGroup := !main && schedule.IsFeishuDelivery(delivery)
 	_, plugin := s.pluginChannel(ctx, channel.Feishu)
-	if s.meetingHooks().JustMeNow(machine, session) || plugin && !group {
+	if s.meetingHooks().JustMeNow(machine, session) || plugin && !scheduledGroup {
 		return
 	}
 	layer := s.larkModule()
 	f, ready := layer.Features(ctx)
-	if !ready || !(main && f.Sync || task != "" && (f.Pushes || group)) || f.Pushes && !group && s.channels().PushedLately(channel.Feishu, machine, session) {
+	if !ready {
+		return
+	}
+	// Main and scheduled-task mirrors are gated by the global switches before any session/privacy lookup. Ordinary
+	// background turns are probed below for an explicit space-topic binding that itself authorizes delivery.
+	if (main || task != "") && !(main && f.Sync || task != "" && (f.Pushes || scheduledGroup)) {
 		return
 	}
 	// Enforce the push: "asked" zero-noise contract here as well as in channelTurnEnded so direct
@@ -122,7 +127,17 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 		return
 	}
 	sess, ok := s.session(ctx, machine, session)
-	if !ok || sess.WokeByTask && !main || s.trackPolicy(ctx, spaceOf(sess)).Redacts() || s.transientRetryPending(ctx, machine, sess) {
+	if !ok || s.trackPolicy(ctx, spaceOf(sess)).Redacts() || s.transientRetryPending(ctx, machine, sess) {
+		return
+	}
+	topicChat, topicThread, spaceTopic := channelpace.SpaceTopicForSession(ctx, layer, machine, session, task, main, sess)
+	if sess.WokeByTask && !main && !spaceTopic {
+		return // only an exact space-topic binding releases a background-held turn
+	}
+	if !(main && f.Sync || task != "" && (f.Pushes || scheduledGroup) || spaceTopic) {
+		return
+	}
+	if (spaceTopic || f.Pushes && !scheduledGroup) && s.channels().PushedLately(channel.Feishu, machine, session) {
 		return
 	}
 	asked, answer, turn, ok := channelpace.LastTurnMatching(ctx, channelPorts{s}, machine, session, schedule.DeliveryTurnFilter(delivery))
@@ -130,8 +145,11 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 		return
 	}
 	lang := s.botLang(ctx)
-	label := i18n.T(lang, "assistant-feishu_cards.main_chat")
-	if !main {
+	label := ""
+	if main {
+		label = i18n.T(lang, "assistant-feishu_cards.main_chat")
+	}
+	if !main && task != "" {
 		label = i18n.T(lang, "assistant-feishu_cards.scheduled_task", i18n.Args{"task": task})
 		cut := sess.TurnError != "" || schedule.CutOff(answer)
 		if s.briefFailure(session, asked, cut) {
@@ -146,10 +164,16 @@ func (s *Service) feishuMirrorChecked(ctx context.Context, machine, session stri
 			return
 		}
 	}
-	to := s.larkMirror(machine, session, label, main, answer, turn, delivery)
+	to := s.larkMirror(machine, session, label, main, answer, turn, delivery, spaceTopic)
+	if spaceTopic {
+		to.ThreadChatID = assistantwire.FeishuChatID(topicChat)
+		to.ThreadID = assistantwire.FeishuThreadID(topicThread)
+		to.TopicSpace = spaceOf(sess) // retries revalidate this against the live group binding
+	}
 	mt := assistantwire.LarkMirrorTurn{Asked: asked, Question: channelpace.MirrorQuestion(asked), Answer: answer, Turn: turn}
-	// Feishu-PR1: routine task results coalesce; decisions/errors and the kill switch stay on Mirror.
-	if !main && !group && s.taskDigestTier(ctx, sess, answer).Coalesce() {
+	// Feishu-PR1: routine task results coalesce; decisions/errors and the kill switch stay on Mirror. An explicit
+	// space-topic result is already addressed and must not disappear into the private per-conversation digest.
+	if !main && !spaceTopic && !scheduledGroup && s.taskDigestTier(ctx, sess, answer).Coalesce() {
 		layer.TaskDigestMirror(ctx, to, mt)
 		return
 	}
@@ -161,23 +185,11 @@ func (s *Service) taskDigestTier(ctx context.Context, sess proto.Session, answer
 }
 
 // larkMirror carries the latest-turn and push-ledger checks into a retry without exposing either ledger to the module.
-func (s *Service) larkMirror(machine, session, label string, main bool, answer, turn string, delivery *schedule.TaskDelivery) assistantwire.LarkMirror {
+func (s *Service) larkMirror(machine, session, label string, main bool, answer, turn string, delivery *schedule.TaskDelivery, spaceTopics ...bool) assistantwire.LarkMirror {
 	group := !main && schedule.IsFeishuDelivery(delivery)
-	m := assistantwire.LarkMirror{
-		SessionRef: assistantwire.SessionRef{MachineID: machine, SessionID: session},
-		Main:       main,
-		Label:      label,
-		StillDue: func(ctx context.Context, pushes bool) bool {
-			if group && s.schedule().MayBeMain(ctx, session) || s.quietTaskTurn(ctx, machine, session) {
-				return false
-			}
-			if pushes && !group && s.channels().PushedLately(channel.Feishu, machine, session) {
-				return false
-			}
-			_, current, last, ok := s.channelLastTurnOf(ctx, machine, session)
-			return ok && current == answer && last == turn
-		},
-	}
+	spaceTopic := len(spaceTopics) > 0 && spaceTopics[0]
+	m := channelpace.NewLarkMirror(channelPorts{s}, machine, session, label, main, group, spaceTopic, answer, turn,
+		func(ctx context.Context) bool { return s.schedule().MayBeMain(ctx, session) })
 	if group {
 		m.ThreadChatID = delivery.ChatID
 		m.ThreadID = delivery.ThreadID
@@ -220,20 +232,6 @@ func (s *Service) agentDoneHead(ctx context.Context, machine, session, head stri
 	if !ok {
 		return head
 	}
-	mark := ""
-	switch {
-	case failed:
-		if rest, found := strings.CutPrefix(head, "⚠️"); found {
-			mark, head = "⚠️ ", strings.TrimSpace(rest)
-		}
-	case blocked:
-		if rest, found := strings.CutPrefix(head, "⏳"); found {
-			mark, head = "⏳ ", strings.TrimSpace(rest)
-		}
-	}
-	label := s.feishuDirection(ctx, t, s.feishuDirections(ctx)) + clip(oneLine(t.Title), 70)
-	if head != t.Title {
-		label += " · " + head
-	}
-	return mark + label
+	direction := s.feishuDirection(ctx, t, s.feishuDirections(ctx))
+	return donealert.TaskHead(head, t.Title, direction, failed, blocked)
 }

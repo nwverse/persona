@@ -21,7 +21,7 @@ import (
 )
 
 type mirrorDelivery struct {
-	id, ref, text string
+	id, ref, text, replyTo string
 }
 
 // mirrorPort models the Send contract: a successful ref replays its result
@@ -103,7 +103,7 @@ func (p *mirrorPort) Tell(ctx context.Context, id, replyTo, text, kind string) e
 func (p *mirrorPort) Send(_ context.Context, id, ref, text, kind, replyTo string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	msg := mirrorDelivery{id: id, ref: ref, text: text}
+	msg := mirrorDelivery{id: id, ref: ref, text: text, replyTo: replyTo}
 	p.attempts = append(p.attempts, msg)
 	if id == p.failOnce {
 		p.failOnce = ""
@@ -974,6 +974,114 @@ func TestMirrorCheckedOmitsAskedElsewhereForInternalRelays(t *testing.T) {
 				if got != wantHead+"\n\n"+answer {
 					t.Fatalf("mirrored text = %q, want %q", got, wantHead+"\n\n"+answer)
 				}
+			}
+		})
+	}
+}
+
+// retryGuardPort drives only the methods NewLarkMirror's StillDue closure calls.
+type retryGuardPort struct {
+	channelpace.NotifyPort
+	quiet, pushed bool
+	items         []proto.Item
+}
+
+func (p *retryGuardPort) QuietTaskTurn(context.Context, string, string) bool { return p.quiet }
+func (p *retryGuardPort) PushedLately(string, string, string) bool           { return p.pushed }
+func (p *retryGuardPort) Items(context.Context, string, string) ([]proto.Item, error) {
+	return p.items, nil
+}
+func (*retryGuardPort) WatchedMirror(context.Context, []proto.Item, string, string) bool {
+	return false
+}
+func (p *retryGuardPort) LastTurn(ctx context.Context, machine, session string) (string, string, string, bool) {
+	return channelpace.LastTurnOf(ctx, p, machine, session)
+}
+
+// NewLarkMirror carries the shared quiet, recent-push and current-turn guards into native retries.
+func TestNewLarkMirrorStillDueGuards(t *testing.T) {
+	answer, turn := "Background result", "a1"
+	tests := []struct {
+		name    string
+		group   bool
+		push    bool
+		mayMain bool
+		quiet   bool
+		pushed  bool
+		want    bool
+	}{
+		{name: "current turn due", want: true},
+		{name: "quiet turn stops", quiet: true},
+		{name: "recent push stops a topic retry", push: true, pushed: true, want: false},
+		{name: "group may be main stops", group: true, mayMain: true},
+		{name: "scheduled group skips the push ledger", group: true, push: true, pushed: true, want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &retryGuardPort{
+				items:  []proto.Item{answerItem("a1", answer)},
+				quiet:  tc.quiet,
+				pushed: tc.pushed,
+			}
+			m := channelpace.NewLarkMirror(p, "machine", "session", "", false, tc.group, !tc.group, answer, turn,
+				func(context.Context) bool { return tc.mayMain })
+			if got := m.StillDue(t.Context(), tc.push); got != tc.want {
+				t.Fatalf("StillDue = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	p := &retryGuardPort{items: []proto.Item{answerItem("a1", answer)}}
+	m := channelpace.NewLarkMirror(p, "machine", "session", "", false, false, true, "Other answer", turn, nil)
+	if m.StillDue(t.Context(), false) {
+		t.Fatal("a changed answer must not be retried under the old key")
+	}
+}
+
+// SpaceTopicForSession is the neutral Core gate; the channel module owns the authorized destination.
+type topicDestinationPort struct {
+	channelpace.NotifyPort
+	called       bool
+	chat, thread string
+	ok           bool
+}
+
+func (p *topicDestinationPort) AuthorizedTopicDestination(_ context.Context, machine, session, space string) (string, string, bool) {
+	p.called = true
+	if machine != "server" || session != "s1" || space != "research" {
+		return "", "", false
+	}
+	return p.chat, p.thread, p.ok
+}
+
+func TestSpaceTopicForSessionGate(t *testing.T) {
+	sess := proto.Session{Space: "research"}
+	for _, tc := range []struct {
+		name                string
+		main, task, noSpace bool
+		want                bool
+	}{
+		{name: "eligible", want: true},
+		{name: "main", main: true},
+		{name: "scheduled task", task: true},
+		{name: "no space", noSpace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &topicDestinationPort{chat: "oc_g", thread: "omt_g", ok: true}
+			s := sess
+			if tc.noSpace {
+				s.Space = ""
+			}
+			task := ""
+			if tc.task {
+				task = "t1"
+			}
+			chat, thread, ok := channelpace.SpaceTopicForSession(t.Context(), p, "server", "s1", task, tc.main, s)
+			if ok != tc.want || (tc.want && (chat != "oc_g" || thread != "omt_g")) {
+				t.Fatalf("destination = %q/%q ok=%v want %v", chat, thread, ok, tc.want)
+			}
+			if !tc.want && p.called {
+				t.Fatal("module seam must not be called for an ineligible turn")
 			}
 		})
 	}

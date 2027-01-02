@@ -2,6 +2,8 @@ package assistantwire
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -75,12 +77,40 @@ type LarkMirror struct {
 	// ThreadID selects an existing topic within it. Otherwise the first card opens a new one.
 	ThreadChatID FeishuChatID
 	ThreadID     FeishuThreadID
+	// TopicSpace is the domain space the target group is bound to for an explicit space-topic mirror. Retries
+	// re-check it against the live status so a rebind/unbind during the retry window stops delivery.
+	TopicSpace string
 }
 
 // LarkMirrorTurn is the finished turn that Core cleared to mirror. Question is the short question
 // that can appear on the card, while Asked and Turn are used for the delivery key.
 type LarkMirrorTurn struct {
 	Asked, Question, Answer, Turn string
+}
+
+// MirrorDedupInput is the byte input of the native mirror's application-level dedup uuid. The DM input (no thread
+// IDs) stays byte-identical to the historical key; a group/topic destination is appended so a DM and two topics for
+// the same turn cannot be silently deduplicated into one Feishu post.
+func MirrorDedupInput(to LarkMirror, turn LarkMirrorTurn) string {
+	input := to.MachineID + "\x00" + to.SessionID + "\x00" + turn.Turn + "\x00" + turn.Asked + "\x00" + turn.Answer
+	if to.ThreadChatID != "" || to.ThreadID != "" {
+		input += "\x00" + string(to.ThreadChatID) + "\x00" + string(to.ThreadID)
+	}
+	return input
+}
+
+// MirrorGroupAllowed says whether a group/topic mirror may be posted or retried against the live Feishu status. The
+// hub lists the paired DM alongside groups; an explicit group target never selects the DM. A space-topic mirror also
+// requires the group to still be bound to the captured space, so a rebind/unbind during the retry window stops delivery.
+func MirrorGroupAllowed(st FeishuStatus, to LarkMirror) bool {
+	chat := string(to.ThreadChatID)
+	known := to.ThreadID != "" || st.OwnerChatID != "" || st.HomeChat == chat ||
+		st.TopicTodoModes[chat].Valid() || st.TopicSpaces[chat] != ""
+	if !to.Main && st.Ready && known && chat != "" &&
+		to.ThreadChatID != st.OwnerChatID && slices.Contains(st.Chats, chat) {
+		return to.TopicSpace == "" || strings.TrimSpace(st.TopicSpaces[chat]) == to.TopicSpace
+	}
+	return false
 }
 
 // LarkAgentDone is the visible content and reply title of a finished Agent notice cleared by Core.
