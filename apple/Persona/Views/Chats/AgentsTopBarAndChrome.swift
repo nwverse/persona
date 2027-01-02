@@ -468,13 +468,14 @@ struct AgentsTopBar: View, Equatable {
     @Environment(\.tabIsActive) private var tabIsActive
     let shell: ShellState
     var menuActions: AgentsListMenu.Actions
+    var header: AgentsHeader? = nil
     var searching = false
     var newSession: () -> Void // sets the page's state: the same each time
 
     /// The bar holds the list's options menu: built again with the page (a new `newSession` each time), an open menu
     /// went back to its top (see `ShellSwitch`).
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.shell === b.shell && a.menuActions === b.menuActions && a.searching == b.searching
+        a.shell === b.shell && a.menuActions === b.menuActions && a.header === b.header && a.searching == b.searching
     }
 
     var usesPhoneChatBar: Bool {
@@ -498,23 +499,42 @@ struct AgentsTopBar: View, Equatable {
         #endif
     }
 
+    /// Keep the capture mark hidden whenever an outer opacity transition (`AgentsTopBarFade` during search rise/cancel
+    /// or `ShellBarAtRest` during a pager slide) is active; fading a capture host does not composite its secure cover
+    /// as a group (`docs/lessons/ios.md` "What a screenshot leaves out").
     nonisolated static func showsPhoneStatusBarMark(
         tabIsActive: Bool,
         searching: Bool,
+        headerFloating: Bool = false,
+        headerUp: Bool = false,
         moreShown: Bool,
         pinShown: Bool,
-        drawerIsOut: Bool
+        drawerIsOut: Bool,
+        pagerMoving: Bool = false,
+        pagerLingering: Bool = false,
+        standIn: Bool = false,
+        onAgentsSlot: Bool = true
     ) -> Bool {
-        tabIsActive && !searching && !moreShown && !pinShown && !drawerIsOut
+        tabIsActive && !searching && !headerFloating && !headerUp && !moreShown && !pinShown && !drawerIsOut
+            && !pagerMoving && !pagerLingering && !standIn && onAgentsSlot
     }
 
     private var showsPhoneStatusBarMark: Bool {
-        Self.showsPhoneStatusBarMark(
+        let pager = shell.pager
+        let standIn = !shell.tabBar && pager.standsIn(rail: railEdge != nil)
+        let onAgentsSlot = shell.page == 1 && pager.page == shell.slot(for: 1)
+        return Self.showsPhoneStatusBarMark(
             tabIsActive: tabIsActive,
             searching: searching,
+            headerFloating: header?.floating == true,
+            headerUp: header?.up == true,
             moreShown: shell.moreShown,
             pinShown: shell.pinShown != nil,
-            drawerIsOut: shell.drawer.isOut
+            drawerIsOut: shell.drawer.isOut,
+            pagerMoving: pager.moving,
+            pagerLingering: pager.lingering,
+            standIn: standIn,
+            onAgentsSlot: onAgentsSlot
         )
     }
 

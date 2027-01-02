@@ -40,6 +40,15 @@ import Vision
         #expect(!AgentsTopBar.showsPhoneStatusBarMark(
             tabIsActive: true, searching: true, moreShown: false, pinShown: false, drawerIsOut: false
         ))
+        // Search-cancel transition: searching is already false while AgentsTopBarFade is still restoring the bar.
+        #expect(!AgentsTopBar.showsPhoneStatusBarMark(
+            tabIsActive: true, searching: false, headerFloating: true, headerUp: false,
+            moreShown: false, pinShown: false, drawerIsOut: false
+        ))
+        #expect(!AgentsTopBar.showsPhoneStatusBarMark(
+            tabIsActive: true, searching: false, headerFloating: false, headerUp: true,
+            moreShown: false, pinShown: false, drawerIsOut: false
+        ))
         #expect(!AgentsTopBar.showsPhoneStatusBarMark(
             tabIsActive: true, searching: false, moreShown: true, pinShown: false, drawerIsOut: false
         ))
@@ -48,6 +57,23 @@ import Vision
         ))
         #expect(!AgentsTopBar.showsPhoneStatusBarMark(
             tabIsActive: true, searching: false, moreShown: false, pinShown: false, drawerIsOut: true
+        ))
+        // Pager slide / stand-in transitions: ShellBarAtRest fades the bar or slides it off the Agents slot.
+        #expect(!AgentsTopBar.showsPhoneStatusBarMark(
+            tabIsActive: true, searching: false, moreShown: false, pinShown: false, drawerIsOut: false,
+            pagerMoving: true
+        ))
+        #expect(!AgentsTopBar.showsPhoneStatusBarMark(
+            tabIsActive: true, searching: false, moreShown: false, pinShown: false, drawerIsOut: false,
+            pagerLingering: true
+        ))
+        #expect(!AgentsTopBar.showsPhoneStatusBarMark(
+            tabIsActive: true, searching: false, moreShown: false, pinShown: false, drawerIsOut: false,
+            standIn: true
+        ))
+        #expect(!AgentsTopBar.showsPhoneStatusBarMark(
+            tabIsActive: true, searching: false, moreShown: false, pinShown: false, drawerIsOut: false,
+            onAgentsSlot: false
         ))
     }
 
@@ -94,8 +120,14 @@ import Vision
         #expect(phoneBranchBody.contains(".agentsTopBarScreenshotMark(visible: showsPhoneStatusBarMark)"))
         #expect(phoneBranchBody.contains("AssistantTopBar.height"))
 
-        // Screenshot mark helper delegates to `.phoneScreenshotStatusBarMark`.
+        // Screenshot mark helper delegates to `.phoneScreenshotStatusBarMark` and gates on at-rest header/pager state.
         #expect(topBarSource.contains("phoneScreenshotStatusBarMark(visible: visible)"))
+        #expect(topBarSource.contains("headerFloating: header?.floating == true"))
+        #expect(topBarSource.contains("headerUp: header?.up == true"))
+        #expect(topBarSource.contains("pagerMoving: pager.moving"))
+        #expect(topBarSource.contains("pagerLingering: pager.lingering"))
+        #expect(topBarSource.contains("standIn: standIn"))
+        #expect(chatsSource.contains("AgentsTopBar(shell: shell, menuActions: menuActions, header: header, searching: searching)"))
     }
 
     private func automation(_ enabled: Bool) throws {
@@ -212,12 +244,12 @@ import Vision
         shell.phoneChats = true
         let menuActions = AgentsListMenu.Actions()
 
-        func capture(bannerEnabled: Bool, style: UIUserInterfaceStyle, searching: Bool = false, tabIsActive: Bool = true, label: String) async throws -> UIImage {
+        func capture(bannerEnabled: Bool, style: UIUserInterfaceStyle, header: AgentsHeader? = nil, searching: Bool = false, tabIsActive: Bool = true, label: String) async throws -> UIImage {
             defaults.set(bannerEnabled, forKey: ScreenshotBannerPrefs.enabledKey)
             let view = Theme.groupedPage
                 .ignoresSafeArea()
                 .overlay(alignment: .top) {
-                    AgentsTopBar(shell: shell, menuActions: menuActions, searching: searching) {}
+                    AgentsTopBar(shell: shell, menuActions: menuActions, header: header, searching: searching) {}
                 }
                 .environment(model)
                 .environment(\.shell, shell)
@@ -281,6 +313,13 @@ import Vision
         let searchingWords = try statusBarText(in: searchingImage)
         #expect(!searchingWords.contains { $0.localizedCaseInsensitiveContains("nwverse") || $0.localizedCaseInsensitiveContains("persona") },
                 "searching must hide status bar mark: \(searchingWords)")
+
+        let cancelingHeader = AgentsHeader()
+        cancelingHeader.floating = true
+        let cancelingImage = try await capture(bannerEnabled: true, style: .light, header: cancelingHeader, searching: false, label: "capture-agents-canceling-light")
+        let cancelingWords = try statusBarText(in: cancelingImage)
+        #expect(!cancelingWords.contains { $0.localizedCaseInsensitiveContains("nwverse") || $0.localizedCaseInsensitiveContains("persona") },
+                "search-cancel transition (floating header) must hide status bar mark: \(cancelingWords)")
 
         let inactiveImage = try await capture(bannerEnabled: true, style: .light, tabIsActive: false, label: "capture-agents-inactive-light")
         let inactiveWords = try statusBarText(in: inactiveImage)
