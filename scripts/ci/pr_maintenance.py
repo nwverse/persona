@@ -144,14 +144,7 @@ def classify_missed_review_pr(
     if not matching:
         return "dispatch_review", f"no '{CHECK_RUN_NAME}' check run on {head_sha[:12]}"
 
-    latest = max(
-        matching,
-        key=lambda cr: (
-            str(cr.get("completed_at") or ""),
-            str(cr.get("started_at") or ""),
-            int(cr.get("id") or 0),
-        ),
-    )
+    latest = max(matching, key=ai_review_merge.check_run_recency_key)
     status = str(latest.get("status") or "").lower()
     conclusion = str(latest.get("conclusion") or "").lower()
 

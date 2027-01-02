@@ -525,14 +525,13 @@ class GitHubAppClient:
         thread_id: str,
         *,
         reply_body: str | None = None,
-        already_replied: bool = False,
     ) -> bool:
         """Reply to a fixed review thread (best-effort) and resolve it if integration permissions allow.
 
         Returns True when GraphQL `resolveReviewThread` succeeded, False when degraded due to
         integration `FORBIDDEN` / permission refusal.
         """
-        if reply_body and not already_replied:
+        if reply_body:
             reply_mutation = """
             mutation($threadId: ID!, $body: String!) {
               addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) {

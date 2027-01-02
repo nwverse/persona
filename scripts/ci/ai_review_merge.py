@@ -174,6 +174,15 @@ def has_unresolved_changes_requested(reviews: list[dict[str, Any]], head_sha: st
     return False
 
 
+def check_run_recency_key(cr: dict[str, Any]) -> tuple[int, str, str]:
+    """Order check runs so newer in-progress/queued reruns always supersede older completed runs."""
+    return (
+        int(cr.get("id") or 0),
+        str(cr.get("started_at") or ""),
+        str(cr.get("completed_at") or ""),
+    )
+
+
 def evaluate_ma_review_check(check_runs: list[dict[str, Any]], head_sha: str) -> tuple[bool, str]:
     """Verify the latest `MA Review` check run on `head_sha` completed with conclusion `success`."""
     matching = [
@@ -185,14 +194,7 @@ def evaluate_ma_review_check(check_runs: list[dict[str, Any]], head_sha: str) ->
     ]
     if not matching:
         return False, f"no '{CHECK_RUN_NAME}' check run found on {head_sha[:12]}"
-    latest = max(
-        matching,
-        key=lambda cr: (
-            str(cr.get("completed_at") or ""),
-            str(cr.get("started_at") or ""),
-            int(cr.get("id") or 0),
-        ),
-    )
+    latest = max(matching, key=check_run_recency_key)
     status = str(latest.get("status") or "").lower()
     conclusion = str(latest.get("conclusion") or "").lower()
     if status == "completed" and conclusion == "success":
@@ -216,7 +218,7 @@ def classify_required_checks(
     latest_checks: dict[str, tuple[str, str]] = {}
     for cr in sorted(
         (c for c in check_runs if isinstance(c, dict)),
-        key=lambda c: (str(c.get("completed_at") or ""), str(c.get("started_at") or ""), int(c.get("id") or 0)),
+        key=check_run_recency_key,
     ):
         name = str(cr.get("name") or "")
         if not name:
@@ -838,7 +840,12 @@ def _dispatch_post_merge_workflows(
             gh.dispatch_workflow(
                 config.extensions_publish_workflow,
                 ref=base_branch,
-                inputs={"phase": "packages", "mode": "versions"},
+                inputs={
+                    "phase": "packages",
+                    "mode": "versions",
+                    "confirm_cutover": "true",
+                    "publish_catalog": "true",
+                },
             )
             dispatched.append(config.extensions_publish_workflow)
         except MergeGateError as err:

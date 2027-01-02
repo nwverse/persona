@@ -465,8 +465,70 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         self.assertEqual(res["action"], "merged")
         self.assertEqual(
             gh.dispatched_workflows,
-            [("extensions-publish.yml", "main", {"phase": "packages", "mode": "versions"})],
+            [
+                (
+                    "extensions-publish.yml",
+                    "main",
+                    {
+                        "phase": "packages",
+                        "mode": "versions",
+                        "confirm_cutover": "true",
+                        "publish_catalog": "true",
+                    },
+                )
+            ],
         )
+
+    def test_newer_in_progress_check_run_supersedes_older_completed_success(self):
+        # An older completed success must NOT mask a newer in-progress rerun whose completed_at is None.
+        runs = [
+            {
+                "id": 100,
+                "name": "MA Review",
+                "head_sha": HEAD_SHA,
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2027-01-02T01:00:00Z",
+                "completed_at": "2027-01-02T01:05:00Z",
+            },
+            {
+                "id": 200,
+                "name": "MA Review",
+                "head_sha": HEAD_SHA,
+                "status": "in_progress",
+                "conclusion": None,
+                "started_at": "2027-01-02T02:00:00Z",
+                "completed_at": None,
+            },
+            {
+                "id": 101,
+                "name": "CI required",
+                "head_sha": HEAD_SHA,
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": "2027-01-02T01:00:00Z",
+                "completed_at": "2027-01-02T01:06:00Z",
+            },
+            {
+                "id": 201,
+                "name": "CI required",
+                "head_sha": HEAD_SHA,
+                "status": "queued",
+                "conclusion": None,
+                "started_at": "2027-01-02T02:00:00Z",
+                "completed_at": None,
+            },
+        ]
+        ma_ok, _ = ai_review_merge.evaluate_ma_review_check(runs, HEAD_SHA)
+        self.assertFalse(ma_ok)
+        req_state, _ = ai_review_merge.classify_required_checks(runs, [], ("CI required",))
+        self.assertEqual(req_state, "pending")
+        action, _ = pr_maintenance.classify_missed_review_pr(
+            make_pr(),
+            runs,
+            now=datetime(2027, 1, 2, 3, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(action, "skip")
 
     def test_toctou_revalidation_blocks_when_base_moves_or_changes_requested_arrives(self):
         # 1) Base moves while public gates run.

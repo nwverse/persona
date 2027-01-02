@@ -59,6 +59,13 @@ The status is a repository writer's attestation of local-runner evidence, not an
 check. The watcher reads it directly from GitHub immediately before invoking the exact-head merge wrapper; it
 never manufactures this status from its own lightweight checks. Other repositories retain their configured gates.
 
+### CI-native AI Review, exact-head auto-merge, and scheduled PR maintenance (#53194)
+
+In addition to the local maintainer watcher above (`scripts/operations/pr_watch.py`), `.github/workflows/ai-review.yml` and `.github/workflows/pr-maintenance.yml` provide CI-native review, exact-head auto-merge, and scheduled PR maintenance from the trusted default branch (zero PR code execution on the runner, zero write tokens in the Ark sandbox):
+
+- **Exact-head auto-merge (`scripts/ci/ai_review_merge.py`)**: Gated on `AI_REVIEW_AUTO_MERGE_ENABLED == 'true'` and a clean `MA Review` pass. In CI mode, the repository's branch ruleset enforces hosted `CI required` alongside the review check, so `persona/local-gate` writer attestation is optional (`AI_REVIEW_REQUIRE_LOCAL_GATE=true` opts back in for repositories that require local-runner attestation). Public repository gates (`scripts/privacy_check.py`, `scripts/ci/changed_ratchets.py`, and optional `scripts/ci/merge_wire_types.py`) run against fetched immutable Git objects before merging or enabling native GitHub auto-merge.
+- **14-day stale PR cleanup (`scripts/ci/pr_maintenance.py`)**: Runs on a schedule (`schedule` + `workflow_dispatch`, never `pull_request_target`) and closes any open PR (including drafts) with no activity for 14 days (`STALE_DAYS`, default `14`) unless exempted by the `ma-skip` label, re-reading live PR state via REST immediately before writing labels, posting the idempotent notice (`<!-- personaside-bot:stale-close -->`), and closing without merging. This scheduled 14-day policy is distinct from `pr_watch.py`'s local opt-in 7-day non-draft `close_stale` policy above.
+
 ## Closing PRs after a week without progress
 
 A non-draft PR with no substantive progress for **more than seven days** is marked `stale`, told in English that it is being closed for long inactivity, and then closed without merging. New commits, reviews, contributor comments, publication of a newly found failure, or an automatic repair publication reset the interval. Polling, retrying an already recorded failure, and writing local retry counters do not. A fork PR with a published continuation is left to that continuation instead of being closed. The `close_stale` repository switch is an explicit local opt-in; dry runs and review-only examples do not close PRs.
