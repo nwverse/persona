@@ -129,9 +129,10 @@ extension AgentsList {
             let seen = stay ? rows.filter { order.isHeldSeen($0) && $0.key != open }.map(\.key) : []
             // As the quick filters count: not a subtask that is a row only because its parent is not drawn.
             let counted = rows.filter { !$0.isNestedSubtask && !(stay && order.isHeldSeen($0)) }.count
-            // While the Needs you section is drawn, the residual `needs` rows are the ones it leaves out: count them
-            // from the loaded list, never the hub's global Needs you total.
-            let loadedNeedsCount = isNeedsPhase && !needsYou.isEmpty && query.isEmpty
+            // In the non-search `needs` bucket, the residual rows are hidden sessions the Needs you section leaves out:
+            // count them from the loaded list whether or not `needsYou` has a row, never the hub's global Needs you
+            // total.
+            let loadedNeedsCount = isNeedsPhase && query.isEmpty
             if !rows.isEmpty {
                 listSection(foldable: true) {
                     if isFolded(id) {

@@ -1980,14 +1980,14 @@ nonisolated extension AgentsNeedsYou {
     }
 
     /// The rows of By Status's `needs` phase bucket that the Needs you section (`needsYouSection`, drawn after Error
-    /// as the phases go, #19617) does not already show. When that section is not drawn (`needsYou` empty, or searching
-    /// with `query` non-empty) every phase row is returned. When it is drawn, a phase row whose session the section
-    /// represents — its own row (`key`), or a card under another row (`card.sessionKey`, a folded child or side) — is
-    /// left out, so no session is listed twice and no second Needs you total is drawn. The only unrepresented phase
-    /// row kept is a hidden session shown by Show hidden sessions; an all-held or archived session has no Needs you
-    /// row because it is suppressed, and must not reappear in the phase total.
+    /// as the phases go, #19617) does not already show. While searching (`query` non-empty) every phase row is
+    /// returned. Otherwise, whether or not `needsYou` has a row, only phase rows the section does not represent — its
+    /// own row (`key`), or a card under another row (`card.sessionKey`, a folded child or side) — and that are hidden
+    /// sessions shown by Show hidden sessions are kept: no ordinary waiting row is listed twice, and an all-held or
+    /// archived session, which has no Needs you row because it is suppressed, never reappears in the phase bucket or
+    /// its total.
     static func stateNeedsPhaseRows(_ phaseRows: [Session], needsYou: [Row], query: String) -> [Session] {
-        guard !needsYou.isEmpty, query.isEmpty else { return phaseRows }
+        guard query.isEmpty else { return phaseRows }
         var represented = Set<SessionKey>()
         for row in needsYou {
             represented.insert(row.key)
