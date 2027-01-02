@@ -640,6 +640,12 @@ func resolveLiveTargets(ctx context.Context, opts targetOpts) (backup.Target, ba
 		return devHub, devMgr, true, nil
 	}
 
+	// Explicit --manager-database-url always takes precedence over inferred move-state discovery:
+	// never silently discard an operator-supplied manager target in favor of shared hub tables.
+	if opts.managerDatabaseURL != "" {
+		return hub, mgr, true, nil
+	}
+
 	// Authoritative ownership check from manager.json move marker and DB manager_moved records.
 	own := managerconf.ReadOwnDatabase(opts.home)
 	if !own.Moved.IsZero() {
@@ -651,14 +657,22 @@ func resolveLiveTargets(ctx context.Context, opts targetOpts) (backup.Target, ba
 		return backup.Target{}, backup.Target{}, false, err
 	}
 	if hubMovedOut {
-		// Hub DB recorded manager_moved='out': manager data left the hub DB, so use the separate target
-		// (and verify it actually exists rather than falling back to stale hub tables).
+		// Hub DB recorded manager_moved='out' while manager.json lacks moved_to_own_database:
+		// verify the inferred manager database both exists and proves moved-in ownership
+		// (manager_moved direction='in') before selecting it.
 		exists, existsErr := backup.DatabaseExists(ctx, mgr, mgr.Database)
 		if existsErr != nil {
 			return backup.Target{}, backup.Target{}, false, existsErr
 		}
 		if !exists {
 			return backup.Target{}, backup.Target{}, false, fmt.Errorf("manager data moved out of hub database %q, but manager database %q does not exist; pass --manager-database-url", hub.Database, mgr.Database)
+		}
+		mgrMovedIn, inErr := managerMovedIn(ctx, mgr)
+		if inErr != nil {
+			return backup.Target{}, backup.Target{}, false, inErr
+		}
+		if !mgrMovedIn {
+			return backup.Target{}, backup.Target{}, false, fmt.Errorf("manager data moved out of hub database %q, but inferred manager database %q has no manager_moved='in' record; restore managers/assistant/manager.json or pass --manager-database-url", hub.Database, mgr.Database)
 		}
 		return hub, mgr, true, nil
 	}

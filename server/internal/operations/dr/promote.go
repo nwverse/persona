@@ -36,6 +36,7 @@ const (
 
 	defaultPGPromoteWaitSec = 60
 	maxPGPromoteWaitSec     = 300
+	promoteEventTagTimeout  = 5 * time.Second
 )
 
 type promoteOpts struct {
@@ -582,9 +583,9 @@ func promoteInPlace(ctx context.Context, opts promoteOpts) (promoteResult, error
 		if pErr != nil {
 			return promoteResult{}, fmt.Errorf("promote manager database: %w", pErr)
 		}
-		// Best-effort post-commit audit tagging: never abort hub fencing or report
-		// failure after the manager promotion transaction has already committed.
-		_ = tagDRPromoteMode(ctx, mgrTarget, "manager", mRes.EventSeq, promoteModeInPlace)
+		// Best-effort post-commit audit tagging with a short bounded timeout so a
+		// stalled update cannot consume the command context needed for hub fencing.
+		tagPromoteEventModeBestEffort(ctx, mgrTarget, "manager", mRes.EventSeq, promoteModeInPlace)
 		mgrPromoteRes = &mRes
 	}
 
@@ -602,7 +603,7 @@ func promoteInPlace(ctx context.Context, opts promoteOpts) (promoteResult, error
 			hubDB.Close()
 			return promoteResult{}, fmt.Errorf("promote combined manager tables: %w", pErr)
 		}
-		_ = tagDRPromoteMode(ctx, hubTarget, "manager", mRes.EventSeq, promoteModeInPlace)
+		tagPromoteEventModeBestEffort(ctx, hubTarget, "manager", mRes.EventSeq, promoteModeInPlace)
 		mgrPromoteRes = &mRes
 	}
 	hubPromoteRes, pErr := hubDB.PromoteHubDBTx(ctx, promoteRef, opts.selfHubID, operator, reason, "")
@@ -610,7 +611,7 @@ func promoteInPlace(ctx context.Context, opts promoteOpts) (promoteResult, error
 	if pErr != nil {
 		return promoteResult{}, fmt.Errorf("promote hub database: %w", pErr)
 	}
-	_ = tagDRPromoteMode(ctx, hubTarget, "hub", hubPromoteRes.EventSeq, promoteModeInPlace)
+	tagPromoteEventModeBestEffort(ctx, hubTarget, "hub", hubPromoteRes.EventSeq, promoteModeInPlace)
 
 	// Phase 4: Apply optional TLS changes in --home.
 	tlsPin := existingTLSPin
@@ -651,6 +652,12 @@ func promoteInPlace(ctx context.Context, opts promoteOpts) (promoteResult, error
 		PGPromoted:          pgPromoted,
 		QuarantineActive:    true,
 	}, nil
+}
+
+func tagPromoteEventModeBestEffort(ctx context.Context, target backup.Target, part string, seq int64, mode string) {
+	tCtx, cancel := context.WithTimeout(ctx, promoteEventTagTimeout)
+	defer cancel()
+	_ = tagDRPromoteMode(tCtx, target, part, seq, mode)
 }
 
 func tagPromoteEventMode(ctx context.Context, target backup.Target, part string, seq int64, mode string) error {

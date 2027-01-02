@@ -1263,7 +1263,10 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 	// also verifying that a post-commit event-mode tagging error does NOT abort hub fencing or fail the promotion.
 	origTagMode := tagDRPromoteMode
 	var tagCalls atomic.Int64
-	tagDRPromoteMode = func(context.Context, backup.Target, string, int64, string) error {
+	tagDRPromoteMode = func(tCtx context.Context, _ backup.Target, _ string, _ int64, _ string) error {
+		if dl, ok := tCtx.Deadline(); !ok || time.Until(dl) > promoteEventTagTimeout+time.Second {
+			t.Errorf("expected short bounded deadline <= %s on post-commit event tag context, got ok=%t rem=%s", promoteEventTagTimeout, ok, time.Until(dl))
+		}
 		tagCalls.Add(1)
 		return context.DeadlineExceeded
 	}
@@ -1418,5 +1421,31 @@ func TestDRPromoteInPlaceSplitAndCombinedRealPG(t *testing.T) {
 	err = Run(ctx, []string{"promote", "--in-place", "--home", combHome, "--json"}, &out, &errOut)
 	if err == nil || !strings.Contains(err.Error(), "moved out") {
 		t.Fatalf("expected refusal via --home when hub DB has manager_moved='out' and separate manager DB is missing, got %v", err)
+	}
+
+	// F3. Post-move hub DB (manager_moved='out') with an existing inferred separate DB that lacks
+	//     manager_moved='in' (e.g., stale/unrelated DB under the derived name) must fail closed.
+	out.Reset()
+	errOut.Reset()
+	err = Run(ctx, []string{"promote", "--in-place", "--home", preMoveHome, "--json"}, &out, &errOut)
+	if err == nil || !strings.Contains(err.Error(), "manager_moved='in'") {
+		t.Fatalf("expected refusal when inferred manager DB lacks manager_moved='in', got %v", err)
+	}
+
+	// F4. Explicit --manager-database-url (with --home and no --database-url) must be honored rather
+	//     than silently discarded even when the explicit target has no manager_moved='in' row.
+	out.Reset()
+	errOut.Reset()
+	if err := Run(ctx, []string{"promote", "--in-place", "--home", preMoveHome, "--manager-database-url", preMoveURL, "--operator", "ops-explicit-mgr", "--json"}, &out, &errOut); err != nil {
+		t.Fatalf("in-place promote with explicit --manager-database-url failed: %v stderr=%s", err, errOut.String())
+	}
+	provCheck2, err := db.AttachReadOnly(ctx, preMoveURL, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provQ2, err := provCheck2.GetDRQuarantineFor(ctx, "manager")
+	provCheck2.Close()
+	if err != nil || !provQ2.Active {
+		t.Fatalf("explicit --manager-database-url target must be quarantined, got %+v err=%v", provQ2, err)
 	}
 }
