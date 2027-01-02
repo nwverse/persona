@@ -138,6 +138,7 @@ func (c *Chat) startMainLocked(ctx context.Context, p assistantwire.StartParams)
 		}
 		return proto.Session{}, err
 	}
+	defer c.setCommittingMain(sess.SessionID)()
 	if external {
 		kept, persisted := c.models.ModelPickOf(ctx, sess.MachineID, sess.SessionID)
 		if sess.SessionID != p.NewSessionID || !persisted || kept != *carried ||

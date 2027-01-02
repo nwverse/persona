@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/modapi"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -521,5 +522,115 @@ func TestContextRecallByMessageSource(t *testing.T) {
 				logs = nil
 			})
 		}
+	}
+}
+
+type mainTurn1Hub struct {
+	*kbVisitorHub
+	onAssistantSend func(ctx context.Context, device string, params json.RawMessage) (json.RawMessage, error)
+}
+
+func (h *mainTurn1Hub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
+	if call.Method == assistant.DeviceAssistantSend && h.onAssistantSend != nil {
+		return h.onAssistantSend(ctx, call.Device, call.Params)
+	}
+	return h.kbVisitorHub.DeviceCall(ctx, call)
+}
+
+// A newly started or replacement main conversation whose turn-1 assistant.context arrives while
+// startConversationOn is still in flight (before mainchat commits cfg.Main) must resolve as main on
+// turn 1 instead of falling back to Ordinary=true and invalidating sections on turn 2 (#53609).
+func TestNewMainChatTurn1DoesNotFallbackToOrdinaryOrInvalidateTurn2(t *testing.T) {
+	const machine = "server"
+	for _, tc := range []struct {
+		name         string
+		runtimeID    string
+		preassigned  bool
+		directPrompt bool
+	}{
+		{name: "direct_runtime_chosen_id", runtimeID: "agy-new-main-turn1", directPrompt: true},
+		{name: "direct_preassigned_id", runtimeID: "main-preassigned-1", preassigned: true, directPrompt: true},
+		{name: "standard_runtime_chosen_id", runtimeID: "agy-std-main-turn1", directPrompt: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := &firstTurnStore{MemStore: &platformtest.MemStore{}}
+			must(t, store.PutSetting(ctx, settings.ProfileKey, map[string]any{
+				"machine_id":    machine,
+				"main":          "",
+				"former":        []map[string]any{{"machine_id": machine, "session_id": "old-main"}},
+				"prompt_direct": tc.directPrompt,
+				"zone":          "UTC",
+			}))
+			fleet := newFleetTestHub(false, assistant.Device{ID: machine, Home: "/home/user", Online: true, Reachable: true})
+			fleet.whole = map[string]bool{machine: true}
+			fleet.sessions[machine] = []proto.Session{{
+				MachineID: machine,
+				SessionID: "existing-side",
+				Assistant: true,
+				Title:     "Existing side chat",
+				Cwd:       "/home/user/.persona/assistant",
+			}}
+			baseHub := &kbVisitorHub{trustSettingsTestHub: fleet.trustSettingsTestHub, during: map[string]func(){}}
+
+			var s *assistant.Service
+			var turn1Text, sideDuringStartText string
+			hub := &mainTurn1Hub{
+				kbVisitorHub: baseHub,
+				onAssistantSend: func(callCtx context.Context, device string, raw json.RawMessage) (json.RawMessage, error) {
+					var params map[string]any
+					_ = json.Unmarshal(raw, &params)
+					sid := tc.runtimeID
+					if tc.preassigned {
+						if given, _ := params["new_session_id"].(string); given != "" {
+							sid = given
+						}
+					}
+					turn1Text = requestContextText(t, s, callCtx, device, sid, "/home/user/.persona/assistant", "hello")
+					sideDuringStartText = requestContextText(t, s, callCtx, device, "existing-side", "/home/user/.persona/assistant", "status")
+					return json.Marshal(map[string]any{"session_id": sid})
+				},
+			}
+			s = assistant.New(assistant.Options{
+				Hub:     hub,
+				Devices: firstTurnDevices{fleetTestDevices: &fleetTestDevices{hub: fleet}, hub: baseHub},
+				Store:   func() assistant.Store { return store },
+				Modules: []modapi.Module{},
+				Logf:    t.Logf,
+			})
+			t.Cleanup(s.Close)
+
+			sess, err := s.Start(ctx, assistant.StartParams{Main: true, Text: "hello"})
+			if err != nil {
+				t.Fatalf("Start(Main): %v", err)
+			}
+			isMainHeader := func(text string) bool {
+				return strings.Contains(text, "**这是主对话**") || strings.Contains(text, "**This is the main conversation**")
+			}
+			if !isMainHeader(turn1Text) {
+				t.Fatalf("turn 1 did not render main-chat header (fell back to Ordinary):\n%s", turn1Text)
+			}
+			if strings.Contains(turn1Text, "普通对话") || strings.Contains(turn1Text, "ordinary conversation") {
+				t.Fatalf("turn 1 fell back to Ordinary:\n%s", turn1Text)
+			}
+			if tc.directPrompt && strings.Contains(turn1Text, "- 在线的电脑：") {
+				t.Fatalf("direct main turn 1 leaked full ordinary snapshot sections:\n%s", turn1Text)
+			}
+			if isMainHeader(sideDuringStartText) {
+				t.Fatalf("existing side chat was misclassified as main during in-flight main start:\n%s", sideDuringStartText)
+			}
+
+			// Turn 2 after cfg.Main is committed must not invalidate any sections from turn 1
+			// and must skip attaching a clock-only delta when nothing semantically changed.
+			turn2Text := requestContextText(t, s, ctx, machine, sess.SessionID, "/home/user/.persona/assistant", "follow up")
+			_, seen := sessionassistant.ContextDelta(nil, turn1Text)
+			delta, _ := sessionassistant.ContextDelta(seen, turn2Text)
+			if strings.Contains(delta, "这份快照里已经没有的段落") {
+				t.Fatalf("turn 2 invalidated turn-1 sections:\nturn1:\n%s\nturn2:\n%s\ndelta:\n%s", turn1Text, turn2Text, delta)
+			}
+			if delta != "" {
+				t.Fatalf("unchanged turn 2 emitted unexpected snapshot delta:\nturn1:\n%s\nturn2:\n%s\ndelta:\n%s", turn1Text, turn2Text, delta)
+			}
+		})
 	}
 }

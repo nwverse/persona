@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/titleguard"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -86,7 +87,7 @@ const (
 
 // isMain: id is the main conversation (the assistant's machine is not checked: session ids are unique).
 func (s *Service) isMain(ctx context.Context, id string) bool {
-	return id != "" && s.settings(ctx).Main == id
+	return id != "" && (s.settings(ctx).Main == id || sessionauth.InFlightMain(ctx, id))
 }
 
 // titleNew notes a conversation the hub just started, to name it after its first turn. A pending title is not

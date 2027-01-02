@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -35,19 +37,31 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// viewErrors and ackViewErrors delegate to viewsComp (views/view_errors.go).
-func (s *Service) viewErrors(ctx context.Context, p ContextParams) (string, []assistantwire.ViewErrorReceipt) {
-	return s.viewsComp().ViewErrors(ctx, p)
-}
-func (s *Service) ackViewErrors(ctx context.Context, p ContextParams) {
-	s.viewsComp().AckViewErrors(ctx, p)
-}
-
 func (s *Service) compactionProfile(ctx context.Context, p ContextParams) compaction.CompactionProfile {
 	_ = s.ensureTodosLoaded(ctx)
 	_, worker := s.book().ActiveTodo([2]string{p.MachineID, p.SessionID})
 	seat, ok := s.activeSupervisor(ctx, p.SessionID)
-	return compaction.Select(worker || (ok && seat.IsSpace()) || s.settings(ctx).Lists.Has(p.SessionID) || s.isMain(ctx, p.SessionID) || s.isLeader(ctx, p.SessionID) || s.isBackgroundSession(ctx, p.SessionID) || s.ordinarySideEligible(ctx, p.SessionID))
+	main := s.isMain(ctx, p.SessionID) || (p.SessionID == "" && s.isMainForContext(ctx, p, false))
+	return compaction.Select(worker || (ok && seat.IsSpace()) || s.settings(ctx).Lists.Has(p.SessionID) || main || s.isLeader(ctx, p.SessionID) || s.isBackgroundSession(ctx, p.SessionID) || s.ordinarySideEligible(ctx, p.SessionID))
+}
+
+func (s *Service) isMainForContext(ctx context.Context, p ContextParams, background bool) bool {
+	cfg := s.settings(ctx)
+	machine, cwd := cmp.Or(p.MachineID, cfg.MachineID), strings.TrimSpace(p.Cwd)
+	return !background && s.startingAssistants.ResolveMainContext(s.canonical(machine), p.SessionID, s.isMain(ctx, p.SessionID),
+		p.SessionID != "" && s.main.Load() != nil && s.main.Load().IsCommittingMain(p.SessionID),
+		cwd != "" && runSpace(proto.Session{Cwd: cwd}) != "", func() bool {
+			seat, seatOK := s.activeSupervisor(ctx, p.SessionID)
+			_, notedSpace := s.notedSpaces(ctx, []string{p.SessionID})[p.SessionID]
+			o, oKnown := s.origins().Of(ctx, p.SessionID)
+			by, _ := s.titles.Of(p.SessionID)
+			c, cOK := s.session(ctx, machine, p.SessionID)
+			return s.isLeader(ctx, p.SessionID) || s.isInboxSession(ctx, p.SessionID) || s.isInboxAgent(p.SessionID) ||
+				s.runsScheduledTask(ctx, p.SessionID) || s.hasPlanSupervisionRole(ctx, p.MachineID, p.SessionID) ||
+				slices.ContainsFunc(cfg.Former, func(f FormerMain) bool { return f.SessionID == p.SessionID }) ||
+				seatOK && (seat.IsSpace() || seat.IsDirection()) || notedSpace || oKnown && o.Noted() || by != "" ||
+				cOK && sessionauth.IsExistingNonMainRow(c, runSpace(c))
+		})
 }
 
 // Context returns the <persona-context> block for conversation p.SessionID.
@@ -56,7 +70,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	if len(p.Ack) > 0 {
 		// The background supervisor's announcement is confirmed the same way (supervise_background.go).
 		if p.Ack = s.announcedBackground(ctx, p.SessionID, p.Ack); len(p.Ack) > 0 {
-			s.ackViewErrors(ctx, p)
+			s.viewsComp().AckViewErrors(ctx, p)
 		}
 		return ContextResult{}
 	}
@@ -76,9 +90,13 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		return s.compactRecoveryContext(ctx, p)
 	}
 	background := s.isBackgroundSession(ctx, p.SessionID)
+	isMain := s.isMainForContext(ctx, p, background)
+	if isMain && p.SessionID != "" {
+		ctx = sessionauth.WithInFlightMain(ctx, p.SessionID)
+	}
 	// The direct prompt profile's main conversation (settings directPromptOn): the direct snapshot with owner rules
 	// and bounded primary facts (docs/assistant/assistant.md "Prompt profiles").
-	direct := !background && s.settings(ctx).directPromptOn() && s.isMain(ctx, p.SessionID)
+	direct := !background && s.settings(ctx).directPromptOn() && isMain
 	// A direction leader under the same profile (leaderDirect): its role line, the direct snapshot of its own scope, and
 	// the owner's rulebooks and decisions for it; its role policy and direction notes stay in its system prompt exactly
 	// as under the standard profile.
@@ -112,7 +130,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			return s.contextResult(ctx, p, text, "", false)
 		}
 		contextbudget.Step(ctx, "snapshot")
-		snapshot, revision = s.contextSnapshotRev(ctx, s.snapshotScope(ctx, p.MachineID, p.SessionID), background, s.isMain(ctx, p.SessionID), leaderDirect, mainKnown, p.MachineID, p.SessionID, func() string {
+		snapshot, revision = s.contextSnapshotRev(ctx, s.snapshotScope(ctx, p.MachineID, p.SessionID), background, isMain, leaderDirect, mainKnown, p.MachineID, p.SessionID, func() string {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
 		contextbudget.Step(ctx, "memory")
@@ -122,14 +140,15 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	contextbudget.Step(ctx, "directions")
 	modelLed := s.autonomousOrchestration(ctx)
 	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).Prompt.WorkGuide(), ModelLed: modelLed, Autonomous: modelLed, Snapshot: snapshot, Owner: s.owner(ctx),
-		Main: s.isMain(ctx, p.SessionID), Leader: s.isLeader(ctx, p.SessionID), Background: background, Direct: direct || leaderDirect, Language: answerLanguage(s.hello(ctx).Locale)}
+		Main: isMain, Leader: s.isLeader(ctx, p.SessionID), Background: background, Direct: direct || leaderDirect, Language: answerLanguage(s.hello(ctx).Locale)}
 	c.Ordinary = !c.Main && !c.Leader && !background && !cleanRound && p.SessionID != "" && !s.isInboxSession(ctx, p.SessionID) && !s.isInboxAgent(p.SessionID) && !s.hasPlanSupervisionRole(ctx, p.MachineID, p.SessionID) && !s.runsScheduledTask(ctx, p.SessionID)
 	_, toneOwner, _, toneOwnerCleared := s.toneSessionBlock(ctx, p.MachineID, p.SessionID, nil, true) // its own section, sent again only when it changes (H4)
 	switch {
 	case c.Main:
 		cfg := s.settings(ctx)
+		mainID := cmp.Or(p.SessionID, cfg.Main)
 		c.BackgroundStarted = s.announceBackground(ctx) // until a message carrying it is delivered: its tasks are followed up in the background now (supervise_background.go)
-		hidden := s.privateSeats(ctx, cfg.Main)
+		hidden := s.privateSeats(ctx, mainID)
 		now := time.Now()
 		dirIDs := s.activeConversationLineIDs(ctx, cfg, cfg.Leaders, hidden, convpins.SnapshotActiveConversationCap)
 		names := s.leaderNames(ctx, dirIDs)
@@ -140,9 +159,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			return nil, false
 		}, now)
 		c.SpaceSupervisors = s.supervisorSummaries(ctx, now, true)
-		livesnapshot.Directions(&c, dirIDs, names, cfg.Main, hidden)
+		livesnapshot.Directions(&c, dirIDs, names, mainID, hidden)
 		if !cleanRound && !background && s.autoSupervisionOn(ctx) {
-			c.Snapshot = appendSnapshotSection(c.Snapshot, livesnapshot.AddRadar(s.live.cache.Read().Snapshot(), &c, cfg.Main, hidden, time.Now()))
+			c.Snapshot = appendSnapshotSection(c.Snapshot, livesnapshot.AddRadar(s.live.cache.Read().Snapshot(), &c, mainID, hidden, time.Now()))
 		}
 	case c.Leader:
 		c.LeaderName = s.leaderNames(ctx, []string{p.SessionID})[p.SessionID]
@@ -210,7 +229,7 @@ func (s *Service) contextResult(ctx context.Context, p ContextParams, text, back
 		text = appendSnapshotSection(text, s.Durable().FormatOwnPendingMessageSends(ctx, p.MachineID, p.SessionID, s.PhysicalAliases))
 		text = appendSnapshotSection(text, askround.FormatOwnPendingAskUsers(ctx, s, &s.askLaters, p.MachineID, p.SessionID))
 	}
-	errs, receipts := s.viewErrors(ctx, p)
+	errs, receipts := s.viewsComp().ViewErrors(ctx, p)
 	if backgroundStarted != "" {
 		receipts = append(receipts, assistantwire.ViewErrorReceipt{ItemID: backgroundAnnounceReceipt, Digest: backgroundStarted})
 	}
@@ -238,23 +257,17 @@ type contextState struct {
 	profiles      sync.Map // session id → the prompt profile notePromptProfile last logged for it
 }
 
-// notePromptProfile logs which prompt profile the main conversation's or a direction leader's context has (direct or
-// standard, with the role) the first time after a manager start and whenever it changes: the read-only way to tell which
-// one such a conversation runs on (docs/assistant/assistant.md "Prompt profiles"). Other conversations are always
-// standard and are not logged.
+// notePromptProfile logs the main or leader prompt profile when it starts or changes.
 func (s *Service) notePromptProfile(session string, c prompts.AssistantContext) {
+	if c.Background || !c.Main && !c.Leader {
+		return
+	}
 	profile, role := "standard", "main"
 	if c.Direct {
 		profile = "direct"
 	}
-	switch {
-	case c.Background:
-		return
-	case c.Main:
-	case c.Leader:
+	if !c.Main {
 		role = "leader"
-	default:
-		return
 	}
 	if was, _ := s.live.profiles.Swap(session, profile+" "+role); was != profile+" "+role {
 		s.logf("assistant: %s prompt profile %s (%s)", session, profile, role)
@@ -371,11 +384,9 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 }
 
 func (s *Service) addSnapshotRoles(ctx context.Context, out *prompts.Snapshot) {
-	profile, err := s.models().RolesShown(ctx)
-	if err != nil || profile == nil {
-		return
+	if profile, err := s.models().RolesShown(ctx); err == nil && profile != nil {
+		out.SetRoleCatalog(*profile, models.EffectiveDefaultRole(profile.Tiers, string(profile.DefaultRole)))
 	}
-	out.SetRoleCatalog(*profile, models.EffectiveDefaultRole(profile.Tiers, string(profile.DefaultRole)))
 }
 
 // tierLookupTools are the tools that tell a model profile's tiers in full (what each runs on and is for), the one in
@@ -435,7 +446,7 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	wg.Go(func() { // one ask for both sections: each connector builds its chats and meetings in one answer
 		t := time.Now()
 		live := s.connectorSnapshots(ctx)
-		snap.Chats, snap.Calendar = snapshotChats(live), snapshotCalendar(live, now)
+		snap.Chats, snap.Calendar = livesnapshot.Chats(live), snapshotCalendar(live, now)
 		connectors = time.Since(t)
 	})
 	var usage []proto.UsageAccount
@@ -508,20 +519,9 @@ func (s *Service) snapshotMatterHealth(ctx context.Context, now time.Time, web s
 	return health
 }
 
-// snapshotStale makes the next message take a new snapshot (what it holds just changed).
-func (s *Service) snapshotStale() {
-	s.live.cache.Stale()
-}
-
-// snapshotOld makes the next message take a new snapshot, waiting for it no longer than for any snapshot past
-// snapshotFresh: what changed (a scheduled run's outcome) is news, but the snapshot held is not wrong to read meanwhile.
-func (s *Service) snapshotOld() {
-	s.live.cache.Old(time.Now(), snapshotFresh)
-}
-
-func (s *Service) resetLiveSnapshot() {
-	s.live.cache.Reset()
-}
+func (s *Service) snapshotStale()     { s.live.cache.Stale() }
+func (s *Service) snapshotOld()       { s.live.cache.Old(time.Now(), snapshotFresh) }
+func (s *Service) resetLiveSnapshot() { s.live.cache.Reset() }
 
 func (s *Service) updateToolLanguage(ctx context.Context) bool {
 	language := s.toolLanguage(ctx)
@@ -591,9 +591,6 @@ func (s *Service) connectorSnapshots(ctx context.Context) []connector.SnapshotDa
 	return feed.ReadConnectors(ctx, s, s.location(ctx).String(), 3*time.Second)
 }
 
-func snapshotChats(live []connector.SnapshotData) *prompts.SnapshotChats {
-	return livesnapshot.Chats(live)
-}
 func snapshotCalendar(live []connector.SnapshotData, now time.Time) *prompts.SnapshotCalendar {
 	return livesnapshot.Calendar(live, now)
 }

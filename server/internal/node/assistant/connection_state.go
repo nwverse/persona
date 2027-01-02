@@ -150,7 +150,7 @@ func (o *Owner) SettledCompactions() *SettledCompactions { return &o.settledComp
 func (o *Owner) TurnContext(id string, st record.View, snapshot, recoveryID, recovery, viewErrors string, revision int64) (string, func(*record.Store)) {
 	seen, openIndex := o.TurnContextBaseline(id)
 	block, next, _ := sessionassistant.DeliveryBlock(seen, openIndex, snapshot)
-	delivered := block != ""
+	commitBaseline := block != "" || (snapshot != "" && len(next) > 0)
 	block, recoveryID, recovery = RecoveryBlock(st, block, recoveryID, recovery)
 	if viewErrors != "" {
 		block = strings.TrimSpace(block + "\n" + viewErrors)
@@ -158,7 +158,7 @@ func (o *Owner) TurnContext(id string, st record.View, snapshot, recoveryID, rec
 	return block, func(rows *record.Store) {
 		rows.ContextDelivered(id, recovery, recoveryID)
 		o.noteTurnRevision(id, revision)
-		if delivered {
+		if commitBaseline {
 			o.commitTurnContext(id, next)
 		}
 	}

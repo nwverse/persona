@@ -101,6 +101,8 @@ var sectionCount = lazyre.New(` \d+ 个$`)
 
 const (
 	timeSection                    = "- 现在"
+	englishTimeSection             = "- Now"
+	japaneseTimeSection            = "- 現在"
 	knowledgeSection               = "- 知识库"
 	chineseTopicsSection           = "- 当前对话议题"
 	englishTopicsSection           = "- Conversation topics"
@@ -199,6 +201,10 @@ func rowDecision(row string) string {
 		return ""
 	}
 	return line
+}
+
+func isTimeSection(key string) bool {
+	return key == timeSection || key == englishTimeSection || key == japaneseTimeSection
 }
 
 func isTopicsSection(key string) bool {
@@ -407,8 +413,9 @@ func turnSectionLen(s prompts.TurnSection) int {
 
 // contextDelta is the block for a message and what the conversation will have seen once it is sent. A full block
 // starts over, except that the open to-do index is omitted without a baseline and otherwise goes through inlineDelta:
-// its count and todo_list guidance are already a section of their own. Other sections are sent whole; a block of
-// changes keeps the existing row and inline deltas, the time always, and the names of sections that are gone.
+// its count and todo_list guidance are already a section of their own. On follow-up turns, if nothing changed except
+// possibly the minute-resolution clock line, no block is emitted so runtimes do not attach a clock-only snapshot;
+// whenever any semantic section changes or disappears, the delta block includes the current time line alongside it.
 func contextDelta(seen map[string]string, snapshot string) (string, map[string]string) {
 	return contextDeltaMode(seen, seen == nil, snapshot)
 }
@@ -423,6 +430,7 @@ func contextDeltaMode(seen map[string]string, full bool, snapshot string) (strin
 	}
 	next := make(map[string]string, len(sections))
 	c := prompts.TurnContext{Full: full}
+	hasSemanticChange := false
 	for _, s := range sections {
 		old, known := seen[s.Key]
 		switch {
@@ -431,18 +439,25 @@ func contextDeltaMode(seen map[string]string, full bool, snapshot string) (strin
 			if known && old != s.Text {
 				if delta, skip, ok := inlineDelta(s.Key, old, s.Text); ok && !skip {
 					c.Sections = append(c.Sections, delta)
+					hasSemanticChange = true
 				}
 			}
 		case full || !known:
 			c.Sections = append(c.Sections, prompts.TurnSection{Text: s.Text})
+			if full || !isTimeSection(s.Key) {
+				hasSemanticChange = true
+			}
 		case old != s.Text:
-			if section, skip := changedSection(s, old); !skip {
+			if isTimeSection(s.Key) {
+				c.Sections = append(c.Sections, prompts.TurnSection{Text: s.Text})
+			} else if section, skip := changedSection(s, old); !skip {
 				c.Sections = append(c.Sections, section)
+				hasSemanticChange = true
 			} else if rowIDs[s.Key] != nil {
 				// A silent rerank leaves the reader in the previous order. Compare the next real edit against that order.
 				s.Text = old
 			}
-		case s.Key == TimeSection:
+		case isTimeSection(s.Key):
 			c.Sections = append(c.Sections, prompts.TurnSection{Text: s.Text})
 		}
 		next[s.Key] = s.Text
@@ -457,6 +472,18 @@ func contextDeltaMode(seen map[string]string, full bool, snapshot string) (strin
 			} else {
 				next[k] = v
 			}
+		}
+		if !hasSemanticChange && len(c.Gone) == 0 {
+			// Nothing changed except possibly the minute clock line: suppress the snapshot block
+			// and keep the last delivered clock line in next so seen matches what the model received.
+			for _, s := range sections {
+				if isTimeSection(s.Key) {
+					if prev, ok := seen[s.Key]; ok {
+						next[s.Key] = prev
+					}
+				}
+			}
+			return "", next
 		}
 	}
 	slices.Sort(c.Gone)

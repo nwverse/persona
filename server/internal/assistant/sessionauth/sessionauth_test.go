@@ -390,3 +390,66 @@ func TestStartsOutwardPendingAndContextIsolation(t *testing.T) {
 		}
 	})
 }
+
+func TestStartsMainStart(t *testing.T) {
+	var starts sessionauth.Starts
+	if exact, sole := starts.MainStart("mac", "s1"); exact || sole {
+		t.Fatalf("zero Starts.MainStart = (%v, %v), want (false, false)", exact, sole)
+	}
+
+	mainCat := sessionauth.NewStartCatalog("", "user", true, false).WithMain(true)
+	otherCat := sessionauth.NewStartCatalog("", "user", true, false)
+
+	// Sole main start with a preassigned ID matches exact ID, runtime-chosen ID, and empty ID.
+	endMain := starts.Begin("mac", "preassigned-main", mainCat)
+	if exact, sole := starts.MainStart("mac", "preassigned-main"); !exact || sole {
+		t.Fatalf("exact main start = (%v, %v), want (true, false)", exact, sole)
+	}
+	if exact, sole := starts.MainStart("mac", "agy-runtime-id"); exact || !sole {
+		t.Fatalf("sole main start with runtime ID = (%v, %v), want (false, true)", exact, sole)
+	}
+	if exact, sole := starts.MainStart("mac", ""); exact || !sole {
+		t.Fatalf("sole main start with empty ID = (%v, %v), want (false, true)", exact, sole)
+	}
+
+	// A concurrent non-main start prevents unmatched IDs from claiming main, while exact matches stay deterministic.
+	endOther := starts.Begin("mac", "side-1", otherCat)
+	if exact, sole := starts.MainStart("mac", "preassigned-main"); !exact || sole {
+		t.Fatalf("exact main start during concurrent non-main = (%v, %v), want (true, false)", exact, sole)
+	}
+	if exact, sole := starts.MainStart("mac", "side-1"); exact || sole {
+		t.Fatalf("exact non-main start = (%v, %v), want (false, false)", exact, sole)
+	}
+	if exact, sole := starts.MainStart("mac", "agy-runtime-id"); exact || sole {
+		t.Fatalf("ambiguous runtime ID during concurrent starts = (%v, %v), want (false, false)", exact, sole)
+	}
+	if exact, sole := starts.MainStart("mac", ""); exact || sole {
+		t.Fatalf("ambiguous empty ID during concurrent starts = (%v, %v), want (false, false)", exact, sole)
+	}
+
+	endOther()
+	endMain()
+	if exact, sole := starts.MainStart("mac", "preassigned-main"); exact || sole {
+		t.Fatalf("released main start = (%v, %v), want (false, false)", exact, sole)
+	}
+
+	ctx := sessionauth.WithInFlightMain(context.Background(), "agy-main-1")
+	if !sessionauth.InFlightMain(ctx, "agy-main-1") || sessionauth.InFlightMain(ctx, "other") || sessionauth.InFlightMain(ctx, "") {
+		t.Fatal("InFlightMain did not match exact non-empty session ID only")
+	}
+
+	endSole := starts.Begin("mac", "pre-1", mainCat)
+	defer endSole()
+	if !starts.ResolveMainContext("mac", "agy-new", false, false, false, func() bool { return false }) {
+		t.Fatal("sole main start should resolve unrecorded runtime ID as main")
+	}
+	if starts.ResolveMainContext("mac", "existing-side", false, false, false, func() bool { return true }) {
+		t.Fatal("existing non-main conversation must not resolve as main during sole main start")
+	}
+	if starts.ResolveMainContext("mac", "agy-space", false, false, true, func() bool { return false }) {
+		t.Fatal("space cwd must not resolve as main")
+	}
+	if !starts.ResolveMainContext("mac", "committed-id", false, true, false, func() bool { return true }) {
+		t.Fatal("committing main session must resolve as main")
+	}
+}

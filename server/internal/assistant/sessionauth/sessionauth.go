@@ -47,10 +47,10 @@ func (b *Starts) Receipts() *startops.Deduper { return &b.receipts }
 // Profiles returns the session profile book owned by Starts.
 func (b *Starts) Profiles() *sessionprofile.Book { return &b.profiles }
 
-// StartCatalog holds the manager's facts about a start for tool listing.
+// StartCatalog holds the manager's facts about a start for tool listing and first-turn context.
 type StartCatalog struct {
-	space, origin  string
-	owner, outward bool
+	space, origin        string
+	owner, outward, main bool
 }
 
 // NewStartCatalog records the listing facts known before a conversation starts.
@@ -58,10 +58,17 @@ func NewStartCatalog(space, origin string, owner, outward bool) StartCatalog {
 	return StartCatalog{space: space, origin: origin, owner: owner, outward: outward}
 }
 
+// WithMain marks whether this in-flight start is opening the main conversation.
+func (c StartCatalog) WithMain(main bool) StartCatalog {
+	c.main = main
+	return c
+}
+
 func (c StartCatalog) Space() string  { return c.space }
 func (c StartCatalog) Origin() string { return c.origin }
 func (c StartCatalog) Owner() bool    { return c.owner }
 func (c StartCatalog) Outward() bool  { return c.outward }
+func (c StartCatalog) Main() bool     { return c.main }
 
 // trustedNonOutward reports whether this start explicitly identifies an owner or trusted internal
 // origin that may read personal memory before originSet persists its convOrigin record.
@@ -311,6 +318,91 @@ func (b *Starts) HasExact(machine, sessionID string) bool {
 		}
 	}
 	return false
+}
+
+// MainStart reports whether an in-flight start on canonical machine is opening the main conversation.
+// exact is true when sessionID matches an active main start's preassigned ID (an exact non-main match
+// always returns false, false). sole is true when no exact match exists and the only active start on
+// machine is a main start, allowing runtime-chosen or empty turn-1 IDs to resolve deterministically
+// after callers rule out already-known non-main conversations.
+func (b *Starts) MainStart(machine, sessionID string) (exact, sole bool) {
+	if b == nil || machine == "" {
+		return false, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	starts := b.starts[machine]
+	if len(starts) == 0 {
+		return false, false
+	}
+	if sessionID != "" {
+		matched := false
+		allMain := true
+		for start := range starts {
+			if start.session == sessionID {
+				matched = true
+				allMain = allMain && start.catalog.main
+			}
+		}
+		if matched {
+			return allMain, false
+		}
+	}
+	if len(starts) == 1 {
+		for start := range starts {
+			if start.catalog.main {
+				return false, true
+			}
+		}
+	}
+	return false, false
+}
+
+type inFlightMainKey struct{}
+
+// WithInFlightMain binds an in-flight main conversation session ID to ctx so downstream
+// context-assembly checks (including memory and scope helpers) resolve main identity consistently.
+func WithInFlightMain(ctx context.Context, sessionID string) context.Context {
+	if sessionID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, inFlightMainKey{}, sessionID)
+}
+
+// InFlightMain reports whether ctx carries an in-flight main binding for non-empty sessionID.
+func InFlightMain(ctx context.Context, sessionID string) bool {
+	if sessionID == "" {
+		return false
+	}
+	sid, ok := ctx.Value(inFlightMainKey{}).(string)
+	return ok && sid == sessionID
+}
+
+// IsExistingNonMainRow reports whether a listed session row already shows evidence of belonging
+// to a non-main or already-established conversation (host pane, space, non-user origin, or title).
+func IsExistingNonMainRow(c proto.Session, space string) bool {
+	return c.PaneID != "" || space != "" || (c.Origin != "" && c.Origin != "user") || c.Title != ""
+}
+
+// ResolveMainContext reports whether a context request on canonical machine belongs to the main
+// conversation, including turn 1 while an in-flight main start has not yet committed cfg.Main.
+// knownNonMain is called only when an unmatched non-empty sessionID could belong to an existing
+// non-main conversation running concurrently with the sole in-flight main start.
+func (b *Starts) ResolveMainContext(machine, sessionID string, alreadyMain, committing, spaceCwd bool, knownNonMain func() bool) bool {
+	if alreadyMain || (sessionID != "" && committing) {
+		return true
+	}
+	if spaceCwd {
+		return false
+	}
+	exact, sole := b.MainStart(machine, sessionID)
+	if exact {
+		return true
+	}
+	if !sole {
+		return false
+	}
+	return sessionID == "" || knownNonMain == nil || !knownNonMain()
 }
 
 // IsMeetingRoomCwd reports whether cwd is a meeting room conversation's working directory (<state dir>/guest-meeting/<id>).

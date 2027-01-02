@@ -430,8 +430,8 @@ func TestContextDeltaSendsTheChangedRowOnly(t *testing.T) {
 
 	// A rerank alone is silent. The next edit must still describe the order relative to the last delivered rows.
 	block, seen = contextDelta(seen, snapshotOf(now, "- 在线的电脑：服务器（server）", tasksOf(rowDeploy, changed, rowNew), "- 已安排的跟进：没有"))
-	if want := deltaBlock(now); block != want || seen[tasksKey] != tasksOf(changed, rowDeploy, rowNew) {
-		t.Fatalf("rows reordered:\n%s\nwant\n%s", block, want)
+	if block != "" || seen[tasksKey] != tasksOf(changed, rowDeploy, rowNew) {
+		t.Fatalf("rows reordered: got %q, want empty block with unchanged order baseline", block)
 	}
 	block, seen = contextDelta(seen, snapshotOf(now, "- 在线的电脑：服务器（server）", tasksOf(rowDocs, rowDeploy, changed, rowNew), "- 已安排的跟进：没有"))
 	if want := deltaBlock(now, tasksKey+rowsMark+"：", rowDocs, rowsOrder+"todo_2；todo_3；todo_1；todo_4）"); block != want {
@@ -680,8 +680,8 @@ func TestContextDeltaKeepsLinesBeforeTheSnapshot(t *testing.T) {
 	if want := deltaBlock(now, goneSection+"（它们之前的内容作废）：", "  - conv_a"); block != want {
 		t.Fatalf("the notice was delivered and a direction is gone:\n%s\nwant\n%s", block, want)
 	}
-	if block, _ = contextDelta(seen, snapshotOf(main, notice, now)); block != deltaBlock(now) {
-		t.Fatalf("the same notice again:\n%s", block)
+	if block, _ = contextDelta(seen, snapshotOf(main, notice, now)); block != "" {
+		t.Fatalf("unchanged notice and clock should emit no delta block:\n%s", block)
 	}
 }
 
@@ -840,14 +840,28 @@ func TestContextDeltaBlocksAddUpToTheSnapshot(t *testing.T) {
 			}
 			var block string
 			block, seen = contextDelta(seen, snapshot)
-			if !strings.Contains(block, "\n- 现在：") {
-				t.Fatalf("seed %d step %d: no time:\n%s", seed, step, block)
-			}
-			partial += strings.Count(block, rowsMark)
-			whole += strings.Count(block, tasksHead)
-			view = readBlock(t, view, block)
-			if t.Failed() {
-				t.Fatalf("seed %d step %d", seed, step)
+			if block == "" {
+				if view == nil {
+					t.Fatalf("seed %d step %d: empty block before any baseline", seed, step)
+				}
+				// Clock-only follow-up turns omit the delta block; keep the previously delivered clock line for comparison.
+				for _, s := range snapshotSections(snapshot) {
+					if isTimeSection(s.Key) {
+						if prev, ok := view[s.Key]; ok {
+							snapshot = strings.Replace(snapshot, s.Text, prev, 1)
+						}
+					}
+				}
+			} else {
+				if !strings.Contains(block, "\n- 现在：") {
+					t.Fatalf("seed %d step %d: no time:\n%s", seed, step, block)
+				}
+				partial += strings.Count(block, rowsMark)
+				whole += strings.Count(block, tasksHead)
+				view = readBlock(t, view, block)
+				if t.Failed() {
+					t.Fatalf("seed %d step %d", seed, step)
+				}
 			}
 			sameAsSnapshot(t, view, snapshot, fmt.Sprintf("(seed %d step %d)\n%s", seed, step, block))
 		}
@@ -973,8 +987,8 @@ func TestContextDelta(t *testing.T) {
 
 	same := strings.Replace(snapA, "15:04", "15:30", 1)
 	block, seen := contextDelta(seen, same)
-	if want := "<persona-context>\n实时快照里和上一份比变了的（没列出的照旧）：\n- 现在：2026-11-01 周日 15:30（Asia/Shanghai）\n</persona-context>"; block != want {
-		t.Fatalf("nothing changed but the time:\n%s", block)
+	if block != "" {
+		t.Fatalf("nothing changed but the time should omit the delta block:\n%s", block)
 	}
 
 	// The waiting agent answered (its indented line goes with the Agents section), the meeting is over (the section
@@ -1297,6 +1311,79 @@ func TestContextDeltaTopicRows(t *testing.T) {
 				if want := deltaBlock(snapshot); block != want {
 					t.Fatalf("expected whole topic section:\n%s\nwant\n%s", block, want)
 				}
+			}
+		})
+	}
+}
+
+func TestContextDeltaSkipsClockOnlyFollowUpsAcrossLocales(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		clock1   string
+		clock2   string
+		clock3   string
+		semantic string
+		changed  string
+	}{
+		{
+			name:     "zh-Hans",
+			clock1:   "- 现在：2026-12-09 周三 09:30（Asia/Shanghai）",
+			clock2:   "- 现在：2026-12-09 周三 09:31（Asia/Shanghai）",
+			clock3:   "- 现在：2026-12-09 周三 09:32（Asia/Shanghai）",
+			semantic: "- 其余（任务、验收、跟进、知识库、Agent、电脑）需要时用工具查。",
+			changed:  "- 等用户点「开始」的计划: 12-09 09:32 Fix bug (plan_1)",
+		},
+		{
+			name:     "English",
+			clock1:   "- Now: 2026-12-09 Wed 09:30 (Asia/Shanghai)",
+			clock2:   "- Now: 2026-12-09 Wed 09:31 (Asia/Shanghai)",
+			clock3:   "- Now: 2026-12-09 Wed 09:32 (Asia/Shanghai)",
+			semantic: "- Everything else (tasks, acceptance, follow-ups, knowledge, Agents, computers): query the tools when you need it.",
+			changed:  "- Plans waiting for the user's Start: 12-09 09:32 Fix bug (plan_1)",
+		},
+		{
+			name:     "Japanese",
+			clock1:   "- 現在：2026-12-09 Wed 09:30 (Asia/Shanghai)",
+			clock2:   "- 現在：2026-12-09 Wed 09:31 (Asia/Shanghai)",
+			clock3:   "- 現在：2026-12-09 Wed 09:32 (Asia/Shanghai)",
+			semantic: "- そのほか（タスク、検収、フォローアップ、知識ベース、Agent、コンピューター）は必要なときにツールで確認する。",
+			changed:  "- ユーザーの「開始」待ちの計画: 12-09 09:32 Fix bug (plan_1)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap1 := snapshotOf(tc.clock1, tc.semantic)
+			snap2 := snapshotOf(tc.clock2, tc.semantic)
+			snap3 := snapshotOf(tc.clock3, tc.changed, tc.semantic)
+
+			// Turn 1 delivers full snapshot including the clock line.
+			first, seen := contextDelta(nil, snap1)
+			if !strings.Contains(first, fullIntro) || !strings.Contains(first, tc.clock1) || !strings.Contains(first, tc.semantic) {
+				t.Fatalf("turn 1 must emit full snapshot:\n%s", first)
+			}
+
+			// Follow-up turn with only minute clock change skips attaching a snapshot block completely.
+			clockOnly, seen := contextDelta(seen, snap2)
+			if clockOnly != "" {
+				t.Fatalf("clock-only follow-up must return empty block, got:\n%s", clockOnly)
+			}
+			// Identical follow-up turn also stays empty.
+			if sameAgain, _ := contextDelta(seen, snap2); sameAgain != "" {
+				t.Fatalf("unchanged follow-up must return empty block, got:\n%s", sameAgain)
+			}
+
+			// Real semantic change delivers immediately alongside the updated clock line.
+			delta, seen := contextDelta(seen, snap3)
+			if !strings.Contains(delta, deltaIntro) || !strings.Contains(delta, tc.clock3) || !strings.Contains(delta, tc.changed) {
+				t.Fatalf("semantic change must deliver delta with clock:\n%s", delta)
+			}
+			if strings.Contains(delta, tc.semantic) {
+				t.Fatalf("unchanged semantic section repeated:\n%s", delta)
+			}
+
+			// Post-compaction recovery (full=true) delivers full snapshot even when only the clock changed.
+			compacted, _ := contextDeltaMode(nil, true, snap2)
+			if !strings.Contains(compacted, fullIntro) || !strings.Contains(compacted, tc.clock2) || !strings.Contains(compacted, tc.semantic) {
+				t.Fatalf("post-compaction recovery must emit full snapshot:\n%s", compacted)
 			}
 		})
 	}

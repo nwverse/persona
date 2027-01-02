@@ -29,6 +29,9 @@ type Chat struct {
 	keptMu sync.Mutex
 	kept   handoff // the handoff with no database
 
+	committingMu      sync.Mutex
+	committingSession string // newly started main conversation ID between StartConversationOn and commit
+
 	execution executionBook
 }
 
@@ -49,6 +52,30 @@ func (c *Chat) Hold() Held {
 
 // Release lets changes through again, once.
 func (h Held) Release() { h.chat.mu.Unlock() }
+
+// IsCommittingMain reports whether sessionID is a newly started main conversation whose
+// selection commit is currently completing.
+func (c *Chat) IsCommittingMain(sessionID string) bool {
+	if c == nil || sessionID == "" {
+		return false
+	}
+	c.committingMu.Lock()
+	defer c.committingMu.Unlock()
+	return c.committingSession == sessionID
+}
+
+func (c *Chat) setCommittingMain(sessionID string) func() {
+	c.committingMu.Lock()
+	c.committingSession = sessionID
+	c.committingMu.Unlock()
+	return func() {
+		c.committingMu.Lock()
+		if c.committingSession == sessionID {
+			c.committingSession = ""
+		}
+		c.committingMu.Unlock()
+	}
+}
 
 // refusal is a refused change, in the user's language.
 func (c *Chat) refusal(ctx context.Context, code, key string) error {

@@ -58,14 +58,11 @@ func TestTurnContextConversationTopicsIncrementalAndCompaction(t *testing.T) {
 				t.Fatalf("first turn missing topics section:\n%s", block1)
 			}
 
-			// 2. Second turn: only clock moved; unchanged topics section must NOT be re-sent (0 extra bytes).
+			// 2. Second turn: only clock moved; skip attaching any snapshot delta block (0 bytes).
 			block2, commit2 := n.turnContext(id, snap1Later, "", "")
 			commit2()
-			if strings.Contains(block2, tc.heading) || strings.Contains(block2, "Confirm trip dates") || strings.Contains(block2, "Choose hotel") {
-				t.Fatalf("unchanged topics section was repeated:\n%s", block2)
-			}
-			if !strings.Contains(block2, "15:10") {
-				t.Fatalf("expected time update in delta block:\n%s", block2)
+			if block2 != "" {
+				t.Fatalf("clock-only follow-up turn must omit snapshot block:\n%s", block2)
 			}
 
 			// 3. Third turn: topics changed; updated section is sent and old section is NOT marked Gone.
