@@ -27,10 +27,14 @@ const standingAuthorizationsKey = "assistant.standing_authorizations"
 // InboxReconcileOverrideKey controls evidence-backed closure despite outstanding replies or suggestions.
 const InboxReconcileOverrideKey = "inbox.reconcile_override"
 
+// MachineIDKey is the assistant's default primary computer (profile machine_id).
+const MachineIDKey = "assistant.machine_id"
+
 // AlwaysOwnersSettings are the red-line settings the owner confirms every change of, in autonomous mode too and whatever
-// the turn holds: how much may be spent, what Agents may do for good without asking, which names are the owner's, and whether to override Inbox reply and suggestion checks.
+// the turn holds: how much may be spent, what Agents may do for good without asking, which names are the owner's,
+// whether to override Inbox reply and suggestion checks, and which computer is the assistant's default primary host.
 func AlwaysOwnersSettings() []string {
-	return []string{SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey, standingAuthorizationsKey, OwnerAliasesKey, InboxReconcileOverrideKey}
+	return []string{SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey, standingAuthorizationsKey, OwnerAliasesKey, InboxReconcileOverrideKey, MachineIDKey}
 }
 
 // AlwaysOwners reports whether a change of setting key is one the owner always confirms. Of the standing authorizations a

@@ -183,7 +183,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 		// claudeScanEvery.
 		n.home = home
 		offNow := func(id string) bool {
-			return n.offLauncher(id)
+			return n.OffLauncher(id)
 		}
 		for _, a := range agents {
 			r := liveClaudeRunning(a.id)

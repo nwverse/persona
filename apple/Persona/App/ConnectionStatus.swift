@@ -264,7 +264,9 @@ final class ConnectionStatus {
             if up && (!was || (live.route != nil && live.state == .connecting && pathGeneration > 1)) {
                 live.reconnectNow() // the backoff may be at 20 s: Telegram reconnects the moment the network is back
             } else if up {
-                live.probe() // another interface: the old socket may be dead without knowing it
+                // Another interface (e.g. Wi-Fi ↔ cellular): a socket on the old path can go silently dead, so replace
+                // it promptly if the probe gets no response instead of waiting for the steady-state heartbeat timeout.
+                live.probe(replaceAfter: LiveConnection.probeReplaceAfter)
             }
         }
         onPathChange?()

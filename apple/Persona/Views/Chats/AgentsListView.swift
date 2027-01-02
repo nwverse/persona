@@ -220,6 +220,33 @@ struct AgentsList: View {
     }
     func session(_ key: SessionKey) -> Session? { lookup.sessions[key] }
 
+    /// What the Agents tab's badge counts among `rows`: the Needs you section's header, the Needs you filter and the
+    /// tab's badge show one number (D6, D11 of `docs/plans/plan-derived-counts.md`). A muted agent, a quiet task's
+    /// agent and a session whose only pending cards are held are left out of the count; their rows stay in the section.
+    func needsYouCount(_ rows: [AgentsNeedsYou.Row]) -> Int {
+        needsYouGroups(rows).counted.count
+    }
+
+    /// The Needs you section's rows split into the ones the badge counts and the uncounted groups named for why:
+    /// Muted for an explicitly muted agent or space, and Assistant is looking for quiet tasks' agents, held questions
+    /// and any other row the hub's view does not count (D6, D11). A muted row stays Muted when it is also a quiet
+    /// task's agent or waits only on held cards, as the hub's `badgeWhy` orders the reasons.
+    func needsYouGroups(_ rows: [AgentsNeedsYou.Row]) -> AgentsNeedsYou.Groups {
+        let cardSession = model.cardSessionResolver()
+        func latest(_ key: SessionKey) -> Session? { model.latest(key) ?? cardSession(key) ?? session(key) }
+        func place(_ key: SessionKey) -> TabBadges.Place {
+            TabBadges.place(key, session: latest(key), quiet: model.isQuiet(key), mutes: model.pinsStore(key.group)?.mutes)
+        }
+        // Explicit mute, as `AppModel.isMuted` and `TabBadges.place` read it: the agent itself or its space in the
+        // group's mutes, unless the agent was allowed back on. Read on its own, since `place` answers `.quiet` before
+        // `.muted` for a quiet task's agent.
+        func muted(_ key: SessionKey) -> Bool {
+            let space = latest(key)?.spaceName.map { "\(key.machineID)/\($0)" }
+            return model.pinsStore(key.group)?.isMuted(session: AppModel.pinKey(session: key), space: space) == true
+        }
+        return AgentsNeedsYou.groups(rows, session: latest, place: place, muted: muted)
+    }
+
     /// The scope the list applies. The Sidebar layout's field (chats and Agents) names no scope: Full Text there
     /// (`AgentsListMenu`).
     var appliedScope: AgentSearchScope {
@@ -359,15 +386,15 @@ struct AgentsList: View {
         let _ = shadowSubmit(active: active, quiet: quiet)
         let pinnedAgents = projection.pinnedAgents
         // One row per session that waits for the user, its cards under it (`AgentsNeedsYou`): the section, the Needs
-        // You filter and the tab's badge count these rows.
+        // You filter and the tab's badge count the rows the badge counts (D6, D11); the rows it leaves out stay listed.
         let cardSession = model.cardSessionResolver() // the same row for a card here as in the counts
         let waiting = AgentsNeedsYou.rows(
             cards: AgentsNeedsYou.cards(feed.following ? feed.interactions : model.scopedInteractions, session: { cardSession($0) ?? session($0) },
                                         machine: machineFilter, hub: model.isMultiHub ? hubFilter : nil,
                                         excluding: projection.omittedBotHomeKeys),
             waiting: AgentsNeedsYou.waiting(base)) // a folded child's card sits under its parent; a subtask the hub did not fold stays its own row
-        let _ = (lookup.needsYou = waiting.count)
-        let needsYou = quick == .all || quick == .needsYou ? waiting : []
+        let _ = (lookup.needsYou = needsYouCount(waiting))
+        let needsYou = AgentsNeedsYou.inNeedsYouScope(quick) ? waiting : []
         let interactions = needsYou.flatMap(\.cards)
         let unreadShown = projection.unread
         let byHost = projection.byHost
@@ -755,7 +782,7 @@ struct AgentsList: View {
         AgentsListMenu(actions: menuActions, pinnedControls: true)
     }
 
-    /// The states' counts, with Needs You counting the section's rows (`AgentsNeedsYou`): sessions, as the badge does.
+    /// The states' counts, with Needs You counting the rows the badge counts (`AgentsNeedsYou`).
     var filterCounts: [AgentFilter: Int] {
         var counts = lookup.projection?.filterCounts ?? [:]
         if let n = lookup.needsYou { counts[.needsYou] = n }
@@ -1925,5 +1952,56 @@ private struct AgentsSlotRowBodyView: View {
                               showHost: showHost, depth: depth, pane: pane, branch: branch, open: open,
                               highlightReason: highlightReason, highlightPinned: highlightPinned,
                               hideTodoTag: hideTodoTag, forHighlights: forHighlights, pinnedOrder: pinnedOrder)
+    }
+}
+
+nonisolated extension AgentsNeedsYou {
+    /// A Needs you section's rows split by how the count treats them.
+    struct Groups: Equatable {
+        var counted: [Row] = []
+        var muted: [Row] = []
+        var looking: [Row] = []
+    }
+
+    /// `rows` split into the rows the badge counts (`counts`) and the uncounted groups named for why: an explicitly
+    /// muted row (`muted`: the agent or its space, as `TabBadges.place` and `AppModel.isMuted` decide) goes to `muted`
+    /// first, then every other uncounted row (a quiet task's agent, a held question, any other row the hub's view does
+    /// not count) goes to `looking`. Muted comes before the rest, as the hub's `badgeWhy` orders the reasons, so a
+    /// muted row that is also quiet or held stays Muted.
+    static func groups(_ rows: [Row], session: (SessionKey) -> Session?, place: (SessionKey) -> TabBadges.Place,
+                       muted: (SessionKey) -> Bool) -> Groups {
+        var out = Groups()
+        for row in rows {
+            if counts(row, session: session, place: place) { out.counted.append(row) }
+            else if muted(row.key) { out.muted.append(row) }
+            else { out.looking.append(row) }
+        }
+        return out
+    }
+
+    /// Whether `filter` is a quick filter in the Needs you scope: All and Needs you, the two under which the Needs
+    /// you section may draw. The section and By Status's `needs` phase filtering share this one rule.
+    static func inNeedsYouScope(_ filter: AgentFilter) -> Bool {
+        filter == .all || filter == .needsYou
+    }
+
+    /// The rows of By Status's `needs` phase bucket that the Needs you section (`needsYouSection`, drawn after Error
+    /// as the phases go, #19617) does not already show. Outside the Needs you scope (`inNeedsYouScope` false: Feishu,
+    /// Terminal, Working, Unread, Waiting in the background and the other quick filters, where no Needs you section
+    /// draws and `needsYou` is empty) or while searching (`query` non-empty), every phase row is returned unchanged.
+    /// In the Needs you scope, not searching, whether or not `needsYou` has a row, only phase rows the section does
+    /// not represent — its own row (`key`), or a card under another row (`card.sessionKey`, a folded child or side) —
+    /// and that are hidden sessions shown by Show hidden sessions are kept: no ordinary waiting row is listed twice,
+    /// and a fully supervisor-held or archived session, which has no Needs you row because it is suppressed, never
+    /// reappears in the phase bucket or its total.
+    static func stateNeedsPhaseRows(_ phaseRows: [Session], needsYou: [Row], query: String,
+                                    inNeedsYouScope: Bool) -> [Session] {
+        guard inNeedsYouScope, query.isEmpty else { return phaseRows }
+        var represented = Set<SessionKey>()
+        for row in needsYou {
+            represented.insert(row.key)
+            for card in row.cards { represented.insert(card.sessionKey) }
+        }
+        return phaseRows.filter { !represented.contains($0.key) && $0.hiddenByDirectory == true }
     }
 }

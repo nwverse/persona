@@ -501,6 +501,21 @@ fn group_relative_versions_folded_anchors_and_unanchored_feed() {
 }
 
 #[test]
+fn active_feed_cannot_attach_to_the_loaded_suffix() {
+    let mut input = json!({"active_items":[{"id":"cut"},{"id":"later"}],
+        "active_feed":[{"id":"keep","after_item_id":"cut"},{"id":"exclude","after_item_id":"old"}],
+        "tail_branches":[],"selected_branch":{"branch_id":"b","group_id":"g"},
+        "branch_payloads":{"b":{"branch_id":"b","anchor_item_id":"cut","version_index":1,
+            "items":[{"id":"old"}],"feed":[{"id":"keep"},{"id":"snapshot"}]}}});
+    let view = run("branch_view", &input);
+    assert_eq!(view["visible_item_ids"], json!(["cut", "old"]));
+    assert_eq!(view["visible_feed_ids"], json!(["keep", "snapshot"]));
+    input["branch_payloads"]["b"]["items"][0]["id"] = json!("cut");
+    let request = json!({"operation":"branch_view","input":input});
+    assert!(project_json(&request.to_string()).is_err());
+}
+
+#[test]
 fn malformed_branch_identities_and_indices_do_not_project() {
     let mut check = 0;
     version_matrix(|input| {

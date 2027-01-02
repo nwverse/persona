@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/bridgehub"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/remotedriver"
@@ -29,8 +30,10 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
@@ -40,6 +43,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
+	"github.com/nwverse/persona/server/internal/sessionhost"
 )
 
 // RuntimeHost serves runtime connections and owns their registrations; a resident starts it once and attaches each manager session, and runtimes can register without a manager.
@@ -132,15 +136,29 @@ func (rh *RuntimeHost) initBridges(env companions.ProcessEnv, opts companions.Ag
 	}
 	rh.bridges.MustRegister(bridgehub.NewEntry(bridgehub.LocalKey(cursor.ECursorACPRuntimeID), cursor.ECursorACPRuntimeID, &cursorACPBridgeState{}, rh.setCursorACPBridge, rh.stopCursorACPBridge))
 	cfg := companions.NewConfig(rh.dataDir, ownProgram(), userHome(), distroNodeDir, agentSystemDirs, rh.logger)
-	transfer := resident.CompanionTransfer{DataDir: rh.dataDir, Records: runnerRecords, RecordDir: companionRecordDir(rh.dataDir), Logf: rh.logger.Printf}
-	runners := companionRunners{rh.dataDir}
-	rh.runners = runners
-	hosting := companions.NewHosting(runners, transfer, reclaimRunnersWait)
+	transfer := resident.CompanionTransfer{DataDir: rh.dataDir, Records: hosted.RunnerRecords, RecordDir: hosted.CompanionRecordDir(rh.dataDir), Logf: rh.logger.Printf}
+	runners := hosted.NewRunners(rh.dataDir, runnerHandoverPossible)
+	rh.runners = companionRunners{runners}
+	hosting := companions.NewHosting(runners, transfer, hosted.ReclaimRunnersWait)
 	rh.companions = companions.Register(&rh.bridges, rh.reg, cfg, companionLocal{rh}, env, hosting, opts)
 	for _, d := range bridgeDrivers {
 		rh.bridges.MustRegister(bridgehub.NewEntry(bridgehub.LocalKey(d.family), d.family, d.newState(),
 			func(on bool) { d.enable(rh, on) }, func(reason string) { d.stop(rh, reason) }))
 	}
+}
+
+// RestoreAgyCompanion checks the transferred identity before giving the
+// stream to the running bridge.
+func (rh *RuntimeHost) RestoreAgyCompanion(_ context.Context, e sessionhost.Hosted, s *hosted.Stream) error {
+	state, err := agy.DecodeCompanionState(e.AdapterBlob)
+	if err != nil {
+		return err
+	}
+	if rh == nil || !rh.autoCompanions {
+		return errors.New("no Antigravity bridge on this node")
+	}
+	client, meta := s.Connection()
+	return rh.companions.Adopt(e, state, client, meta)
 }
 
 // Typed accessors return the registry-owned stable state pointer, so callers
@@ -991,7 +1009,7 @@ func (rh *RuntimeHost) event(h *runtimeowner.Conn, event string, params json.Raw
 			return // another connection answers for the runtime now
 		}
 		if taken.UnlistedChanged() {
-			forgetOfflineScan() // its past sessions' transcripts (runtimeunlisted.go): the next list reads them again
+			sessionlist.ForgetOfflineScan() // its past sessions' transcripts (runtimeunlisted.go): the next list reads them again
 		}
 		rh.companions.WakePackageDrain(h)
 		for _, id := range taken.Driven() { // started for the hub by another runtime: its cards go to the phone first here too

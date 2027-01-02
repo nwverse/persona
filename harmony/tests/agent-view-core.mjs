@@ -142,6 +142,42 @@ export function hostInboxSources(input) {
   return project(12, 'inbox_sources', input);
 }
 
+export function hostBotSessions(input) {
+  return project(12, 'bot_sessions', input);
+}
+
+export function hostPassedUpCards(input) {
+  return project(12, 'passed_up_cards', input);
+}
+
+export function hostChatExport(input) {
+  return project(12, 'chat_export', input);
+}
+
+export function hostDueGroups(input) {
+  return project(12, 'due_groups', input);
+}
+
+export function hostAttentionDecay(input) {
+  return project(12, 'attention_decay', input);
+}
+
+export function hostScreenInput(input) {
+  return project(12, 'screen_input', input);
+}
+
+export function hostTodoWrites(input) {
+  return project(12, 'todo_writes', input);
+}
+
+export function hostComments(input) {
+  return project(12, 'comments', input);
+}
+
+export function hostMapTiles(input) {
+  return project(12, 'map_tiles', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);
@@ -149,6 +185,30 @@ export function hostLookColors(rgba) {
 
 export function hostNavigation(input) {
   return project(12, 'navigation', input);
+}
+
+export function hostApprovalPolicy(input) {
+  return project(12, 'approval_policy', input);
+}
+
+export function hostScreenLink(input) {
+  return project(12, 'screen_link', input);
+}
+
+export function hostScreenVideo(input) {
+  return project(12, 'screen_video', input);
+}
+
+export function hostScreenTierLadder(input) {
+  return project(12, 'screen_tier_ladder_raw', JSON.stringify(input));
+}
+
+export function hostScreenTierSignals(input) {
+  return project(12, 'screen_tier_signals_raw', JSON.stringify(input));
+}
+
+export function hostScreenTierPolicy(input) {
+  return project(12, 'screen_tier_policy_raw', JSON.stringify(input));
 }
 
 export function hostUsageWindows(input) {

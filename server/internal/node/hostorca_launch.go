@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
@@ -17,12 +19,12 @@ import (
 
 func (h orcaLocal) TaskWorkspace(ctx context.Context) string {
 	if task := taskSpaceIn(ctx, h.orcaHost); task != nil {
-		return task.id
+		return task.ID()
 	}
 	return ""
 }
 
-func (orcaLocal) TypingPane(ctx context.Context) string { return startTypingOf(ctx) }
+func (orcaLocal) TypingPane(ctx context.Context) string { return startflow.TypingPane(ctx) }
 func (orcaLocal) WindowsShell() (string, error)         { return windowsLoginShell() }
 func (orcaLocal) NewID() string                         { return newUUID() }
 

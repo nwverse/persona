@@ -822,6 +822,13 @@ func TestIsErrorLineLevelsAndCounts(t *testing.T) {
 		{"host note on an extension", "assistant: 2026/12/19 01:56:04 plugin some-ext: exited with status 1, failed to start", true},
 		{"traffic totals", "[slot a] 2026/12/19 03:52:33 INFO traffic minute=2026-12-19T03:52:00Z platform=ios event=websocket_close action=error status=0 count=1", false},
 		{"bus totals", "[slot a] 2026/12/19 03:52:33 INFO bus traffic minute=2026-12-19T03:52:00Z manager=\"m\" direction=in method=\"x:error\" count=1", false},
+		// model_usage lines put level=<LEVEL> right after the event name so external scanners can parse the timestamp
+		{"model_usage info", `assistant: 2026/12/31 23:05:00 model_usage level=INFO purpose=inbox.triage operation=inbox_group route=api provider=openai model=gpt-5 result=ok usage_reported=true input_tokens=10 output_tokens=5 cache_read_input_tokens=0 cache_creation_input_tokens=0`, false},
+		{"model_usage info with error word", `assistant: 2026/12/31 23:05:00 model_usage level=INFO purpose=error.triage operation= route=api provider=openai model=gpt-5 result=ok usage_reported=true input_tokens=10 output_tokens=5 cache_read_input_tokens=0 cache_creation_input_tokens=0`, false},
+		{"model_usage warn timeout_fallback", `assistant: 2026/12/31 23:05:00 model_usage level=WARN purpose=info.tag operation= route=cli provider=launcher.claude model=m-best-effort result=timeout_fallback usage_reported=false input_tokens=0 output_tokens=0 cache_read_input_tokens=0 cache_creation_input_tokens=0 error="context deadline exceeded"`, false},
+		{"model_usage error", `assistant: 2026/12/31 23:05:00 model_usage level=ERROR purpose=translate operation= route=api provider=openai model=gpt-5 result=error usage_reported=false input_tokens=0 output_tokens=0 cache_read_input_tokens=0 cache_creation_input_tokens=0 error="upstream 500"`, true},
+		{"model_usage info bare", `2026/12/31 23:05:00 model_usage level=INFO purpose=inbox.triage result=ok`, false},
+		{"model_usage error slot", `[slot a] 2026/12/31 23:05:00 model_usage level=ERROR purpose=inbox.triage result=error`, true},
 		// the hub slot's requests, by their status
 		{"slot 4xx", `[slot b] 2026/12/18 19:13:36 [bc110a64] GET /api/v1/sample -> 404 (4ms) client="web/1" error="not found"`, false},
 		{"slot 5xx", `[slot b] 2026/12/18 19:13:36 [bc110a64] POST /api/v1/sample -> 503 (4ms) code=assistant_offline`, true},
@@ -865,6 +872,32 @@ func TestIsErrorLineFieldsAreExact(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := IsErrorLine(tc.line); got != tc.want {
 				t.Errorf("IsErrorLine(%q) = %t, want %t", tc.line, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLineLevelModelUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		line      string
+		wantLevel string
+		wantErr   bool
+	}{
+		{"info", `assistant: 2026/12/31 23:05:00 model_usage level=INFO purpose=inbox.triage result=ok`, "info", false},
+		{"warn", `assistant: 2026/12/31 23:05:00 model_usage level=WARN purpose=info.tag result=timeout_fallback error="context deadline exceeded"`, "warn", false},
+		{"error", `assistant: 2026/12/31 23:05:00 model_usage level=ERROR purpose=translate result=error error="upstream 500"`, "error", true},
+		{"bare info", `2026/12/31 23:05:00 model_usage level=INFO purpose=inbox.triage result=ok`, "info", false},
+		{"slot error", `[slot a] 2026/12/31 23:05:00 model_usage level=ERROR purpose=inbox.triage result=error`, "error", true},
+		{"not first field", `msg="sync failed" level=info`, "", true},
+		{"quoted reason", `2026/12/31 23:05:00 sync stopped: reason="retry level=info" failed`, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := lineLevel(logMessage(tc.line)); got != tc.wantLevel {
+				t.Errorf("lineLevel(logMessage(%q)) = %q, want %q", tc.line, got, tc.wantLevel)
+			}
+			if got := IsErrorLine(tc.line); got != tc.wantErr {
+				t.Errorf("IsErrorLine(%q) = %t, want %t", tc.line, got, tc.wantErr)
 			}
 		})
 	}

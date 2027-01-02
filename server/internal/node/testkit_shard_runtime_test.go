@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -358,7 +359,7 @@ const sdkSession = "dddddddd-0000-4000-8000-000000000001"
 // size under which a transcript is not listed offline. Returns its path.
 func sdkTranscript(t *testing.T, n *Node, id, answer string) string {
 	t.Helper()
-	t.Cleanup(freshOffline) // the scan is the package's: the next test must not list this test's transcript
+	t.Cleanup(sessionlist.ClearOfflineRows) // the scan is the package's: the next test must not list this test's transcript
 	return writeTranscript(t, n.home, "/w/app", id, time.Now().Add(-time.Minute),
 		`{"type":"user","uuid":"u1","timestamp":"2026-11-04T10:00:00Z","cwd":"/w/app","message":{"role":"user","content":"fix the build"}}`,
 		`{"type":"assistant","uuid":"a1","timestamp":"2026-11-04T10:00:05Z","message":{"role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"`+answer+`"}]}}`,

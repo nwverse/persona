@@ -1,15 +1,14 @@
 package node
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sync"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
@@ -25,86 +24,17 @@ import (
 // records that ownership with every session it starts, so a direct resume keeps the placement and workspace.close can
 // prove both IDs before closing anything. Other terminal hosts and runtimes ignore task placement as before.
 
-type taskSpaceKey struct{}
-type reopenWorktreeWorkspaceKey struct{}
-
-type taskSpace struct {
-	task, id, label string
-	adopted         bool
-	mu              sync.Mutex
-	got             string
-}
-
-func withTaskSpace(ctx context.Context, task, id, label string) (context.Context, *taskSpace) {
-	if task == "" {
-		return ctx, nil
-	}
-	ts := &taskSpace{task: task, id: id, label: label}
-	return context.WithValue(ctx, taskSpaceKey{}, ts), ts
-}
-
-func taskSpaceIn(ctx context.Context, launch host.Launcher) *taskSpace {
-	ts, _ := ctx.Value(taskSpaceKey{}).(*taskSpace)
-	switch launch.(type) {
-	case *herdrHost, *orcaHost:
-		return ts
-	default:
-		return nil
-	}
-}
-
-func (ts *taskSpace) opened(workspace string) {
-	if ts == nil || workspace == "" {
-		return
-	}
-	ts.mu.Lock()
-	ts.got = workspace
-	ts.mu.Unlock()
-}
-
-func (ts *taskSpace) reply() map[string]any {
-	if ts == nil {
-		return nil
-	}
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	if ts.got == "" {
-		return nil
-	}
-	return map[string]any{"task_id": ts.task, "workspace_id": ts.got, "label": ts.label}
-}
-
-func withTaskSpaceReply(res any, ts *taskSpace) any {
-	if m, ok := res.(map[string]any); ok {
-		if workspace := ts.reply(); workspace != nil {
-			m["task_workspace"] = workspace
-		}
-	}
-	return res
-}
-
-func (ts *taskSpace) taskID() assistantwire.TaskID { return assistantwire.TaskID(ts.task) }
-
-func (ts *taskSpace) current() string {
-	if ts == nil {
-		return ""
-	}
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	return cmp.Or(ts.got, ts.id)
-}
-
 // startPlaceOf is what launch proves of the pane a start put session id in. In Orca it claims the tab for the session.
 func startPlaceOf(ctx context.Context, launch host.Launcher, pane, id string) record.StartPlace {
 	at := recordwire.StartHost{Pane: pane, Adopted: adoptedPane(ctx) != nil, Tabbed: host.ParsePane(pane).Kind == host.Herdr}
 	if ts := taskSpaceIn(ctx, launch); ts != nil {
-		at.Task = &recordwire.StartTask{ID: ts.taskID(), Label: ts.label, Adopted: ts.adopted, Workspace: ts.current}
+		at.Task = &recordwire.StartTask{ID: ts.TaskID(), Label: ts.Label(), Adopted: ts.Adopted(), Workspace: ts.Current}
 	}
 	if h, ok := launch.(*orcaHost); ok {
 		at.TaskHost, at.Owner, at.Backend = host.Orca, h.agentTabs.Claim(&h.mu, pane, id), localws.LaunchFrom(ctx) != nil
 	}
 	at.Legs, at.SwitchedFrom = switchflow.EngineHistoryOf(ctx)
-	return record.NewStartPlace(at, clearedBy(ctx), retryStartFrom(ctx))
+	return record.NewStartPlace(at, startflow.ClearedBy(ctx), startflow.RetryStartFrom(ctx))
 }
 
 // tabSpace keeps ordinary directory placement unless a classic herdr or Orca task supplies its placement. A recorded task workspace
@@ -126,11 +56,11 @@ func (n *Node) tabSpace(ctx context.Context, launch host.Launcher, cwd, asked st
 	}
 	if _, orca := launch.(*orcaHost); orca {
 		// Orca resolves the first tab by checkout and all subsequent tabs by the recorded worktree ID.
-		return ts.id, nil
+		return ts.ID(), nil
 	}
 	_ = n.ensureHerdr(ctx, "start a session in a task workspace")
-	if ts.id == "" {
-		if ts.label == "" {
+	if ts.ID() == "" {
+		if ts.Label() == "" {
 			return "", errors.New("workspace_label is required for a new task workspace")
 		}
 		return "", nil
@@ -140,14 +70,14 @@ func (n *Node) tabSpace(ctx context.Context, launch host.Launcher, cwd, asked st
 		return "", err
 	}
 	for _, space := range spaces {
-		if space.ID == ts.id {
+		if space.ID == ts.ID() {
 			if space.Label != "" {
-				ts.label = space.Label
+				ts.SetLabel(space.Label)
 			}
 			return space.ID, nil
 		}
 	}
-	if ts.label == "" {
+	if ts.Label() == "" {
 		return "", errors.New("the recorded task workspace is gone and its label is unknown")
 	}
 	return "", nil
@@ -245,4 +175,14 @@ func (n *Node) closeTaskSpace(ctx context.Context, task, id string) (map[string]
 	}
 	_ = n.refreshHosts(ctx, h)
 	return map[string]any{"closed": true}, nil
+}
+
+func taskSpaceIn(ctx context.Context, launch host.Launcher) *startflow.Space {
+	ts := startflow.SpaceFrom(ctx)
+	switch launch.(type) {
+	case *herdrHost, *orcaHost:
+		return ts
+	default:
+		return nil
+	}
 }

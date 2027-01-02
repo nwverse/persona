@@ -5,6 +5,8 @@
  * Zero ArkUI dependencies so host `node --test` suites can import directly.
  */
 
+import { projectedCountsView, projectedMetricCount } from './CountsViewProjection.ts';
+
 export const COUNTS_VIEW_FEATURE = 'counts_view';
 export const COUNTS_VIEW_MAX_BYTES = 16384; // 16 KiB (`assistantwire.CountsViewMaxBytes`)
 const COUNTS_FRAME_ENVELOPE_ALLOWANCE = 512;
@@ -212,7 +214,11 @@ export function parseCountsViewObject(
     return undefined;
   }
   if (!encoded || utf8ByteLength(encoded) > maxBytes) return undefined;
+  if (maxBytes !== COUNTS_VIEW_MAX_BYTES) return localCountsView(raw);
+  return projectedCountsView(raw, encoded, (): HubCountsView | undefined => localCountsView(raw));
+}
 
+function localCountsView(raw: Record<string, Object>): HubCountsView | undefined {
   const epoch = raw['epoch'];
   const rev = raw['rev'];
   const asOf = raw['as_of'];
@@ -445,6 +451,12 @@ export function canonicalMetricCount(
   manager?: string
 ): number | undefined {
   if (!hub || !features.includes(COUNTS_VIEW_FEATURE) || !roster) return undefined;
+  return projectedMetricCount(kept, hub, features, roster, metricId, manager, (): number | undefined =>
+    localMetricCount(kept, hub, roster, metricId, manager));
+}
+
+function localMetricCount(kept: KeptHubCountsViews, hub: string, roster: readonly CountsManagerRosterEntry[],
+  metricId: CountsMetricId, manager?: string): number | undefined {
   const installed = roster.filter((m: CountsManagerRosterEntry) => !m.installing);
   const scoped = manager === undefined
     ? installed

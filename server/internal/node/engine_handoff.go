@@ -72,9 +72,9 @@ type stretchReader interface {
 
 // handoffStretch are sp's items, oldest first, the session its transcript is named by and the transcript's path.
 func (n *Node) handoffStretch(sp modelswitch.HandoffSpan) (items []proto.Item, session, path string, err error) {
-	f, err := n.file(sp.SessionID)
+	f, err := n.files().Open(sp.SessionID)
 	if err == nil {
-		err = n.refresh(sp.SessionID, f)
+		err = n.output().Refresh(sp.SessionID, f)
 	}
 	if err != nil {
 		return nil, "", "", err
@@ -87,7 +87,7 @@ func (n *Node) handoffStretch(sp modelswitch.HandoffSpan) (items []proto.Item, s
 }
 
 func (c agyCLI) stretch(sp modelswitch.HandoffSpan) (items []proto.Item, session, path string, err error) {
-	conv := c.n.agyHandoffConversation(sp.SessionID)
+	conv := c.n.AgyHandoffConversation(sp.SessionID)
 	if conv == "" {
 		conv, _ = modelswitch.AgySessionConversation(sp.SessionID)
 	}
@@ -98,7 +98,7 @@ func (c agyCLI) stretch(sp modelswitch.HandoffSpan) (items []proto.Item, session
 	return items, modelswitch.AgyHandoffTranscriptSession(sp.SessionID, conv), c.n.agyTranscriptFilePath(conv), err
 }
 
-func (n *Node) agyHandoffConversation(id string) string {
+func (n *Node) AgyHandoffConversation(id string) string {
 	if h := n.runtimes.OwnerOf(id); localAgyCompactionRuntime(h) {
 		n.rememberAgyRoot(h.AgyDataDir())
 		if conv, _, ok := n.agyRuntimeConversation(h, id); ok {

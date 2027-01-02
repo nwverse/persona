@@ -850,14 +850,6 @@ def migration_files(root, part):
     return sorted(files, key=lambda p: (int(VERSION.match(p.name).group(1)), p.name))
 
 
-def migration_files(root, part):
-    folder = Path(root) / MIGRATIONS / part
-    if not folder.is_dir():
-        return []
-    files = [p for p in folder.iterdir() if p.suffix == ".sql" and VERSION.match(p.name)]
-    return sorted(files, key=lambda p: (int(VERSION.match(p.name).group(1)), p.name))
-
-
 def grandfathered_keys(root=ROOT):
     """The keys ("part/name") the Go mirror lists as shipped. No file means nothing is listed: every migration is checked."""
     path = Path(root) / GO_GRANDFATHERED

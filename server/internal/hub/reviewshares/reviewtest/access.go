@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
 func CheckLifecycle(t *testing.T, fixture Fixture) {
@@ -403,7 +403,7 @@ func CheckQuoteAnchors(t *testing.T, fixture Fixture) {
 		t.Fatalf("quote comment failed: %d %s", w.Code, w.Body.String())
 	}
 	var cResp struct {
-		Comment db.ReviewComment `json:"comment"`
+		Comment reviewstore.ReviewComment `json:"comment"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &cResp); err != nil {
 		t.Fatal(err)
@@ -423,7 +423,7 @@ func CheckQuoteAnchors(t *testing.T, fixture Fixture) {
 		t.Fatalf("owner get failed: %d", ow.Code)
 	}
 	var detail struct {
-		Comments []db.ReviewComment `json:"comments"`
+		Comments []reviewstore.ReviewComment `json:"comments"`
 	}
 	_ = json.Unmarshal(ow.Body.Bytes(), &detail)
 	if len(detail.Comments) != 1 || detail.Comments[0].QuoteText != "carefully worded" {
@@ -562,8 +562,8 @@ func CheckInvites(t *testing.T, fixture Fixture, readOnly http.Handler, restartK
 	var aliceGet struct {
 		Unlocked bool `json:"unlocked"`
 		Review   struct {
-			Title  string                   `json:"title"`
-			Assets []db.ReviewSnapshotAsset `json:"assets"`
+			Title  string                            `json:"title"`
+			Assets []reviewstore.ReviewSnapshotAsset `json:"assets"`
 		} `json:"review"`
 		Viewer struct {
 			InvitedAs string `json:"invited_as"`
@@ -602,7 +602,7 @@ func CheckInvites(t *testing.T, fixture Fixture, readOnly http.Handler, restartK
 		t.Fatalf("Alice invite comment failed: %d %s", cw.Code, cw.Body.String())
 	}
 	var cResp struct {
-		Comment db.ReviewComment `json:"comment"`
+		Comment reviewstore.ReviewComment `json:"comment"`
 		Viewer  struct {
 			DisplayName string `json:"display_name"`
 			InvitedAs   string `json:"invited_as"`

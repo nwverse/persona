@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -228,7 +230,7 @@ func TestWorkAgentStartHoldsPaneLockThroughCleanup(t *testing.T) {
 	}
 	lockTaken := make(chan struct{})
 	go func() {
-		unlock := n.execution().Writes().Take(workAgentPaneLockPrefix + "w1:p2")
+		unlock := n.execution().Writes().Take(startflow.PaneLockPrefix + "w1:p2")
 		close(lockTaken)
 		unlock()
 	}()

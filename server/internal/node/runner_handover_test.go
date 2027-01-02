@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
+
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/noderunner"
@@ -37,7 +39,7 @@ func resetRunnerHandover(t *testing.T) {
 		runnerHandover.dataDir, runnerHandover.armed, runnerHandover.armedID, runnerHandover.frozen = "", false, "", false
 		runnerHandover.tx, runnerHandover.pending, runnerHandover.adopting, runnerHandover.report = nil, nil, false, nil
 		runnerHandover.Unlock()
-		runnerRecords.Clear()
+		hosted.RunnerRecords.Clear()
 	}
 	reset()
 	t.Cleanup(reset)
@@ -168,14 +170,14 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 		t.Fatal("the hot exit stopped the runner or its CLI")
 	}
 	var rec nodeassistant.RunnerRecord
-	b, err := os.ReadFile(runnerRecordPath(dir, id))
+	b, err := os.ReadFile(hosted.RunnerRecordPath(dir, id))
 	if err == nil {
 		err = json.Unmarshal(b, &rec)
 	}
 	if err != nil || rec.CatalogDigest != "launch" || rec.RunnerPID != meta.PID || rec.LastSeq == 0 || !rec.Busy || !rec.Gate {
 		t.Fatalf("handover record %+v (%v)", rec, err)
 	}
-	if fi, err := os.Stat(runnerRecordPath(dir, id)); err != nil || fi.Mode().Perm() != 0o600 {
+	if fi, err := os.Stat(hosted.RunnerRecordPath(dir, id)); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("record mode %v %v", fi, err)
 	}
 	tx, err := readRunnerTx(dir)
@@ -280,7 +282,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 
 	// B dies without handing over: only its periodic record says how far it got.
 	recordRunnersOnce()
-	b, _ = os.ReadFile(runnerRecordPath(dir, id))
+	b, _ = os.ReadFile(hosted.RunnerRecordPath(dir, id))
 	var brec nodeassistant.RunnerRecord
 	if json.Unmarshal(b, &brec) != nil || brec.LastSeq <= rec.LastSeq || brec.ParentTextAt.IsZero() {
 		t.Fatalf("B recorded seq %d after %d, last parent text %v", brec.LastSeq, rec.LastSeq, brec.ParentTextAt)
@@ -320,7 +322,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 		t.Fatal("adopted conversation did not stop")
 	}
 	waitWithin(t, 15*time.Second, "runner gone and its names removed", func() bool {
-		_, err := os.Stat(runnerRecordPath(dir, id))
+		_, err := os.Stat(hosted.RunnerRecordPath(dir, id))
 		return errors.Is(err, os.ErrNotExist) && !(osproc.ProcIdentity{Start: meta.StartTime}).StillIs(meta.PID)
 	})
 }
@@ -334,7 +336,7 @@ func killNodeOf(f *cliFixture, q *nodeassistant.Process) {
 	f.n.mu.Lock()
 	f.n.processes.Forget(q.ID(), "", f.n.processes.Session(q.ID()))
 	f.n.mu.Unlock()
-	runnerRecords.Clear()
+	hosted.RunnerRecords.Clear()
 }
 
 // A conversation the old image counted but cut, or that it handed over and the new one failed to take over, keeps
@@ -479,7 +481,7 @@ func TestRunnerHandoverAcrossRealNodeProcesses(t *testing.T) {
 	resetRunnerHandover(t)
 	dir, id, ctx := replayResident.FirstProcess(t)
 	var rec nodeassistant.RunnerRecord
-	b, err := os.ReadFile(runnerRecordPath(dir, id))
+	b, err := os.ReadFile(hosted.RunnerRecordPath(dir, id))
 	if err == nil {
 		err = json.Unmarshal(b, &rec)
 	}
@@ -653,7 +655,7 @@ func runnerHandoverGatedOff(t *testing.T) {
 	if (osproc.ProcIdentity{Start: meta2.StartTime}).StillIs(meta2.PID) {
 		t.Fatal("orphan runner still running after startup reclaim")
 	}
-	if _, err := os.Stat(runnerRecordPath(dir, id2)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(hosted.RunnerRecordPath(dir, id2)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stale handover record kept: %v", err)
 	}
 	if _, err := os.Stat(runnerTxPath(dir)); !errors.Is(err, os.ErrNotExist) {
@@ -752,7 +754,7 @@ func TestRunnerHandoverFailedRestoreReleasesExactlyOnce(t *testing.T) {
 }
 
 var replayResident = handovertest.Resident{
-	StoreDir: runnerHandoverStoreDir, ID: newUUID, RecordPath: runnerRecordPath, Scan: adoptOrReclaimRunnersIn,
+	StoreDir: runnerHandoverStoreDir, ID: newUUID, RecordPath: hosted.RunnerRecordPath, Scan: adoptOrReclaimRunnersIn,
 	Exit: func(t *testing.T) { ArmRunnerHandover(""); newResidentShare().end() },
 }
 
@@ -828,7 +830,7 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 			adoption := runnerAdoption{dir: dir, version: "last", logf: t.Logf,
 				hosts: func(h sessionhost.Host, _ sessionhost.Snapshot) []sessionhost.Host { return []sessionhost.Host{h} },
 				restore: func(ctx context.Context, h sessionhost.Host, e sessionhost.Hosted, s sessionhost.Stream) bool {
-					q, err := (claudeRunner{}).restore(ctx, b.n, e, s.(*runnerHostStream))
+					q, err := (claudeRunner{}).restore(ctx, b.n, e, s.(*hosted.Stream))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -844,8 +846,8 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 				}}
 			adoption.install()
 		} else {
-			_ = os.Remove(runnerRecordPath(dir, id))
-			runnerRecords.Clear()
+			_ = os.Remove(hosted.RunnerRecordPath(dir, id))
+			hosted.RunnerRecords.Clear()
 			b.n.installRunnerAdoptions()
 			replayResident.Installed(t, dir, id)
 		}

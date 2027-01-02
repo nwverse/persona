@@ -71,13 +71,14 @@ func TestSecondOpinionReviewRouteReplies(test *testing.T) {
 	})
 	// A relay's model list often omits max_output_tokens.
 	fake.cfg.ModelMaxOutputTokens = 0
+	fake.syncModels(test)
 	// A short directory: the extension's socket lives under it.
 	dir, err := os.MkdirTemp("", "so-")
 	checkReview(test, err)
 	test.Cleanup(func() { os.RemoveAll(dir) })
 	var manager *extmgr.Manager
 	mux := http.NewServeMux()
-	client := secondopinionadapt.Bind(storedHost{fake, store}, func() any { return manager }, func(context.Context) i18n.Lang { return i18n.En }, func(pattern string, handler http.HandlerFunc) { mux.HandleFunc(pattern, handler) })
+	client := secondopinionadapt.Bind(fake, func() any { return manager }, func(context.Context) i18n.Lang { return i18n.En }, func(pattern string, handler http.HandlerFunc) { mux.HandleFunc(pattern, handler) }, fake.opts(store)...)
 	manager = extmgr.New(extmgr.Options{
 		Dir: dir, Config: &extmgr.Config{Listen: ":18661", Token: rand.Text(), PublicURL: "http://hub.example:18661"}, Store: store, ScopedReview: client,
 		Lang: func() i18n.Lang { return i18n.En }, BuiltinBootstraps: map[string]extension.BuiltinBootstrap{reviewID: db.BootstrapDefaultOnBuiltin}, BuiltinModuleAliases: []string{reviewID},

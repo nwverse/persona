@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -208,12 +209,12 @@ func TestArtifactsStateBusScopeLimitsTruncationAndPublicConfirmGate(t *testing.T
 			t.Fatalf("interactive assistant mine set on %s: %v", aid, err)
 		}
 		if setRes.Status != assistantwire.ArtifactStateStatusApplied || setRes.Item == nil ||
-			setRes.Item.UpdatedBy != db.ArtifactStateByAssistant || setRes.Item.Rev != 1 {
+			setRes.Item.UpdatedBy != statestore.ArtifactStateByAssistant || setRes.Item.Rev != 1 {
 			t.Fatalf("unexpected set result on %s: %+v", aid, setRes)
 		}
 		// Verify directly in Postgres.
-		dbItem, ok, err := store.GetArtifactState(ctx, issuer, subA.Subject, string(aid), db.ArtifactStateMine, "seeded")
-		if err != nil || !ok || dbItem.UpdatedBy != db.ArtifactStateByAssistant {
+		dbItem, ok, err := statestore.NewFromDB(store).GetArtifactState(ctx, issuer, subA.Subject, string(aid), statestore.ArtifactStateMine, "seeded")
+		if err != nil || !ok || dbItem.UpdatedBy != statestore.ArtifactStateByAssistant {
 			t.Fatalf("db item on %s = (%+v, %v, %v), want updated_by=assistant", aid, dbItem, ok, err)
 		}
 	}
@@ -248,7 +249,7 @@ func TestArtifactsStateBusScopeLimitsTruncationAndPublicConfirmGate(t *testing.T
 			ArtifactID:          aid,
 			Scope:               assistantwire.ArtifactStateScopeMine,
 			Key:                 "agent-note",
-		}); err != nil || !getRes.Found || getRes.Item.UpdatedBy != db.ArtifactStateByAssistant {
+		}); err != nil || !getRes.Found || getRes.Item.UpdatedBy != statestore.ArtifactStateByAssistant {
 			t.Fatalf("agent1 state_get own page %s = (%+v, %v)", aid, getRes, err)
 		}
 	}
@@ -383,10 +384,11 @@ func TestArtifactsStateBusScopeLimitsTruncationAndPublicConfirmGate(t *testing.T
 	}
 	assertNoHubTopologyLeak(t, "value_too_large", rpcErr.Message)
 
+	ss := statestore.NewFromDB(store)
 	// state_list default limit=50, max limit=100, and include_values 64 KiB budget.
 	for i := 0; i < 105; i++ {
-		if _, err := store.SetArtifactState(ctx, issuer, subA.Subject, string(artOwnerA), db.ArtifactStateWrite{
-			Scope: db.ArtifactStateMine, Key: fmt.Sprintf("page/%03d", i), Value: json.RawMessage(`"v"`), By: db.ArtifactStateByOwnerPage, Limits: h.artifactStateLimits(),
+		if _, err := ss.SetArtifactState(ctx, issuer, subA.Subject, string(artOwnerA), statestore.ArtifactStateWrite{
+			Scope: statestore.ArtifactStateMine, Key: fmt.Sprintf("page/%03d", i), Value: json.RawMessage(`"v"`), By: statestore.ArtifactStateByOwnerPage, Limits: h.artifactStateLimits(),
 		}); err != nil {
 			t.Fatalf("seed page/%03d: %v", i, err)
 		}
@@ -413,8 +415,8 @@ func TestArtifactsStateBusScopeLimitsTruncationAndPublicConfirmGate(t *testing.T
 	// Three 25 KiB items under "chunk/": include_values=true caps total values at 64 KiB (2 items + NextCursor).
 	chunkVal, _ := json.Marshal(strings.Repeat("a", 25<<10))
 	for i := 0; i < 3; i++ {
-		if _, err := store.SetArtifactState(ctx, issuer, subA.Subject, string(artOwnerA), db.ArtifactStateWrite{
-			Scope: db.ArtifactStateMine, Key: fmt.Sprintf("chunk/%d", i), Value: chunkVal, By: db.ArtifactStateByOwnerPage, Limits: h.artifactStateLimits(),
+		if _, err := ss.SetArtifactState(ctx, issuer, subA.Subject, string(artOwnerA), statestore.ArtifactStateWrite{
+			Scope: statestore.ArtifactStateMine, Key: fmt.Sprintf("chunk/%d", i), Value: chunkVal, By: statestore.ArtifactStateByOwnerPage, Limits: h.artifactStateLimits(),
 		}); err != nil {
 			t.Fatalf("seed chunk/%d: %v", i, err)
 		}
@@ -453,7 +455,7 @@ func TestArtifactsStateBusScopeLimitsTruncationAndPublicConfirmGate(t *testing.T
 		t.Fatalf("public-read state_set = (%+v, %v), want pending_confirmation", pubSetRes, err)
 	}
 	// Verify DB has NOT been modified yet!
-	if _, exists, err := store.GetArtifactState(ctx, issuer, subA.Subject, string(artAssistant), db.ArtifactStatePublicRead, "announcement"); err != nil || exists {
+	if _, exists, err := ss.GetArtifactState(ctx, issuer, subA.Subject, string(artAssistant), statestore.ArtifactStatePublicRead, "announcement"); err != nil || exists {
 		t.Fatalf("public-read key must NOT exist before owner confirmation (exists=%v err=%v)", exists, err)
 	}
 
@@ -497,7 +499,7 @@ func TestArtifactsStateBusScopeLimitsTruncationAndPublicConfirmGate(t *testing.T
 			t.Fatalf("resolve %s = %d %s, want %d", bad.name, rec.Code, rec.Body.String(), bad.wantCode)
 		}
 		assertNoHubTopologyLeak(t, "resolve "+bad.name, rec.Body.String())
-		if _, exists, _ := store.GetArtifactState(ctx, issuer, subA.Subject, string(artAssistant), db.ArtifactStatePublicRead, "announcement"); exists {
+		if _, exists, _ := ss.GetArtifactState(ctx, issuer, subA.Subject, string(artAssistant), statestore.ArtifactStatePublicRead, "announcement"); exists {
 			t.Fatalf("%s must not have written public-read state", bad.name)
 		}
 	}
@@ -507,8 +509,8 @@ func TestArtifactsStateBusScopeLimitsTruncationAndPublicConfirmGate(t *testing.T
 	if rec.Code != http.StatusOK {
 		t.Fatalf("owner confirm public-read set = %d %s", rec.Code, rec.Body.String())
 	}
-	item, exists, err := store.GetArtifactState(ctx, issuer, subA.Subject, string(artAssistant), db.ArtifactStatePublicRead, "announcement")
-	if err != nil || !exists || item.UpdatedBy != db.ArtifactStateByAssistant || string(item.Value) != `{"text":"Open now"}` {
+	item, exists, err := ss.GetArtifactState(ctx, issuer, subA.Subject, string(artAssistant), statestore.ArtifactStatePublicRead, "announcement")
+	if err != nil || !exists || item.UpdatedBy != statestore.ArtifactStateByAssistant || string(item.Value) != `{"text":"Open now"}` {
 		t.Fatalf("after owner confirm, db item = (%+v, %v, %v)", item, exists, err)
 	}
 
@@ -533,7 +535,7 @@ func TestArtifactsStateBusScopeLimitsTruncationAndPublicConfirmGate(t *testing.T
 	if rec := doAPI(http.MethodPost, "/api/v1/interactions/"+string(delIx1)+"/resolve", tokA, "application/json", declineBody); rec.Code != http.StatusOK {
 		t.Fatalf("decline public-read delete = %d %s", rec.Code, rec.Body.String())
 	}
-	if _, exists, _ := store.GetArtifactState(ctx, issuer, subA.Subject, string(artAssistant), db.ArtifactStatePublicRead, "announcement"); !exists {
+	if _, exists, _ := ss.GetArtifactState(ctx, issuer, subA.Subject, string(artAssistant), statestore.ArtifactStatePublicRead, "announcement"); !exists {
 		t.Fatal("declined public-read delete must leave key intact")
 	}
 
@@ -558,7 +560,7 @@ func TestArtifactsStateBusScopeLimitsTruncationAndPublicConfirmGate(t *testing.T
 	}
 	confirmDelBody, _ := json.Marshal(proto.Resolution{Answers: map[string]string{"Delete?": delConfirm}})
 	_ = doAPI(http.MethodPost, "/api/v1/interactions/"+string(delIxCancel)+"/resolve", tokA, "application/json", confirmDelBody)
-	if _, exists, _ := store.GetArtifactState(ctx, issuer, subA.Subject, string(artAssistant), db.ArtifactStatePublicRead, "announcement"); !exists {
+	if _, exists, _ := ss.GetArtifactState(ctx, issuer, subA.Subject, string(artAssistant), statestore.ArtifactStatePublicRead, "announcement"); !exists {
 		t.Fatal("cancelled public-read delete must never apply on later resolve")
 	}
 
@@ -625,7 +627,7 @@ func TestArtifactsStateBusScopeLimitsTruncationAndPublicConfirmGate(t *testing.T
 	if rec := doAPI(http.MethodPost, "/api/v1/interactions/"+string(delIx2)+"/resolve", tokA, "application/json", confirmDelBody); rec.Code != http.StatusOK {
 		t.Fatalf("confirm public-read delete = %d %s", rec.Code, rec.Body.String())
 	}
-	if _, exists, err := store.GetArtifactState(ctx, issuer, subA.Subject, string(artAssistant), db.ArtifactStatePublicRead, "announcement"); err != nil || exists {
+	if _, exists, err := ss.GetArtifactState(ctx, issuer, subA.Subject, string(artAssistant), statestore.ArtifactStatePublicRead, "announcement"); err != nil || exists {
 		t.Fatalf("after confirmed delete, key still exists=%v err=%v", exists, err)
 	}
 

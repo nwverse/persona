@@ -11,6 +11,8 @@
   "unsupported": "This server can't do that right now.",
   "not_found": "{name} can't find that server.",
   "not_signed_in": "{name} isn't signed in. Check the extension's settings.",
+  "not_configured": "{name} is not set up yet: add its credentials in this extension's settings",
+  "problem_reason": "{error} ({reason})",
   "invalid_state": "The server can't do that in the state it's in.",
   "rate_limited": "{name} is being asked too often. Try again in a moment.",
   "capacity": "{name} has no capacity for that right now. Try again later.",

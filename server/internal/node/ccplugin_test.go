@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -258,8 +259,8 @@ func TestCCPluginDesktopEffortPollWhileListBlocked(t *testing.T) {
 	pluginPost(t, c, "poll", map[string]any{"session_id": sidA, "wait_ms": 1})
 	withFakeHub(t, n)
 	t.Cleanup(func() { <-n.notifySessionsSoon() })
-	offlineCache.Lock()
-	defer offlineCache.Unlock()
+	sessionlist.CachedScan().Lock()
+	defer sessionlist.CachedScan().Unlock()
 	done := make(chan int, 1)
 	go func() {
 		status, _ := pluginPost(t, c, "poll", map[string]any{"session_id": sidA, "wait_ms": 1,

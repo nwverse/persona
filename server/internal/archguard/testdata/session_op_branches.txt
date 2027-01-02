@@ -7,7 +7,7 @@
 #
 # The counts only fall. A CLI joins an operation through agentexec's interface for it, not through a branch: Starter,
 # Sender, Interrupter, Closer. When a branch goes, lower its count or delete its line.
-any calls agentexec/codex 5
+any calls agentexec/codex 4
 any judges agy 2
 any judges cursor 3
 session.close judges codex 1
@@ -15,10 +15,10 @@ session.interrupt judges cursor 1
 session.send calls agentexec/claude 3
 session.send calls agentexec/cursor 1
 session.send judges agy 1
-session.send judges claude 17
-session.send judges codex 12
+session.send judges claude 14
+session.send judges codex 8
 session.send judges cursor 1
-session.send judges traex 2
+session.send judges traex 1
 session.start calls agentexec/claude 1
 session.start calls agentexec/cursor 1
 session.start judges agy 5

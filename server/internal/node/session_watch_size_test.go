@@ -3,6 +3,7 @@
 package node
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -41,7 +42,7 @@ func TestWatchCatchUpLeavesImagesOut(t *testing.T) {
 	const id = "13677000-0000-4000-8000-000000000001"
 	path := imageSession(t, n, home, id)
 	appendLines(t, path, `{"type":"user","uuid":"u0","timestamp":"2026-11-23T09:00:00Z","message":{"role":"user","content":"start"}}`)
-	f, err := n.file(id)
+	f, err := n.files().Open(id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +55,7 @@ func TestWatchCatchUpLeavesImagesOut(t *testing.T) {
 	}
 	appendLines(t, path, lines...)
 	hub := withHub(t, n)
-	if err := n.watch(id, 1); err != nil {
+	if err := n.WatchFor(context.Background(), id, 1); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { n.unwatch(id) })
@@ -95,7 +96,7 @@ func TestLivePushKeepsOnlySmallImages(t *testing.T) {
 	path := imageSession(t, n, home, id)
 	appendLines(t, path, `{"type":"user","uuid":"u0","timestamp":"2026-11-23T09:00:00Z","message":{"role":"user","content":"start"}}`)
 	hub := withHub(t, n)
-	if err := n.watch(id, 0); err != nil {
+	if err := n.WatchFor(context.Background(), id, 0); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { n.unwatch(id) })
@@ -159,7 +160,7 @@ func TestReadLockPolicy(t *testing.T) {
 				params["item_id"], params["strict_read"] = items[len(items)-1].ID, tc.strict
 			}
 			if tc.warm {
-				f, err := n.file(id)
+				f, err := n.files().Open(id)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -167,7 +168,7 @@ func TestReadLockPolicy(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			mu := n.pushLock(id)
+			mu := n.output().Lock(id)
 			mu.Lock()
 			raw, _ := json.Marshal(params)
 			done := make(chan any, 1)

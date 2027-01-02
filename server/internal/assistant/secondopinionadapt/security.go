@@ -168,11 +168,11 @@ func (p *Client) trackedFiles(ctx context.Context, scope *ReviewScope, paths, al
 	if !ok || wt.MachineID == "" || strings.TrimSpace(wt.Cwd) == "" {
 		return nil, reviewDenied
 	}
-	identity, err := p.host.GitIdentity(ctx, wt.MachineID, wt.Cwd)
+	identity, err := p.gitIdentity(ctx, wt.MachineID, wt.Cwd)
 	if err != nil || !identity.IsRepo || strings.TrimSpace(identity.Root) == "" || !repoAllowed(allowed, identity.Origin, identity.Root) || !scope.current() {
 		return nil, reviewDenied
 	}
-	result, err := p.host.ReadTrackedFiles(ctx, wt.MachineID, proto.WorktreeReadTrackedParams{Cwd: wt.Cwd, Paths: paths, MaxFileBytes: reviewFileBytes, MaxTotalBytes: reviewFilesBytes})
+	result, err := p.readTrackedFiles(ctx, wt.MachineID, proto.WorktreeReadTrackedParams{Cwd: wt.Cwd, Paths: paths, MaxFileBytes: reviewFileBytes, MaxTotalBytes: reviewFilesBytes})
 	if err != nil || identity.Root != result.Root || identity.Origin != result.Origin || !scope.current() {
 		return nil, reviewDenied
 	}

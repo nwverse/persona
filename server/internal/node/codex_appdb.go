@@ -8,15 +8,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
@@ -211,7 +210,7 @@ func codexAppThreadOfIn(src codexdaemon.Source, pass *rolloutRound) (appdb.Threa
 // registerCodexAppThreads registers the chats the Codex App's sidebar lists, which rollouts misses when their rollout is
 // older than its two weeks or gone: with the rollout the App's database names while it exists (including .jsonl.zst
 // when Codex compressed a rollout whose SQLite row still points to .jsonl), else with none.
-func (n *Node) registerCodexAppThreads(home string, pass *listFS) {
+func (n *Node) registerCodexAppThreads(home string, pass *sessionlist.Files) {
 	threads, cursor := codexAppThreadsWithCursor(home, n.pendingIxSessions.Load() != nil)
 	if archives, ok := appdb.StateRows.Extra(home).(*codexdesktop.QuestionArchives); ok && archives != nil {
 		archives.Verify()

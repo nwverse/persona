@@ -78,9 +78,9 @@ func (c *Component) Run(ctx context.Context, machine, self string, args json.Raw
 	if a.Delivery == "" {
 		a.Delivery = proto.SecretRunDeliveryStdin
 	}
-	m, ok := c.host.MachineByName(ctx, a.Machine)
+	m, ok := c.machineByName(ctx, a.Machine)
 	if !ok {
-		return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, c.host.MachineIDs(ctx))
+		return "", fmt.Errorf("unknown machine %q (machines: %s)", a.Machine, c.machineIDs(ctx))
 	}
 	// Before the user types anything: an offline computer, a node too old for it or a Windows one refuses here.
 	cctx, cancel := context.WithTimeout(ctx, secretRunCheckTimeout)
@@ -100,12 +100,12 @@ func (c *Component) Run(ctx context.Context, machine, self string, args json.Raw
 	input, _ := json.Marshal(map[string]any{"machine": m.ID, "machine_name": name, "purpose": a.Purpose, "commands": a.Commands,
 		"delivery": a.Delivery})
 	now := time.Now().UTC()
-	expires := now.Add(c.host.OwnerCardMaxWait())
+	expires := now.Add(c.ownerCardMaxWait())
 	r, err := c.host.AskSecretForm(ctx, proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self, SessionTitle: "Persona",
 		Kind: proto.IxPermission, ToolName: proto.SecretRunTool, ToolInput: input, Summary: secretRunSummary(l, name, a.Purpose, a.Delivery, a.Commands),
 		Fields: []proto.Field{{Key: secretRunField, Label: i18n.T(l, "assistant-secret_run.password"),
 			Placeholder: i18n.T(l, "assistant-secret_run.password_hint"), Secret: true}},
-		CreatedAt: now, ExpiresAt: expires, SeenTTLSeconds: secondsCeil(c.host.RunCardWait())})
+		CreatedAt: now, ExpiresAt: expires, SeenTTLSeconds: secondsCeil(c.runCardWait())})
 	if err != nil {
 		return "", err
 	}
@@ -118,7 +118,7 @@ func (c *Component) Run(ctx context.Context, machine, self string, args json.Raw
 	case r.Allow != nil && !*r.Allow:
 		out.Status, out.Message = secretDeclined, "The user declined on the phone: nothing ran."
 	case r.Dismiss:
-		out.Status, out.Message = secretRunDismissal(r, time.Now(), expires, c.host.RunCardWait())
+		out.Status, out.Message = secretRunDismissal(r, time.Now(), expires, c.runCardWait())
 	case r.Allow == nil, strings.TrimSpace(password) == "", password == redactedValue: // a replay only ever has the marker
 		out.Status, out.Message = secretRefused, secretRefusedText
 	case strings.ContainsFunc(password, unicode.IsControl): // sudo would read up to a line break, the rest left on stdin

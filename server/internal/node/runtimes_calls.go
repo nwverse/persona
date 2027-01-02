@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
@@ -31,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/secretref"
@@ -444,10 +447,10 @@ func (n *Node) runtimeSessionLocallyHeld(id string) bool {
 	if n.hasOwnSession(id) || n.isAssistantSession(id) || n.runtimeAssistant(id) || n.switching().UnderWay(id) {
 		return true
 	}
-	if r := n.starts.get(id); r != nil && r.ended.IsZero() {
+	if n.sessionLaunch.Starting(id) {
 		return true
 	}
-	if n.processes.ExternalStartPending(id) || n.startsBegun.within(id, n.startWait()) {
+	if n.processes.ExternalStartPending(id) || n.sessionLaunch.Recent().Within(id, time.Now(), n.startWait(), 0) {
 		return true
 	}
 	if st, ok := n.state.Get(id); ok && (st.AwaitingFirstMessage() || !st.StartedAt().IsZero() && time.Since(st.StartedAt()) < n.startWait()) {
@@ -840,14 +843,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeowner.Conn, method s
 			if r, ok := n.echoes.RecordOwned(scopeKey, h.Serial(), expectGen, string(opts.ClientMsgID)); ok && r.Line != "" && time.Since(r.SentAt) <= transcriptindex.EchoKeep {
 				return map[string]any{"ok": true}, nil, true
 			}
-			check := n.checkEchoOwned(ctx, p.SessionID, string(opts.ClientMsgID), scopeKey, h.Serial(), expectGen)
-			switch check.state {
+			check := n.messages().CheckOwned(ctx, p.SessionID, string(opts.ClientMsgID), scopeKey, h.Serial(), expectGen)
+			switch check.State() {
 			case proto.EchoSeen:
 				return map[string]any{"ok": true}, nil, true
 			case proto.EchoKnownUnseen:
-				retry, previous = &check.record, check.previous
+				retry, previous = check.Receipt(), check.Previous()
 			default:
-				return nil, echoUnconfirmed(), true
+				return nil, stream.Unconfirmed(), true
 			}
 		}
 		explicit := opts.CompactIfFull && opts.RequireIdleCompact && h.Traits().IdleCompacts && !n.runtimeAssistant(p.SessionID)
@@ -856,10 +859,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeowner.Conn, method s
 		syntheticSegment := nodeassistant.IsSyntheticSegmentMsgID(string(opts.ClientMsgID))
 		sendCloseGen := h.CloseGenOf(p.SessionID)
 		err := n.execution().Deliveries().OnceReplacing(string(opts.ClientMsgID), previous, func() error {
-			release, err := n.execution().InputTurn(ctx, p.SessionID, &n.starts, n.books().Switches())
+			release, err := n.execution().InputTurn(ctx, p.SessionID, &n.sessionLaunch, n.books().Switches())
 			if err != nil {
 				if retry != nil {
-					return echoUnconfirmed()
+					return stream.Unconfirmed()
 				}
 				return err
 			}
@@ -887,7 +890,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeowner.Conn, method s
 						return sessionexec.Refusal(proto.CodeOrchestratorOverrideUnsupported, "This runtime cannot select the requested Orchestrator model", map[string]any{"retryable": false})
 					}
 				}
-				if err := n.relay().Recheck(ctx, p.SessionID, n.sessionList); err != nil {
+				if err := n.relay().Recheck(ctx, p.SessionID, n.listing().List); err != nil {
 					return err
 				}
 				if explicit {
@@ -1015,25 +1018,25 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeowner.Conn, method s
 				}
 				return err
 			}
-			var after echoAfter
+			var after stream.Position
 			if string(opts.ClientMsgID) != "" {
-				after = echoAfter{seq: n.hubWatches().Cursor(p.SessionID), in: transcriptindex.EchoInRuntime}
+				after = stream.RuntimePosition(n.hubWatches().Cursor(p.SessionID))
 				if n.runtimeTranscript(p.SessionID) != "" { // its items are the transcript's: its copy comes after its end
-					after = n.echoBase(p.SessionID)
+					after = n.messages().Base(p.SessionID)
 				}
 			}
 			if retry != nil {
 				// The turn may have changed while waiting for prior input.
-				check := n.readEchoOwned(ctx, p.SessionID, string(opts.ClientMsgID), scopeKey, h.Serial(), expectGen)
-				if check.state == proto.EchoSeen {
+				check := n.messages().ReadOwned(ctx, p.SessionID, string(opts.ClientMsgID), scopeKey, h.Serial(), expectGen)
+				if check.State() == proto.EchoSeen {
 					return nil
 				}
-				if check.state != proto.EchoKnownUnseen || !check.record.SentAt.Equal(retry.SentAt) {
-					return echoUnconfirmed()
+				if check.State() != proto.EchoKnownUnseen || !check.Receipt().SentAt.Equal(retry.SentAt) {
+					return stream.Unconfirmed()
 				}
-				retry, after = &check.record, check.after
+				retry, after = check.Receipt(), check.After()
 			}
-			return n.sendWithEchoKeyOwned(scopeKey, h.Serial(), expectGen, p.SessionID, string(opts.ClientMsgID), p.Text, len(p.Images), after, p.MessageSource, retry, sendFn)
+			return n.messages().SendOwned(scopeKey, h.Serial(), expectGen, p.SessionID, string(opts.ClientMsgID), p.Text, len(p.Images), after, p.MessageSource, retry, sendFn)
 		})
 		if runtimeextras.RPCCode(err) == runtimeHandover && ctx.Value(handingOver{}) == nil {
 			if explicit {
@@ -1086,34 +1089,13 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeowner.Conn, method s
 		}
 		return runtimeextras.OKResult(err), err, true
 	case "session.archive", "session.archive_guarded", "session.unarchive":
-		// Its own archive (archive.go): one that has none keeps the archive Persona's alone.
-		if !caps.Archive || strings.Contains(p.SessionID, subagentSep) {
-			return archiveUnsupported(label + " has no archive the node can drive"), nil, true
+		res, err, changed := startflow.RuntimeArchive(ctx, method, p.SessionID, p.RetirementToken, label, caps.Archive, n.execution(), &n.sessionLaunch, n.books().Switches(), n.runtimes, h, expectGen, call)
+		if changed {
+			n.publishSessionsSoon()
 		}
-		if method == "session.archive_guarded" && strings.TrimSpace(p.RetirementToken) == "" {
-			return nil, sessionexec.Refusal("bad_request", "retirement_token is required", nil), true
-		}
-		if method == "session.archive" || method == "session.archive_guarded" {
-			release, err := n.execution().InputTurn(ctx, p.SessionID, &n.starts, n.books().Switches())
-			if err != nil {
-				return nil, err, true
-			}
-			defer release()
-		}
-		if _, err := call(method, runtimeextras.ArchiveCallParams(p.SessionID, p.RetirementToken)); err != nil {
-			if runtimeextras.RPCCode(err) == "unsupported" || strings.HasPrefix(err.Error(), "unknown method") {
-				return archiveUnsupported(err.Error()), nil, true
-			}
-			return nil, err, true
-		}
-		if method == "session.archive" || method == "session.archive_guarded" {
-			if n.runtimes.MarkArchivedAtGen(h, p.SessionID, expectGen, true) {
-				n.publishSessionsSoon()
-			}
-		}
-		return nativeArchiveResult{Native: nativeArchiveDone, Via: "runtime"}, nil, true
+		return res, err, true
 	case "session.seen":
-		if caps.Seen && !strings.Contains(p.SessionID, subagentSep) {
+		if caps.Seen && !strings.Contains(p.SessionID, stream.SubagentSep) {
 			err = runtimeextras.SendSeen(proto.NewRuntimeSeen(p.SessionID, p.RuntimeReadTurn), h.Row, call)
 		}
 		return runtimeextras.OKResult(err), err, true
@@ -1180,7 +1162,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeowner.Conn, method s
 		if gateErr != nil {
 			return nil, gateErr, true
 		}
-		if err := runtimeextras.ValidateRuntimeModesCaps(caps.Modes, caps.Model, label, h.Traits().Orchestrator, subagentSep, p.SessionID, p.Model, p.PermissionMode, p.Effort, p.Orchestrator, validModes, func() error { return errRuntimeUnsupported(label, "这个操作") }, errRuntimeUnsupported, func() error { return runtimeModesUnsupported(ctx) }); err != nil {
+		if err := runtimeextras.ValidateRuntimeModesCaps(caps.Modes, caps.Model, label, h.Traits().Orchestrator, stream.SubagentSep, p.SessionID, p.Model, p.PermissionMode, p.Effort, p.Orchestrator, validModes, func() error { return errRuntimeUnsupported(label, "这个操作") }, errRuntimeUnsupported, func() error { return runtimeModesUnsupported(ctx) }); err != nil {
 			return nil, err, true
 		}
 		isGuest, isRoom, guestKind, guestTools, guestCwd := n.guests(nil).Resolve(p.SessionID, "")
@@ -1315,7 +1297,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeowner.Conn, method s
 		}
 		return runtimeextras.RuntimeModesResult(out, p.PermissionMode, effectiveMode), nil, true
 	case "session.queue.edit":
-		if !caps.QueueEdit || strings.Contains(p.SessionID, subagentSep) {
+		if !caps.QueueEdit || strings.Contains(p.SessionID, stream.SubagentSep) {
 			return nil, errRuntimeUnsupported(label, "这个操作"), true
 		}
 		editParams, err := runtimeextras.SessionQueueEditParams(p.SessionID, params)
@@ -1335,7 +1317,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeowner.Conn, method s
 		n.reconcileNothingQueued(h, p.SessionID, listGen, err)
 		return out, err, true
 	case "session.queue.send_now":
-		if !caps.QueueSendNow || strings.Contains(p.SessionID, subagentSep) {
+		if !caps.QueueSendNow || strings.Contains(p.SessionID, stream.SubagentSep) {
 			return nil, errRuntimeUnsupported(label, "这个操作"), true
 		}
 		if err := n.awaitStateLoaded(ctx); err != nil {
@@ -1629,12 +1611,12 @@ func (n *Node) processRuntimeItemsPayloadOwned(serial int, gen uint64, scopeKey 
 	return runtimeextras.ProcessRuntimeItemsPayload(raw, n.echoes.KnownOwned(scopeKey, serial, gen), n.toolViews.mayAttachRawOwned(scopeKey, serial, gen, raw, allowBind),
 		n.ttft.mayAnnotateRawOwned(scopeKey, serial, gen, raw), p.FoldWork && p.AfterSeq == nil && p.ThroughSeq <= 0, p.BeforeSeq, allowMutate,
 		func(items []proto.Item) ([]proto.Item, bool) {
-			return n.echoedRuntimeItemsOwned(scopeKey, serial, gen, items, allowMutate)
+			return n.messages().RuntimeItemsOwned(scopeKey, serial, gen, items, allowMutate)
 		},
 		func(items []proto.Item) bool {
 			return n.toolViews.attachWithUsesOwnedIf(scopeKey, serial, gen, items, allowBind, nil, allowMutate)
 		},
 		func(items []proto.Item) bool {
 			return n.ttft.annotateOwnedIf(scopeKey, serial, gen, items, allowBind, allowMutate)
-		}, markTextLang)
+		}, stream.MarkTextLang)
 }

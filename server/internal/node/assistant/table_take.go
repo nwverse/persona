@@ -76,6 +76,17 @@ func (o *Owner) DetachForRestart(p *Process, tasksRevision *uint64, recovering b
 	return true
 }
 
+// DetachForReplacement removes p for a replacement while the caller holds Node.mu and records the launch boundary and
+// resident hand-off state. The owner and process checks are atomic with removal; a failed check changes nothing.
+func (s Seat) DetachForReplacement(p *Process, tasksRevision *uint64, recovering bool, launches BoundaryLaunchKeeper) bool {
+	if !s.owner.DetachForRestart(p, tasksRevision, recovering) {
+		return false
+	}
+	p.KeepLaunch(launches)
+	s.Forget(p, true) // replacement: retire session only, keep the chain for the successor rebind (#33387 P1)
+	return true
+}
+
 // EndQuietCodexTurn ends p's quiet turn and, for recycle, removes it from the table inside the idle-commit callback,
 // while p.mu, c.mu and the input commit lock are held. The caller holds Node.mu. The recycle=false branch does not
 // remove the process, matching the quiet-turn reconciliation path.

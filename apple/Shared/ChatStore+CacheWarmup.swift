@@ -439,7 +439,20 @@ extension ChatStore {
             effectiveFloor: effectiveFloor
         )
         let nextCovered = max(input.covered, input.fullCovered)
-        let nextHasMore = input.hasAuthoritativeStart ? input.hasMore : input.fullHasMore
+        let extendedEarlier: Bool = {
+            guard let earliestMissing = missing.min(by: { ($0.seq, $0.part) < ($1.seq, $1.part) }) else { return false }
+            guard let earliestLive = liveItems.first else { return true }
+            return (earliestMissing.seq, earliestMissing.part) < (earliestLive.seq, earliestLive.part)
+        }()
+        let bridgesLiveStart = liveItems.first.map { input.fullCovered >= $0.seq - 1 } ?? true
+        // Preserve live `hasMore == true` unless Stage 2 actually restores contiguous items before `liveItems.first`
+        // (or reconciles a newer clear boundary). A stale `.json` with `fullHasMore == false` covering no earlier
+        // history must never clobber an active upward-paging flag.
+        let nextHasMore: Bool = {
+            if input.hasAuthoritativeStart { return input.hasMore }
+            if clearReconciled || (extendedEarlier && bridgesLiveStart) { return input.fullHasMore }
+            return input.hasMore || input.fullHasMore
+        }()
         guard clearReconciled || !missing.isEmpty || nextCovered != input.covered || nextHasMore != input.hasMore else {
             return nil
         }

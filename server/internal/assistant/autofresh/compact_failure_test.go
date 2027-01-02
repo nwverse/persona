@@ -119,13 +119,15 @@ type unusedSwitchPorts struct{ convswitch.Host }
 type refusalHost struct {
 	unusedSwitchPorts
 	platform.Base
-	h *fakeHost
 }
 
-func (s refusalHost) AutoFresh() convswitch.RotationPolicy { return s.h.component() }
-func (s refusalHost) Models() convswitch.SwitchModels      { return s.h.models }
-func (s refusalHost) ConversationSwitch() convswitch.ConversationSwitch {
-	return refusedSwitch{h: s.h}
+func newRefusalSwitches(h *fakeHost, settle convswitch.Policy) *convswitch.Component {
+	return convswitch.New(refusalHost{Base: h.FakeBase},
+		convswitch.WithAutoFresh(func() convswitch.RotationPolicy { return h.component() }),
+		convswitch.WithModels(func() convswitch.SwitchModels { return h.models }),
+		convswitch.WithConversationSwitch(func() convswitch.ConversationSwitch { return refusedSwitch{h: h} }),
+		convswitch.WithPolicies(settle),
+	)
 }
 
 type refusedSwitch struct {
@@ -156,7 +158,7 @@ func recoveryFixture(t *testing.T) *fakeHost {
 	store := &recoveryStore{MemStore: base.MemStore()}
 	base.SetStore(store)
 	h := &fakeHost{FakeBase: base, store: store, models: models.New(recoveryModels{store: store})}
-	h.switches = convswitch.New(refusalHost{Base: h.FakeBase, h: h}, func(ctx context.Context, state *convswitch.ConversationSwitchState, now time.Time) bool {
+	h.switches = newRefusalSwitches(h, func(ctx context.Context, state *convswitch.ConversationSwitchState, now time.Time) bool {
 		return h.component().Settle(ctx, state, now)
 	})
 	return h
@@ -197,7 +199,7 @@ func TestCompactionRecoverySingleShot(t *testing.T) {
 		if len(h.attempts) != 1 {
 			t.Fatal("cooldown or delayed snapshot repeated the handoff")
 		}
-		h.switches = convswitch.New(refusalHost{Base: h.FakeBase, h: h}, h.component().Settle)
+		h.switches = newRefusalSwitches(h, h.component().Settle)
 		h.switches.Rotations().SetNow(func() time.Time { return later })
 		send(row)
 		synctest.Wait()
@@ -396,7 +398,7 @@ func TestRefusedRotationAdmitsNoSecondSweep(t *testing.T) {
 			default:
 				admitted += sweep()
 				if step == "after a restart" {
-					h.switches = convswitch.New(refusalHost{Base: h.FakeBase, h: h}, h.component().Settle)
+					h.switches = newRefusalSwitches(h, h.component().Settle)
 					h.switches.Rotations().SetNow(func() time.Time { return now })
 				}
 				admitted += sweep()

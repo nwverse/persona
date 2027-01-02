@@ -58,7 +58,7 @@ func TestWorkspaceDiskCaseSpellsStoredComponents(t *testing.T) {
 		if withoutPass != want {
 			t.Errorf("localpath.DiskCase(%q) = %q, want %q", path, withoutPass, want)
 		}
-		if withPass := localpath.DiskCaseIn(path, &pass.files().diskNames); withPass != withoutPass {
+		if withPass := localpath.DiskCaseIn(path, pass.files().DiskNames()); withPass != withoutPass {
 			t.Errorf("workspaceDiskCaseIn(%q) = %q, without pass = %q", path, withPass, withoutPass)
 		}
 	}
@@ -82,7 +82,7 @@ func TestWorkspaceDiskCaseSpellsStoredComponents(t *testing.T) {
 
 	// Every component lookup now hits the memo, including cached misses.
 	for path, withoutPass := range nilPassResults {
-		if withPass := localpath.DiskCaseIn(path, &pass.files().diskNames); withPass != withoutPass {
+		if withPass := localpath.DiskCaseIn(path, pass.files().DiskNames()); withPass != withoutPass {
 			t.Errorf("workspaceDiskCaseIn(%q) on replay = %q, without pass = %q", path, withPass, withoutPass)
 		}
 	}

@@ -28,7 +28,7 @@ func TestTraexLiveHistory(t *testing.T) {
 			if !validID(id) {
 				t.Fatal("invalid thread ID")
 			}
-			f, err := n.file(id)
+			f, err := n.files().Open(id)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -58,9 +59,9 @@ func TestAssistantDoesNotRecoverARefusalStopWithoutFallback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m := readQuickMeta(path, st)
-			if m.modelFallback != nil || m.turnErr.code == proto.TurnErrorModelFallbackUnavailable {
-				t.Fatalf("a stop without fallback read as a fallback: %+v, code %q", m.modelFallback, m.turnErr.code)
+			m := metadata.Read(path, st)
+			if m.Tail().ModelFallback != nil || m.Failure().Code == proto.TurnErrorModelFallbackUnavailable {
+				t.Fatalf("a stop without fallback read as a fallback: %+v, code %q", m.Tail().ModelFallback, m.Failure().Code)
 			}
 			kinds := n.claudeResultKinds(id)
 			if slices.Contains(kinds, assistantrecovery.RecordKind) != tc.recorded || len(kinds) > 0 && kinds[0] == proto.TurnErrorUsageLimit {
@@ -88,8 +89,8 @@ func TestAssistantLeavesAnUnservedFallbackToTheUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := readQuickMeta(path, st); m.turnErr.code != proto.TurnErrorModelFallbackUnavailable {
-		t.Fatalf("the unserved fallback's 404: code %q", m.turnErr.code)
+	if m := metadata.Read(path, st); m.Failure().Code != proto.TurnErrorModelFallbackUnavailable {
+		t.Fatalf("the unserved fallback's 404: code %q", m.Failure().Code)
 	}
 	if kinds := n.claudeResultKinds(id); assistantrecovery.Recoverable(true, missing, kinds) {
 		t.Fatalf("the unserved fallback's 404 is replayed (kinds %v)", kinds)

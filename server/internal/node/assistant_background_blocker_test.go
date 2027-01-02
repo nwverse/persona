@@ -169,7 +169,7 @@ func TestCategoriesStaleBackgroundTaskRefusalLiveVisibilityAndStopAndSend(t *tes
 	// The session snapshot published by the node must include the live background task so the
 	// conversation never looks plainly idle to hub/clients while the task runs.
 	var sawBG bool
-	for _, s := range f.n.assistantSessionsIn(nil) {
+	for _, s := range f.n.AssistantSessionsIn(nil) {
 		if s.SessionID == id {
 			if len(s.Background) == 1 && s.Background[0].Description == "long-running integration suite" && s.Background[0].StartedAt.Equal(started) {
 				sawBG = true
@@ -177,7 +177,7 @@ func TestCategoriesStaleBackgroundTaskRefusalLiveVisibilityAndStopAndSend(t *tes
 		}
 	}
 	if !sawBG {
-		t.Fatalf("assistantSessions() did not include live background task: %+v", f.n.assistantSessionsIn(nil))
+		t.Fatalf("assistantSessions() did not include live background task: %+v", f.n.AssistantSessionsIn(nil))
 	}
 
 	// Promote PERSONA_CATEGORIES: send must be refused with reason="background_tasks" and keep p1 alive (#13246).
@@ -404,7 +404,7 @@ func TestOfflineCodexAssistantRestartDiscoveryAndRecovery(t *testing.T) {
 			recordtest.Load(n.state, loaded)
 			if first == "list" {
 				count := 0
-				for _, row := range n.sessionList(context.Background(), false) {
+				for _, row := range n.listing().List(context.Background(), false) {
 					if row.SessionID == id {
 						count++
 						if row.Cwd != cwd || row.Status != proto.StatusOffline {
@@ -416,7 +416,7 @@ func TestOfflineCodexAssistantRestartDiscoveryAndRecovery(t *testing.T) {
 					t.Fatalf("assistant rows = %d, want 1", count)
 				}
 			} else {
-				old := time.Now().Add(-2 * offlineWindow)
+				old := time.Now().Add(-2 * sessionexec.OfflineWindow)
 				if err := os.Chtimes(path, old, old); err != nil {
 					t.Fatal(err)
 				}
@@ -496,7 +496,7 @@ func TestRecoverAssistantTasksAfterConfigTimeoutThenLate(t *testing.T) {
 	case <-time.After(configWait + 5*time.Second):
 		t.Fatal("the timeout did not trigger a recovery scan")
 	}
-	n.sessionConfigReceived()
+	n.publisher().Configured()
 	if _, err := request(t, n, "node.configure", map[string]any{"machine_id": "box", "manager_id": "assistant"}); err != nil {
 		t.Fatal(err)
 	}
@@ -580,7 +580,7 @@ func TestAssistantTaskStateKeepsCodexVisibleAfterRestart(t *testing.T) {
 	if err := os.WriteFile(rollout, []byte(`{"type":"session_meta","payload":{"originator":"codex_sdk_ts"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rows := next.codexAssistantsAtRestIn(nil, nil)
+	rows := (codexCLI{plainCLI{next}}).CodexAssistantsAtRestIn(nil, nil)
 	if len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd || rows[0].Status != proto.StatusOffline ||
 		!next.isAssistantSession(id) {
 		t.Fatalf("restarted node did not recognize the resting assistant: %+v", rows)
@@ -1219,7 +1219,7 @@ func TestCheckTurnUsageGivesWayToWhatCameFirst(t *testing.T) {
 		_, logs, proc := refusedTurn(t, n, id)
 		p := proc(exitWatched)
 		p.HoldTurn()
-		pushes, over := n.pushLock(id), func() bool { return p.Stopped() && !n.execution().Writes().Pending(id) }
+		pushes, over := n.output().Lock(id), func() bool { return p.Stopped() && !n.execution().Writes().Pending(id) }
 		if name == "message at once" {
 			pushes.Lock()
 			over = func() bool { return !p.Turning() }

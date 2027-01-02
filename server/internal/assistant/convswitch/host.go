@@ -13,7 +13,6 @@ package convswitch
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -47,55 +46,24 @@ type RotationPolicy interface {
 	Committed(ConversationSwitchBatch)
 }
 
-// Host is what the switch book takes from the rest of the assistant: the platform's base and routes, and what it asks
-// of the other parts, each the root Service's member it names (docs/server/architecture.md "The assistant root
-// package"). kernel/assembly implements it with narrow root callbacks.
+// Host is what the switch book asks of the assistant root beyond platform.Base, platform.Routes, and its
+// construction-time collaborators (docs/server/architecture.md "The assistant root package"). kernel/assembly
+// implements it with narrow root callbacks.
 type Host interface {
 	platform.Base
 	platform.Routes
-	AutoFresh() RotationPolicy
 
 	// AccessibleConversationOnMachine checks caller access, searching configured machines when none is named.
 	AccessibleConversationOnMachine(ctx context.Context, machine string, self string, id string) (proto.Session, error)
-	// ConversationSwitch is unavailable when the store does not support logical conversations.
-	ConversationSwitch() ConversationSwitch
-	// ConfirmOutbound is Service.confirmOutbound: the owner's confirmation of the tool's batch on the phone (1 uses).
-	ConfirmOutbound(ctx context.Context, machine string, self string, tool string, text string, summary string, input json.RawMessage) (bool, string, error)
-	// ConversationSwitchBlocked reports whether work other than the active turn
-	// prevents a switch. needsYou separately identifies a pending question, approval or interaction so a fresh
-	// segment asks the person to answer it first instead of reporting generic background blockage.
-	ConversationSwitchBlocked(machine string, id string, row proto.Session, fresh bool) (blocked, needsYou bool)
-	// DirectionMachine is Service.directionMachineNow: the computer hosting conversation id, by the settings as they
-	// are (1 uses).
+	// DirectionMachine is Service.directionMachineNow: the computer hosting conversation id, by the settings as they are.
 	DirectionMachine(ctx context.Context, id string) string
+	// KnownSpace is Service.knownSpace: the conversation space of the tool's caller.
+	KnownSpace(ctx context.Context, self string) (string, error)
 	// LimitFallbackStatus holds busy quota switches before a live or resume pick can commit.
 	LimitFallbackStatus(context.Context, ConversationSwitchItem, proto.Session, ConversationSwitchFallback) (valid, held bool)
-	// HistoryWake is Service.historyWake: the history loop looks again (3 uses).
-	HistoryWake()
-	// KnownSpace is Service.knownSpace: the conversation space of the tool's caller (1 uses).
-	KnownSpace(ctx context.Context, self string) (string, error)
-	// LimitRestoreNodeOffline is Service.limitRestoreNodeOffline: the machine is a registered node that cannot be
-	// reached now, so an automatic return waits for it (1 uses).
-	LimitRestoreNodeOffline(ctx context.Context, machine string) bool
-	// LinkDown says whether err is the hub saying the machine is offline or its node link closed: an automatic
-	// return that could not start then is tried again on a later pass (1 uses).
-	LinkDown(err error) bool
-	// LogicalChanged is Service.logicalChanged: the logical conversations' index is read again (3 uses).
-	LogicalChanged()
 	// MachineID is the assistant's own machine (its settings' MachineID), where a switch looks for a conversation no
-	// machine was named for (2 uses).
+	// machine was named for.
 	MachineID(ctx context.Context) string
-	Models() SwitchModels
-	// Refusal is logicalRefusal: the logical switch's refusal with code, which the apps and tools read as the
-	// switch's own (2 uses).
-	Refusal(ctx context.Context, code string) error
-}
-
-// pendingClearedHost is an optional Host extension notified when a conversation leaves the
-// unsettled explicit-switch pending set so yielded relays can drain immediately without waiting
-// for retry backoff.
-type pendingClearedHost interface {
-	PendingBatchCleared(ctx context.Context, id string)
 }
 
 // Policy settles automatic batches on a private snapshot after the session steps.
@@ -107,6 +75,13 @@ type Component struct {
 	host                 Host
 	sameMachine          func(a, b string) bool
 	policies             []Policy
+	autoFreshOf          func() RotationPolicy
+	modelsOf             func() SwitchModels
+	switchesOf           func() ConversationSwitch
+	outboundOf           func() OutboundConfirmer
+	observerOf           func() ExecutionObserver
+	historyOf            func() HistoryWaker
+	pendingCleared       func(ctx context.Context, id string)
 	conversationSwitches conversationSwitchBook
 	followHandoffs       FollowHandoffs
 }
@@ -133,13 +108,19 @@ func (c *Component) BatchOwnsOperation(ctx context.Context, machine, id, operati
 	return false, nil
 }
 
-// New runs policies in order on each working copy.
-func New(h Host, policies ...Policy) *Component {
-	return NewWithMachines(h, func(a, b string) bool { return a == b }, policies...)
+// New constructs a switch book on h with its construction-time options (collaborators and policies).
+func New(h Host, opts ...Option) *Component {
+	return NewWithMachines(h, func(a, b string) bool { return a == b }, opts...)
 }
 
 // NewWithMachines lets the journal recognize a computer after its id changes.
 // Keep the original item intact for receipt and version checks.
-func NewWithMachines(h Host, sameMachine func(a, b string) bool, policies ...Policy) *Component {
-	return &Component{host: h, sameMachine: sameMachine, policies: policies}
+func NewWithMachines(h Host, sameMachine func(a, b string) bool, opts ...Option) *Component {
+	c := &Component{host: h, sameMachine: sameMachine}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
 }

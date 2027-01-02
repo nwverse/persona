@@ -97,7 +97,7 @@ func TestMachineFallbackRateLimitEnforceObserveAndWindowExpiry(t *testing.T) {
 		observer := batchObserver{observe: func(k OperationKey) Receipt {
 			return k.Accepted(proto.SwitchHandoff)
 		}}
-		return New(chatHost{fakeHost{platformtest.NewBase(t)}, observer})
+		return New(fakeHost{platformtest.NewBase(t)}, testOpts(observer)...)
 	}
 
 	resolveOK := func(to *models.ConversationExecution) error {

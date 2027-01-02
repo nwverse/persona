@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewstore"
 )
 
 func TestLabelsFollowMarkdownBlockOrder(t *testing.T) {
@@ -47,7 +47,7 @@ func TestLabelsNameFenceTableQuoteAndList(t *testing.T) {
 
 func TestEnrichRecoversSectionFromQuoteAndKeepsStoredLabel(t *testing.T) {
 	markdown := "# Title\n\n## Details\n\nWait for confirm before adding position.\n"
-	comments := []db.ReviewComment{
+	comments := []reviewstore.ReviewComment{
 		{SectionKey: "sec-2", QuoteText: "Wait for confirm"},
 		{SectionKey: "sec-2", SectionLabel: "Stored", QuoteText: "Wait for confirm"},
 		{SectionKey: "missing", QuoteText: ""},
