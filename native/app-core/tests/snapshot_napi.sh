@@ -36,4 +36,5 @@ cp "$work/target/debug/libpersona_core_ohos.so" "$work/snapshot.node"
 PERSONA_CORE_HOST_REPLAY="${CARGO_TARGET_DIR:-$PWD/target}/debug/examples/host_replay" \
   PERSONA_SNAPSHOT_NAPI="$work/snapshot.node" node --test \
     ../../harmony/tests/core-host/alignment-highlights-push.test.mjs \
-    ../../harmony/tests/core-host/lookup-background-presets.test.mjs
+    ../../harmony/tests/core-host/lookup-background-presets.test.mjs \
+    ../../harmony/tests/core-host/handoff.test.mjs

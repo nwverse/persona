@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
@@ -32,31 +34,43 @@ type backgroundDreamHost struct {
 	style *ownerstyle.Component
 }
 
-func (backgroundDreamHost) InboxConfig(context.Context, bool) (assistantwire.InboxConfig, error) {
-	return assistantwire.InboxConfig{}, nil
-}
-func (backgroundDreamHost) OriginRecord(context.Context, string, *assistantwire.InboxVisibilityConfig) (bool, string, string, bool, bool, bool) {
-	return false, "", "", false, false, false
-}
-func (backgroundDreamHost) ReadNotedSpaces(context.Context, []string) (map[string]string, error) {
-	return map[string]string{"main": ""}, nil
-}
-func (backgroundDreamHost) OriginPolicy(context.Context, string) (bool, string, bool, error) {
-	return false, "", false, nil
+type dreamLogicalHost struct {
+	logicalhistory.Host
+	base *platformtest.FakeBase
 }
 
+func (h dreamLogicalHost) Store() platform.Store { return h.base.Store() }
+
 func (h *backgroundDreamHost) newComponent() *Component {
+	var notedMu sync.Mutex
+	notedCache := map[string]string{"main": ""}
+	lh := logicalhistory.New(dreamLogicalHost{base: h.FakeBase})
 	return New(h,
 		WithCollaborators(
 			func() *knowledge.Component { return h.kb },
 			func() *models.Component { return h.model },
 			func() *ownerstyle.Component { return h.style },
-			nil, nil, nil, nil,
+			func() *logicalhistory.Component { return lh },
+			nil, nil, nil,
+		),
+		WithOriginCollaborators(
+			nil, nil, nil,
+			&notedCache, &notedMu,
+			func(context.Context, string, string) (string, bool, error) { return "", false, nil },
+			nil, nil,
+			func(context.Context) (assistantwire.InboxConfig, error) { return assistantwire.InboxConfig{}, nil },
+			func(context.Context) (assistantwire.InboxConfig, error) { return assistantwire.InboxConfig{}, nil },
 		),
 		h.rowSpaceOption(),
 		func(c *Component) {
 			c.hasBotInboxHook = func(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool { return false }
 			c.justMeHook = func(string, string) bool { return false }
+			c.originRecordHook = func(context.Context, string, *assistantwire.InboxVisibilityConfig) (bool, string, string, bool, bool, bool) {
+				return false, "", "", false, false, false
+			}
+			c.originPolicyHook = func(context.Context, string) (bool, string, bool, error) {
+				return false, "", false, nil
+			}
 		},
 	)
 }

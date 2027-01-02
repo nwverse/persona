@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/spacestore/spacedocstore"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -99,7 +100,7 @@ func (s *Store) drain(slug string, l *lane) {
 			continue
 		}
 		err := s.runDrainPass(slug, l, force)
-		if errors.Is(err, db.ErrSpaceDocChanged) {
+		if errors.Is(err, spacedocstore.ErrSpaceDocChanged) {
 			s.Signal(slug, true)
 		} else if err != nil && !errors.Is(err, context.Canceled) {
 			s.log("space document: slug=%s sync: %v", slug, err)

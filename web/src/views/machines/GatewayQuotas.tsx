@@ -9,9 +9,11 @@ import { t } from "../../i18n";
 import { api, ApiError, credentialOwner, pastHub, subscribeCredentialOwner } from "../../lib/api";
 import { ago } from "../../lib/format";
 import { gatewayName, type LauncherQuota } from "../../lib/quota";
+import { maskUsageAccountText, useUsageAccountsHidden } from "../../lib/usage-account-mask";
 import { documentPage, visiblePoll } from "../../lib/visible-poll";
 import { Icon } from "../../ui/icons";
 import { QuotaReport } from "../settings/LauncherQuota";
+import { UsageAccountText } from "../UsageAccountText";
 
 /** One entry of GET /api/v1/launchers/quotas: a gateway and key with its report, or a launcher that could not be read. */
 export interface GatewayQuota {
@@ -82,6 +84,7 @@ const launcherNames = (g: GatewayQuota) =>
 
 export function GatewayQuotas() {
   const list = useGatewayQuotas();
+  const accountsHidden = useUsageAccountsHidden();
   if (!list?.length) return null;
   const seenKeys = new Map<string, number>();
   return (
@@ -99,8 +102,8 @@ export function GatewayQuotas() {
             <div key={key} className="rs-gateway" data-gateway={g.quota?.gateway ?? ""} data-gateway-failed={g.error ? true : undefined}>
               <div className="rs-gateway-head">
                 <Icon name="hub" size={14} className="shrink-0 text-ink-3" />
-                <span className="rs-name">{g.quota ? gatewayName(g.quota) : launcherNames(g)}</span>
-                {g.quota?.key_name && <span className="rs-account-label" title={g.quota.key_name}>{g.quota.key_name}</span>}
+                <span className="rs-name">{g.quota ? <UsageAccountText text={gatewayName(g.quota)} hidden={accountsHidden} /> : launcherNames(g)}</span>
+                {g.quota?.key_name && <span className="rs-account-label" title={maskUsageAccountText(g.quota.key_name, accountsHidden)}><UsageAccountText text={g.quota.key_name} hidden={accountsHidden} /></span>}
                 <span className="rs-meta">{ago(g.checked_at)}</span>
               </div>
               {g.quota && <div className="rs-gateway-for" title={launcherNames(g)}>{t("machines.res_gateway_for", { launchers: launcherNames(g) })}</div>}
@@ -109,7 +112,7 @@ export function GatewayQuotas() {
                   <QuotaReport q={g.quota} />
                 </div>
               ) : (
-                <p className="rs-gateway-error">{g.error}</p>
+                <p className="rs-gateway-error">{g.error ? <UsageAccountText text={g.error} hidden={accountsHidden} /> : null}</p>
               )}
             </div>
           );

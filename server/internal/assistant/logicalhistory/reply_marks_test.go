@@ -44,13 +44,6 @@ func (w *markServices) NodeEvent(_, _ string, raw json.RawMessage) bool {
 	return true
 }
 
-type markHost struct {
-	fakeHost
-	supervises bool
-}
-
-func (h markHost) Supervises(context.Context, string) bool { return h.supervises }
-
 type markLab struct {
 	*testing.T
 	c        *Component
@@ -70,9 +63,10 @@ func newMarkLab(t *testing.T, supervises bool) *markLab {
 		*platformtest.MemStore
 		ports.LogicalConversationStore
 	}{base.MemStore(), inputStore{conv: conv}})
-	lab.c = New(markHost{fakeHost{base}, supervises},
+	lab.c = New(fakeHost{base},
 		WithDeviceServices(lab.w), WithHistoryFeedServices(lab.w),
 		WithCollaborators(nil, func() ports.Hub { return lab.hub }),
+		WithConversationRoles(nil, func(context.Context, string) bool { return supervises }),
 		WithReplyMarks(
 			func(context.Context) bool { return lab.folds }, func(context.Context) bool { return lab.detaches }))
 	return lab

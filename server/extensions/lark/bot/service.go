@@ -50,6 +50,7 @@ type config struct {
 	receiveTimeout  time.Duration
 	pressTimeout    time.Duration
 	resourceTimeout time.Duration
+	forwardNoteWait time.Duration
 	// cardReadTimeout bounds the receipt lookup that rebuilds an over card.
 	cardReadTimeout time.Duration
 	pingInterval    time.Duration
@@ -120,6 +121,16 @@ type Service struct {
 
 	confirmMu sync.Mutex
 	confirm   map[string]struct{}
+
+	inboundMu         sync.Mutex
+	inboundWG         sync.WaitGroup
+	inboundSem        chan struct{}
+	inboundPending    int
+	runCtx            context.Context
+	seenInbound       map[string]seenEntry
+	pendingForwards   map[string]*pendingForward
+	carriedForwards   map[string]time.Time
+	recentNoteParents map[string]time.Time
 }
 
 type sendCall struct {
@@ -183,6 +194,9 @@ func newService(cfg config) *Service {
 	if cfg.resourceTimeout <= 0 {
 		cfg.resourceTimeout = defaultResourceTimeout
 	}
+	if cfg.forwardNoteWait <= 0 {
+		cfg.forwardNoteWait = defaultForwardNoteWait
+	}
 	if cfg.now == nil {
 		cfg.now = time.Now
 	}
@@ -203,13 +217,31 @@ func newService(cfg config) *Service {
 			cfg.records = rc
 		}
 	}
-	s := &Service{cfg: cfg, inflight: map[string]*sendCall{}, confirm: map[string]struct{}{}}
+	s := &Service{
+		cfg:               cfg,
+		inflight:          map[string]*sendCall{},
+		confirm:           map[string]struct{}{},
+		inboundSem:        make(chan struct{}, maxInboundWorkers),
+		seenInbound:       map[string]seenEntry{},
+		pendingForwards:   map[string]*pendingForward{},
+		carriedForwards:   map[string]time.Time{},
+		recentNoteParents: map[string]time.Time{},
+	}
 	s.conn = newConnection(cfg, s.handlePayload)
 	return s
 }
 
 // Run connects until ctx ends, reconnecting through the connection loop.
 func (s *Service) Run(ctx context.Context) error {
+	s.inboundMu.Lock()
+	s.runCtx = ctx
+	s.inboundMu.Unlock()
+	defer func() {
+		s.inboundWG.Wait()
+		s.inboundMu.Lock()
+		s.runCtx = nil
+		s.inboundMu.Unlock()
+	}()
 	backoff := minBackoff
 	for ctx.Err() == nil {
 		id, err := s.botOpenID(ctx)

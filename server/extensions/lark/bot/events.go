@@ -157,7 +157,9 @@ func (s *Service) handlePayload(ctx context.Context, payload []byte) ([]byte, er
 		return nil, nil
 	}
 
+	inTopic := topicID != "" || strings.TrimSpace(m.ThreadID) != ""
 	var media []inboundMedia
+	isMergeForward := false
 	switch m.MessageType {
 	case "text":
 		text, err := extractText("text", m.Content, m.Mentions)
@@ -206,15 +208,9 @@ func (s *Service) handlePayload(ctx context.Context, payload []byte) ([]byte, er
 			msg.Unsupported = append(msg.Unsupported, fmt.Sprintf(s.message("unsupported_file_failed"), safeUploadFileName(body.FileName)))
 		}
 	case "merge_forward":
-		fwd, ferr := s.expandMergeForward(ctx, m.MessageID, nil)
-		if ferr != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			s.cfg.logf("lark bot: expand merge_forward: %v", ferr)
-			msg.Unsupported = append(msg.Unsupported, s.message("unsupported_forward"))
-		} else {
-			msg.Forward = fwd
+		// Topic group safety rule: never expand merged forwards inside a topic thread.
+		if !inTopic {
+			isMergeForward = true
 		}
 	case "audio":
 		msg.Unsupported = append(msg.Unsupported, s.message("unsupported_audio"))
@@ -226,28 +222,270 @@ func (s *Service) handlePayload(ctx context.Context, payload []byte) ([]byte, er
 		msg.Unsupported = append(msg.Unsupported, fmt.Sprintf(s.message("unsupported_type"), sanitizeMsgType(m.MessageType)))
 	}
 
-	if m.ParentID != "" {
-		quotedMedia, qerr := s.resolveQuote(ctx, m.ParentID, &msg)
-		if qerr != nil {
-			return nil, qerr
-		}
-		media = append(media, quotedMedia...)
-	}
+	// Topic group safety rule: never expand quoted parent messages or quoted media inside a topic thread.
+	needsQuote := m.ParentID != "" && !inTopic
+	needsAsync := len(media) > 0 || isMergeForward || needsQuote
 
-	if len(media) > 0 {
-		if err := s.attachMedia(ctx, &msg, media); err != nil {
+	if !needsAsync {
+		if m.ChatType == "p2p" {
+			s.trackPrivateForwardState(m.MessageID, m.ParentID, m.MessageType, msg.Text)
+		}
+		msg.Unsupported = dedupeStrings(msg.Unsupported)
+		if isEmptyMessage(msg) {
+			return nil, nil
+		}
+		if err := s.receive(ctx, msg); err != nil {
 			return nil, err
 		}
-	}
-	msg.Unsupported = dedupeStrings(msg.Unsupported)
-	if isEmptyMessage(msg) {
 		return nil, nil
 	}
 
-	if err := s.receive(ctx, msg); err != nil {
-		return nil, err
+	return nil, s.dispatchAsyncInbound(ctx, asyncInboundJob{
+		msg:            msg,
+		chatType:       m.ChatType,
+		msgType:        m.MessageType,
+		parentID:       m.ParentID,
+		media:          media,
+		isMergeForward: isMergeForward,
+		needsQuote:     needsQuote,
+	})
+}
+
+type asyncInboundJob struct {
+	msg            wire.ChannelMessage
+	chatType       string
+	msgType        string
+	parentID       string
+	media          []inboundMedia
+	isMergeForward bool
+	needsQuote     bool
+	pendingFwd     *pendingForward
+}
+
+// trackPrivateForwardState releases any waiting private merge_forward when a fast-path DM message arrives.
+func (s *Service) trackPrivateForwardState(msgID, parentID, msgType, text string) {
+	s.inboundMu.Lock()
+	defer s.inboundMu.Unlock()
+	now := s.cfg.now()
+	pruneTimestampMap(s.carriedForwards, now, carriedForwardTTL, maxCarriedEntries)
+	pruneTimestampMap(s.recentNoteParents, now, carriedForwardTTL, maxCarriedEntries)
+	isNote := canBeForwardNote(msgType, text, parentID)
+	for fid, f := range s.pendingForwards {
+		if isNote && fid == parentID && now.Before(f.until) {
+			f.settle(msgID)
+			s.carriedForwards[fid] = now
+		} else {
+			f.settle("")
+		}
 	}
-	return nil, nil
+	if isNote {
+		s.recentNoteParents[parentID] = now
+	}
+}
+
+// dispatchAsyncInbound deduplicates by message_id, updates private forward-with-note state, and hands
+// slow resource/message fetches off the long-connection ACK path to a bounded worker pool.
+func (s *Service) dispatchAsyncInbound(ctx context.Context, job asyncInboundJob) error {
+	s.inboundMu.Lock()
+	now := s.cfg.now()
+	pruneSeenInbound(s.seenInbound, now)
+	pruneTimestampMap(s.carriedForwards, now, carriedForwardTTL, maxCarriedEntries)
+	pruneTimestampMap(s.recentNoteParents, now, carriedForwardTTL, maxCarriedEntries)
+
+	id := job.msg.ID
+	if _, exists := s.seenInbound[id]; exists {
+		s.inboundMu.Unlock()
+		return nil
+	}
+
+	if job.chatType == "p2p" && job.isMergeForward {
+		_, carried := s.carriedForwards[id]
+		_, notedFirst := s.recentNoteParents[id]
+		if carried || notedFirst {
+			s.carriedForwards[id] = now
+			s.seenInbound[id] = seenEntry{at: now, inFlight: false}
+			s.inboundMu.Unlock()
+			return nil
+		}
+	}
+
+	if s.inboundPending >= maxInboundPending {
+		s.inboundMu.Unlock()
+		return errInboundOverloaded
+	}
+
+	if job.chatType == "p2p" {
+		isNote := canBeForwardNote(job.msgType, job.msg.Text, job.parentID)
+		for fid, f := range s.pendingForwards {
+			if isNote && fid == job.parentID && now.Before(f.until) {
+				f.settle(id)
+				s.carriedForwards[fid] = now
+			} else {
+				f.settle("")
+			}
+		}
+		if isNote {
+			s.recentNoteParents[job.parentID] = now
+		}
+	}
+
+	s.seenInbound[id] = seenEntry{at: now, inFlight: true}
+	s.inboundPending++
+	if job.chatType == "p2p" && job.isMergeForward {
+		pf := &pendingForward{until: now.Add(s.cfg.forwardNoteWait), settled: make(chan struct{})}
+		s.pendingForwards[id] = pf
+		job.pendingFwd = pf
+	}
+	workerCtx := s.runCtx
+	if workerCtx == nil {
+		workerCtx = ctx
+	}
+	s.inboundWG.Add(1)
+	s.inboundMu.Unlock()
+
+	go s.runAsyncInbound(workerCtx, job)
+	return nil
+}
+
+func (s *Service) runAsyncInbound(ctx context.Context, job asyncInboundJob) {
+	defer s.inboundWG.Done()
+	delivered := false
+	defer func() {
+		s.finishAsyncInbound(job.msg.ID, job.pendingFwd, delivered)
+	}()
+
+	if job.pendingFwd != nil {
+		proceed, suppressed := s.waitForwardAlone(ctx, job.msg.ID, job.pendingFwd)
+		if suppressed {
+			delivered = true
+			return
+		}
+		if !proceed {
+			return
+		}
+	}
+
+	select {
+	case s.inboundSem <- struct{}{}:
+		defer func() { <-s.inboundSem }()
+	case <-ctx.Done():
+		return
+	}
+
+	if job.isMergeForward {
+		fwd, ferr := s.expandMergeForward(ctx, job.msg.ID, nil)
+		if ferr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			s.cfg.logf("lark bot: expand merge_forward: %v", ferr)
+			job.msg.Unsupported = append(job.msg.Unsupported, s.message("unsupported_forward"))
+		} else {
+			job.msg.Forward = fwd
+		}
+	}
+
+	if job.needsQuote {
+		quotedMedia, qerr := s.resolveQuote(ctx, job.parentID, job.msgType, &job.msg)
+		if qerr != nil {
+			return
+		}
+		job.media = append(job.media, quotedMedia...)
+	}
+
+	if len(job.media) > 0 {
+		if err := s.attachMedia(ctx, &job.msg, job.media); err != nil {
+			return
+		}
+	}
+
+	job.msg.Unsupported = dedupeStrings(job.msg.Unsupported)
+	if isEmptyMessage(job.msg) {
+		delivered = true
+		return
+	}
+
+	if err := s.receive(ctx, job.msg); err != nil {
+		s.cfg.logf("lark bot: async receive: %v", scrubError(err, ""))
+		return
+	}
+	delivered = true
+}
+
+func (s *Service) finishAsyncInbound(id string, pf *pendingForward, delivered bool) {
+	s.inboundMu.Lock()
+	defer s.inboundMu.Unlock()
+	s.inboundPending--
+	if pf != nil && s.pendingForwards[id] == pf {
+		delete(s.pendingForwards, id)
+	}
+	if delivered {
+		s.seenInbound[id] = seenEntry{at: s.cfg.now(), inFlight: false}
+	} else {
+		delete(s.seenInbound, id)
+	}
+}
+
+// waitForwardAlone waits for a private merge_forward's paired note using s.cfg.wait (zero real sleep in tests).
+// It returns proceed=true when the forward should be delivered on its own, or suppressed=true when its note carried it.
+func (s *Service) waitForwardAlone(ctx context.Context, id string, f *pendingForward) (proceed, suppressed bool) {
+	s.inboundMu.Lock()
+	_, carried := s.carriedForwards[id]
+	alreadyOver := f.over
+	remaining := f.until.Sub(s.cfg.now())
+	s.inboundMu.Unlock()
+
+	if !carried && !alreadyOver && remaining > 0 {
+		waitCtx, cancelWait := context.WithCancel(ctx)
+		waitDone := make(chan error, 1)
+		waitFn := s.cfg.wait
+		if waitFn == nil {
+			waitFn = waitTimer
+		}
+		go func() {
+			waitDone <- waitFn(waitCtx, remaining)
+		}()
+		select {
+		case <-f.settled:
+			cancelWait()
+			<-waitDone
+		case <-waitDone:
+			cancelWait()
+		case <-ctx.Done():
+			cancelWait()
+			<-waitDone
+		}
+	}
+
+	s.inboundMu.Lock()
+	defer s.inboundMu.Unlock()
+	if s.pendingForwards[id] == f {
+		delete(s.pendingForwards, id)
+	}
+	noteID := f.noteID
+	_, carried = s.carriedForwards[id]
+	if carried || noteID != "" {
+		return false, true
+	}
+	if ctx.Err() != nil {
+		return false, false
+	}
+	return true, false
+}
+
+// waitInbound waits for all in-flight async inbound workers to finish (tests).
+func (s *Service) waitInbound(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.inboundWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func stripGroupLeadingMentions(text string, mentions []mention) string {

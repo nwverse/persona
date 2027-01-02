@@ -24,6 +24,10 @@ type todoDecisionLister interface {
 	ListTodoDecisions(ctx context.Context, todoID string, all bool) ([]db.TodoDecisionRow, error)
 }
 
+type todoBlockerLister interface {
+	ListTodoBlockersByTodo(ctx context.Context, id string) ([]db.TodoBlockerRow, error)
+}
+
 // TraceTask is the to-do a causal trace or journey reads, as the to-do book had it when the read found it (the root's
 // journeyTodo answers it).
 type TraceTask interface {
@@ -35,6 +39,9 @@ type TraceTask interface {
 
 // CausalTraceRoutes keeps the legacy endpoint as a thin delegate of todo/journey's event synthesizer.
 func (c *Component) CausalTraceRoutes() {
+	if c == nil || c.host == nil {
+		return
+	}
 	c.host.Handle("GET /api/v1/todos/{id}/trace", func(w http.ResponseWriter, r *http.Request) {
 		todo, ok := c.todoTraceRead(w, r, false)
 		if !ok {
@@ -53,6 +60,9 @@ func (c *Component) CausalTraceRoutes() {
 // binds the Wave 0 /tasks twins (#34278 S1) to the same handlers; these are full-credentials-only and the Task Kernel
 // is graduated on, so the core host registration is equivalent to the gated task entry for every admitted caller.
 func (c *Component) JourneyRoutes() {
+	if c == nil || c.host == nil {
+		return
+	}
 	c.host.Handle(assistantwire.RouteTaskVisual, c.VisualHandler())
 	c.host.Handle(assistantwire.RouteTodoJourney, c.JourneyHandler())
 	c.host.Handle(assistantwire.RouteTaskJourney, c.JourneyHandler())
@@ -60,7 +70,7 @@ func (c *Component) JourneyRoutes() {
 
 // VisualHandler is the adaptive visual write handler for the /tasks/{id}/visual entry.
 func (c *Component) VisualHandler() http.HandlerFunc {
-	return todovisual.HTTPHandler(c.host.Store, c.host.TodoViewNow)
+	return todovisual.HTTPHandler(c.store, c.now)
 }
 
 // JourneyHandler is the journey projection handler shared by the legacy /todos/{id}/journey route and its
@@ -81,9 +91,13 @@ func (c *Component) JourneyHandler() http.HandlerFunc {
 }
 
 func (c *Component) todoTraceRead(w http.ResponseWriter, r *http.Request, journeyRead bool) (TraceTask, bool) {
+	if c == nil || c.host == nil {
+		apierr.Write(w, http.StatusServiceUnavailable, c.unavailable())
+		return nil, false
+	}
 	ctx := r.Context()
 	if err := c.host.EnsureTodosLoaded(ctx); err != nil {
-		apierr.Write(w, http.StatusServiceUnavailable, c.host.TodosUnavailable())
+		apierr.Write(w, http.StatusServiceUnavailable, c.unavailable())
 		return nil, false
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -93,7 +107,7 @@ func (c *Component) todoTraceRead(w http.ResponseWriter, r *http.Request, journe
 	}
 	todo, ok, err := c.host.TaskNow(ctx, id, journeyRead && requestrole.Full(r))
 	if err != nil {
-		apierr.Write(w, http.StatusServiceUnavailable, c.host.TodosUnavailable())
+		apierr.Write(w, http.StatusServiceUnavailable, c.unavailable())
 		return nil, false
 	}
 	if !ok {
@@ -121,11 +135,11 @@ func (c *Component) buildTodoJourney(ctx context.Context, todo TraceTask, full, 
 		in.PendingDecision, in.PendingDecisionKnown = current[0], true
 		in.AskWaiting, in.AskAskedAt = true, current[0].AskedAt
 	}
-	in.Now = c.host.TodoViewNow().UTC()
+	in.Now = c.now().UTC()
 	if !full {
 		scrubStoryInput(&in)
 	}
-	in.AdaptiveVisual, in.FreshnessSignals = todovisual.ReadAuxiliary(ctx, c.host.Store(), in.Todo, full, c.host.Logf), freshness.ReadAuxiliary(ctx, c.host.Store(), todo.ID(), full, c.host.Logf)
+	in.AdaptiveVisual, in.FreshnessSignals = todovisual.ReadAuxiliary(ctx, c.store(), in.Todo, full, c.logf), freshness.ReadAuxiliary(ctx, c.store(), todo.ID(), full, c.logf)
 	return journey.Build(in), nil
 }
 
@@ -133,6 +147,9 @@ func (c *Component) buildTodoJourney(ctx context.Context, todo TraceTask, full, 
 // supplies a just-prepared ask before the acceptance ledger's in-flight claim becomes readable;
 // after that write the route obtains the identical pending round from the ledger itself.
 func (c *Component) TodoStory(ctx context.Context, id string, current ...*assistantwire.TodoStoryPendingDecision) (*assistantwire.TodoStory, error) {
+	if c == nil || c.host == nil {
+		return nil, c.unavailable()
+	}
 	todo, ok, err := c.host.TaskNow(ctx, id, true)
 	if !ok || err != nil {
 		return nil, err
@@ -144,36 +161,49 @@ func (c *Component) TodoStory(ctx context.Context, id string, current ...*assist
 	return projected.Story, nil
 }
 
+func (c *Component) listTodoBlockers(ctx context.Context, id string) ([]db.TodoBlockerRow, error) {
+	if st, ok := c.store().(todoBlockerLister); ok && st != nil {
+		return st.ListTodoBlockersByTodo(ctx, id)
+	}
+	return nil, nil
+}
+
 // JourneyInput is the manager's only I/O adapter. In particular lifecycle observation is not present on Todo:
 // read it explicitly from db.TodoRow rather than pretending the detail DTO carries it.
 func (c *Component) JourneyInput(ctx context.Context, todo TraceTask, lifecycleAndGraph, extension bool, full ...bool) (journey.Input, error) {
+	if todo == nil {
+		return journey.Input{}, nil
+	}
 	in, err := journey.DecodeInput(todo.DTO())
 	if err != nil {
 		return journey.Input{}, err
 	}
+	store := c.store()
 	if sv := in.Todo.Supervision; sv != nil {
-		if err := records.ReviewTimeline(ctx, c.host.Store(), todo.ID(), &sv.Reviews); err != nil {
+		if err := records.ReviewTimeline(ctx, store, todo.ID(), &sv.Reviews); err != nil {
 			return journey.Input{}, err
 		}
 	}
 	in.Todo.ID, in.Todo.Title = assistantwire.TodoJourneyID(todo.ID()), todo.Title()
-	in.Queue = append(in.Queue, c.host.QueueOf(ctx, todo.ID())...)
-	if rows, readErr := c.host.ListTodoBlockers(ctx, todo.ID()); readErr == nil {
+	if c != nil && c.queueOf != nil {
+		in.Queue = append(in.Queue, c.queueOf(ctx, todo.ID())...)
+	}
+	if rows, readErr := c.listTodoBlockers(ctx, todo.ID()); readErr == nil {
 		in.Blockers = make([]journey.Blocker, 0, len(rows))
 		for _, row := range rows {
 			in.Blockers = append(in.Blockers, journey.Blocker{ID: assistantwire.TodoJourneyID(row.ID), Kind: assistantwire.TodoJourneyBlockerKind(row.Kind), TargetRef: row.TargetRef, State: assistantwire.TodoJourneyBlockerState(row.State),
 				Attempts: row.Attempts, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, ResolvedAt: timeOrZero(row.ResolvedAt)})
 		}
 	}
-	if st, ok := c.host.Store().(interface {
+	if st, ok := store.(interface {
 		GetTodoRecoveryState(context.Context, string) (db.TodoRecoveryState, bool, error)
-	}); ok {
+	}); ok && st != nil {
 		if row, found, readErr := st.GetTodoRecoveryState(ctx, todo.ID()); readErr == nil && found {
 			in.Recovery = &journey.Recovery{MachineID: assistantwire.TodoJourneyID(row.MachineID), SessionID: assistantwire.TodoJourneyID(row.SessionID), LastActiveBootEpoch: row.LastActiveBootEpoch,
 				RecoveryAttempts: row.RecoveryAttempts, LastRecoveredAt: timeOrZero(row.LastRecoveredAt), UpdatedAt: row.UpdatedAt}
 		}
 	}
-	if st, ok := c.host.Store().(todoDecisionLister); ok && st != nil {
+	if st, ok := store.(todoDecisionLister); ok && st != nil {
 		if rows, readErr := st.ListTodoDecisions(ctx, todo.ID(), true); readErr == nil {
 			in.Decisions = make([]journey.Decision, 0, len(rows))
 			for _, row := range rows {
@@ -187,19 +217,25 @@ func (c *Component) JourneyInput(ctx context.Context, todo TraceTask, lifecycleA
 	if !lifecycleAndGraph {
 		return in, nil
 	}
-	todoruntime.ObserveJourneyRuns(ctx, &in, c.host.RunSessions)
+	var runSessions todoruntime.SessionReader
+	if c != nil {
+		runSessions = c.runSessions
+	}
+	todoruntime.ObserveJourneyRuns(ctx, &in, runSessions)
 	fullDetails := len(full) == 0 || full[0]
 	if fullDetails {
 		c.hydrateReportProgress(ctx, todo.ID(), &in)
 	}
-	waiting, askedAt, pending, known, cannot := c.host.AskWaiting(ctx, todo, fullDetails)
-	in.PendingDecisionKnown = known
-	if waiting {
-		in.AskWaiting, in.AskAskedAt, in.AskWaitingCannot, in.PendingDecision = true, askedAt, cannot, pending
+	if c != nil && c.host != nil {
+		waiting, askedAt, pending, known, cannot := c.host.AskWaiting(ctx, todo, fullDetails)
+		in.PendingDecisionKnown = known
+		if waiting {
+			in.AskWaiting, in.AskAskedAt, in.AskWaitingCannot, in.PendingDecision = true, askedAt, cannot, pending
+		}
 	}
-	if st, ok := c.host.Store().(interface {
+	if st, ok := store.(interface {
 		GetTodo(context.Context, string) (*db.TodoRow, error)
-	}); ok {
+	}); ok && st != nil {
 		if row, readErr := st.GetTodo(ctx, todo.ID()); readErr == nil && row != nil {
 			in.Todo.ContentHash = db.TodoMaterialHash(row)
 			in.Todo.LifecycleState = assistantwire.TodoJourneyLifecycleState(row.LifecycleState)
@@ -210,7 +246,10 @@ func (c *Component) JourneyInput(ctx context.Context, todo TraceTask, lifecycleA
 			in.Todo.ReviewIntervalSec = row.ReviewIntervalSec
 		}
 	}
-	neighbors := c.host.Neighbors(todo)
+	var neighbors []TraceTask
+	if c != nil && c.host != nil {
+		neighbors = c.host.Neighbors(todo)
+	}
 	if extension && len(neighbors) > 0 {
 		ids := make([]string, len(neighbors))
 		for i := range neighbors {

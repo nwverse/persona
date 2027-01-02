@@ -127,7 +127,7 @@ func (s *Component) memoryDreamStyle(ctx context.Context) {
 		return
 	}
 
-	inboxCfg, cfgErr := s.host.InboxConfig(ctx, true)
+	inboxCfg, cfgErr := s.inboxConfig(ctx, true)
 	if cfgErr != nil {
 		// Authorization boundary: unknown visibility policy must fail closed.
 		return
@@ -1098,7 +1098,7 @@ func (c *Component) listMemoryDreamProposals(ctx context.Context) (assistantwire
 	if st == nil || c.host.Hello(ctx).Assistant.Standby {
 		return assistantwire.MemoryDreamProposalsResponse{}, ErrUnavailable
 	}
-	inboxCfg, err := c.host.InboxConfig(ctx, true)
+	inboxCfg, err := c.inboxConfig(ctx, true)
 	if err != nil {
 		return assistantwire.MemoryDreamProposalsResponse{}, ErrUnavailable
 	}
@@ -1219,7 +1219,7 @@ func (c *Component) approveMemoryDreamProposal(ctx context.Context, id assistant
 		release()
 		return assistantwire.MemoryDreamProposalDecisionResponse{}, ErrUnavailable
 	}
-	inboxCfg, err := c.host.InboxConfig(ctx, true)
+	inboxCfg, err := c.inboxConfig(ctx, true)
 	if err != nil {
 		release()
 		return assistantwire.MemoryDreamProposalDecisionResponse{}, err

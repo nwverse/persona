@@ -7,6 +7,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
@@ -28,7 +29,7 @@ const (
 func word(r supervisionrole.Role) string { return supervisionroleadapt.Store(r).Role }
 
 // snap is one Settings snapshot the fake hands out. n numbers them from 1, so a test sees which snapshot a policy was
-// written from and which one DirectionMachine and the direction-notes ports were given.
+// written from and which one DirectionTarget was given.
 type snap struct {
 	n                                                         int
 	main, mainMachine, machine, background, backgroundMachine string
@@ -43,10 +44,10 @@ func (s *snap) SupPolicyFor(role supervisionrole.Role) string {
 	return fmt.Sprintf("policy %s #%d", word(role), s.n)
 }
 
-// noted is a conversation's origin as the fake's ConversationOriginOf notes it.
+// noted is a conversation's origin as the fake's ConversationIdentity notes it.
 type noted struct{ origin, ref, ext string }
 
-// twin is the fake's TwinPlace answer for one conversation.
+// twin is the fake's Inbox twin resolution for one conversation.
 type twin struct {
 	place       assistantwire.TonePlace
 	first       proto.ToneCardRef
@@ -54,32 +55,38 @@ type twin struct {
 }
 
 // fake is a Host that answers from its fields. It keeps every call it gets, in order and with its arguments (calls),
-// and each view ToneBlock was given (views); every test compares both whole.
+// and each view ResolveTone evaluated (views); every test compares both whole.
 type fake struct {
-	settings   snap // the template of each snapshot; n is set per call
-	sessions   map[string]proto.Session
-	leaders    map[string]bool
-	directions map[string]string // DirectionMachine's answer by conversation
-	bgCallers  map[string]bool   // by machine/id
-	bgSessions map[string]bool
-	guests     map[string]bool // by machine/id
-	guestErr   error
-	busy       map[string]bool // LeadIdle answers false for a known conversation listed here
-	noSide     map[string]bool // SideEligible answers false for these machine/id keys
-	eligErr    error
-	recordErr  error
-	working    map[string]supervisionrole.Role // by machine/id
-	notesBlock string                          // DirectionNotesForSend returns this block
-	leaderErr  error
-	direct     map[string]bool
-	announced  map[string]bool // by machine
-	origins    map[string]noted
-	originErr  error
-	scheduled  map[string]bool
-	twins      map[string]twin
-	revision   assistantwire.ToneRevision
-	block      string
-	carries    bool
+	settings    snap // the template of each snapshot; n is set per call
+	sessions    map[string]proto.Session
+	leaders     map[string]bool
+	directions  map[string]string // DirectionTarget's machine answer by conversation
+	bgCallers   map[string]bool   // by machine/id
+	bgSessions  map[string]bool
+	guests      map[string]bool // by machine/id
+	guestErr    error
+	busy        map[string]bool // Session marks a listed conversation working when listed here
+	noSide      map[string]bool // SideFacts answers false for these machine/id keys
+	eligErr     error
+	recordErr   error
+	working     map[string]supervisionrole.Role // by machine/id
+	notesBlock  string                          // DirectionNotesForSend returns this block
+	leaderErr   error
+	direct      map[string]bool
+	announced   map[string]bool // by machine
+	origins     map[string]noted
+	originErr   error
+	scheduled   map[string]bool
+	twins       map[string]twin
+	revision    assistantwire.ToneRevision
+	block       string
+	carries     bool
+	agentTarget AgentCallTarget
+	agentFound  bool
+	agentErr    error
+
+	gotAgentMachine string
+	gotAgentSession string
 
 	snapshots int
 	calls     []string
@@ -105,6 +112,9 @@ func snapshot(cfg Settings) string {
 func (f *fake) Session(_ context.Context, machine, id string) (proto.Session, bool) {
 	f.record("Session %s/%s", machine, id)
 	c, ok := f.sessions[machine+"/"+id]
+	if ok && f.busy[id] {
+		c.Status = proto.StatusWorking
+	}
 	return c, ok
 }
 
@@ -137,29 +147,20 @@ func (f *fake) SameMachine(a, b string) bool {
 	return a == b
 }
 
-func (f *fake) DirectionMachine(_ context.Context, cfg Settings, id string) string {
-	f.record("DirectionMachine %s %s", id, snapshot(cfg))
-	return f.directions[id]
+func (f *fake) DirectionTarget(_ context.Context, cfg Settings, id string) (string, bool) {
+	f.record("DirectionTarget %s %s", id, snapshot(cfg))
+	return f.directions[id], f.direct[id]
 }
 
-func (f *fake) IsBackgroundCallerOn(_ context.Context, machine, session string) bool {
-	f.record("IsBackgroundCallerOn %s/%s", machine, session)
-	return f.bgCallers[machine+"/"+session]
+func (f *fake) BackgroundRole(_ context.Context, machine, id string) (bool, bool) {
+	f.record("BackgroundRole %s/%s", machine, id)
+	return f.bgSessions[id], f.bgCallers[machine+"/"+id]
 }
 
-func (f *fake) IsBackgroundSession(_ context.Context, id string) bool {
-	f.record("IsBackgroundSession %s", id)
-	return f.bgSessions[id]
-}
-
-func (f *fake) GuestOf(_ context.Context, machine, session string) (bool, error) {
-	f.record("GuestOf %s/%s", machine, session)
-	return f.guests[machine+"/"+session], f.guestErr
-}
-
-func (f *fake) LeadIdle(c proto.Session, known bool) bool {
-	f.record("LeadIdle %s %t", c.SessionID, known)
-	return !known || !f.busy[c.SessionID]
+func (f *fake) ConversationIdentity(_ context.Context, machine, id string) (ConversationIdentity, error) {
+	f.record("ConversationIdentity %s/%s", machine, id)
+	o, ok := f.origins[id]
+	return NewConversationIdentity(f.guests[machine+"/"+id], o.origin, o.ref, o.ext, ok, f.originErr, f.scheduled[id]), f.guestErr
 }
 
 func (f *fake) RecordSupervisionRole(_ context.Context, machine, id string, role supervisionrole.Role) error {
@@ -181,31 +182,9 @@ func (f *fake) DirectionNotesForSend(_ context.Context, id string, idle bool, ro
 	return f.notesBlock, role, nil
 }
 
-func (f *fake) LeaderDirectOn(_ context.Context, id string) bool {
-	f.record("LeaderDirectOn %s", id)
-	return f.direct[id]
-}
-
 func (f *fake) NodeAnnounced(machine, capability string) bool {
 	f.record("NodeAnnounced %s %s", machine, capability)
 	return f.announced[machine]
-}
-
-func (f *fake) ConversationOriginOf(_ context.Context, machine, id string) (origin, ref, ext string, found bool, err error) {
-	f.record("ConversationOriginOf %s/%s", machine, id)
-	o, ok := f.origins[id]
-	return o.origin, o.ref, o.ext, ok, f.originErr
-}
-
-func (f *fake) RunsScheduledTask(_ context.Context, session string) bool {
-	f.record("RunsScheduledTask %s", session)
-	return f.scheduled[session]
-}
-
-func (f *fake) TwinPlace(sessionID string, isTwin bool) (assistantwire.TonePlace, proto.ToneCardRef, bool, bool) {
-	f.record("TwinPlace %s %t", sessionID, isTwin)
-	t := f.twins[sessionID]
-	return t.place, t.first, t.known, t.busy
 }
 
 func (f *fake) ToneRevision(context.Context) assistantwire.ToneRevision {
@@ -213,10 +192,25 @@ func (f *fake) ToneRevision(context.Context) assistantwire.ToneRevision {
 	return f.revision
 }
 
-func (f *fake) ToneBlock(_ context.Context, v tonecards.Session) (block, owner string, carries, ownerCleared bool) {
-	f.record("ToneBlock")
+func (f *fake) ResolveTone(_ context.Context, sessionID string, isTwin bool, v tonecards.Session) (ToneResolution, bool) {
+	f.record("ResolveTone %s %t", sessionID, isTwin)
+	if sessionID != "" && isTwin {
+		t := f.twins[sessionID]
+		if t.busy {
+			return ToneResolution{}, false
+		}
+		if t.known {
+			v = v.Item(t.place).First(t.first)
+		}
+	}
 	f.views = append(f.views, v)
-	return f.block, "owner-" + f.block, f.carries, false
+	return NewToneResolution(f.block, "owner-"+f.block, f.carries, false), true
+}
+
+func (f *fake) AgentCallTarget(_ context.Context, callerMachine, callerSession, machine, session string) (AgentCallTarget, bool, error) {
+	f.record("AgentCallTarget %s/%s->%s/%s", callerMachine, callerSession, machine, session)
+	f.gotAgentMachine, f.gotAgentSession = machine, session
+	return f.agentTarget, f.agentFound, f.agentErr
 }
 
 // assistantRow is a conversation the node lists as an assistant conversation on machine.
@@ -327,8 +321,8 @@ func TestInstructionsChooseTheRole(t *testing.T) {
 	}, {
 		name: "the main conversation, unlisted, so idle", machine: home, id: main,
 		want: role{text: "policy main #1", role: "main"},
-		calls: []string{"Settings #1", "Session home/main", "IsBackgroundCallerOn home/main", "SupervisionRoleOf main",
-			"GuestOf home/main", "LeadIdle  false", "RecordSupervisionRole home/main main",
+		calls: []string{"Settings #1", "Session home/main", "BackgroundRole home/main", "SupervisionRoleOf main",
+			"ConversationIdentity home/main", "RecordSupervisionRole home/main main",
 			"DirectionNotesForSend main idle=true main"},
 	}, {
 		name: "the main conversation on another computer than its route", machine: away, id: main,
@@ -337,8 +331,8 @@ func TestInstructionsChooseTheRole(t *testing.T) {
 		name: "the main conversation on its route's computer, not the assistant's", machine: away, id: main,
 		set:  func(f *fake) { f.settings.mainMachine = away },
 		want: role{text: "policy main #1", role: "main"},
-		calls: []string{"Settings #1", "Session away/main", "IsBackgroundCallerOn away/main", "SupervisionRoleOf main",
-			"GuestOf away/main", "LeadIdle  false", "RecordSupervisionRole away/main main",
+		calls: []string{"Settings #1", "Session away/main", "BackgroundRole away/main", "SupervisionRoleOf main",
+			"ConversationIdentity away/main", "RecordSupervisionRole away/main main",
 			"DirectionNotesForSend main idle=true main"},
 	}, {
 		name: "the main conversation on the assistant's computer, not its route's", machine: home, id: main,
@@ -353,7 +347,7 @@ func TestInstructionsChooseTheRole(t *testing.T) {
 			f.leaders = map[string]bool{"lead": true}
 			f.directions = map[string]string{"lead": home}
 		},
-		calls: []string{"Settings #1", "SupervisionRoleOf lead", "DirectionMachine lead #1", "SameMachine away home"},
+		calls: []string{"Settings #1", "SupervisionRoleOf lead", "DirectionTarget lead #1", "SameMachine away home"},
 	}, {
 		name: "a leader on its direction's computer", machine: away, id: "lead",
 		set: func(f *fake) {
@@ -362,9 +356,9 @@ func TestInstructionsChooseTheRole(t *testing.T) {
 			f.list(assistantRow(away, "lead"))
 		},
 		want: role{text: "policy leader #1", role: "leader"},
-		calls: []string{"Settings #1", "SupervisionRoleOf lead", "DirectionMachine lead #1", "SameMachine away away",
-			"Session away/lead", "IsBackgroundCallerOn away/lead", "SupervisionRoleOf lead", "GuestOf away/lead",
-			"LeadIdle lead true", "RecordSupervisionRole away/lead leader",
+		calls: []string{"Settings #1", "SupervisionRoleOf lead", "DirectionTarget lead #1", "SameMachine away away",
+			"Session away/lead", "BackgroundRole away/lead", "SupervisionRoleOf lead", "ConversationIdentity away/lead",
+			"RecordSupervisionRole away/lead leader",
 			"DirectionNotesForSend lead idle=true leader"},
 	}, {
 		name: "a runtime without the policy channel", machine: home, id: main,
@@ -376,7 +370,7 @@ func TestInstructionsChooseTheRole(t *testing.T) {
 		name: "the background supervisor by the settings", machine: home, id: bg,
 		want: role{text: "policy background #1", role: "background"},
 		calls: []string{"Settings #1", "Session home/bg", "SupervisionRoleOf bg",
-			"GuestOf home/bg", "LeadIdle  false", "RecordSupervisionRole home/bg background",
+			"ConversationIdentity home/bg", "RecordSupervisionRole home/bg background",
 			"DirectionNotesForSend bg idle=true background"},
 	}, {
 		name: "the background supervisor's id on a computer the settings do not name for it is an ordinary conversation", machine: home, id: bg,
@@ -384,66 +378,73 @@ func TestInstructionsChooseTheRole(t *testing.T) {
 			f.settings.backgroundMachine = away
 			f.noSide = map[string]bool{"home/bg": true}
 		},
-		calls: []string{"Settings #1", "Session home/bg", "IsBackgroundCallerOn home/bg", "SupervisionRoleOf bg",
+		calls: []string{"Settings #1", "Session home/bg", "BackgroundRole home/bg", "SupervisionRoleOf bg",
 			"SideEligible home/bg", "WorkingSupervisionRole home/bg"},
 	}, {
 		name: "the background supervisor's id on a computer the settings do not name keeps a registered side role", machine: home, id: bg,
 		set:  func(f *fake) { f.settings.backgroundMachine = away },
 		want: role{text: safety, role: "side"},
-		calls: []string{"Settings #1", "Session home/bg", "IsBackgroundCallerOn home/bg", "SupervisionRoleOf bg",
-			"SideEligible home/bg", "GuestOf home/bg", "LeadIdle  false", "RecordSupervisionRole home/bg side",
+		calls: []string{"Settings #1", "Session home/bg", "BackgroundRole home/bg", "SupervisionRoleOf bg",
+			"SideEligible home/bg", "ConversationIdentity home/bg", "RecordSupervisionRole home/bg side",
 			"DirectionNotesForSend bg idle=true side"},
 	}, {
 		name: "the background supervisor's caller", machine: home, id: "round",
 		set:  func(f *fake) { f.bgCallers = map[string]bool{"home/round": true} },
 		want: role{text: "policy background #1", role: "background"},
-		calls: []string{"Settings #1", "Session home/round", "IsBackgroundCallerOn home/round",
-			"SupervisionRoleOf round", "GuestOf home/round", "LeadIdle  false",
+		calls: []string{"Settings #1", "Session home/round", "BackgroundRole home/round",
+			"SupervisionRoleOf round", "ConversationIdentity home/round",
 			"RecordSupervisionRole home/round background",
 			"DirectionNotesForSend round idle=true background"},
 	}, {
 		name: "an Agent's session is no side supervisor", machine: home, id: "agent",
 		set:   func(f *fake) { f.list(proto.Session{MachineID: home, SessionID: "agent"}) },
-		calls: []string{"Settings #1", "Session home/agent", "IsBackgroundCallerOn home/agent", "SupervisionRoleOf agent"},
+		calls: []string{"Settings #1", "Session home/agent", "BackgroundRole home/agent", "SupervisionRoleOf agent"},
 	}, {
 		name: "a registered side conversation without an open task still gets the fixed safety instruction", machine: home, id: "side",
 		want: role{text: safety, role: "side"},
-		calls: []string{"Settings #1", "Session home/side", "IsBackgroundCallerOn home/side", "SupervisionRoleOf side",
-			"SideEligible home/side", "GuestOf home/side", "LeadIdle  false", "RecordSupervisionRole home/side side",
+		calls: []string{"Settings #1", "Session home/side", "BackgroundRole home/side", "SupervisionRoleOf side",
+			"SideEligible home/side", "ConversationIdentity home/side", "RecordSupervisionRole home/side side",
 			"DirectionNotesForSend side idle=true side"},
 	}, {
 		name: "a side conversation with an open task gets the same fixed safety instruction", machine: home, id: "side",
 		set:  func(f *fake) { f.list(assistantRow(home, "side")) },
 		want: role{text: safety, role: "side"},
-		calls: []string{"Settings #1", "Session home/side", "IsBackgroundCallerOn home/side", "SupervisionRoleOf side",
-			"SideEligible home/side", "GuestOf home/side", "LeadIdle side true",
+		calls: []string{"Settings #1", "Session home/side", "BackgroundRole home/side", "SupervisionRoleOf side",
+			"SideEligible home/side", "ConversationIdentity home/side",
 			"RecordSupervisionRole home/side side", "DirectionNotesForSend side idle=true side"},
 	}, {
 		name: "an ordinary assistant conversation with no supervision history gets no policy", machine: home, id: "side",
 		set: func(f *fake) { f.noSide = map[string]bool{"home/side": true} },
-		calls: []string{"Settings #1", "Session home/side", "IsBackgroundCallerOn home/side", "SupervisionRoleOf side",
+		calls: []string{"Settings #1", "Session home/side", "BackgroundRole home/side", "SupervisionRoleOf side",
 			"SideEligible home/side", "WorkingSupervisionRole home/side"},
 	}, {
 		name: "an unreadable eligibility ledger fails closed", machine: home, id: "side",
 		set:  func(f *fake) { f.eligErr = errEligibility },
 		want: role{err: errEligibility},
-		calls: []string{"Settings #1", "Session home/side", "IsBackgroundCallerOn home/side", "SupervisionRoleOf side",
+		calls: []string{"Settings #1", "Session home/side", "BackgroundRole home/side", "SupervisionRoleOf side",
 			"SideEligible home/side"},
 	}, {
 		name: "unreadable guests fail closed", machine: home, id: main,
 		set:   func(f *fake) { f.guestErr = errGuests },
 		want:  role{err: errGuests},
-		calls: []string{"Settings #1", "Session home/main", "IsBackgroundCallerOn home/main", "SupervisionRoleOf main", "GuestOf home/main"},
+		calls: []string{"Settings #1", "Session home/main", "BackgroundRole home/main", "SupervisionRoleOf main", "ConversationIdentity home/main"},
+	}, {
+		name: "unreadable origins do not fail role selection when guests are readable", machine: home, id: main,
+		set:  func(f *fake) { f.originErr = errors.New("origins unreadable") },
+		want: role{text: "policy main #1", role: "main"},
+		calls: []string{"Settings #1", "Session home/main", "BackgroundRole home/main", "SupervisionRoleOf main",
+			"ConversationIdentity home/main", "RecordSupervisionRole home/main main",
+			"DirectionNotesForSend main idle=true main"},
 	}, {
 		name: "a guest's conversation never supervises", machine: home, id: main,
 		set:   func(f *fake) { f.guests = map[string]bool{"home/main": true} },
-		calls: []string{"Settings #1", "Session home/main", "IsBackgroundCallerOn home/main", "SupervisionRoleOf main", "GuestOf home/main"},
+		calls: []string{"Settings #1", "Session home/main", "BackgroundRole home/main", "SupervisionRoleOf main", "ConversationIdentity home/main"},
 	}, {
 		name: "a role that cannot be kept keeps the complete legacy policy", machine: home, id: main,
 		set:  func(f *fake) { f.recordErr = errors.New("store down") },
 		want: role{text: legacy, role: "main"},
-		calls: []string{"Settings #1", "Session home/main", "IsBackgroundCallerOn home/main", "SupervisionRoleOf main",
-			"GuestOf home/main", "LeadIdle  false", "RecordSupervisionRole home/main main",
+		calls: []string{"Settings #1", "Session home/main", "BackgroundRole home/main", "SupervisionRoleOf main",
+			"ConversationIdentity home/main", "RecordSupervisionRole home/main main",
 			"DirectionNotesForSend main idle=false main"},
 	}, {
 		name: "a busy conversation keeps the role it runs on", machine: home, id: "side",
@@ -453,8 +454,8 @@ func TestInstructionsChooseTheRole(t *testing.T) {
 			f.working = map[string]supervisionrole.Role{"home/side": supervisionrole.RoleLeader()}
 		},
 		want: role{text: "policy leader #1", role: "leader"},
-		calls: []string{"Settings #1", "Session home/side", "IsBackgroundCallerOn home/side", "SupervisionRoleOf side",
-			"SideEligible home/side", "GuestOf home/side", "LeadIdle side true",
+		calls: []string{"Settings #1", "Session home/side", "BackgroundRole home/side", "SupervisionRoleOf side",
+			"SideEligible home/side", "ConversationIdentity home/side",
 			"WorkingSupervisionRole home/side", "DirectionNotesForSend side idle=false side"},
 	}, {
 		name: "a busy conversation with no role kept keeps the complete legacy policy", machine: home, id: main,
@@ -463,15 +464,15 @@ func TestInstructionsChooseTheRole(t *testing.T) {
 			f.busy = map[string]bool{main: true}
 		},
 		want: role{text: legacy, role: "main"},
-		calls: []string{"Settings #1", "Session home/main", "IsBackgroundCallerOn home/main", "SupervisionRoleOf main",
-			"GuestOf home/main", "LeadIdle main true", "WorkingSupervisionRole home/main",
+		calls: []string{"Settings #1", "Session home/main", "BackgroundRole home/main", "SupervisionRoleOf main",
+			"ConversationIdentity home/main", "WorkingSupervisionRole home/main",
 			"DirectionNotesForSend main idle=false main"},
 	}, {
 		name: "a direction's notes that cannot be read", machine: home, id: main,
 		set:  func(f *fake) { f.leaderErr = errNotes },
 		want: role{role: "main", err: errNotes},
-		calls: []string{"Settings #1", "Session home/main", "IsBackgroundCallerOn home/main", "SupervisionRoleOf main",
-			"GuestOf home/main", "LeadIdle  false", "RecordSupervisionRole home/main main",
+		calls: []string{"Settings #1", "Session home/main", "BackgroundRole home/main", "SupervisionRoleOf main",
+			"ConversationIdentity home/main", "RecordSupervisionRole home/main main",
 			"DirectionNotesForSend main idle=true main"},
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -499,8 +500,8 @@ func TestInstructionsIsTheChosenText(t *testing.T) {
 	if err != nil || text != "policy main #1" {
 		t.Fatalf("Instructions = %q, %v", text, err)
 	}
-	sameCalls(t, f, "Settings #1", "Session home/main", "IsBackgroundCallerOn home/main", "SupervisionRoleOf main",
-		"GuestOf home/main", "LeadIdle  false", "RecordSupervisionRole home/main main",
+	sameCalls(t, f, "Settings #1", "Session home/main", "BackgroundRole home/main", "SupervisionRoleOf main",
+		"ConversationIdentity home/main", "RecordSupervisionRole home/main main",
 		"DirectionNotesForSend main idle=true main")
 }
 
@@ -534,10 +535,10 @@ func TestPutInstructionsOverwritesTheCallersKeys(t *testing.T) {
 		},
 		want: map[string]any{"supervision_instructions": "policy leader #1", "supervision_role": "leader",
 			"direct_leader": true, "text": "hello"},
-		calls: []string{"Settings #1", "SupervisionRoleOf lead", "DirectionMachine lead #1", "SameMachine away away",
-			"Session away/lead", "IsBackgroundCallerOn away/lead", "SupervisionRoleOf lead", "GuestOf away/lead",
-			"LeadIdle  false", "RecordSupervisionRole away/lead leader",
-			"DirectionNotesForSend lead idle=true leader", "LeaderDirectOn lead",
+		calls: []string{"Settings #1", "SupervisionRoleOf lead", "DirectionTarget lead #1", "SameMachine away away",
+			"Session away/lead", "BackgroundRole away/lead", "SupervisionRoleOf lead", "ConversationIdentity away/lead",
+			"RecordSupervisionRole away/lead leader",
+			"DirectionNotesForSend lead idle=true leader", "DirectionTarget lead #1",
 			"NodeAnnounced away assistant_style_instructions"},
 	}, {
 		name: "a leader on the standard launch", machine: away, id: "lead", params: callers(),
@@ -546,24 +547,24 @@ func TestPutInstructionsOverwritesTheCallersKeys(t *testing.T) {
 			f.directions = map[string]string{"lead": away}
 		},
 		want: map[string]any{"supervision_instructions": "policy leader #1", "supervision_role": "leader", "text": "hello"},
-		calls: []string{"Settings #1", "SupervisionRoleOf lead", "DirectionMachine lead #1", "SameMachine away away",
-			"Session away/lead", "IsBackgroundCallerOn away/lead", "SupervisionRoleOf lead", "GuestOf away/lead",
-			"LeadIdle  false", "RecordSupervisionRole away/lead leader",
-			"DirectionNotesForSend lead idle=true leader", "LeaderDirectOn lead",
+		calls: []string{"Settings #1", "SupervisionRoleOf lead", "DirectionTarget lead #1", "SameMachine away away",
+			"Session away/lead", "BackgroundRole away/lead", "SupervisionRoleOf lead", "ConversationIdentity away/lead",
+			"RecordSupervisionRole away/lead leader",
+			"DirectionNotesForSend lead idle=true leader", "DirectionTarget lead #1",
 			"NodeAnnounced away assistant_style_instructions"},
 	}, {
 		name: "the main conversation is no leader on the direct launch", machine: home, id: main, params: callers(),
 		set:  func(f *fake) { f.direct = map[string]bool{main: true} },
 		want: map[string]any{"supervision_instructions": "policy main #1", "supervision_role": "main", "text": "hello"},
-		calls: []string{"Settings #1", "Session home/main", "IsBackgroundCallerOn home/main", "SupervisionRoleOf main",
-			"GuestOf home/main", "LeadIdle  false", "RecordSupervisionRole home/main main",
+		calls: []string{"Settings #1", "Session home/main", "BackgroundRole home/main", "SupervisionRoleOf main",
+			"ConversationIdentity home/main", "RecordSupervisionRole home/main main",
 			"DirectionNotesForSend main idle=true main", "NodeAnnounced home assistant_style_instructions"},
 	}, {
 		name: "a node that takes tone cards, none ever saved", machine: home, id: main, params: callers(),
 		set:  func(f *fake) { f.announced = map[string]bool{home: true}; f.block, f.carries = "a card", true },
 		want: map[string]any{"supervision_instructions": "policy main #1", "supervision_role": "main", "text": "hello"},
-		calls: []string{"Settings #1", "Session home/main", "IsBackgroundCallerOn home/main", "SupervisionRoleOf main",
-			"GuestOf home/main", "LeadIdle  false", "RecordSupervisionRole home/main main",
+		calls: []string{"Settings #1", "Session home/main", "BackgroundRole home/main", "SupervisionRoleOf main",
+			"ConversationIdentity home/main", "RecordSupervisionRole home/main main",
 			"DirectionNotesForSend main idle=true main", "NodeAnnounced home assistant_style_instructions",
 			"ToneRevision"},
 	}, {
@@ -574,11 +575,11 @@ func TestPutInstructionsOverwritesTheCallersKeys(t *testing.T) {
 		},
 		want: map[string]any{"supervision_instructions": "policy main #1", "supervision_role": "main",
 			"style_instructions": "a card", "text": "hello"},
-		calls: []string{"Settings #1", "Session home/main", "IsBackgroundCallerOn home/main", "SupervisionRoleOf main",
-			"GuestOf home/main", "LeadIdle  false", "RecordSupervisionRole home/main main",
+		calls: []string{"Settings #1", "Session home/main", "BackgroundRole home/main", "SupervisionRoleOf main",
+			"ConversationIdentity home/main", "RecordSupervisionRole home/main main",
 			"DirectionNotesForSend main idle=true main", "NodeAnnounced home assistant_style_instructions",
-			"ToneRevision", "Session home/main", "Settings #2", "ConversationOriginOf home/main", "GuestOf home/main",
-			"IsBackgroundSession main", "IsBackgroundCallerOn home/main", "TwinPlace main false", "ToneBlock"},
+			"ToneRevision", "Session home/main", "Settings #2", "ConversationIdentity home/main",
+			"BackgroundRole home/main", "ResolveTone main false"},
 	}, {
 		name: "a card that does not apply clears the node's", machine: home, id: main, params: callers(),
 		set: func(f *fake) {
@@ -587,11 +588,11 @@ func TestPutInstructionsOverwritesTheCallersKeys(t *testing.T) {
 		},
 		want: map[string]any{"supervision_instructions": "policy main #1", "supervision_role": "main",
 			"style_instructions": "", "text": "hello"},
-		calls: []string{"Settings #1", "Session home/main", "IsBackgroundCallerOn home/main", "SupervisionRoleOf main",
-			"GuestOf home/main", "LeadIdle  false", "RecordSupervisionRole home/main main",
+		calls: []string{"Settings #1", "Session home/main", "BackgroundRole home/main", "SupervisionRoleOf main",
+			"ConversationIdentity home/main", "RecordSupervisionRole home/main main",
 			"DirectionNotesForSend main idle=true main", "NodeAnnounced home assistant_style_instructions",
-			"ToneRevision", "Session home/main", "Settings #2", "ConversationOriginOf home/main", "GuestOf home/main",
-			"IsBackgroundSession main", "IsBackgroundCallerOn home/main", "TwinPlace main false", "ToneBlock"},
+			"ToneRevision", "Session home/main", "Settings #2", "ConversationIdentity home/main",
+			"BackgroundRole home/main", "ResolveTone main false"},
 	}, {
 		name: "a start takes its context's role from a second snapshot", machine: home, id: "", params: callers(),
 		ctx: context.WithValue(context.Background(), Startup{}, supervisionrole.RoleBackground()),
@@ -614,8 +615,8 @@ func TestPutInstructionsOverwritesTheCallersKeys(t *testing.T) {
 		name: "a side conversation carries the fixed safety instruction", machine: home, id: "side", params: callers(),
 		set:  func(f *fake) { f.list(assistantRow(home, "side")) },
 		want: map[string]any{"supervision_instructions": "" + safety, "supervision_role": "side", "text": "hello"},
-		calls: []string{"Settings #1", "Session home/side", "IsBackgroundCallerOn home/side", "SupervisionRoleOf side",
-			"SideEligible home/side", "GuestOf home/side", "LeadIdle side true", "RecordSupervisionRole home/side side",
+		calls: []string{"Settings #1", "Session home/side", "BackgroundRole home/side", "SupervisionRoleOf side",
+			"SideEligible home/side", "ConversationIdentity home/side", "RecordSupervisionRole home/side side",
 			"DirectionNotesForSend side idle=true side",
 			"NodeAnnounced home assistant_style_instructions"},
 	}} {
@@ -638,7 +639,7 @@ func TestPutInstructionsOverwritesTheCallersKeys(t *testing.T) {
 			}
 			sameCalls(t, f, tc.calls...)
 			var views []tonecards.Session
-			if slices.Contains(tc.calls, "ToneBlock") {
+			if slices.ContainsFunc(tc.calls, func(c string) bool { return strings.HasPrefix(c, "ResolveTone ") }) {
 				views = []tonecards.Session{tonecards.NewSession(main).Public(false).Slot(true).Snapshot(false).
 					Known(false).Origin("", "", "").Guest(false).Main(true).Background(false).Scheduled(false)}
 			}
@@ -659,7 +660,7 @@ func TestToneSessionBlockDescribesTheConversation(t *testing.T) {
 		placed      bool
 		want        tonecards.Session
 		calls       []string
-		none        bool // no block: ToneBlock is not asked
+		none        bool // no block: ResolveTone returns false or is not asked
 	}{{
 		name: "no set ever saved", machine: home, id: main, placed: true,
 		set:   func(f *fake) { f.revision = 0 },
@@ -670,14 +671,14 @@ func TestToneSessionBlockDescribesTheConversation(t *testing.T) {
 		p:   map[string]any{"origin": "task", "task_execution": true, "guest": "g1", "public": true},
 		want: tonecards.NewSession("").Public(true).Slot(true).Snapshot(false).Known(true).Origin("task", "", "").
 			Main(true).Guest(true).Background(false).Scheduled(true),
-		calls: []string{"ToneRevision", "ToneBlock"},
+		calls: []string{"ToneRevision", "ResolveTone  false"},
 	}, {
 		name: "a background start, placed nowhere", machine: home, id: "",
 		ctx: context.WithValue(context.Background(), Startup{}, supervisionrole.RoleBackground()),
 		p:   map[string]any{"origin": "task"},
 		want: tonecards.NewSession("").Known(true).Origin("task", "", "").Main(false).Guest(false).Background(true).
 			Scheduled(false),
-		calls: []string{"ToneRevision", "ToneBlock"},
+		calls: []string{"ToneRevision", "ResolveTone  false"},
 	}, {
 		name: "a leader's conversation for its live context, with its noted origin", machine: away, id: "lead", placed: true,
 		set: func(f *fake) {
@@ -688,9 +689,9 @@ func TestToneSessionBlockDescribesTheConversation(t *testing.T) {
 		},
 		want: tonecards.NewSession("lead").Snapshot(true).Known(true).Origin("user", "ref-1", "ext-1").Guest(false).
 			Main(true).Background(false).Scheduled(false),
-		calls: []string{"ToneRevision", "Session away/lead", "Settings #1", "ConversationOriginOf away/lead",
-			"GuestOf away/lead", "SupervisionRoleOf lead", "DirectionMachine lead #1", "SameMachine away away",
-			"IsBackgroundSession lead", "IsBackgroundCallerOn away/lead", "TwinPlace lead false", "ToneBlock"},
+		calls: []string{"ToneRevision", "Session away/lead", "Settings #1", "ConversationIdentity away/lead",
+			"SupervisionRoleOf lead", "DirectionTarget lead #1", "SameMachine away away",
+			"BackgroundRole away/lead", "ResolveTone lead false"},
 	}, {
 		name: "the main conversation on its route's computer, not the assistant's", machine: away, id: main, placed: true,
 		set: func(f *fake) {
@@ -700,9 +701,8 @@ func TestToneSessionBlockDescribesTheConversation(t *testing.T) {
 		},
 		want: tonecards.NewSession(main).Snapshot(true).Known(true).Origin("user", "", "").Guest(false).Main(true).
 			Background(false).Scheduled(false),
-		calls: []string{"ToneRevision", "Session away/main", "Settings #1", "ConversationOriginOf away/main",
-			"GuestOf away/main", "IsBackgroundSession main", "IsBackgroundCallerOn away/main", "TwinPlace main false",
-			"ToneBlock"},
+		calls: []string{"ToneRevision", "Session away/main", "Settings #1", "ConversationIdentity away/main",
+			"BackgroundRole away/main", "ResolveTone main false"},
 	}, {
 		name: "the main conversation on the assistant's computer, not its route's", machine: home, id: main, placed: true,
 		set: func(f *fake) {
@@ -712,9 +712,8 @@ func TestToneSessionBlockDescribesTheConversation(t *testing.T) {
 		},
 		want: tonecards.NewSession(main).Snapshot(true).Known(true).Origin("user", "", "").Guest(false).Main(false).
 			Background(false).Scheduled(false),
-		calls: []string{"ToneRevision", "Session home/main", "Settings #1", "ConversationOriginOf home/main",
-			"GuestOf home/main", "SupervisionRoleOf main", "IsBackgroundSession main", "IsBackgroundCallerOn home/main",
-			"TwinPlace main false", "ToneBlock"},
+		calls: []string{"ToneRevision", "Session home/main", "Settings #1", "ConversationIdentity home/main",
+			"SupervisionRoleOf main", "BackgroundRole home/main", "ResolveTone main false"},
 	}, {
 		name: "an origin not noted is the one the node lists", machine: home, id: "chat", placed: true,
 		p: map[string]any{},
@@ -727,9 +726,8 @@ func TestToneSessionBlockDescribesTheConversation(t *testing.T) {
 		},
 		want: tonecards.NewSession("chat").Slot(true).Known(true).Origin("task", "t1", "ext-2").Guest(false).
 			Main(false).Background(true).Scheduled(true),
-		calls: []string{"ToneRevision", "Session home/chat", "Settings #1", "ConversationOriginOf home/chat",
-			"GuestOf home/chat", "SupervisionRoleOf chat", "IsBackgroundSession chat", "RunsScheduledTask chat",
-			"TwinPlace chat false", "ToneBlock"},
+		calls: []string{"ToneRevision", "Session home/chat", "Settings #1", "ConversationIdentity home/chat",
+			"SupervisionRoleOf chat", "BackgroundRole home/chat", "ResolveTone chat false"},
 	}, {
 		name: "an Inbox conversation speaks at its twin's place", machine: home, id: "twin", placed: true,
 		set: func(f *fake) {
@@ -739,9 +737,8 @@ func TestToneSessionBlockDescribesTheConversation(t *testing.T) {
 		},
 		want: tonecards.NewSession("twin").Snapshot(true).Known(true).Origin("inbox", "", "").Guest(false).
 			Main(false).Background(false).Scheduled(false).Item(place).First(card),
-		calls: []string{"ToneRevision", "Session home/twin", "Settings #1", "ConversationOriginOf home/twin",
-			"GuestOf home/twin", "SupervisionRoleOf twin", "IsBackgroundSession twin", "IsBackgroundCallerOn home/twin",
-			"TwinPlace twin true", "ToneBlock"},
+		calls: []string{"ToneRevision", "Session home/twin", "Settings #1", "ConversationIdentity home/twin",
+			"SupervisionRoleOf twin", "BackgroundRole home/twin", "ResolveTone twin true"},
 	}, {
 		name: "an Inbox whose book is held keeps the twin's card", machine: home, id: "twin", placed: true,
 		set: func(f *fake) {
@@ -749,9 +746,8 @@ func TestToneSessionBlockDescribesTheConversation(t *testing.T) {
 			f.origins = map[string]noted{"twin": {origin: "inbox"}}
 			f.twins = map[string]twin{"twin": {busy: true}}
 		},
-		calls: []string{"ToneRevision", "Session home/twin", "Settings #1", "ConversationOriginOf home/twin",
-			"GuestOf home/twin", "SupervisionRoleOf twin", "IsBackgroundSession twin", "IsBackgroundCallerOn home/twin",
-			"TwinPlace twin true"},
+		calls: []string{"ToneRevision", "Session home/twin", "Settings #1", "ConversationIdentity home/twin",
+			"SupervisionRoleOf twin", "BackgroundRole home/twin", "ResolveTone twin true"},
 		none: true,
 	}, {
 		name: "unreadable origins leave the conversation unknown", machine: home, id: main, placed: true,
@@ -761,9 +757,8 @@ func TestToneSessionBlockDescribesTheConversation(t *testing.T) {
 		},
 		want: tonecards.NewSession(main).Snapshot(true).Known(false).Origin("", "", "").Guest(false).Main(true).
 			Background(false).Scheduled(false),
-		calls: []string{"ToneRevision", "Session home/main", "Settings #1", "ConversationOriginOf home/main",
-			"GuestOf home/main", "IsBackgroundSession main", "IsBackgroundCallerOn home/main", "TwinPlace main false",
-			"ToneBlock"},
+		calls: []string{"ToneRevision", "Session home/main", "Settings #1", "ConversationIdentity home/main",
+			"BackgroundRole home/main", "ResolveTone main false"},
 	}, {
 		name: "unreadable guests leave the conversation unknown", machine: home, id: main, placed: true,
 		set: func(f *fake) {
@@ -773,9 +768,8 @@ func TestToneSessionBlockDescribesTheConversation(t *testing.T) {
 		},
 		want: tonecards.NewSession(main).Snapshot(true).Known(false).Origin("user", "", "").Guest(false).Main(true).
 			Background(false).Scheduled(false),
-		calls: []string{"ToneRevision", "Session home/main", "Settings #1", "ConversationOriginOf home/main",
-			"GuestOf home/main", "IsBackgroundSession main", "IsBackgroundCallerOn home/main", "TwinPlace main false",
-			"ToneBlock"},
+		calls: []string{"ToneRevision", "Session home/main", "Settings #1", "ConversationIdentity home/main",
+			"BackgroundRole home/main", "ResolveTone main false"},
 	}, {
 		name: "an Agent's session is not known as a conversation", machine: home, id: "agent",
 		set: func(f *fake) {
@@ -784,9 +778,8 @@ func TestToneSessionBlockDescribesTheConversation(t *testing.T) {
 		},
 		want: tonecards.NewSession("agent").Known(false).Origin("user", "", "").Guest(true).Main(false).
 			Background(false).Scheduled(false),
-		calls: []string{"ToneRevision", "Session home/agent", "Settings #1", "ConversationOriginOf home/agent",
-			"GuestOf home/agent", "SupervisionRoleOf agent", "IsBackgroundSession agent",
-			"IsBackgroundCallerOn home/agent", "TwinPlace agent false", "ToneBlock"},
+		calls: []string{"ToneRevision", "Session home/agent", "Settings #1", "ConversationIdentity home/agent",
+			"SupervisionRoleOf agent", "BackgroundRole home/agent", "ResolveTone agent false"},
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFake()
@@ -896,6 +889,31 @@ func TestPutInstructionsSideStartupSafetyAndExclusions(t *testing.T) {
 			}
 			if tc.wantStart && role != supervisionrole.RoleSide() {
 				t.Fatalf("AcceptedStartRole = %v, want side", role)
+			}
+		})
+	}
+}
+
+func TestLeadIdleChecksSessionAndBackgroundState(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		c     proto.Session
+		known bool
+		want  bool
+	}{
+		{name: "unlisted is idle", c: proto.Session{Status: proto.StatusWorking}, known: false, want: true},
+		{name: "listed idle session", c: assistantRow(home, "s1"), known: true, want: true},
+		{name: "starting is busy", c: proto.Session{Starting: true}, known: true, want: false},
+		{name: "working is busy", c: proto.Session{Status: proto.StatusWorking}, known: true, want: false},
+		{name: "blocked is busy", c: proto.Session{Status: proto.StatusBlocked}, known: true, want: false},
+		{name: "pending interaction is busy", c: proto.Session{PendingInteractions: 1}, known: true, want: false},
+		{name: "running compaction is busy", c: proto.Session{Compaction: &proto.Compaction{State: proto.CompactionRunning}}, known: true, want: false},
+		{name: "running subagent is busy", c: proto.Session{Subagents: []proto.Subagent{{Running: true}}}, known: true, want: false},
+		{name: "running workflow is busy", c: proto.Session{Workflows: []proto.Workflow{{Running: true}}}, known: true, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := leadIdle(tc.c, tc.known); got != tc.want {
+				t.Fatalf("leadIdle(%+v, %t) = %t, want %t", tc.c, tc.known, got, tc.want)
 			}
 		})
 	}

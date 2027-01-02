@@ -546,6 +546,7 @@
   "ui-markdown.toggle_wrap",
   "ui-markdown.wrap",
   "ui-searchfield",
+  "usage.account_hidden",
   "usage.codex_local_reading",
   "usage.composer_pool_available",
   "usage.composer_pool_average",

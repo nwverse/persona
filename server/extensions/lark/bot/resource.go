@@ -37,13 +37,42 @@ const (
 	maxQuoteBytes          = 4000
 	maxMessageReadBytes    = 8 << 20
 	maxErrorBodyBytes      = 1 << 20
+
+	maxInboundWorkers      = 8
+	maxInboundPending      = 64
+	maxSeenInboundEntries  = 2048
+	seenInboundTTL         = 30 * time.Minute
+	defaultForwardNoteWait = 3 * time.Second
+	carriedForwardTTL      = 10 * time.Minute
+	maxCarriedEntries      = 256
 )
 
 var (
 	resourceBackoff       = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
 	errResourceTooLarge   = errors.New("lark bot: resource exceeds size limit")
 	errResourceRestricted = errors.New("lark bot: resource download restricted")
+	errInboundOverloaded  = errors.New("lark bot: inbound worker queue full")
 )
+
+type seenEntry struct {
+	at       time.Time
+	inFlight bool
+}
+
+type pendingForward struct {
+	until   time.Time
+	settled chan struct{}
+	over    bool
+	noteID  string
+}
+
+func (f *pendingForward) settle(noteID string) {
+	if !f.over {
+		f.over = true
+		f.noteID = noteID
+		close(f.settled)
+	}
+}
 
 type inboundMedia struct {
 	messageID string
@@ -306,14 +335,18 @@ func (s *Service) expandMergeForward(ctx context.Context, containerID string, ex
 
 // resolveQuote reads a quoted parent message and populates msg.Quote (or msg.Forward when replying
 // to a merge_forward) plus any downloadable quoted images/files. Read failures are logged and never
-// drop the owner's message.
-func (s *Service) resolveQuote(ctx context.Context, parentID string, msg *wire.ChannelMessage) ([]inboundMedia, error) {
+// drop the owner's message; if the parent was a suppressed private forward carried by this note,
+// an unsupported notice is added so the missing history is visible.
+func (s *Service) resolveQuote(ctx context.Context, parentID, msgType string, msg *wire.ChannelMessage) ([]inboundMedia, error) {
 	items, err := s.fetchMessageItems(ctx, parentID, false)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 		s.cfg.logf("lark bot: read quoted message: %v", err)
+		if s.isCarriedForward(parentID) {
+			msg.Unsupported = append(msg.Unsupported, s.message("unsupported_forward"))
+		}
 		return nil, nil
 	}
 	if len(items) == 0 || items[0].Deleted() {
@@ -322,6 +355,9 @@ func (s *Service) resolveQuote(ctx context.Context, parentID string, msg *wire.C
 	parent := items[0]
 	if strings.EqualFold(strings.TrimSpace(parent.MsgType()), "merge_forward") {
 		if msg.Forward == "" {
+			if canBeForwardNote(msgType, msg.Text, parentID) {
+				s.markCarriedForward(parentID)
+			}
 			text, ferr := s.expandMergeForward(ctx, parentID, items)
 			if ferr != nil {
 				if ctx.Err() != nil {
@@ -331,6 +367,9 @@ func (s *Service) resolveQuote(ctx context.Context, parentID string, msg *wire.C
 				msg.Unsupported = append(msg.Unsupported, s.message("unsupported_forward"))
 			} else {
 				msg.Forward = text
+			}
+			if msgType == "text" {
+				msg.Text = forwardNoteText(msg.Text)
 			}
 		}
 		return nil, nil
@@ -345,6 +384,104 @@ func (s *Service) resolveQuote(ctx context.Context, parentID string, msg *wire.C
 		msg.Quote = clip(q, maxQuoteBytes)
 	}
 	return extractQuotedMedia(parentID, parent), nil
+}
+
+// canBeForwardNote reports whether a private reply can carry a merged forward's note
+// (non-empty text or post reply that is not a bot command).
+func canBeForwardNote(msgType, text, parentID string) bool {
+	if parentID == "" || (msgType != "text" && msgType != "post") {
+		return false
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	// i18n-ignore: full-width slash command prefix typed by users
+	return !strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "／")
+}
+
+// forwardNoteText unwraps Feishu's <p>...</p> paragraph wrappers from a forward-with-note reply,
+// preserving the original text whenever anything sits outside the wrappers.
+func forwardNoteText(text string) string {
+	var paragraphs []string
+	rest := strings.TrimSpace(text)
+	for strings.HasPrefix(rest, "<p>") {
+		paragraph, tail, ok := strings.Cut(rest[len("<p>"):], "</p>")
+		if !ok || strings.Contains(paragraph, "<p>") {
+			return text
+		}
+		paragraphs = append(paragraphs, paragraph)
+		rest = strings.TrimSpace(tail)
+	}
+	if len(paragraphs) == 0 || rest != "" {
+		return text
+	}
+	return strings.TrimSpace(strings.Join(paragraphs, "\n"))
+}
+
+func (s *Service) markCarriedForward(forwardID string) {
+	if forwardID == "" {
+		return
+	}
+	s.inboundMu.Lock()
+	defer s.inboundMu.Unlock()
+	now := s.cfg.now()
+	pruneTimestampMap(s.carriedForwards, now, carriedForwardTTL, maxCarriedEntries)
+	s.carriedForwards[forwardID] = now
+}
+
+func (s *Service) isCarriedForward(forwardID string) bool {
+	if forwardID == "" {
+		return false
+	}
+	s.inboundMu.Lock()
+	defer s.inboundMu.Unlock()
+	t, ok := s.carriedForwards[forwardID]
+	return ok && s.cfg.now().Sub(t) <= carriedForwardTTL
+}
+
+func pruneTimestampMap(m map[string]time.Time, now time.Time, ttl time.Duration, maxEntries int) {
+	for k, t := range m {
+		if now.Sub(t) > ttl {
+			delete(m, k)
+		}
+	}
+	for len(m) > maxEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, t := range m {
+			if first || t.Before(oldestTime) {
+				oldestKey, oldestTime, first = k, t, false
+			}
+		}
+		delete(m, oldestKey)
+	}
+}
+
+func pruneSeenInbound(m map[string]seenEntry, now time.Time) {
+	for k, e := range m {
+		if !e.inFlight && now.Sub(e.at) > seenInboundTTL {
+			delete(m, k)
+		}
+	}
+	for len(m) > maxSeenInboundEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		found := false
+		for k, e := range m {
+			if e.inFlight {
+				continue
+			}
+			if !found || e.at.Before(oldestTime) {
+				oldestKey, oldestTime, found = k, e.at, true
+			}
+		}
+		if !found {
+			break
+		}
+		delete(m, oldestKey)
+	}
 }
 
 func extractQuotedMedia(parentID string, item formats.ForwardItem) []inboundMedia {

@@ -31,8 +31,10 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
     serde_json::to_string(&classify_url(&input.url)).map_err(|_| "link_routing: invalid result")
 }
 
+pub(super) const MAX_URL_BYTES: usize = 8192;
+
 pub fn classify_url(raw: &str) -> LinkUrlClass {
-    if raw.len() > 8192 || raw.chars().any(|c| c.is_control() || web_whitespace(c) || c == '\\') {
+    if raw.len() > MAX_URL_BYTES || raw.chars().any(|c| c.is_control() || web_whitespace(c) || c == '\\') {
         return LinkUrlClass::Invalid;
     }
     let Some((scheme, rest)) = raw.split_once("://") else {
@@ -65,22 +67,15 @@ pub fn classify_url(raw: &str) -> LinkUrlClass {
     classify_host(host)
 }
 
-fn valid_port(port: &str) -> bool {
+pub(super) fn valid_port(port: &str) -> bool {
     port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|n| n != 0)
 }
 
 // Like net/url, validate escapes in the path and fragment but leave the raw query opaque.
-fn valid_escapes(tail: &str) -> bool {
+pub(super) fn valid_escapes(tail: &str) -> bool {
     let (before, fragment) = tail.split_once('#').unwrap_or((tail, ""));
     let path = before.split_once('?').map_or(before, |(path, _)| path);
-    [path, fragment].iter().all(|s| {
-        s.split('%').skip(1).all(|escaped| {
-            escaped
-                .as_bytes()
-                .get(..2)
-                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
-        })
-    })
+    crate::hub_url::valid_escapes(path) && crate::hub_url::valid_escapes(fragment)
 }
 
 fn classify_host(raw: &str) -> LinkUrlClass {
@@ -116,21 +111,24 @@ fn classify_host(raw: &str) -> LinkUrlClass {
     {
         return LinkUrlClass::Invalid;
     }
-    match host {
-        "metadata.google.internal"
-        | "metadata.azure.com"
-        | "instance-data"
-        | "metadata"
-        | "metadata.tencentyun.com" => LinkUrlClass::Metadata,
-        _ if host.ends_with(".metadata.google.internal") => LinkUrlClass::Metadata,
-        "localhost" => LinkUrlClass::Private,
-        _ if host.ends_with(".localhost") => LinkUrlClass::Private,
-        _ => LinkUrlClass::Public,
+    if metadata_host(host) {
+        LinkUrlClass::Metadata
+    } else if host == "localhost" || host.ends_with(".localhost") {
+        LinkUrlClass::Private
+    } else {
+        LinkUrlClass::Public
     }
 }
 
+pub(super) fn metadata_host(host: &str) -> bool {
+    matches!(
+        host,
+        "metadata.google.internal" | "metadata.azure.com" | "instance-data" | "metadata" | "metadata.tencentyun.com"
+    ) || host.ends_with(".metadata.google.internal")
+}
+
 // The complete netaddr hard block list takes precedence over local-network consent.
-fn ipv4(addr: Ipv4Addr) -> LinkUrlClass {
+pub(super) fn ipv4(addr: Ipv4Addr) -> LinkUrlClass {
     match addr.octets() {
         [169, 254, 169, 254]
         | [169, 254, 0, 23]
@@ -147,7 +145,7 @@ fn ipv4(addr: Ipv4Addr) -> LinkUrlClass {
     }
 }
 
-fn ipv6(addr: Ipv6Addr) -> LinkUrlClass {
+pub(super) fn ipv6(addr: Ipv6Addr) -> LinkUrlClass {
     // Mapped and compatible addresses (including :: and ::1) carry IPv4 in the low 32 bits.
     if let Some(v4) = addr.to_ipv4() {
         return ipv4(v4);
