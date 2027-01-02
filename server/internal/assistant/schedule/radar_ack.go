@@ -55,7 +55,7 @@ func (s *Component) ackRadarAlert(ctx context.Context, self string, args json.Ra
 	if err != nil {
 		return "", err
 	}
-	s.host.SnapshotOld()
+	s.snapshotOld()
 	s.BroadcastSchedule()
 	return "The current radar alert is acknowledged and cleared. A later occurrence can still alert.", nil
 }

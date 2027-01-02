@@ -1250,7 +1250,7 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	}
 	space, _ := c.host.SelfSpace(ctx, sessionID) // not listed: the assistant's own, as before the health space
 	t := Task{ID: "fu_" + randomHex(4), Title: strings.TrimSpace(a.Title), Tags: tags, Prompt: prompt, Repeat: RepeatOnce, At: at.UTC(), Enabled: true,
-		MachineID: machine, OriginMachineID: machine, OriginSessionID: sessionID, Space: space, Delivery: delivery, CreatedBy: "assistant", Internal: c.host.IsInternalScheduleCaller(ctx, machine, sessionID), CreatedAt: now.UTC(), WakeOn: wakeOn,
+		MachineID: machine, OriginMachineID: machine, OriginSessionID: sessionID, Space: space, Delivery: delivery, CreatedBy: "assistant", Internal: c.isInternalScheduleCaller(ctx, machine, sessionID), CreatedAt: now.UTC(), WakeOn: wakeOn,
 		Visitor: requestrole.NotOwner(ctx), DMVisitor: requestrole.Visitor(ctx)}
 	var end time.Time
 	var hasUntil, clearUntil bool
@@ -1677,7 +1677,7 @@ func (c *Component) deleteTaskFrom(ctx context.Context, id, sessionID string, ke
 		}
 		deletedPageID = sc.Tasks[i].PageID
 		if keepReceipt {
-			if err := c.host.KeepWorkoutReceipt(ctx, sc.Tasks[i]); err != nil {
+			if err := c.keepWorkoutReceipt(ctx, sc.Tasks[i]); err != nil {
 				sc.Mu.Unlock()
 				return false, err
 			}
@@ -2171,7 +2171,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		}
 	} else {
 		newID = "rt_" + randomHex(4)
-		base := Task{ID: newID, Repeat: RepeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", Internal: s.host.IsInternalScheduleCaller(ctx, machine, self), CreatedAt: now.UTC(),
+		base := Task{ID: newID, Repeat: RepeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", Internal: s.isInternalScheduleCaller(ctx, machine, self), CreatedAt: now.UTC(),
 			OriginMachineID: machine, OriginSessionID: self}
 		if pageTarget != nil {
 			base.PageID = pageTarget.ID()
@@ -2273,7 +2273,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				return "", applyErr
 			}
 		} else {
-			base := Task{ID: newID, Repeat: RepeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", Internal: s.host.IsInternalScheduleCaller(ctx, machine, self), CreatedAt: applyNow.UTC(),
+			base := Task{ID: newID, Repeat: RepeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", Internal: s.isInternalScheduleCaller(ctx, machine, self), CreatedAt: applyNow.UTC(),
 				OriginMachineID: machine, OriginSessionID: self}
 			if pageTarget != nil {
 				base.PageID = pageTarget.ID()
@@ -2729,7 +2729,7 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 		busy:      func(task *Task, held map[string]time.Time) bool { return c.runDueBusyHold(ctx, task, now, held) },
 		refused:   func(task Task) bool { return c.refusalStops(ctx, task) },
 		ownerHold: ownerHold,
-		retire:    func(task Task) bool { return c.host.KeepWorkoutReceipt(ctx, task) == nil },
+		retire:    func(task Task) bool { return c.keepWorkoutReceipt(ctx, task) == nil },
 	})
 	c.pruneBusyHolds(batch.busy)
 	if !batch.changed {
@@ -2751,7 +2751,7 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 		c.RecordRun(r)
 	}
 	if len(batch.ownerSkips) > 0 {
-		c.host.SnapshotOld()
+		c.snapshotOld()
 	}
 	c.BroadcastSchedule()
 	for i, d := range batch.due {
@@ -2819,7 +2819,7 @@ func (c *Component) recordRunResult(r ScheduleRun) (string, bool) {
 		c.host.Logf("save schedule run: %v", err)
 	}
 	sc.Mu.Unlock()
-	c.host.SnapshotOld() // the routines' last outcomes in it changed
+	c.snapshotOld() // the routines' last outcomes in it changed
 	c.BroadcastSchedule()
 	handled := false
 	if streak {
@@ -2921,7 +2921,7 @@ func (c *Component) updateRunResult(ctx context.Context, r ScheduleRun, status, 
 	streakRun := sc.Runs[i]
 	saveErr := c.saveRunStateLocked(sc)
 	sc.Mu.Unlock()
-	c.host.SnapshotOld()
+	c.snapshotOld()
 	c.BroadcastSchedule()
 	return streak && c.PushStreak(streakTask, streakN, streakRun), saveErr
 }
@@ -3281,7 +3281,7 @@ func (s *Component) tellWaitingNotice(ctx context.Context, t Task, m assistantwi
 		return
 	}
 	key, sess := s.waitKeyForTask(ctx, t, m)
-	if s.markWaitTold(t.ID, key) || s.host.Muted(m.ID, t.RunSessionID) {
+	if s.markWaitTold(t.ID, key) || s.isMuted(m.ID, t.RunSessionID) {
 		return
 	}
 	l := s.host.Lang(ctx)
@@ -4199,7 +4199,7 @@ func (c *Component) hasPendingTransientWake(machine, sid string) bool {
 	if machine == "" || sid == "" {
 		return false
 	}
-	e, exists := c.host.WorkEntry([2]string{machine, sid})
+	e, exists := c.workEntry([2]string{machine, sid})
 	return exists && e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt.IsZero()
 }
 
@@ -4290,9 +4290,9 @@ func (h scheduledRunTurnHost) TransientRetryPending(ctx context.Context, machine
 
 // transientRetryPending reports whether the hub is about to go on with row's failed turn by itself.
 func (c *Component) transientRetryPending(ctx context.Context, machine, sid string, row proto.Session) bool {
-	e, exists := c.host.WorkEntry([2]string{machine, sid})
+	e, exists := c.workEntry([2]string{machine, sid})
 	wake := scheduledrun.NewTransientWake(e.WakeAt, string(e.Work.On), e.Work.RetiredAt)
-	return scheduledrun.TransientRetryPending(row, models.TurnErrorTransient(row) && !modelretry.LocalNetworkFailure(row.TurnError), c.host.TransientTriageOn(ctx), exists, wake)
+	return scheduledrun.TransientRetryPending(row, models.TurnErrorTransient(row) && !modelretry.LocalNetworkFailure(row.TurnError), c.transientTriageOn(ctx), exists, wake)
 }
 
 func (c *Component) WaitTurnEndTracked(ctx context.Context, machine, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (ended, ran bool) {
@@ -4596,7 +4596,11 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 	collected(len(tasks))
 	ctx = withTaskViewMemo(ctx)
 	sctx, read := telemetry.ListPhase(ctx, telemetry.ListTasks, telemetry.PhaseSettings)
-	loc, lang := c.host.Location(sctx), c.host.Models().RequestCtxLang(sctx)
+	loc := c.host.Location(sctx)
+	lang := c.host.Lang(sctx)
+	if m := c.modelsComp(); m != nil {
+		lang = m.RequestCtxLang(sctx)
+	}
 	machine := c.host.SettingsMachineID(sctx)
 	read(-1)
 	now := time.Now()
@@ -4636,7 +4640,9 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 			t.MachineID = machine
 		}
 		t.Launcher, t.Model, t.Effort = "", "", ""
-		if record, err := c.host.Models().ModelRecord(ctx, "task."+t.ID); err == nil {
+		if m := c.modelsComp(); m == nil {
+			t.ExecutionError = errModelsUnavailable.Error()
+		} else if record, err := m.ModelRecord(ctx, "task."+t.ID); err == nil {
 			t.Launcher = strings.TrimPrefix(record.Binding.Provider, "launcher.")
 			t.Model, t.Effort, t.ModelRevision = record.Binding.Model, record.Binding.Effort, record.Revision
 		} else {

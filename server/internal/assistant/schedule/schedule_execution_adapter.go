@@ -62,7 +62,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute+policy.wait)
 	defer cancel()
 	loc := c.host.Location(ctx)
-	knowledgeDir, kb := c.host.TaskKnowledge(ctx)
+	knowledgeDir, kb := c.taskKnowledge(ctx)
 	run := ScheduleRun{Kind: t.Kind(), RefID: t.ID, Title: t.Label(), Due: due.UTC(), At: time.Now().UTC(), Manual: manual, Status: RunOK,
 		Retried: retried, Of: now.UTC(), transientAttempt: transientAttempt, SpaceAtRun: new(t.Space)}
 	if t.Repeat == RepeatOnce {
@@ -237,7 +237,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	if taskSpaceDisabled(c.host, t) {
 		return taskAttemptResult{task: t, run: run, err: errTaskSpaceDisabled}
 	}
-	t, workout, err := c.host.PrepareWorkoutRun(ctx, t)
+	t, workout, err := c.prepareWorkoutRun(ctx, t)
 	defer workout.Release()
 	// Allocate before delivery so even identical consecutive prompts can be distinguished.
 	run.ID = "run_" + randomHex(12)
@@ -254,7 +254,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		}()
 	}
 	isolateScheduledConversation(&t, c.mayBeMainNow(ctx))
-	c.host.RetargetFormerMainTask(ctx, &t, &run)
+	c.retargetFormerMainTask(ctx, &t, &run)
 	// Told it may end as nothing to report only where that can hold: not a briefing or a dashboard routine, and not in
 	// the main conversation (nor one that may be it). Its own or a new conversation never is; the tool checks again.
 	t.QuietOK = t.mayEndQuiet() && (t.SessionID == "" || !c.MayBeMain(ctx, t.SessionID))
@@ -393,7 +393,10 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		ex.Cwd = c.resolvedTaskCwd(ctx, here, ex.Cwd)
 	}
 	run.Execution = &ex
-	launcherAgent := c.host.Models().LauncherAgent(ctx, here, launcher)
+	var launcherAgent string
+	if m := c.modelsComp(); m != nil {
+		launcherAgent = m.LauncherAgent(ctx, here, launcher)
+	}
 	if t.RunSessionID != "" {
 		m, ok := c.host.Device(ctx, t.RunMachineID)
 		switch {
@@ -439,7 +442,12 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 				c.taskOwnOrigin(ctx, t) && !c.MayBeMain(ctx, t.RunSessionID)
 			params := TaskResumeParamsFor(t, TaskPrompt(t, due, now, loc, manual, kb, true), resumed, c.followupCompact(ctx, t.RunMachineID, t.RunSessionID))
 			params["once_id"] = scheduledDispatchOnceID(dispatch, t, due, now)
-			err := c.host.Models().FinishModel(ctx, "task."+t.ID, params, scheduledrun.ResumeBinding(ctx, c.host.Models(), t.RunMachineID, t.RunSessionID, ex.Launcher, assistantwire.ModelBinding{Provider: models.LauncherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort}, model.override))
+			var err error
+			if mc := c.modelsComp(); mc == nil {
+				err = errModelsUnavailable
+			} else {
+				err = mc.FinishModel(ctx, "task."+t.ID, params, scheduledrun.ResumeBinding(ctx, mc, t.RunMachineID, t.RunSessionID, ex.Launcher, assistantwire.ModelBinding{Provider: models.LauncherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort}, model.override))
+			}
 			preparationFailed := err != nil // no task text has been sent while building the model parameters
 			if err == nil {
 				c.noteRunRound(m.ID, t.RunSessionID, t.ID, "", run.ID, time.Now(), briefingSnapshot)

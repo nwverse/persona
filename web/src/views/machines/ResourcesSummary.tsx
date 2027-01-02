@@ -13,6 +13,7 @@ import { formatRpm, formatTps, useLiveRate } from "../../lib/live-rate";
 import { level, memPercent, usedOfTotal, type Level } from "../../lib/machine-detail";
 import { useShownManager } from "../../lib/manager-choice";
 import { useUsageAlertAt } from "../../lib/sidebar-usage";
+import { maskUsageAccountText, useUsageAccountsHidden } from "../../lib/usage-account-mask";
 import { addTokens, formatTokens, hitRate, totalTokens, type UsageTokens } from "../../lib/tokens";
 import type { Machine, MachineMetrics } from "../../lib/types";
 import { fetchUsageHours, type UsageHours } from "../../lib/usage-history";
@@ -37,6 +38,7 @@ import { providerTitle, sortedWindows } from "../../lib/usage-popover";
 import { AgentMark } from "../../ui/AgentMark";
 import { GaugeFace } from "../../ui/GaugeFace";
 import { Icon } from "../../ui/icons";
+import { UsageAccountText } from "../UsageAccountText";
 import "./ResourcesSummary.css";
 
 /** The sections below the cards, each card's title going to its own. */
@@ -512,18 +514,19 @@ function quotaGroups(accounts: UsageAccount[]): { provider: string; accounts: Us
 /** One window's row: its span with the model pool's mark (the pool's whole name on hover), the bar left in its tone,
  *  the percentage; a reset time under it only when it runs low. A window an extension titled, or a pool with no mark,
  *  keeps its name in words. */
-function QuotaWindow({ w, okAt, now }: { w: UsageWindow; okAt: number; now: number }) {
+function QuotaWindow({ w, okAt, now, accountsHidden }: { w: UsageWindow; okAt: number; now: number; accountsHidden: boolean }) {
   const left = remainingPercent(w.used_percent);
   const tone = remainingTone(left, protectReserve(w.protect_percent) ?? 0, okAt);
   const mark = w.title ? undefined : poolMark(w.model);
   const full = windowName(w);
+  const visibleName = mark ? windowName({ ...w, model: undefined }) : full;
   return (
     <>
-      <div className="rs-window" data-rs-tone={tone} title={mark ? full : undefined}>
+      <div className="rs-window" data-rs-tone={tone} title={mark ? maskUsageAccountText(full, accountsHidden) : undefined}>
         <span className="rs-window-name">
           {mark && <AgentMark agent={mark} size={12} decorative />}
-          <span className="truncate">{mark ? windowName({ ...w, model: undefined }) : full}</span>
-          {mark && <span className="sr-only">{w.model}</span>}
+          <span className="truncate"><UsageAccountText text={visibleName} hidden={accountsHidden} /></span>
+          {mark && <span className="sr-only">{maskUsageAccountText(w.model ?? "", accountsHidden)}</span>}
         </span>
         <span className="rs-bar"><i style={{ width: `${left}%`, background: TONE[tone] }} /></span>
         <span className="rs-window-value" style={tone !== "green" ? { color: TONE[tone] } : undefined}>{`${Math.round(left)}%`}</span>
@@ -535,17 +538,30 @@ function QuotaWindow({ w, okAt, now }: { w: UsageWindow; okAt: number; now: numb
 
 function QuotaCard({ accounts, onSection }: { accounts: UsageAccount[]; onSection: (s: ResourcesSection) => void }) {
   const okAt = useUsageAlertAt();
+  const accountsHidden = useUsageAccountsHidden();
   const now = Date.now();
   const shown = accounts.slice(0, QUOTA_ACCOUNTS);
   const age = (a: UsageAccount) => (a.stale ? <span className="rs-meta">· {sampleAge(a.sampled_at, now)}</span> : null);
   // the account's own identity (an email, a login) beside its name, which for some providers is the plan (#29085)
   const label = (a: UsageAccount) =>
-    a.account_label ? <span className="rs-account-label" data-rs-account-label title={a.account_label}>{a.account_label}</span> : null;
+    a.account_label ? (
+      <span className="rs-account-label" data-rs-account-label title={maskUsageAccountText(a.account_label, accountsHidden)}>
+        <UsageAccountText text={a.account_label} hidden={accountsHidden} />
+      </span>
+    ) : null;
   // a usage extension's own lines for the account (#12402): its summary, and why there is nothing to draw
   const notes = (a: UsageAccount) => (
     <>
-      {a.headline?.trim() && <div className="rs-account-note" data-rs-headline title={a.headline.trim()}>{a.headline.trim()}</div>}
-      {a.notice?.trim() && <div className="rs-account-note rs-account-notice" data-rs-notice title={a.notice.trim()}>{a.notice.trim()}</div>}
+      {a.headline?.trim() && (
+        <div className="rs-account-note" data-rs-headline title={maskUsageAccountText(a.headline.trim(), accountsHidden)}>
+          <UsageAccountText text={a.headline.trim()} hidden={accountsHidden} />
+        </div>
+      )}
+      {a.notice?.trim() && (
+        <div className="rs-account-note rs-account-notice" data-rs-notice title={maskUsageAccountText(a.notice.trim(), accountsHidden)}>
+          <UsageAccountText text={a.notice.trim()} hidden={accountsHidden} />
+        </div>
+      )}
     </>
   );
   return (
@@ -559,15 +575,15 @@ function QuotaCard({ accounts, onSection }: { accounts: UsageAccount[]; onSectio
             <div key={g.provider} className="rs-group" data-rs-provider={g.provider}>
               <div className="rs-group-head">
                 <AgentMark agent={g.provider} label={providerTitle(g.provider)} size={14} decorative />
-                <span className="rs-name">{single ? single.name : providerTitle(g.provider)}</span>
+                <span className="rs-name">{single ? <UsageAccountText text={single.name} hidden={accountsHidden} /> : providerTitle(g.provider)}</span>
                 {single && label(single)}
                 {single ? age(single) : <span className="rs-meta">{t("usage.provider_accounts", { count: g.accounts.length })}</span>}
               </div>
               {g.accounts.map((a) => (
-                <div key={a.id} className="rs-account" data-rs-account={a.id}>
+                <div key={a.id} className="rs-account" data-rs-account={maskUsageAccountText(a.id, accountsHidden)}>
                   {!single && (
                     <div className="rs-account-name">
-                      <span className="rs-name">{a.name}</span>
+                      <span className="rs-name"><UsageAccountText text={a.name} hidden={accountsHidden} /></span>
                       {label(a)}
                       {age(a)}
                     </div>
@@ -581,7 +597,7 @@ function QuotaCard({ accounts, onSection }: { accounts: UsageAccount[]; onSectio
                     </div>
                   )}
                   {sortedWindows(a).map((w) => (
-                    <QuotaWindow key={`${w.label}-${w.model ?? ""}-${w.title ?? ""}`} w={w} okAt={okAt} now={now} />
+                    <QuotaWindow key={`${w.label}-${w.model ?? ""}-${w.title ?? ""}`} w={w} okAt={okAt} now={now} accountsHidden={accountsHidden} />
                   ))}
                 </div>
               ))}

@@ -216,11 +216,11 @@ func serveST(c *Component) http.Handler {
 // setModel is the root's setModel (fake_test.go): purpose set to b in the Service's model configuration.
 func setModel(t *testing.T, c *Component, purpose string, b assistantwire.ModelBinding) {
 	t.Helper()
-	r, err := c.host.Models().ModelRecord(context.Background(), purpose)
+	r, err := c.modelsComp().ModelRecord(context.Background(), purpose)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.host.Models().SaveModel(context.Background(), purpose, models.ModelRecord{Revision: r.Revision, Binding: b}); err != nil {
+	if err := c.modelsComp().SaveModel(context.Background(), purpose, models.ModelRecord{Revision: r.Revision, Binding: b}); err != nil {
 		t.Fatal(err)
 	}
 }

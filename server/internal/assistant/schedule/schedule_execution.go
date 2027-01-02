@@ -85,7 +85,11 @@ func (c *Component) checkTaskSourceRestore(ctx context.Context, previous, next T
 	if !previous.startsFresh() || !next.ContinuesSource() {
 		return nil
 	}
-	record, err := c.host.Models().ModelRecord(ctx, "task."+next.ID)
+	m := c.modelsComp()
+	if m == nil {
+		return errModelsUnavailable
+	}
+	record, err := m.ModelRecord(ctx, "task."+next.ID)
 	if err != nil {
 		return err
 	}
@@ -205,7 +209,9 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 	ex.PermissionMode = cmp.Or(t.PermissionMode, b.PermissionMode, c.host.DefaultPermissionMode(ctx), "bypassPermissions")
 	ex.BindingFingerprint, ex.Fingerprint = c.taskExecutionFingerprints(ctx, machine, b)
 	if !validate {
-		ex.Agent = c.host.Models().LauncherAgent(models.WithUnhidden(ctx, ex.Launcher), machine, ex.Launcher)
+		if m := c.modelsComp(); m != nil {
+			ex.Agent = m.LauncherAgent(models.WithUnhidden(ctx, ex.Launcher), machine, ex.Launcher)
+		}
 		if t.Space != "" {
 			// Task views are read-only: report the stored target and the Space's pure directory projection, never
 			// prepare instructions or ask the node to create anything.
@@ -245,7 +251,11 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 	if err := c.validateTaskExecutionModel(ctx, p, b, known); err != nil {
 		return ex, err
 	}
-	match, err := c.host.Models().ResolvePickedModelEffort(ctx, machine, ex.Launcher, b.Model, b.Effort)
+	m := c.modelsComp()
+	if m == nil {
+		return ex, errModelsUnavailable
+	}
+	match, err := m.ResolvePickedModelEffort(ctx, machine, ex.Launcher, b.Model, b.Effort)
 	if err != nil {
 		return ex, err
 	}
@@ -255,7 +265,7 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 		b.Model, b.Effort = ex.Model, ex.Effort
 		ex.BindingFingerprint, ex.Fingerprint = c.taskExecutionFingerprints(ctx, machine, b)
 	}
-	ex.Agent = c.host.Models().LauncherAgent(models.WithUnhidden(ctx, ex.Launcher), machine, ex.Launcher)
+	ex.Agent = m.LauncherAgent(models.WithUnhidden(ctx, ex.Launcher), machine, ex.Launcher)
 	if ex.Cwd != "" {
 		var result struct {
 			Cwd string `json:"cwd"`
@@ -294,7 +304,11 @@ type taskExecutionEdit struct {
 // prepareTaskExecutionEdit reads the model revision that the node checks will validate against.
 // The schedule and model writers remain free while the node answers.
 func (c *Component) prepareTaskExecutionEdit(ctx context.Context, previous Task, t *Task, raw map[string]json.RawMessage) (taskExecutionEdit, error) {
-	old, err := c.host.Models().ModelRecord(ctx, "task."+t.ID)
+	m := c.modelsComp()
+	if m == nil {
+		return taskExecutionEdit{}, errModelsUnavailable
+	}
+	old, err := m.ModelRecord(ctx, "task."+t.ID)
 	if err != nil {
 		return taskExecutionEdit{}, err
 	}
@@ -402,7 +416,11 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 		return &models.ModelRecord{Revision: old.Revision + 1, Binding: b, Fallbacks: old.Fallbacks}, nil
 	}
 	p := models.TaskModelPurpose(t.ID, c.TaskMachine(ctx, *t))
-	base, _, err := c.host.Models().ModelBaseline(ctx, p)
+	m := c.modelsComp()
+	if m == nil {
+		return nil, errModelsUnavailable
+	}
+	base, _, err := m.ModelBaseline(ctx, p)
 	if err != nil {
 		return nil, err
 	}
@@ -474,26 +492,34 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 }
 
 func (c *Component) validateTaskExecutionModel(ctx context.Context, p models.ModelPurpose, b assistantwire.ModelBinding, catalogKnown bool) error {
+	m := c.modelsComp()
+	if m == nil {
+		return errModelsUnavailable
+	}
 	ctx = models.WithLauncherPurpose(ctx, "assistant")
 	name, isLauncher := strings.CutPrefix(b.Provider, "launcher.")
 	if isLauncher && name != "" {
 		ctx = models.WithUnhidden(ctx, name)
 	}
-	providers := c.host.Models().ModelProviders(ctx)
+	providers := m.ModelProviders(ctx)
 	if !catalogKnown && strings.HasPrefix(b.Provider, "launcher.") && validTaskLauncherName(name) && !slices.ContainsFunc(providers, func(v models.ModelProvider) bool { return v.ID == b.Provider }) {
 		// Unknown discovery cannot prove absence. Keep model, effort, capability and machine-scope checks.
 		providers = append(providers, models.ModelProvider{ID: b.Provider, Kind: "launcher"})
 	}
-	return c.host.Models().ValidateModel(ctx, p, b, providers)
+	return m.ValidateModel(ctx, p, b, providers)
 }
 
 // A successful task catalog is authoritative, including an empty list. The ordinary assistant's legacy fallback
 // treats an empty list as unknown; tasks must not silently retain a removed choice or substitute another launcher.
 // Configured wrappers and managed providers are merged before checking. Failed discovery remains unknown.
 func (c *Component) CheckTaskLauncher(ctx context.Context, machine, name string, previous ...*TaskExecution) (known bool, err error) {
+	m := c.modelsComp()
+	if m == nil {
+		return false, errModelsUnavailable
+	}
 	picker, fits, known := c.taskLauncherCatalog(ctx, machine, name)
 	if !known {
-		if c.host.Models().ScheduledLauncherTypeUnsupported(ctx, machine, name) {
+		if m.ScheduledLauncherTypeUnsupported(ctx, machine, name) {
 			return false, models.ErrScheduledLauncherUnsupported
 		}
 		return false, nil
@@ -511,7 +537,6 @@ func (c *Component) CheckTaskLauncher(ctx context.Context, machine, name string,
 			d, _ := c.host.Device(ctx, machine)
 			return true, i18n.Err("assistant-schedule.execution_antigravity_unavailable", i18n.Args{"machine": textfmt.FirstNonEmpty(d.Name, machine)})
 		}
-		m := c.host.Models()
 		main, _ := m.ModelPurposeDef(ctx, "assistant")
 		main.MachineID = machine
 		if m.ModelLauncherCompatible(main, picker[i], m.StoredLaunchers(ctx)) || m.ScheduledLauncherTypeUnsupported(ctx, machine, name) {
@@ -519,7 +544,7 @@ func (c *Component) CheckTaskLauncher(ctx context.Context, machine, name string,
 		}
 		return true, m.MainChatRefusal(ctx, machine, name, "")
 	}
-	if c.host.Models().ScheduledLauncherTypeUnsupported(ctx, machine, name) {
+	if m.ScheduledLauncherTypeUnsupported(ctx, machine, name) {
 		return true, models.ErrScheduledLauncherUnsupported
 	}
 	return true, i18n.Err("assistant-models.err_provider_missing")
@@ -537,7 +562,11 @@ func (c *Component) checkTaskLauncherPurpose(ctx context.Context, machine, provi
 // taskLauncherCatalog takes one authoritative snapshot for a direct launcher or all candidates
 // of a tier, including hidden launchers that the saved configuration explicitly names.
 func (c *Component) taskLauncherCatalog(ctx context.Context, machine string, names ...string) (picker, fits []assistantwire.ConfiguredLauncher, known bool) {
-	return c.host.Models().TaskLauncherCatalog(ctx, machine, names...)
+	m := c.modelsComp()
+	if m == nil {
+		return nil, nil, false
+	}
+	return m.TaskLauncherCatalog(ctx, machine, names...)
 }
 
 var errTaskEditGone = i18n.Err("assistant-schedule.gone")
@@ -622,8 +651,12 @@ func MergeTaskEditRuntime(task *Task, before, current Task) error {
 
 // commitTaskExecutionEdit commits the validated configuration with the scheduler's latest runtime state.
 func (c *Component) commitTaskExecutionEdit(ctx context.Context, before *Task, task Task, edit taskExecutionEdit) error {
-	c.host.Models().LockModels()
-	defer c.host.Models().UnlockModels()
+	m := c.modelsComp()
+	if m == nil {
+		return errModelsUnavailable
+	}
+	m.LockModels()
+	defer m.UnlockModels()
 	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return err
@@ -636,7 +669,7 @@ func (c *Component) commitTaskExecutionEdit(ctx context.Context, before *Task, t
 	if before == nil && i >= 0 {
 		return models.ErrModelConflict
 	}
-	current, err := c.host.Models().ModelRecord(ctx, "task."+task.ID)
+	current, err := m.ModelRecord(ctx, "task."+task.ID)
 	if err != nil {
 		return err
 	}
@@ -779,8 +812,12 @@ func (c *Component) taskRunSnapshot(ctx context.Context, t Task, fallback *assis
 		return t, taskRunModel{effective: b, override: b}, err
 	}
 	if !t.ContinuesSource() && inheritsTaskRoute(model.override) {
+		m := c.modelsComp()
+		if m == nil {
+			return t, model, errModelsUnavailable
+		}
 		primary := model.effective
-		model.effective, model.releaseProbe = c.host.Models().SelectTaskDefault(ctx, t.ID, c.TaskMachine(ctx, t), primary, model.defaults, true)
+		model.effective, model.releaseProbe = m.SelectTaskDefault(ctx, t.ID, c.TaskMachine(ctx, t), primary, model.defaults, true)
 		if model.effective != primary {
 			model.backup = true
 		}
@@ -789,8 +826,12 @@ func (c *Component) taskRunSnapshot(ctx context.Context, t Task, fallback *assis
 }
 
 func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskRunModel, error) {
-	c.host.Models().LockModels()
-	defer c.host.Models().UnlockModels()
+	m := c.modelsComp()
+	if m == nil {
+		return t, taskRunModel{}, errModelsUnavailable
+	}
+	m.LockModels()
+	defer m.UnlockModels()
 	sc, err := c.LockedSchedule(ctx)
 	if err != nil {
 		return t, taskRunModel{}, err
@@ -805,7 +846,7 @@ func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskR
 	if err := c.checkTaskExecutionSpace(ctx, t, c.TaskMachine(ctx, t)); err != nil {
 		return t, taskRunModel{}, err
 	}
-	r, err := c.host.Models().ModelRecord(ctx, "task."+t.ID)
+	r, err := m.ModelRecord(ctx, "task."+t.ID)
 	if err != nil {
 		return t, taskRunModel{}, err
 	}
@@ -815,11 +856,11 @@ func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskR
 	if t.Tier != "" {
 		return t, taskRunModel{}, nil
 	}
-	def, err := c.host.Models().ModelRecord(ctx, models.TaskDefaultPurpose(t.ID))
+	def, err := m.ModelRecord(ctx, models.TaskDefaultPurpose(t.ID))
 	if err != nil {
 		return t, taskRunModel{}, err
 	}
-	b, err := c.host.Models().ResolveModelRecord(ctx, "task."+t.ID, &r)
+	b, err := m.ResolveModelRecord(ctx, "task."+t.ID, &r)
 	return t, taskRunModel{effective: b, override: r.Binding, defaults: def}, err
 }
 
@@ -833,7 +874,11 @@ func taskConversationUnavailable(err error, id string) bool {
 
 // Use the launcher's own capability metadata when it advertises model-specific thinking levels.
 func (c *Component) checkTaskModelCapabilities(ctx context.Context, machine string, b assistantwire.ModelBinding) error {
-	return c.host.Models().PickedModelEffortRefusal(ctx, machine, strings.TrimPrefix(b.Provider, "launcher."), b.Model, b.Effort)
+	m := c.modelsComp()
+	if m == nil {
+		return errModelsUnavailable
+	}
+	return m.PickedModelEffortRefusal(ctx, machine, strings.TrimPrefix(b.Provider, "launcher."), b.Model, b.Effort)
 }
 
 func (c *Component) lookupDevice(ctx context.Context, id string) (assistantwire.Device, bool, error) {

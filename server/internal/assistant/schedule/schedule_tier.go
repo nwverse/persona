@@ -27,8 +27,12 @@ func (c *Component) TaskTierBinding(ctx context.Context, tier, machine string) (
 }
 
 func (s *Component) ResolveTaskTier(ctx context.Context, tier, machine string, requireCatalog bool) (assistantwire.ModelBinding, error) {
+	m := s.modelsComp()
+	if m == nil {
+		return assistantwire.ModelBinding{}, errModelsUnavailable
+	}
 	ctx = models.WithSettingsMemo(models.WithLauncherPurpose(ctx, "assistant"))
-	pick, err := s.host.Models().PickTierCandidate(ctx, tier, models.TierFacts{Machine: machine, ScheduledChat: true, RequireTaskCatalog: requireCatalog})
+	pick, err := m.PickTierCandidate(ctx, tier, models.TierFacts{Machine: machine, ScheduledChat: true, RequireTaskCatalog: requireCatalog})
 	if err != nil {
 		return assistantwire.ModelBinding{}, err
 	}
@@ -45,7 +49,11 @@ func (s *Component) ResolveTaskTier(ctx context.Context, tier, machine string, r
 // Use the direct task launcher's machine check before ranking. Otherwise the picker can
 // prefer a healthy terminal launcher to an assistant-compatible fallback in the same tier.
 func (s *Component) TaskTierCandidates(ctx context.Context, tier, machine string, candidates []models.TierCandidate, requireCatalog bool) ([]models.TierCandidate, error) {
-	return s.host.Models().TaskTierCandidates(ctx, tier, machine, candidates, requireCatalog)
+	m := s.modelsComp()
+	if m == nil {
+		return nil, errModelsUnavailable
+	}
+	return m.TaskTierCandidates(ctx, tier, machine, candidates, requireCatalog)
 }
 
 func inheritsTaskRoute(b assistantwire.ModelBinding) bool {
@@ -58,7 +66,10 @@ func (c *Component) TaskBinding(ctx context.Context, t Task, machine string) (as
 		return c.TaskTierBinding(ctx, t.Tier, machine)
 	}
 	ctx = models.WithSettingsMemo(ctx)
-	m := c.host.Models()
+	m := c.modelsComp()
+	if m == nil {
+		return assistantwire.ModelBinding{}, errModelsUnavailable
+	}
 	id := "task." + t.ID
 	r, err := m.ModelRecord(ctx, id)
 	if err != nil {
@@ -76,7 +87,10 @@ func (c *Component) previewTaskDefault(ctx context.Context, taskID, machine stri
 	if !inheritsTaskRoute(override) {
 		return b, nil
 	}
-	m := c.host.Models()
+	m := c.modelsComp()
+	if m == nil {
+		return b, errModelsUnavailable
+	}
 	def, err := m.ModelRecord(ctx, models.TaskDefaultPurpose(taskID))
 	if err != nil {
 		return b, err

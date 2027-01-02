@@ -75,6 +75,52 @@ fn numbering_is_independent_of_order_and_matches_only_once() {
 }
 
 #[test]
+fn sparse_scan_preserves_enclosing_tracks_numeric_ties_and_candidate_limits() {
+    for n in [2, 9, 10, 63, 127] {
+        let mut turns = vec![json!([0, 1, " long "]), json!([n + 2, n + 5, "long"])];
+        turns.extend((1..=n).map(|i| json!([i, i + 1, format!("c{i}")])));
+        for _ in 0..2 {
+            let request = json!({"operation":"pair","input":{"raw_turns":turns,
+                "prev_turns":[[n+2,n+5,"s10"],[n+2,n+5,"s2"],[1,2,"s1"]]}});
+            let result = run(speakers_align::project_json, request);
+            for (raw, paired) in turns.iter().zip(result["turns"].as_array().unwrap()) {
+                match raw[2].as_str().unwrap().trim() {
+                    "long" => assert_eq!(paired[2], "s2"),
+                    "c1" => assert_eq!(paired[2], "s1"),
+                    _ => assert_ne!(paired[2], "s10"),
+                }
+            }
+            turns.reverse();
+        }
+    }
+    let prev: Vec<_> = (1..=256).map(|i| json!([0, 1, format!("s{i}")])).collect();
+    for n in [512, 513] {
+        let raw: Vec<_> = (0..n).map(|i| json!([0, 1, format!("{i:03}")])).collect();
+        let input = json!({"operation":"pair","input":{"raw_turns":raw,"prev_turns":prev}});
+        let result = speakers_align::project_json(&input.to_string());
+        if n == 512 {
+            let answer: Value = serde_json::from_str(&result.unwrap()).unwrap();
+            for i in 0..n {
+                assert_eq!(answer["turns"][i][2], format!("s{}", i + 1));
+            }
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
+fn attribution_keeps_lexical_wire_order_and_trim_validates_the_discarded_suffix() {
+    let input = r#"{"operation":"align","input":{"turns":[[0,2,"s2"],[0,2,"s10"]],"covered":[[0,2]],"timing":"exact","quality":"ok","segments":[{"start":0,"end":2,"source":"hub"}]}}"#;
+    assert_eq!(
+        speakers_align::project_json(input).unwrap(),
+        r#"{"results":[{"over":{"s10":2.0,"s2":2.0},"speaker":"s2","speaker_unsure":true}]}"#
+    );
+    let bad = r#"{"operation":"trim","input":{"length":1,"turns":[[0,5,"s1"],[9,9,"s2"]]}}"#;
+    assert!(speakers_align::project_json(bad).is_err());
+}
+
+#[test]
 fn overlap_is_a_union_before_merging_and_thresholds_are_not_rounded_for_display() {
     for split in 1..10 {
         for quality in ["ok", "low"] {
@@ -217,6 +263,30 @@ fn caps_and_dedup_apply_after_visibility_with_a_total_tie_break() {
 }
 
 #[test]
+fn equal_concatenated_keys_retain_arrival_order_across_the_cut() {
+    for (state, cap) in [("needs_you", 36), ("working", 25), ("idle", 15)] {
+        let records: Vec<_> = (0..36)
+            .map(|i| {
+                json!({
+                    "session":{"state":state,"title":i.to_string(),
+                        "machine_id":format!("{}m", "\0".repeat(i)), "session_id":format!("s{}", "\0".repeat(36-i))},
+                    "last_opened_at":"2026-12-04T12:00:00Z"
+                })
+            })
+            .collect();
+        let mut request = json!({"now":"2026-12-07T12:00:00Z", "records": records});
+        let result = run(agent_highlights::project_json, request.clone());
+        let items = result["groups"][0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), cap);
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(item["summary"]["title"], i.to_string());
+        }
+        request["records"][35]["session"]["rev"] = json!(false);
+        assert!(agent_highlights::project_json(&request.to_string()).is_err());
+    }
+}
+
+#[test]
 fn exact_stop_window_unknown_phase_and_sparse_summary() {
     for (stamp, included) in [
         ("2026-12-06T11:59:59.999999999Z", false),
@@ -319,6 +389,32 @@ fn embedded_rule_aliases_and_url_fragments_follow_the_bus_reader() {
     assert_eq!(answer["todo"]["link"], fragment);
     assert_eq!(answer["todo"]["options"], json!(["B"]));
     assert_eq!(answer["todo"]["asked_at"], "2026-01-01T01:01:59Z");
+}
+
+#[test]
+fn push_keeps_original_host_spelling_first_colon_and_go_escaping() {
+    for (link, keep) in [
+        ("https://a:1:2/", false),
+        ("http://:88", true),
+        ("https://EXAMPLE.org:443/%20?x=%zz", true),
+        ("https://%ff.example.org/", true),
+        ("https://%25.example.org/", true),
+        ("https://%41.example.org/", false),
+        ("https://example.org/#x%zz", false),
+    ] {
+        let request = json!({"owner":"m", "todo":{"id":"t", "recommend":"<A>&\u{2028}\u{2029}",
+            "asked_at":"2026-01-01T1:00:00,12345678999+01:00", "link":format!(" {link} ")}});
+        let encoded = todo_push::project_json(&request.to_string()).unwrap();
+        assert!(encoded.contains(r#""recommend":"\u003cA\u003e\u0026\u2028\u2029""#));
+        let got: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(got["todo"]["link"].as_str(), keep.then_some(link));
+        assert_eq!(got["todo"]["asked_at"], "2026-01-01T00:00:00.123456789Z");
+    }
+    for alias in ["locKscreen", "lockſcreen", "LOCKSCREEN"] {
+        let raw = json!({"owner":"m", "todo":{"id":"t", "asked_at":"2026-01-01T00:00:00Z", "recommend":"a",
+            "lockscreen":null, (alias):"answer"}});
+        assert!(todo_push::project_json(&raw.to_string()).is_err());
+    }
 }
 
 #[test]

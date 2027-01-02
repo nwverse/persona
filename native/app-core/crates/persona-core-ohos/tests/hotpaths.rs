@@ -13,6 +13,7 @@ mod projections;
 #[test]
 #[ignore = "host-only release benchmark; see native/app-core/README.md"]
 fn batch_hotpaths() {
+    // Measure the string-to-string work of the NAPI readers, not a second JSON conversion.
     projections::measure("ohos_codec", |project, input| project(input).unwrap());
 }
 

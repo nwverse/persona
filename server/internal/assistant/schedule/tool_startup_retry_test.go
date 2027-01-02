@@ -144,7 +144,7 @@ func newRecordingToolStartupHarness(t *testing.T, runCtx context.Context, errs .
 	sh := &startSequenceHost{fallbackHost: fh, errs: errs}
 	sh.sendUnknown = func(error) bool { return false }
 	h := &recordingStartHost{startSequenceHost: sh}
-	c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts(), h.wiredOptions())
 	c.sendUnknownFn = h.SendUnknown
 	c.sched.Loaded = true
 	c.setTransientRandForTest(func(int64) int64 { return 0 })

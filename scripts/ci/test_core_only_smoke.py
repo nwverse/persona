@@ -1,9 +1,12 @@
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+import urllib.error
+import urllib.request
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 CI_DIR = ROOT / "scripts" / "ci"
@@ -229,8 +232,6 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
                 smoke.opt_in_ids(server)
 
     def test_postgres_readiness_retries_transient_docker_exec_timeout(self):
-        from unittest.mock import MagicMock
-
         calls = []
 
         def fake_run(args, timeout, **kw):
@@ -249,6 +250,198 @@ class CoreOnlySmokeDiscoveryTests(unittest.TestCase):
         self.assertEqual(url, "postgres://persona:smoke-only@127.0.0.1:54321/persona?sslmode=disable")
         self.assertEqual(sum("pg_isready" in c[0] for c in calls), 2)
         self.assertEqual(sum("psql" in c[0] for c in calls), 1)
+
+    def test_postgres_readiness_caps_probe_timeout_and_retries_until_ready(self):
+        self.assertGreaterEqual(smoke.POSTGRES_READY_TIMEOUT, 150)
+        self.assertEqual(smoke.POSTGRES_PROBE_TIMEOUT, 20)
+        now = [100.0]
+        sleeps = []
+        calls = []
+
+        def fake_monotonic():
+            return now[0]
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        def fake_run(args, timeout, **kw):
+            calls.append((list(args), timeout))
+            if args[1] == "run":
+                return MagicMock(returncode=0, stdout="cid\n", stderr="")
+            if "pg_isready" in args:
+                attempt = sum("pg_isready" in c[0] for c in calls)
+                if attempt == 1:
+                    now[0] += 18.0
+                    raise smoke.TimedOut("docker exec test-pg")
+                now[0] += 128.5
+                return MagicMock(returncode=0, stdout="", stderr="")
+            if args[1] == "port":
+                return MagicMock(returncode=0, stdout="127.0.0.1:54321\n", stderr="")
+            if "psql" in args:
+                attempt = sum("psql" in c[0] for c in calls)
+                if attempt == 1:
+                    now[0] += 1.45
+                    return MagicMock(returncode=2, stdout="", stderr="psql: starting up")
+                return MagicMock(returncode=0, stdout="1\n", stderr="")
+            raise AssertionError(f"unexpected command: {args}")
+
+        with patch.object(smoke, "run", side_effect=fake_run), \
+                patch.object(smoke.time, "monotonic", side_effect=fake_monotonic), \
+                patch.object(smoke.time, "sleep", side_effect=fake_sleep):
+            url = smoke.postgres("test-pg")
+
+        self.assertEqual(url, "postgres://persona:smoke-only@127.0.0.1:54321/persona?sslmode=disable")
+        pg_isready_timeouts = [t for a, t in calls if "pg_isready" in a]
+        psql_timeouts = [t for a, t in calls if "psql" in a]
+        self.assertEqual(pg_isready_timeouts, [20, 20])
+        self.assertEqual(psql_timeouts, [2.5, 0.1])
+        self.assertEqual(sleeps, [1, 1])
+
+    def test_postgres_and_wait_for_propagate_overall_timeout_immediately(self):
+        with self.subTest("overall timeout during pg_isready probe"):
+            calls = []
+
+            def fake_run(args, timeout, **kw):
+                calls.append(list(args))
+                if args[1] == "run":
+                    return MagicMock(returncode=0, stdout="cid\n", stderr="")
+                if "pg_isready" in args:
+                    raise smoke.OverallTimedOut("overall alarm")
+                raise AssertionError(f"unexpected command after OverallTimedOut: {args}")
+
+            with patch.object(smoke, "run", side_effect=fake_run), patch.object(smoke.time, "sleep") as sleep:
+                with self.assertRaises(smoke.OverallTimedOut):
+                    smoke.postgres("test-pg")
+            sleep.assert_not_called()
+            self.assertEqual(sum("logs" in c for c in calls), 0)
+
+        with self.subTest("overall timeout during docker logs diagnostics"):
+            now = [0.0]
+
+            def fake_monotonic():
+                return now[0]
+
+            def fake_run(args, timeout, **kw):
+                if args[1] == "run":
+                    return MagicMock(returncode=0, stdout="cid\n", stderr="")
+                if "pg_isready" in args:
+                    now[0] += 15.0
+                    raise smoke.TimedOut("docker exec test-pg")
+                if args[1] == "logs":
+                    raise smoke.OverallTimedOut("overall alarm during logs")
+                raise AssertionError(f"unexpected command: {args}")
+
+            with patch.object(smoke, "run", side_effect=fake_run), \
+                    patch.object(smoke.time, "monotonic", side_effect=fake_monotonic), \
+                    patch.object(smoke.time, "sleep"):
+                with self.assertRaises(smoke.OverallTimedOut):
+                    smoke.postgres("test-pg", ready_timeout=10, probe_timeout=5)
+
+        with self.subTest("wait_for propagates OverallTimedOut and retries transient TimedOut"):
+            now = [0.0]
+            attempts = [0]
+
+            def probe_transient():
+                attempts[0] += 1
+                if attempts[0] == 1:
+                    raise smoke.TimedOut("transient probe")
+                return True
+
+            with patch.object(smoke.time, "monotonic", side_effect=lambda: now[0]), \
+                    patch.object(smoke.time, "sleep", side_effect=lambda s: now.__setitem__(0, now[0] + s)):
+                smoke.wait_for("transient", 10, probe_transient)
+            self.assertEqual(attempts[0], 2)
+
+            def probe_overall():
+                raise smoke.OverallTimedOut("overall alarm in wait_for")
+
+            with patch.object(smoke.time, "sleep") as sleep:
+                with self.assertRaises(smoke.OverallTimedOut):
+                    smoke.wait_for("overall", 10, probe_overall)
+            sleep.assert_not_called()
+
+        with self.subTest("schedule-sample wait raises OverallTimedOut once overall budget expires"):
+            schedule_sample = _load("schedule_sample_for_test", CI_DIR / "schedule-sample.py")
+            runner = object.__new__(schedule_sample.ScheduleE2E)
+            runner.deadline = 100.0
+            with patch.object(schedule_sample.time, "monotonic", return_value=100.0), \
+                    patch.object(schedule_sample.time, "sleep") as sleep:
+                with self.assertRaises(schedule_sample.OverallTimedOut):
+                    runner.wait("hub health", 30, lambda: False)
+            sleep.assert_not_called()
+
+    def test_postgres_expiry_diagnostics_and_loopback_http(self):
+        for logs_timeout in (False, True):
+            with self.subTest(logs_timeout=logs_timeout):
+                now = [50.0]
+                calls = []
+
+                def fake_monotonic():
+                    return now[0]
+
+                def fake_sleep(seconds):
+                    now[0] += seconds
+
+                def fake_run(args, timeout, **kw):
+                    calls.append((list(args), timeout))
+                    if args[1] == "run":
+                        return MagicMock(returncode=0, stdout="cid\n", stderr="")
+                    if "pg_isready" in args:
+                        return MagicMock(returncode=0, stdout="", stderr="")
+                    if args[1] == "port":
+                        return MagicMock(returncode=0, stdout="127.0.0.1:54321\n", stderr="")
+                    if "psql" in args:
+                        attempt = sum("psql" in c[0] for c in calls)
+                        if attempt == 1:
+                            now[0] += 6.0
+                            raise smoke.TimedOut("docker exec test-pg")
+                        now[0] += 3.0
+                        return MagicMock(returncode=2, stdout="", stderr="FATAL: database system is starting up")
+                    if args[1] == "logs":
+                        if logs_timeout:
+                            raise smoke.TimedOut("docker logs test-pg")
+                        return MagicMock(returncode=0, stdout="", stderr="LOG: database system is starting up\n")
+                    raise AssertionError(f"unexpected command: {args}")
+
+                with patch.object(smoke, "run", side_effect=fake_run), \
+                        patch.object(smoke.time, "monotonic", side_effect=fake_monotonic), \
+                        patch.object(smoke.time, "sleep", side_effect=fake_sleep):
+                    with self.assertRaises(smoke.TimedOut) as ctx:
+                        smoke.postgres("test-pg", ready_timeout=10, probe_timeout=8)
+
+                msg = str(ctx.exception)
+                self.assertIn("Postgres readiness (psql timed out after 10s", msg)
+                self.assertIn("probe_timeouts=1", msg)
+                self.assertIn("last_exit=2", msg)
+                self.assertIn("FATAL: database system is starting up", msg)
+                self.assertIn("docker logs --tail 50 test-pg:", msg)
+                if logs_timeout:
+                    self.assertIn("<docker logs unavailable: docker logs test-pg>", msg)
+                else:
+                    self.assertIn("LOG: database system is starting up", msg)
+                psql_timeouts = [t for a, t in calls if "psql" in a]
+                self.assertEqual(psql_timeouts, [8, 3.0])
+                log_calls = [a for a, _ in calls if a[1] == "logs"]
+                self.assertEqual(log_calls, [[smoke.DOCKER, "logs", "--tail", "50", "test-pg"]])
+
+        with self.subTest("loopback opener bypasses env proxies and closes HTTPError"):
+            proxy_handlers = [h for h in smoke._LOOPBACK_OPENER.handlers if isinstance(h, urllib.request.ProxyHandler)]
+            self.assertTrue(all(not h.proxies for h in proxy_handlers))
+            with patch.dict("os.environ", {"http_proxy": "http://127.0.0.1:9", "HTTP_PROXY": "http://127.0.0.1:9"}):
+                fresh_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                fresh_proxy_handlers = [h for h in fresh_opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
+                self.assertTrue(all(not h.proxies for h in fresh_proxy_handlers))
+            self.assertTrue(smoke._is_loopback_url("http://127.0.0.1:18660/api/v1/health"))
+            self.assertTrue(smoke._is_loopback_url("http://localhost:18660/api/v1/health"))
+            self.assertFalse(smoke._is_loopback_url("http://example.com/api/v1/health"))
+
+            err_fp = io.BytesIO(b"not found")
+            err = urllib.error.HTTPError("http://127.0.0.1:18660/missing", 404, "Not Found", {}, err_fp)
+            with patch.object(smoke._LOOPBACK_OPENER, "open", side_effect=err):
+                status, body = smoke.http("http://127.0.0.1:18660/missing")
+            self.assertEqual((status, body), (404, "not found"))
+            self.assertTrue(err_fp.closed)
 
 
 if __name__ == "__main__":

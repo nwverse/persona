@@ -26,6 +26,15 @@ func randCounters(rng *rand.Rand) Counters {
 	reason := active * int64(rng.IntN(3000)+1)
 	visibleN := int64(rng.IntN(int(steps) + 1))
 	visible := int64(rng.IntN(int(visibleN) + 1))
+	var reasonEstN, reasonEst, thinkMsN, thinkMs int64
+	if visible > 0 && rng.IntN(2) == 0 {
+		reasonEstN = int64(rng.IntN(int(visible)) + 1)
+		reasonEst = reasonEstN * int64(rng.IntN(400)+10)
+	}
+	if steps > 0 && rng.IntN(2) == 0 {
+		thinkMsN = int64(rng.IntN(int(steps)) + 1)
+		thinkMs = thinkMsN * int64(rng.IntN(4000)+100)
+	}
 	toolN := int64(rng.IntN(int(steps) + 1))
 	toolSteps := int64(rng.IntN(int(toolN) + 1))
 	var tools int64
@@ -66,6 +75,7 @@ func randCounters(rng *rand.Rand) Counters {
 		Steps: steps, OutN: steps, Out: steps * 50,
 		ReasonN: reasonN, Active: active, Reason: reason, Long4: long4, Long8: long8,
 		VisibleN: visibleN, Visible: visible,
+		ReasonEstN: reasonEstN, ReasonEst: reasonEst, ThinkMsN: thinkMsN, ThinkMs: thinkMs,
 		ToolN: toolN, ToolSteps: toolSteps, Tools: tools, Multi: multi, TimedMulti: timed,
 		Overlap: overlap, Peak: peak,
 		EstimateN: estimateN, EstimateTokens: tokens, EstimateMs: ms,

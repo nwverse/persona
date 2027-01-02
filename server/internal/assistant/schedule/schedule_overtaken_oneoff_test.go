@@ -100,7 +100,18 @@ func (w overtakenWatch) follow(t *testing.T) (res overtakenResult) {
 			Status: proto.StatusWorking, State: proto.StateWorking}
 		c, host, base := newTransientHarness(t, "fu_once", runCtx, session)
 		if w.wrap != nil {
-			c = NewWithFeatures(w.wrap(host), nil, nil, host.PushRoutine, fakeWaits{}.wired())
+			wrapped := w.wrap(host)
+			opts := []Option{
+				fakeWaits{}.wired(),
+				WithModels(host.Models),
+				WithTaskKnowledge(host.TaskKnowledge),
+				WithWorkoutCollaborators(nil, host.PrepareWorkoutRun),
+				WithRuntimeCallbacks(host.Muted, host.PublishSessions, host.SnapshotOld, host.LoadWork, host.WorkEntry, host.TransientTriageOn, host.RetargetFormerMainTask),
+			}
+			if ch, ok := wrapped.(*continuedHost); ok {
+				opts = append(opts, WithRuntimeCallbacks(ch.Muted, ch.PublishSessions, ch.SnapshotOld, ch.LoadWork, ch.WorkEntry, ch.TransientTriageOn, ch.RetargetFormerMainTask))
+			}
+			c = NewWithFeatures(wrapped, nil, nil, host.PushRoutine, opts...)
 			c.sched.Loaded = true
 		}
 		run := ScheduleRun{ID: overtakenRunID, Kind: "followup", RefID: "fu_once", Title: "Follow up", Due: at, Of: at, At: at,
