@@ -215,6 +215,12 @@ PersonaCoreBytes persona_core_project_speakers_align(const uint8_t *input, size_
 PersonaCoreBytes persona_core_project_agent_highlights(const uint8_t *input, size_t length);
 // {owner, todo} -> {category, mutable_content, todo}. No delivery or authorization.
 PersonaCoreBytes persona_core_project_todo_push(const uint8_t *input, size_t length);
+// {operation: parse_href | client_wire | provider_wire, input}. An invalid href projects JSON null.
+PersonaCoreBytes persona_core_project_people_lookup_bounds(const uint8_t *input, size_t length);
+// One evidence object -> a JSON category string. The empty category keeps the round inline.
+PersonaCoreBytes persona_core_project_main_chat_background(const uint8_t *input, size_t length);
+// {preset, enabled?, before?, request_changes?} -> {changes} or {error}. Never applies a change.
+PersonaCoreBytes persona_core_project_onboard_presets(const uint8_t *input, size_t length);
 // Retained-data replays only (512 KiB each). Free every result. A rejected request returns empty bytes.
 // {kind: "display" | "edit", input} -> ordered labels, edit preview with inverse, or {error, error_code}.
 PersonaCoreBytes persona_core_project_speakers_names(const uint8_t *input, size_t length);

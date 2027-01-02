@@ -1,6 +1,8 @@
 package records
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
@@ -9,6 +11,12 @@ import (
 
 // Copies of the root's helpers the record tools share with the other task tools, each under its root name and naming
 // the root file it copies: the root keeps its own for the tools that stay there.
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
 
 // taskToolTarget is the task a tool's arguments name (task_tools.go).
 type taskToolTarget struct {

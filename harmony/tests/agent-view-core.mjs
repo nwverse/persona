@@ -202,6 +202,18 @@ export function hostTodoPush(input) {
   return project(12, 'todo_push', input);
 }
 
+export function hostPeopleLookupBounds(input) {
+  return project(12, 'people_lookup_bounds', input);
+}
+
+export function hostMainChatBackground(input) {
+  return project(12, 'main_chat_background', input);
+}
+
+export function hostOnboardPresets(input) {
+  return project(12, 'onboard_presets', input);
+}
+
 export function hostSpeakersNames(input) {
   return project(12, 'speakers_names', input);
 }

@@ -4,11 +4,13 @@ import SwiftUI
 /// BotMux's decoded conversation uses the same bubble and rich Markdown as every other conversation.
 struct BotmuxMessagesView: View, Equatable {
     var item: Item
+    var footerItem: Item? = nil
     private var shown: Item
     private var placeholder: Bool
 
-    init(item: Item) {
+    init(item: Item, footerItem: Item? = nil) {
         self.item = item
+        self.footerItem = footerItem
         shown = item.role == "user" ? BotmuxPresentation.user(item) : item
         if let message = item.botmux, message.kind == "reply", item.text != message.text {
             shown.id = BotmuxPresentation.contentID(item.id, message)
@@ -19,7 +21,7 @@ struct BotmuxMessagesView: View, Equatable {
         } ?? false
     }
 
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.item == rhs.item }
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.item == rhs.item && lhs.footerItem == rhs.footerItem }
 
     var body: some View {
         if let message = item.botmux {
@@ -33,8 +35,11 @@ struct BotmuxMessagesView: View, Equatable {
                     Text("Card sent to Lark [BotMux]")
                         .font(Theme.Font.body).foregroundStyle(.secondary)
                         .accessibilityIdentifier("botmux.card-sent")
+                    if let footerItem { ReplyUsageFooter(item: footerItem) }
                 } else if !message.text.isEmpty {
-                    AssistantText(item: shown).equatable()
+                    AssistantText(item: shown, footerItem: footerItem).equatable()
+                } else if let footerItem {
+                    ReplyUsageFooter(item: footerItem)
                 }
             }
             .accessibilityElement(children: .contain)

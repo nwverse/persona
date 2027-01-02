@@ -74,6 +74,9 @@ export interface PersonaCoreNative {
   coreProjectSpeakersAlign(input: string): string;
   coreProjectAgentHighlights(input: string): string;
   coreProjectTodoPush(input: string): string;
+  coreProjectPeopleLookupBounds(input: string): string;
+  coreProjectMainChatBackground(input: string): string;
+  coreProjectOnboardPresets(input: string): string;
   coreProjectSpeakersNames(input: string): string;
   coreProjectMinutesOverview(input: string): string;
   coreProjectMinutesDebates(input: string): string;

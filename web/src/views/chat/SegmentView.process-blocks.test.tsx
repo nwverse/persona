@@ -403,6 +403,12 @@ describe("core/message.process-blocks placements (#28869 Phase 8-2)", () => {
     expect(projectMessageDisplayMode({ assistantInfo: { ...info, main_background_folded: false } as never, sid: "main", isMain: true }, false, undefined)).toEqual({ foldBackground: false });
     expect(projectMessageDisplayMode({ assistantInfo: null, sid: "main", isMain: true }, false, false)).toEqual({ foldBackground: false });
     expect(projectMessageDisplayMode({ assistantInfo: info as never, sid: "main", isMain: true }, true, true)).toEqual({ foldBackground: false });
+    expect(projectMessageDisplayMode({ assistantInfo: info as never, sid: "side-okr", isMain: false, assistant: true }, false, undefined)).toEqual({ foldBackground: true });
+    expect(projectMessageDisplayMode({ assistantInfo: info as never, sid: "side-okr", isMain: false, assistant: true }, false, false)).toEqual({ foldBackground: false });
+    expect(projectMessageDisplayMode({ assistantInfo: null, sid: "side-okr", isMain: false, assistant: true }, false, undefined)).toEqual({ foldBackground: true });
+    expect(projectMessageDisplayMode({ assistantInfo: null, sid: "side-okr", isMain: false, assistant: true }, false, false)).toEqual({ foldBackground: false });
+    expect(projectMessageDisplayMode({ assistantInfo: info as never, sid: "agent-1", isMain: false, assistant: false }, false, true)).toEqual({ foldBackground: false });
+    expect(projectMessageDisplayMode({ assistantInfo: null, sid: "agent-1", isMain: false, assistant: false }, false, undefined)).toEqual({ foldBackground: false });
   });
 
   it("coordinates assistant.memory_turn_display with core/message.turn-memory placement without bypassing explicit layout hide or duplicating the capsule", async () => {

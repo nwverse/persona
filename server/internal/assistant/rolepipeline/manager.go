@@ -1085,6 +1085,11 @@ func PreparePlannedPipeline(ctx context.Context, h ManagerHost, todoID, todoTitl
 	recordInitial func(*assistantwire.RolePipeline),
 	recordReused func(*assistantwire.RolePipeline),
 ) (created bool, err error) {
+	if reuseTodo != "" {
+		if _, _, _, _, active := h.Agent(todoID); !active {
+			reuseTodo = ""
+		}
+	}
 	saved, dispatchReused, err := StartPlannedDocument(ctx, h, todoID, todoTitle, spec, reuseTodo, readonly, now)
 	if err != nil {
 		return false, err
@@ -1098,33 +1103,6 @@ func PreparePlannedPipeline(ctx context.Context, h ManagerHost, todoID, todoTitl
 		recordReused(saved)
 	}
 	return cp, nil
-}
-
-// ApplyPostSaveStage0 configures stage 0 on a plan task right before async start (either preparing initial stage 0
-// or recording roleStage for a reused-todo pipeline without altering permission resolution).
-func ApplyPostSaveStage0(initial, reused *assistantwire.RolePipeline, lang, title, prompt string, hasRoleStage bool,
-	prepare func(assistantwire.RolePipelineStage, string),
-	setStage func(*assistantwire.RolePipelineStage),
-) {
-	if initial != nil && len(initial.Stages) > 0 {
-		prepare(initial.Stages[0], NewSessionStageMessage(initial, 0, lang, title, prompt))
-	} else if reused != nil && len(reused.Stages) > 0 && !hasRoleStage {
-		st := reused.Stages[0]
-		setStage(&st)
-	}
-}
-
-// ReusedStageFor returns the active stage of a loaded pipeline when a reused-todo plan start has no roleStage yet.
-func ReusedStageFor(ctx context.Context, h ManagerHost, todoID string) *assistantwire.RolePipelineStage {
-	if !h.On(ctx) || todoID == "" {
-		return nil
-	}
-	p, err := h.Load(ctx, todoID)
-	if err != nil || p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
-		return nil
-	}
-	st := p.Stages[p.Current]
-	return &st
 }
 
 // ResolveRestoredStage resolves the stage prompt and stage definition for a restored or retried plan start.

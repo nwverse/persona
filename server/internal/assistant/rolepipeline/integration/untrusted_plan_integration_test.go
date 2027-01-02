@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -65,6 +66,7 @@ type readingEnv struct {
 	notes *notesTestHub
 	todos *notesStore
 	from  readingSource
+	agent string
 }
 
 // setReader has every reading role run on agent.
@@ -89,7 +91,7 @@ func newReadingEnv(t *testing.T, from readingSource, agent string) *readingEnv {
 			t.Fatal(err)
 		}
 	}
-	env := &readingEnv{rolePermEnv: &rolePermEnv{svc: svc, hub: &hub.roleBoundaryHub, st: st.roleBoundaryStore}, notes: hub, todos: st, from: from}
+	env := &readingEnv{rolePermEnv: &rolePermEnv{svc: svc, hub: &hub.roleBoundaryHub, st: st.roleBoundaryStore}, notes: hub, todos: st, from: from, agent: agent}
 	env.setting(t, `{"default_permission_mode":"bypassPermissions","confirm_autonomous":true}`)
 	if from.start != nil {
 		startConversation(t, svc, *from.start)
@@ -131,8 +133,7 @@ func (e *readingEnv) direct(t *testing.T, more map[string]any) string {
 	return e.ask(t, "agent_start", args)
 }
 
-// stageAgent is the session of the Agent that runs a stage, one of the n started: a to-do that was there before also gets
-// the plan's own Agent.
+// stageAgent is the session of the Agent that runs stage 0, the first Agent started.
 func (e *readingEnv) stageAgent(t *testing.T, n int) (id string) {
 	t.Helper()
 	e.hub.waitStarts(t, n)
@@ -241,14 +242,14 @@ func (e *readingEnv) todoID(t *testing.T) string {
 
 // retried retries the to-do's failed start until the computer has received n starts. A retry that comes before the failed
 // start let go of the to-do does nothing.
-func (e *readingEnv) retried(t *testing.T, n int) {
+func (e *readingEnv) retried(t *testing.T, n int, with ...string) {
 	t.Helper()
 	e.until(t, "the failed start is retried", func() bool {
 		if e.hub.startCount() >= n {
 			return true
 		}
 		if row, err := e.todos.GetTodo(t.Context(), e.todoID(t)); err == nil && row != nil && row.StartError != "" {
-			e.request(t, http.MethodPost, "/api/v1/todos/"+e.todoID(t)+"/retry", `{}`)
+			e.request(t, http.MethodPost, "/api/v1/todos/"+e.todoID(t)+"/retry", cmp.Or(strings.Join(with, ""), `{}`))
 		}
 		return false
 	})
@@ -300,6 +301,12 @@ var readings = []struct {
 	{"review, then the next stage", stagesTask(review("look"), review("check")), 0, func(t *testing.T, e *readingEnv, first int) {
 		e.reports(t, e.stageAgent(t, first), maps.Clone(passed))
 	}},
+	{"review retried, then the next stage", stagesTask(review("look"), review("check")), 1, func(t *testing.T, e *readingEnv, _ int) {
+		retriedStage(t, e, `{}`)
+	}},
+	{"review retried on a named launcher, then the next stage", stagesTask(review("look"), review("check")), 1, func(t *testing.T, e *readingEnv, _ int) {
+		retriedStage(t, e, fmt.Sprintf(`{"launcher":%q}`, e.agent))
+	}},
 	{"next stage restarted", stagesTask(review("look"), review("check")), 2, func(t *testing.T, e *readingEnv, first int) {
 		e.reports(t, e.stageAgent(t, first), maps.Clone(passed))
 		e.until(t, "the refused stage can be restarted", func() bool {
@@ -312,6 +319,15 @@ var readings = []struct {
 	}},
 }
 
+// retriedStage retries stage 0, whose first start the computer refused, and has its Agent report.
+func retriedStage(t *testing.T, e *readingEnv, with string) {
+	t.Helper()
+	e.retried(t, 1, with)
+	e.until(t, "the retried Agent runs the stage", func() bool { return e.st.recordedStage(t, "notes-sess-2") })
+	waitLinkedSession(t, e.svc, e.hub, "notes-sess-2")
+	e.reports(t, "notes-sess-2", maps.Clone(passed))
+}
+
 // starts runs one reading from start to end and returns what task_plan answered, and the launcher and the mode of every
 // start the computer received.
 func starts(t *testing.T, from readingSource, agent string, i int) (said string, modes []string) {
@@ -319,8 +335,6 @@ func starts(t *testing.T, from readingSource, agent string, i int) (said string,
 	e, work, first, want := newReadingEnv(t, from, agent), readings[i], 1, 2
 	if work.task["role_pipeline"] == nil && work.refuse > 0 {
 		want = 1
-	} else if from.todo != nil && work.task["role_pipeline"] != nil {
-		first, want = 2, 3
 	}
 	var seen int
 	e.hub.mu.Lock()
@@ -366,13 +380,13 @@ func TestUntrustedReadingStartsInPlan(t *testing.T) {
 
 // The owner's own read-only work is as it was: no card asks, and its Agents start in the mode they run in.
 func TestTrustedReadingStartsAsBefore(t *testing.T) {
-	as := []string{"claude " + proto.ModeBypass, "omp "} // the plan's own Agent, beside a review on an old to-do, is claude
+	want := map[string]string{"claude": "claude " + proto.ModeBypass, "omp": "omp "}
 	for _, agent := range []string{"claude", "omp"} {
 		for _, from := range trustedSources() {
 			for i, work := range readings {
 				t.Run(agent+"/"+from.name+"/"+work.name, func(t *testing.T) {
-					if _, modes := starts(t, from, agent, i); slices.ContainsFunc(modes, func(mode string) bool { return !slices.Contains(as, mode) }) {
-						t.Errorf("started as %q, want %q", modes, as)
+					if _, modes := starts(t, from, agent, i); slices.ContainsFunc(modes, func(mode string) bool { return mode != want[agent] }) {
+						t.Errorf("started as %q, want %q", modes, want[agent])
 					}
 				})
 			}
@@ -402,13 +416,10 @@ func TestUntrustedReadingWithoutPlanAsksTheOwner(t *testing.T) {
 					}
 					return
 				}
-				switch {
-				case name == "task":
+				if name == "task" {
 					e.hub.waitStarts(t, 1)
 					waitLinkedSession(t, e.svc, e.hub, "notes-sess-1")
-				case from.todo != nil:
-					e.stageAgent(t, 2)
-				default:
+				} else {
 					e.stageAgent(t, 1)
 				}
 			})
@@ -420,14 +431,11 @@ func TestUntrustedReadingWithoutPlanAsksTheOwner(t *testing.T) {
 func TestApprovedReviewIsNotHeldToPlan(t *testing.T) {
 	for _, from := range untrustedSources() {
 		t.Run(from.name, func(t *testing.T) {
-			e, first := newReadingEnv(t, from, "claude"), 1
-			if from.todo != nil {
-				first = 2
-			}
+			e := newReadingEnv(t, from, "claude")
 			e.startPlan(t, e.plan(t, stagesTask(implement, review("look"))))
-			e.reports(t, e.stageAgent(t, first), maps.Clone(implemented))
-			e.hub.waitStarts(t, first+1)
-			if mode := e.hub.startAt(first)["permission_mode"]; mode == proto.ModePlan {
+			e.reports(t, e.stageAgent(t, 1), maps.Clone(implemented))
+			e.hub.waitStarts(t, 2)
+			if mode := e.hub.startAt(1)["permission_mode"]; mode == proto.ModePlan {
 				t.Error("the review started in plan")
 			}
 		})
@@ -622,8 +630,9 @@ func TestUntrustedReviewBesideTheAuthorStartsInPlan(t *testing.T) {
 	}
 }
 
-// Reviews on a to-do that was there before start the plan's own Agent too. Its launcher counts, not only the reviewers'.
-func TestUntrustedReviewAsksForThePlansOwnAgentToo(t *testing.T) {
+// Reviews on a to-do that was there before start only the reviewer, never the plan's own Agent, so an unused launcher on
+// the plan task does not ask the owner or start beside the review.
+func TestUntrustedReviewIgnoresThePlansOwnLauncher(t *testing.T) {
 	for _, from := range []readingSource{
 		{name: "to-do of an inbox item", conv: "conv1", todo: &db.TodoRow{Origin: "conv1", InboxItem: "ib_1"}, turn: ownerTurn},
 		{name: outsideTurn, conv: "conv1", todo: &db.TodoRow{Origin: "conv1"}, turn: autonomy.WithExternalDataTurnContext},
@@ -635,15 +644,20 @@ func TestUntrustedReviewAsksForThePlansOwnAgentToo(t *testing.T) {
 				task := stagesTask(review("look"), review("check"))
 				task["launcher"] = own
 				said := e.plan(t, task)
-				if asks := strings.Contains(said, "needs the user's Start"); asks != (own == "omp" && from.name != "owner's to-do") {
-					t.Fatalf("asks the owner: %t: %s", asks, said)
-				} else if asks {
-					if n := e.hub.startCount(); n != 0 {
-						t.Fatalf("%d started before the owner's Start", n)
-					}
-					e.startPlan(t, said)
+				if !strings.Contains(said, "without asking") {
+					t.Fatalf("it waits: %s", said)
 				}
-				e.hub.waitStarts(t, 2)
+				e.stageAgent(t, 1)
+				if n := e.hub.startCount(); n != 1 {
+					t.Fatalf("%d started, want 1", n)
+				}
+				start := e.hub.startAt(0)
+				if start["launcher"] != "claude" {
+					t.Fatalf("started %v, want claude", start["launcher"])
+				}
+				if want := map[bool]string{true: proto.ModeBypass, false: proto.ModePlan}[from.name == "owner's to-do"]; start["permission_mode"] != want {
+					t.Fatalf("started in %v, want %s", start["permission_mode"], want)
+				}
 			})
 		}
 	}
@@ -858,19 +872,13 @@ func TestPlacedReadingWithoutPlanAsksTheOwner(t *testing.T) {
 							}
 							e.place(t)
 						}
-						n := 1
-						if from.todo != nil && work.name == "review" {
-							n = 2
-						}
-						if e.hub.waitStarts(t, n); work.name == "review" {
-							e.stageAgent(t, n)
+						if e.hub.waitStarts(t, 1); work.name == "review" {
+							e.stageAgent(t, 1)
 						} else {
 							waitLinkedSession(t, e.svc, e.hub, "notes-sess-1")
 						}
-						for started := range n {
-							if mode := e.hub.startAt(started)["permission_mode"]; i < len(untrusted) && mode != proto.ModePlan {
-								t.Errorf("started in %v, want plan", mode)
-							}
+						if mode := e.hub.startAt(0)["permission_mode"]; i < len(untrusted) && mode != proto.ModePlan {
+							t.Errorf("started in %v, want plan", mode)
 						}
 					})
 				}
