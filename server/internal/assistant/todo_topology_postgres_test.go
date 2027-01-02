@@ -221,7 +221,7 @@ func TestTodoTopologyPostgresMergeRollbackAndRetry(t *testing.T) {
 				t.Fatalf("unexpected stored row: row=%+v", durable)
 			}
 			live, ok := e.s.todoNow(expected.todo.ID)
-			if !ok || (live.DoneAt != nil) != wantClosed || live.PartOf != expected.parent || live.Notes != durable.Notes || merged && expected.todo.ID == target.ID && !live.UpdatedAt.Equal(durable.UpdatedAt) {
+			if !ok || (live.DoneAt != nil) != wantClosed || live.PartOf != expected.parent || live.Notes != durable.Notes {
 				t.Fatalf("stored and live topology differ for %s: live=%+v durable=%+v", expected.todo.ID, live, durable)
 			}
 			if durable.Notes != expected.todo.Notes {
@@ -239,8 +239,8 @@ func TestTodoTopologyPostgresMergeRollbackAndRetry(t *testing.T) {
 		if merged {
 			wantCopies, wantOwner = 1, target.ID
 		}
-		if rows, err := st.ListTodoDecisions(ctx, target.ID, false); err != nil || len(rows) != wantCopies {
-			t.Fatalf("unexpected target decisions: %+v, %v", rows, err)
+		if rows, err := st.ListTodoDecisions(ctx, target.ID, false); err != nil || len(rows) != wantCopies || merged && !e.get(target.ID).UpdatedAt.Equal(mustTodoRow(t, ctx, st.DB, target.ID).UpdatedAt) {
+			t.Fatalf("unexpected target decisions, or a kept updated_at they did not move: %+v, %v", rows, err)
 		}
 		if links, err := st.TodoRepositories(ctx, target.ID); err != nil || len(links.Repositories) != wantCopies {
 			t.Fatalf("unexpected target links: %+v, %v", links, err)
