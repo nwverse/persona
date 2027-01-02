@@ -475,17 +475,8 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 	if expected != nil && !ix.CreatedAt.Equal(*expected) {
 		return map[string]any{"ok": false, "status": "stale"}, nil
 	}
-	if len(ix.Fields) > 0 {
-		if r.Allow != nil && !*r.Allow {
-			r.Values = nil
-		} else if r.Allow == nil || r.Always || !channel.CanSubmitPermissionFields(ch, ix) {
-			return nil, i18n.Err("assistant-channels_plugin.fill_in_app")
-		}
-	}
-	if !cardanswer.EditedAnswerAllowed(ix, r, outboundtext.MaxMessageBytes) {
-		return nil, cardanswer.ErrInvalidEditedAnswer
-	}
-	if err := cardanswer.ValidateSenderSelection(ix, r); err != nil {
+	r, err := cardanswer.FromChannel(ch, ix, r, outboundtext.MaxMessageBytes)
+	if err != nil {
 		return nil, err
 	}
 	var sourceFacts string
@@ -517,7 +508,6 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 		cardanswer.Record(s.store(), id, &ix.CreatedAt, cardanswer.InChannel(ch), s.logf)
 		return map[string]any{"ok": true}, nil
 	}
-	var err error
 	if expected == nil {
 		err = s.resolve(id, r)
 	} else {

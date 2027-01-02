@@ -21,7 +21,8 @@ const (
 // channelResolveAt and resolveActiveAnswer), and channelpace's TestReplyRuleIsTheCores holds the two together; this
 // keeps a channel from promising what would then fail. It is no judgement of risk: a payment the core takes from a
 // channel is not refused here. Cards with fields are AskText's own case, since one channel can fill some in
-// (CanSubmitPermissionFields), and a settings card is known by its id to the assistant alone and is not sent to channels.
+// (CanSubmitPermissionFields), a card to review in full in the app is channelpace's (botcard.PermissionNeedsFullReview,
+// which this library cannot import), and a settings card is known by its id to the assistant alone and is not sent to channels.
 func ReplyRefused(ix proto.Interaction) bool {
 	switch {
 	case ix.TerminalOnly: // only the place that asked takes the answer

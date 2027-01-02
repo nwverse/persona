@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -67,6 +68,9 @@ func sendAsk(ctx context.Context, p AskFlowPort, id string, ix proto.Interaction
 	}
 	a = channel.NewAsk(id, ix, p.Now())
 	a.Text, waits = channel.AskText(l, ix, a)
+	if waits && a.Refused == "" && botcard.PermissionNeedsFullReview(ix) { // as in ButtonAsk: the manager takes no typed yes
+		a.Text = channel.RefuseInApp(l, ix, a)
+	}
 	return a, waits, p.Send(ctx, id, ref, a.Text, channel.OutAsk, reply)
 }
 

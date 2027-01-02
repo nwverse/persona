@@ -2,10 +2,13 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -18,40 +21,16 @@ func TestWaitPreparedCardPreservesOutwardPreviewReviewFloor(t *testing.T) {
 		priorReview bool
 		wantReview  bool
 	}{
-		{
-			name:       "missing preview outward card",
-			tool:       "larkx_send",
-			outward:    true,
-			wantReview: true,
-		},
-		{
-			name:       "blank preview body outward card",
-			tool:       "larkx_send",
-			outward:    true,
-			preview:    &proto.ApprovalMessagePreview{Channel: "larkx_send", Operation: "send", Body: "  "},
-			wantReview: true,
-		},
-		{
-			name:       "truncated preview outward card",
-			tool:       "mail_send",
-			outward:    true,
-			preview:    &proto.ApprovalMessagePreview{Channel: "mail_send", Operation: "send", Body: "hi", Truncated: true, TruncationReason: proto.MessagePreviewTruncationPreview},
-			wantReview: true,
-		},
-		{
-			name:        "full preview preserves constructor review floor",
-			tool:        "larkx_send",
-			outward:     true,
-			preview:     &proto.ApprovalMessagePreview{Channel: "larkx_send", Operation: "send", Body: "hello"},
-			priorReview: true,
-			wantReview:  true,
-		},
-		{
-			name:        "non outward card keeps ownCard reset",
-			tool:        "persona_settings",
-			priorReview: true,
-			wantReview:  false,
-		},
+		{name: "missing preview outward card", tool: "larkx_send", outward: true, wantReview: true},
+		{name: "blank preview body outward card", tool: "larkx_send", outward: true, wantReview: true,
+			preview: &proto.ApprovalMessagePreview{Channel: "larkx_send", Operation: "send", Body: "  "}},
+		{name: "truncated preview outward card", tool: "mail_send", outward: true, wantReview: true,
+			preview: &proto.ApprovalMessagePreview{Channel: "mail_send", Operation: "send", Body: "hi", Truncated: true, TruncationReason: proto.MessagePreviewTruncationPreview}},
+		{name: "full preview preserves constructor review floor", tool: "larkx_send", outward: true, priorReview: true, wantReview: true,
+			preview: &proto.ApprovalMessagePreview{Channel: "larkx_send", Operation: "send", Body: "hello"}},
+		{name: "full preview outward card", tool: "larkx_send", outward: true,
+			preview: &proto.ApprovalMessagePreview{Channel: "larkx_send", Operation: "send", Body: "hello"}},
+		{name: "non outward card keeps ownCard reset", tool: "persona_settings", priorReview: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -94,14 +73,29 @@ func TestWaitPreparedCardPreservesOutwardPreviewReviewFloor(t *testing.T) {
 				}
 				return false
 			})
-			no := false
-			if err := ft.s.resolve(id, proto.Resolution{Allow: &no}); err != nil {
-				t.Fatalf("resolve deny: %v", err)
+			// The manager takes no approval of a card under the floor from any channel: the press is not used up and the
+			// card stays. A decline, and an approval of a card not under it, count.
+			ft.f.answerApp(AppInteractions, assistantwire.InteractionsOwnerAction, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
+			allow := true
+			for _, ch := range []string{channel.Feishu, "examplechat"} {
+				if !tc.wantReview {
+					break
+				}
+				if _, err := ft.s.channelResolveAt(t.Context(), ch, id, proto.Resolution{Allow: &allow}, "press", nil); err == nil {
+					t.Fatalf("an approval from %s was taken", ch)
+				}
+				if _, up := ft.s.pendingIx(id); !up || len(ft.f.appParams(AppInteractions, assistantwire.InteractionsOwnerAction)) != 0 {
+					t.Fatalf("an approval refused from %s ended the card (still up: %v) or used up the press", ch, up)
+				}
+			}
+			allow = !tc.wantReview
+			if res, err := ft.s.channelResolveAt(t.Context(), "examplechat", id, proto.Resolution{Allow: &allow}, "press", nil); err != nil || res.(map[string]any)["ok"] != true {
+				t.Fatalf("resolve allow=%v: %v, %v", allow, res, err)
 			}
 			select {
 			case <-done:
 			case <-time.After(5 * time.Second):
-				t.Fatal("waitPreparedCard did not return after deny")
+				t.Fatal("waitPreparedCard did not return after the answer")
 			}
 			ft.waitPending(0)
 		})

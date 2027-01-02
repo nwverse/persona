@@ -211,3 +211,51 @@ func TestRapidRefusedCardReplySelection(t *testing.T) {
 		}
 	})
 }
+
+// A channel without buttons promises no typed yes for a card to review in full: it says where the card is answered.
+func TestTypedYesNeverApprovesARequiresReviewCard(t *testing.T) {
+	for name, ix := range map[string]proto.Interaction{
+		"review floor": {RequiresReview: true},
+		"cut message":  {OutwardWrite: true, MessagePreview: &proto.ApprovalMessagePreview{Body: "Hello", Truncated: true}},
+	} {
+		ix.ID, ix.Kind, ix.ToolName, ix.Summary, ix.CreatedAt = "review", proto.IxPermission, "example_tool", "Send it", time.Unix(1000, 0)
+		chat := &askChat{now: ix.CreatedAt, pending: map[string]time.Time{ix.ID: ix.CreatedAt}}
+		channelpace.AskInChannel(t.Context(), chat, "examplechat", ix)
+		told := ""
+		taken, err := channelpace.AnswerAsk(t.Context(), chat, channelpace.NewBinding("examplechat", "", 0, 0, 0), channel.Message{Text: "allow"}, "allow", "act",
+			func(s string) { told = s }, nil)
+		if err != nil || !taken || told != "This one needs the app." || len(chat.answered) != 0 {
+			t.Errorf("%s: taken %v, told %q, answered %v, %v", name, taken, told, chat.answered, err)
+		}
+		if len(chat.texts) != 1 || !strings.Contains(chat.texts[0], told) || strings.Contains(chat.texts[0], "Reply") {
+			t.Errorf("%s: asked with %q", name, chat.texts)
+		}
+	}
+}
+
+// A typed answer still counts for a card of another kind with the same marks, as web_publish's question to publish has.
+func TestTypedAnswerCountsForOtherKindsWithRequiresReview(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ix           proto.Interaction
+		reply, asked string
+	}{
+		"question": {proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "Publish this page?",
+			Options: []proto.QuestionOption{{Label: "Publish"}, {Label: "Cancel"}}}}}, "1", "Publish this page?"},
+		"plan": {proto.Interaction{Kind: proto.IxPlan, Plan: "1. Publish it"}, "2", "1. Publish it"},
+		"terminal dialog": {proto.Interaction{Kind: proto.IxScreen, Dialog: &screen.Dialog{Question: "Go on?",
+			Options: []screen.Option{{Key: "k1", Label: "Yes"}}}}, "1", "Go on?"},
+	} {
+		ix := tc.ix
+		ix.ID, ix.CreatedAt, ix.OutwardWrite, ix.RequiresReview = "other", time.Unix(1000, 0), true, true
+		chat := &askChat{now: ix.CreatedAt, pending: map[string]time.Time{ix.ID: ix.CreatedAt}}
+		channelpace.AskInChannel(t.Context(), chat, "examplechat", ix)
+		taken, err := channelpace.AnswerAsk(t.Context(), chat, channelpace.NewBinding("examplechat", "", 0, 0, 0), channel.Message{Text: tc.reply}, tc.reply, "act",
+			func(string) {}, nil)
+		if err != nil || !taken || len(chat.answered) != 1 || !strings.HasPrefix(chat.answered[0], ix.ID) {
+			t.Errorf("%s: taken %v, answered %v, %v", name, taken, chat.answered, err)
+		}
+		if len(chat.texts) != 1 || !strings.Contains(chat.texts[0], tc.asked) || strings.Contains(chat.texts[0], "needs the app") {
+			t.Errorf("%s: asked with %q", name, chat.texts)
+		}
+	}
+}

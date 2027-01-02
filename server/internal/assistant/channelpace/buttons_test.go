@@ -268,3 +268,105 @@ func TestSuccessorShowsBodyAndBlocksClippedApproval(t *testing.T) {
 		t.Fatal("accepted old button after truncation")
 	}
 }
+
+// A card to review in full is approved only in the app, whatever the channel: it has no buttons, a yes typed for it is
+// told so, and no press of a button it would have had counts.
+func TestButtonsHoldTheReviewFloorInEveryChannel(t *testing.T) {
+	preview := func(p proto.ApprovalMessagePreview) func(*proto.Interaction) {
+		return func(ix *proto.Interaction) { ix.OutwardWrite, ix.MessagePreview = true, &p }
+	}
+	yes := true
+	for name, tc := range map[string]struct {
+		change func(*proto.Interaction)
+		shown  string // what channel.Feishu still shows of the body
+	}{
+		"ordinary action": {func(ix *proto.Interaction) { ix.RequiresReview = true }, ""},
+		"choice of sender": {func(ix *proto.Interaction) {
+			ix.RequiresReview, ix.DefaultSender, ix.SenderOptions = true, "bot", []proto.SenderOption{{Key: "bot", Label: "Bot"}}
+		}, ""},
+		"whole message": {func(ix *proto.Interaction) {
+			preview(proto.ApprovalMessagePreview{Body: "Hello"})(ix)
+			ix.RequiresReview = true
+		}, "Hello"},
+		"cut message":      {preview(proto.ApprovalMessagePreview{Body: "Hello", Truncated: true}), "Hello"},
+		"too long message": {preview(proto.ApprovalMessagePreview{Body: strings.Repeat("x", 2501)}), "xxx"},
+	} {
+		for _, ch := range []string{channel.Feishu, "examplechat"} {
+			ix := buttonCard(proto.IxPermission, func(ix *proto.Interaction) { ix.AlwaysHonored = &yes; tc.change(ix) })
+			a := channel.NewAsk(ch, ix, buttonsAt)
+			text, waits, got := ButtonAsk(i18n.En, ix, a, false, uiTool)
+			if !waits || got != nil || !strings.Contains(text, "This one needs the app.") || strings.Contains(text, "Reply") {
+				t.Errorf("%s in %s: waits %v, buttons %q, text %q", name, ch, waits, ids(got), text)
+			}
+			if ch == channel.Feishu && !strings.Contains(text, tc.shown) {
+				t.Errorf("%s in %s: text %q is without %q", name, ch, text, tc.shown)
+			}
+			if r, done, again := channel.ReadAnswer(i18n.En, a, "allow"); done || again == "" {
+				t.Errorf("%s in %s: a typed yes was read as %+v, told %q", name, ch, r, again)
+			}
+			for _, id := range []string{"allow", "always", "s0", "deny"} {
+				if r, _, ok := ButtonPress(i18n.En, ch, ix, 0, false, uiTool, channel.AskToken(ch, ix.ID, ix.CreatedAt), id, true); ok {
+					t.Errorf("%s in %s: %s counted: %+v", name, ch, id, r)
+				}
+			}
+		}
+	}
+}
+
+// A card of another kind is asked as ever with the same marks: web_publish asks to publish a page with an outward question
+// that the manager puts under the review floor.
+func TestReviewFloorLeavesOtherKindsTheirButtons(t *testing.T) {
+	yes := true
+	for name, tc := range map[string]struct {
+		ix     proto.Interaction
+		want   string
+		action string
+		answer proto.Resolution
+	}{
+		"question to publish": {buttonCard(proto.IxQuestion, func(ix *proto.Interaction) {
+			ix.ToolName, ix.Summary, ix.CanCancel, ix.NoHandBack = "artifact", "Publish the page", true, true
+			ix.Questions = []proto.Question{{Question: "Publish this page?", Options: []proto.QuestionOption{{Label: "Publish"}, {Label: "Cancel"}}}}
+		}), "o0 o1 dismiss", "o0", proto.Resolution{Answers: map[string]string{"Publish this page?": "Publish"}}},
+		"plan": {buttonCard(proto.IxPlan, func(ix *proto.Interaction) { ix.Plan = "1. Read it" }), "edits run? back", "edits",
+			proto.Resolution{Approve: &yes, Mode: "acceptEdits"}},
+		"terminal dialog": {buttonCard(proto.IxScreen, func(ix *proto.Interaction) {
+			ix.Dialog = &dialogwire.Dialog{Question: "Go on?", Options: []dialogwire.Option{{Key: "k1", Label: "Yes"}}}
+		}), "o0", "o0", proto.Resolution{Option: "k1"}},
+	} {
+		for _, ch := range []string{channel.Feishu, "examplechat"} {
+			plain, plainWaits, _ := ButtonAsk(i18n.En, tc.ix, channel.NewAsk(ch, tc.ix, buttonsAt), false, uiTool)
+			ix := tc.ix
+			ix.OutwardWrite, ix.RequiresReview = true, true
+			text, waits, got := ButtonAsk(i18n.En, ix, channel.NewAsk(ch, ix, buttonsAt), false, uiTool)
+			if text != plain || waits != plainWaits || ids(got) != tc.want {
+				t.Errorf("%s in %s: waits %v, buttons %q, text %q; want %q and %q", name, ch, waits, ids(got), text, tc.want, plain)
+				continue
+			}
+			if r, _, ok := ButtonPress(i18n.En, ch, ix, 0, false, uiTool, got.Token, tc.action, false); !ok || !reflect.DeepEqual(r, tc.answer) {
+				t.Errorf("%s in %s: %s was read as %+v, %v", name, ch, tc.action, r, ok)
+			}
+		}
+	}
+}
+
+// The review floor does not hide where a card is answered when that is not simply the app.
+func TestReviewFloorKeepsWhereACardIsAnswered(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(*proto.Interaction)
+		waits  bool
+	}{
+		"fields":        {func(ix *proto.Interaction) { ix.Fields = []proto.Field{{Key: "password"}} }, false},
+		"terminal only": {func(ix *proto.Interaction) { ix.TerminalOnly = true }, true},
+	} {
+		ix := buttonCard(proto.IxPermission, func(ix *proto.Interaction) {
+			ix.OutwardWrite, ix.MessagePreview = true, &proto.ApprovalMessagePreview{Body: "Hello", Truncated: true}
+			tc.change(ix)
+		})
+		for _, ch := range []string{channel.Feishu, "examplechat"} {
+			want, _ := channel.AskText(i18n.En, ix, channel.NewAsk(ch, ix, buttonsAt))
+			if text, waits, got := ButtonAsk(i18n.En, ix, channel.NewAsk(ch, ix, buttonsAt), false, uiTool); got != nil || waits != tc.waits || !strings.HasPrefix(text, want) {
+				t.Errorf("%s in %s: waits %v, buttons %q, text %q; want %q first", name, ch, waits, ids(got), text, want)
+			}
+		}
+	}
+}

@@ -30,13 +30,14 @@ type askButton struct {
 }
 
 // ButtonApprovable says whether a button in a channel may approve ix. It is channel.ReplyRefused, what the core turns
-// down from any channel, and on top of it what only the app may approve: a settings card (settingsCard, as
+// down from any channel, and on top of it what only the app may approve: a card to review in full
+// (botcard.PermissionNeedsFullReview), a settings card (settingsCard, as
 // ownercard.ClassifyOnly takes it, which leaves both to their own flows), a form or a secret, an extension's page, a
 // payment, an irreversible decision and one that needs the owner in person. An exact owner-action proposal may be
 // approved when its whole text is on the card. An outward or deleting action (ownercard.OnlyApproval) is the owner's
 // to allow, and it is the owner who presses.
 func ButtonApprovable(ix proto.Interaction, settingsCard bool, uiConfirmTool string) bool {
-	if settingsCard || channel.ReplyRefused(ix) {
+	if settingsCard || channel.ReplyRefused(ix) || botcard.PermissionNeedsFullReview(ix) {
 		return false
 	}
 	if _, apart := senderLines(ix); !apart {
@@ -57,7 +58,7 @@ func ButtonApprovable(ix proto.Interaction, settingsCard bool, uiConfirmTool str
 // that a yes typed for it reaches no earlier question (channel.Ask.Refused).
 func ButtonAsk(l i18n.Lang, ix proto.Interaction, a *channel.Ask, settingsCard bool, uiConfirmTool string) (text string, waits bool, ask *wire.ChannelAsk) {
 	text, waits = channel.AskText(l, ix, a)
-	if botport.ChannelHold(a.Channel, 0) != nil && ix.IsOutwardCard() {
+	if botport.ChannelHold(a.Channel, 0) != nil && ix.Kind == proto.IxPermission && ix.IsOutwardCard() {
 		defer func() {
 			if md := botcard.MessagePreviewMarkdown(l, ix.MessagePreview); md != "" {
 				text += "\n\n" + md
@@ -65,9 +66,6 @@ func ButtonAsk(l i18n.Lang, ix proto.Interaction, a *channel.Ask, settingsCard b
 				text += "\n\n" + botcard.EscapeMarkdown(ix.EditableText)
 			}
 		}()
-		if !botcard.OutwardBodyFullyVisible(ix) {
-			return channel.RefuseInApp(l, ix, a), true, nil
-		}
 	}
 	if !waits || a.Refused != "" {
 		return text, waits, nil
@@ -110,9 +108,6 @@ func drawnAsk(l i18n.Lang, ch string, ix proto.Interaction, step int) *wire.Chan
 // (of several, the one at step). Not ok: another card's or an earlier occurrence's token, or an action the card does
 // not have now. confirm is the sentence the owner has to confirm first. The caller has checked that the owner pressed.
 func ButtonPress(l i18n.Lang, ch string, ix proto.Interaction, step int, settingsCard bool, uiConfirmTool, token, action string, confirmed bool) (r proto.Resolution, confirm string, ok bool) {
-	if botport.ChannelHold(ch, 0) != nil && !botcard.OutwardBodyFullyVisible(ix) {
-		return r, "", false
-	}
 	if token != channel.AskToken(ch, ix.ID, ix.CreatedAt) || !ButtonApprovable(ix, settingsCard, uiConfirmTool) {
 		return r, "", false
 	}

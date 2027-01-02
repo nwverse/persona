@@ -657,7 +657,7 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 			// The card may not show the complete outgoing body, so this press
 			// must not record a decision. Return before consuming the card
 			// occurrence; the card stays pending for review in the app.
-			if permissionNeedsFullReview(ix) {
+			if botcard.PermissionNeedsFullReview(ix) {
 				return toast("warning", permissionReviewNote(l, ix))
 			}
 			if len(ix.Fields) > 0 {

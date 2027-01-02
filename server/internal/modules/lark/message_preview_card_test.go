@@ -161,8 +161,8 @@ func TestPermissionPreviewReviewGateCases(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := permissionNeedsFullReview(tc.ix); got != tc.want {
-				t.Fatalf("permissionNeedsFullReview = %v, want %v", got, tc.want)
+			if got := botcard.PermissionNeedsFullReview(tc.ix); got != tc.want {
+				t.Fatalf("botcard.PermissionNeedsFullReview = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -285,7 +285,7 @@ func TestPermissionReviewGateProperty(t *testing.T) {
 		case "full":
 			ix.MessagePreview = &proto.ApprovalMessagePreview{Channel: "larkx_send", Operation: "send", Body: "hello"}
 		}
-		blocked := permissionNeedsFullReview(ix)
+		blocked := botcard.PermissionNeedsFullReview(ix)
 		if want := ix.RequiresReview || !botcard.OutwardBodyFullyVisible(ix); blocked != want {
 			rt.Fatalf("blocked=%v want=%v ix=%+v", blocked, want, ix)
 		}
