@@ -487,7 +487,8 @@ func groundedActionSupportsCoordinates(op string) bool {
 }
 
 // callVisionGrounder invokes the injected grounder with a bounded timeout and an asynchronous wait so a stuck
-// grounder can never exceed the step or grounding deadline. No retry is attempted.
+// grounder can never exceed the step or grounding deadline. A panic from the injected grounder is recovered on the
+// worker goroutine and fails closed without leaking the panic value. No retry is attempted.
 func callVisionGrounder(ctx context.Context, g grounding.VisionGrounder, req grounding.GroundRequest) (grounding.GroundResult, string, string) {
 	if code := groundingContextCode(ctx.Err()); code != "" {
 		return grounding.GroundResult{}, code, "visual grounding timed out or was canceled"
@@ -495,11 +496,19 @@ func callVisionGrounder(ctx context.Context, g grounding.VisionGrounder, req gro
 	gctx, cancel := context.WithTimeout(ctx, groundingCallTimeout)
 	defer cancel()
 	type groundCallResult struct {
-		res grounding.GroundResult
-		err error
+		res      grounding.GroundResult
+		err      error
+		panicked bool
 	}
+	// A buffered channel keeps the recovery send from blocking even when the caller has already returned because
+	// gctx expired.
 	ch := make(chan groundCallResult, 1)
 	go func() {
+		defer func() {
+			if recover() != nil {
+				ch <- groundCallResult{panicked: true}
+			}
+		}()
 		res, err := g.Ground(gctx, req)
 		ch <- groundCallResult{res: res, err: err}
 	}()
@@ -510,6 +519,9 @@ func callVisionGrounder(ctx context.Context, g grounding.VisionGrounder, req gro
 		}
 		return grounding.GroundResult{}, controlCodeGroundingFailed, "visual grounding failed"
 	case out := <-ch:
+		if out.panicked {
+			return grounding.GroundResult{}, controlCodeGroundingFailed, "visual grounding failed"
+		}
 		if out.err != nil {
 			if code := groundingContextCode(out.err); code != "" {
 				return grounding.GroundResult{}, code, "visual grounding timed out or was canceled"

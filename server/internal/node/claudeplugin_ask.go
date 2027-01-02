@@ -29,7 +29,7 @@ func (n *Node) seePluginAsk(id, pane, text string) {
 
 func (n *Node) answerPluginAsk(id, pane, rev string, keys []string, k claude.PluginAskKeeper, plugin string) {
 	claude.AnswerPluginAskFlow(id, pane, rev, plugin, keys, k,
-		n.pluginAskSession, n.dialogScreen, n.paneIO().SendKeys, n.ForgetDialog,
+		n.pluginAskSession, n.DialogScreen, n.paneIO().SendKeys, n.ForgetDialog,
 		func() {
 			if n.events != nil {
 				n.events.Poke(true)
@@ -47,7 +47,7 @@ func (n *Node) pluginAskSession(id string) (pane string, pid int, dir, why strin
 			return a.Agent, a.PaneID, ok, v.OnAgentsList(id)
 		},
 		n.personaStartedSessionsOnly.Load,
-		func() bool { return n.startedByPersona(&proto.Session{SessionID: id}) },
+		func() bool { return n.publisher().StartedByPersona(&proto.Session{SessionID: id}) },
 		func() (int, string, bool) {
 			run, ok := n.claudeDirsOwner().SessionRun(id)
 			return run.RunPID(), run.RunStart(), ok
@@ -72,7 +72,7 @@ func (n *Node) pluginAskConfigDir(pid int) (string, bool) {
 
 func (n *Node) lookForPluginAsk(id string, a host.Agent) {
 	claude.LookForPluginAskFlow(id, a, n.pluginAskKeeper() != nil,
-		func(pane string, now time.Time) bool { return n.pluginAsks.Due(pane, now, paneDialogEvery) }, n.pluginAsks.DoneLooking, n.dialogScreen, n.seePluginAsk)
+		func(pane string, now time.Time) bool { return n.pluginAsks.Due(pane, now, paneDialogEvery) }, n.pluginAsks.DoneLooking, n.DialogScreen, n.seePluginAsk)
 }
 
 // pluginAskNode is the serving resident Node whose panes the keeper's InUse asks about.

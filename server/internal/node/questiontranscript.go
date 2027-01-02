@@ -15,11 +15,11 @@ type transcriptQuestion struct {
 	outstanding []string
 }
 
-// restoreQuestionFromTranscript recovers an attempt whose Node was replaced before it could keep the PreToolUse
+// RestoreQuestionFromTranscript recovers an attempt whose Node was replaced before it could keep the PreToolUse
 // pairing in memory. PermissionRequest still has no tool_use_id, but the transcript names the call and, when already
 // answered in the terminal, its tool_result. The return reports ambiguity: the caller hands that attempt back to the
 // terminal instead of waiting for a PostToolUse that may never come.
-func (n *Node) restoreQuestionFromTranscript(in hookInput, attempt string, now time.Time) bool {
+func (n *Node) RestoreQuestionFromTranscript(in hookwire.Input, attempt string, now time.Time) bool {
 	if attempt == "" {
 		return false
 	}
@@ -35,9 +35,9 @@ func (n *Node) restoreQuestionFromTranscript(in hookInput, attempt string, now t
 
 // questionFromTranscript finds one matching call in the current turns. More than one identical call is ambiguous:
 // even completed + outstanding does not say whether this resumed attempt is the old or the new one.
-func (n *Node) questionFromTranscript(in hookInput) transcriptQuestion {
-	f, err := n.file(string(in.SessionID))
-	if err != nil || n.refresh(string(in.SessionID), f) != nil {
+func (n *Node) questionFromTranscript(in hookwire.Input) transcriptQuestion {
+	f, err := n.files().Open(string(in.SessionID))
+	if err != nil || n.output().Refresh(string(in.SessionID), f) != nil {
 		return transcriptQuestion{}
 	}
 	items, _, _ := f.PageTurns(0, 2, 2000)

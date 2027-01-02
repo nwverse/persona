@@ -62,14 +62,15 @@ func (t HubStatusFrameType) Valid() bool {
 // WakeState describes the current hub wake stage and the suggested client retry
 // delay in whole seconds.
 type WakeState struct {
-	Stage             string `json:"stage"`
-	RetryAfterSeconds int    `json:"retry_after_seconds"`
+	Stage             WakeStage `json:"stage"`
+	RetryAfterSeconds int       `json:"retry_after_seconds"`
 }
 
 // WakingResponse is the standardized HTTP 503 JSON payload emitted when a hub
 // is starting up or waking from sleep.
 type WakingResponse struct {
 	Ready     bool      `json:"ready"`
+	Message   string    `json:"error,omitempty"`
 	Code      string    `json:"code"`
 	Retryable bool      `json:"retryable"`
 	Reason    string    `json:"reason,omitempty"`
@@ -81,6 +82,6 @@ type WakingResponse struct {
 type HubStatusPayload struct {
 	Type              HubStatusFrameType `json:"type"`
 	State             HubStatusState     `json:"state"`
-	Stage             string             `json:"stage"`
+	Stage             WakeStage          `json:"stage"`
 	RetryAfterSeconds int                `json:"retry_after_seconds"`
 }

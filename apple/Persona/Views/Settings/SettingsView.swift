@@ -18,7 +18,7 @@ struct SettingsView: View {
     @State private var confirmUnpair = false
     @State private var showPair = false
     #if os(iOS)
-    @State private var settingsFitsBeside = true
+    @State private var settingsFitsBeside: Bool?
     #endif
     @State private var search = ""
     @State private var activePage: AnyHashable?
@@ -42,10 +42,11 @@ struct SettingsView: View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("SettingsView")
         #endif
-        // By value, every page: in the split (the iPad's sheet & unfolded iPhone Duo) they open beside the list, not
-        // inside its column, through `settingsPath` (`SettingsListLink`, #12035).
+        // By value, every page: when wide enough for side-by-side split (landscape unfolded iPhone Duo & wide iPad)
+        // pages open beside the list through `settingsPath` (`SettingsListLink`, #12035); on narrower regular widths
+        // (unfolded iPhone Duo portrait & narrow iPad windows) `SplitNavigation` falls back to a full-width stack.
         SplitNavigation(path: Bindable(model).settingsPath, listKey: "settings.list", destinations: SettingsDestinations(),
-                        keepSidebarOpenWhenEmpty: true) {
+                        collapseToStackWhenNarrow: true) {
             Group {
                 #if os(iOS)
                 SettingsV2Home(search: $search, showPair: $showPair)
@@ -55,7 +56,6 @@ struct SettingsView: View {
             }
             #if os(iOS)
             .environment(\.settingsActivePage, activePage)
-            .environment(\.settingsSelectPage) { activePage = $0 }
             .modifier(PhoneSettingsPage())
             #endif
             .onChange(of: model.assistantManagerID) {
@@ -97,32 +97,30 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showPair) { PairView() }
         } empty: {
-            #if os(iOS)
-            if settingsFitsBeside {
-                SplitPlaceholder(symbol: Theme.Icon.settings, title: String(localized: "Settings"), message: String(localized: "Choose an item on the left."))
-                    .navigationBarTitleDisplayMode(.large)
-            } else {
-                Color.clear
-                    .themedPage()
-                    .toolbar {
-                        if shell != nil || inSheet {
-                            SheetClose(id: "settings-detail-close") {
-                                model.shellSettings = false
-                            }
-                        }
-                    }
-            }
-            #else
             SplitPlaceholder(symbol: Theme.Icon.settings, title: String(localized: "Settings"), message: String(localized: "Choose an item on the left."))
-            #endif
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.large)
+                #endif
         }
         #if os(iOS)
-        // Auto-select the first category ONLY when side-by-side split fits (`fitsBeside`), never on portrait overlay
-        // where collapsing the sidebar immediately hides the category list (P0-5).
-        .onGeometryChange(for: Bool.self) { SplitColumns.fitsBeside(width: $0.size.width) } action: { fitsBeside in
+        .environment(\.settingsSelectPage) { activePage = $0 }
+        .onChange(of: model.settingsPath.isEmpty) { _, isEmpty in
+            if isEmpty { activePage = nil }
+        }
+        // Auto-select the default category only when side-by-side split fits (`fitsBeside`) and `settingsPath` is empty,
+        // preserving existing pages across portrait ↔ landscape rotation.
+        .onGeometryChange(for: Bool?.self) { proxy in
+            proxy.size.width > 0 ? SplitColumns.fitsBeside(width: proxy.size.width) : nil
+        } action: { fitsBeside in
+            guard let fitsBeside else { return }
             settingsFitsBeside = fitsBeside
             if fitsBeside {
                 autoSelectDefaultPageIfNeeded(widthClass: widthClass)
+            }
+        }
+        .onChange(of: widthClass) { _, next in
+            if next == .regular, settingsFitsBeside == true {
+                autoSelectDefaultPageIfNeeded(widthClass: next)
             }
         }
         #endif
@@ -132,26 +130,21 @@ struct SettingsView: View {
     }
 
     #if os(iOS)
-    /// On regular-width split layouts (unfolded iPhone Duo landscape & iPad), automatically open the first category
-    /// when `settingsPath` is empty so the detail column immediately shows live Settings content instead of a blank
+    /// On regular-width side-by-side split layouts (unfolded iPhone Duo landscape & wide iPad), automatically open the
+    /// first category when `settingsPath` is empty so the detail column shows live Settings content instead of a blank
     /// placeholder (matching Web Settings).
     private func autoSelectDefaultPageIfNeeded(widthClass: UserInterfaceSizeClass?) {
-        guard widthClass == .regular, model.settingsPath.isEmpty else { return }
+        let hasDebugTarget: Bool
         #if DEBUG
-        let d = UserDefaults.standard
-        let hasDebugTarget = d.string(forKey: "openAssistantPage") != nil
-            || d.bool(forKey: "openStorage")
-            || d.bool(forKey: "openNotificationSettings")
-            || d.bool(forKey: "openMachines")
-            || d.bool(forKey: "openDevices")
-            || d.bool(forKey: "openHubUpdate")
-            || d.bool(forKey: "openManagers")
-            || d.bool(forKey: "openSentAsYou")
-            || d.bool(forKey: "openSkills")
-            || d.bool(forKey: "openExtensions")
-            || d.bool(forKey: "openChannels")
-        if hasDebugTarget { return }
+        hasDebugTarget = SettingsSplitLayout.hasDebugTarget(in: .standard)
+        #else
+        hasDebugTarget = false
         #endif
+        guard SettingsSplitLayout.shouldAutoSelectDefaultPage(
+            usesSideBySideSplit: widthClass == .regular && settingsFitsBeside == true,
+            pathIsEmpty: model.settingsPath.isEmpty,
+            hasDebugTarget: hasDebugTarget
+        ) else { return }
         let initial: SettingsPage = .models
         activePage = AnyHashable(initial)
         model.settingsPath = NavigationPath([initial])
@@ -585,15 +578,16 @@ private struct SettingsDestinations: ViewModifier {
     @Environment(\.shell) private var shell
     @Environment(\.settingsSheet) private var inSheet
     @Environment(\.splitDetail) private var split
+    @Environment(\.settingsSelectPage) private var selectPage
     #endif
 
     private func detailPage<V: View>(_ view: V) -> some View {
         #if os(iOS)
         view.splitDetailPage()
             .toolbar {
-                // On regular-width Settings sheets (especially expanded portrait overlay where the sidebar collapses),
-                // always provide a leading close button so the user is never trapped on a detail page (P0-5).
-                if (shell != nil || inSheet), split != nil {
+                // In side-by-side split, if the user hides the sidebar while viewing a first-level detail page,
+                // keep a leading close button so Settings can still be dismissed in one tap.
+                if SettingsSplitLayout.showsDetailCloseButton(presentedAsSheet: shell != nil || inSheet, split: split) {
                     SheetClose(id: "settings-detail-close") {
                         model.shellSettings = false
                     }
@@ -609,6 +603,11 @@ private struct SettingsDestinations: ViewModifier {
             .navigationDestination(for: SettingsPage.self) { page in
                 #if os(iOS)
                 detailPage(destination(page).modifier(PhoneSettingsPage(destination: page)))
+                    .onAppear {
+                        if model.settingsPath.count == 1 {
+                            selectPage?(AnyHashable(page))
+                        }
+                    }
                 #else
                 detailPage(destination(page))
                 #endif
@@ -2111,6 +2110,60 @@ extension View {
 /// opened anything; a `List(selection:)` instead cleared the paths links and launch switches set. The Bots page's rows
 /// that open an Agent's chat use it too (`PersonalAgentListView`): the Agent console has that page in a split's column.
 #if os(iOS)
+/// Pure width-adaptive layout contract for iOS Settings (`SettingsView` + `SplitNavigation(collapseToStackWhenNarrow: true)`).
+///
+/// - Side-by-side split activates only when `horizontalSizeClass == .regular` AND the container width satisfies
+///   `SplitColumns.fitsBeside(width:isPad:)` (e.g., unfolded iPhone Duo landscape ~951 pt or wide iPad >= 800 pt).
+/// - Narrower regular widths (unfolded iPhone Duo portrait ~669 pt, narrow regular iPad windows/sheets) and all
+///   compact widths (ordinary iPhone, folded iPhone Duo outer screen) render as a full-width single-column
+///   `NavigationStack`, avoiding portrait overlay blank panes while preserving `model.settingsPath` across rotations.
+enum SettingsSplitLayout {
+    static func usesSideBySideSplit(
+        isRegularWidth: Bool,
+        containerWidth: CGFloat?,
+        isPad: Bool
+    ) -> Bool {
+        guard isRegularWidth, let width = containerWidth, width > 0 else { return false }
+        return SplitColumns.fitsBeside(width: width, isPad: isPad)
+    }
+
+    static func shouldAutoSelectDefaultPage(
+        usesSideBySideSplit: Bool,
+        pathIsEmpty: Bool,
+        hasDebugTarget: Bool
+    ) -> Bool {
+        usesSideBySideSplit && pathIsEmpty && !hasDebugTarget
+    }
+
+    static func showsDetailCloseButton(presentedAsSheet: Bool, split: SplitDetail?) -> Bool {
+        guard presentedAsSheet, let split else { return false }
+        return split.isFirstPage && split.listHidden
+    }
+
+    #if DEBUG
+    static func hasDebugTarget(in defaults: UserDefaults) -> Bool {
+        defaults.string(forKey: "openAssistantPage") != nil
+            || defaults.bool(forKey: "openStorage")
+            || defaults.bool(forKey: "openNotificationSettings")
+            || defaults.bool(forKey: "openMachines")
+            || defaults.bool(forKey: "openDevices")
+            || defaults.bool(forKey: "openHubUpdate")
+            || defaults.bool(forKey: "openManagers")
+            || defaults.bool(forKey: "openSentAsYou")
+            || defaults.bool(forKey: "openSkills")
+            || defaults.bool(forKey: "openExtensions")
+            || defaults.bool(forKey: "openChannels")
+            || defaults.string(forKey: "openAppearance") != nil
+            || defaults.string(forKey: "openAbout") != nil
+            || defaults.bool(forKey: "openAgentSettings")
+            || defaults.bool(forKey: "openModelConfiguration")
+            || defaults.bool(forKey: "openModelLaunchers")
+            || defaults.string(forKey: "openModelLauncher") != nil
+            || defaults.string(forKey: "openLauncherPage") != nil
+    }
+    #endif
+}
+
 extension EnvironmentValues {
     @Entry var settingsActivePage: AnyHashable? = nil
     @Entry var settingsSelectPage: ((AnyHashable) -> Void)? = nil

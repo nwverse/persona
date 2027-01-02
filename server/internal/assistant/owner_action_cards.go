@@ -5,8 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"

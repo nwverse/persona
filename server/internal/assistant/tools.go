@@ -6,12 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
-	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	"github.com/nwverse/persona/server/internal/assistant/limitwait"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"os"
 	"slices"
 	"sort"
@@ -19,6 +13,12 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/limitwait"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/actionbatch"
 	"github.com/nwverse/persona/server/internal/agentprompt"
@@ -83,7 +83,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
@@ -96,7 +95,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/toolcaps"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -186,6 +184,9 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 		return proto.TextResult(err.Error(), true)
 	}
 	if res, refused := s.inboxAccess().ModelRefusal(ctx, call.MachineID, call.SessionID, "", call.Name); refused {
+		return res
+	}
+	if res, refused := autonomy.LiveToolRefusal(s.ext, call.Name, func() autonomy.TrustDecision { return s.autonomousCaller(ctx, call.MachineID, call.SessionID) }); refused {
 		return res
 	}
 	args := call.Arguments
@@ -363,7 +364,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "task_decided":
 		return s.toolTaskDecided(ctx, machine, self, args) // task_decided.go
 	case "task_review":
-		var outcome todobook.ReviewOutcome
+		var outcome todobook.ReviewVisibility
 		res, err := s.toolTaskReview(ctx, self, args, &outcome)
 		if err != nil {
 			return res, err
@@ -611,8 +612,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", err
 		}
 		a.Task = givenTask(a.RawTask)
-		markUnchanged := s.todos.marks.Unchanged(strings.TrimSpace(string(a.ResumeTodoID)))
-		var review resumeReview
+		markBasis := s.book().CanTakeUp(strings.TrimSpace(string(a.ResumeTodoID)))
+		var review todobook.ResumeReview
 		if a.Resume && self != "" && s.ensureTodosLoaded(ctx) == nil {
 			review = beginResumeReview(self)
 		}
@@ -671,7 +672,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				return "", err
 			}
 		}
-		var handoff *preparedHandoff
+		var handoff *todobook.PreparedHandoff
 		if replyWakeOmitted && a.Handoff == nil && self != "" {
 			if resolved, applied := s.resolveSendReplyWake(ctx, self, am.ID, c.SessionID, true, false, c); applied {
 				replyWake = resolved
@@ -690,7 +691,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 		}
 		var resume, resumeNote string
-		var resumeUndo, pendingReopenTodo, needsReopen = resumeTodoUndo{}, Todo{}, false
+		var resumeUndo, pendingReopenTodo, needsReopen = resumeTodoUndo{}, todobook.Todo{}, false
 		rollbackResume := func() {
 			if resumeUndo.todoID != "" {
 				s.rollbackResumeState(context.WithoutCancel(ctx), resumeUndo)
@@ -769,16 +770,16 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			rollbackResume()
 			return "", err
 		}
-		var inboxTodo Todo
+		var inboxTodo todobook.Todo
 		if source.InboxItem != "" {
 			var onTask bool
-			inboxTodo, onTask = s.todos.activeTodo([2]string{am.ID, c.SessionID})
-			mayLink := a.Task != nil || onTask && othersTask(c, inboxTodo, self) == nil
+			inboxTodo, onTask = s.book().ActiveTodo([2]string{am.ID, c.SessionID})
+			mayLink := a.Task != nil || onTask && todobook.OthersTask(c, inboxTodo, self) == nil
 			if needsReopen {
 				inboxTodo, mayLink = pendingReopenTodo, true
 			}
 			if handoff != nil {
-				inboxTodo, mayLink = s.todoNow(handoff.origin)
+				inboxTodo, mayLink = s.book().Now(handoff.Origin())
 			}
 			if exitText(a.Text) || !mayLink {
 				rollbackResume()
@@ -827,7 +828,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var desktop *proto.Session
 		var recipient *outboundonce.Recipient
 		if a.Task != nil {
-			current, _ := s.todos.activeTodo([2]string{am.ID, c.SessionID})
+			current, _ := s.book().ActiveTodo([2]string{am.ID, c.SessionID})
 			recipient, err = outboundonce.Bind(ctx, am, c, current.ID, resume != "", outboundonce.NewSessionLookup(s.session, s.fleetOn(), s.decoratedSession, s.sessions))
 			if err != nil {
 				return "", err
@@ -917,7 +918,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			agentTodo := id
 			if handoff != nil {
-				agentTodo = handoff.Target.TodoID
+				agentTodo = handoff.Task().Target.TodoID
 			}
 			if err := s.linkExistingTaskInbox(sctx, self, source, id, agentTodo, []SessionRef{{MachineID: am.ID, SessionID: c.SessionID}}); err != nil {
 				if task != nil && task.made && errors.Is(err, inboxlink.ErrClaimed) {
@@ -950,13 +951,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 		}
 		if handoff != nil {
-			wire, _ := json.Marshal(taskHandoffReceipt{
-				TodoID: assistantwire.TaskID(handoff.origin), ID: assistantwire.TaskHandoffReceiptID(handoff.ID), Head: handoff.Head, ArtifactRef: handoff.ArtifactRef, Check: handoff.Target.Check,
+			task := handoff.Task()
+			wire, _ := json.Marshal(todobook.TaskHandoffReceipt{
+				TodoID: assistantwire.TaskID(handoff.Origin()), ID: assistantwire.TaskHandoffReceiptID(task.ID), Head: task.Head, ArtifactRef: task.ArtifactRef, Check: task.Target.Check,
 			})
 			text = prompts.RenderTodoHandoff(prompts.TodoHandoff{
-				Text: text, ReceiptJSON: string(wire), Until: handoff.until.Format(time.RFC3339),
-				Stage: handoff.Stage, ArtifactRef: handoff.ArtifactRef, Summary: handoff.Summary,
-				Deliverables: handoff.Deliverables, OpenRisks: handoff.OpenRisks,
+				Text: text, ReceiptJSON: string(wire), Until: handoff.Until().Format(time.RFC3339),
+				Stage: task.Stage, ArtifactRef: task.ArtifactRef, Summary: task.Summary,
+				Deliverables: task.Deliverables, OpenRisks: task.OpenRisks,
 			})
 		}
 		// Adoption, effort changes and attachment preparation can all outlive the approved thread.
@@ -964,7 +966,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if err := recipient.Check(ctx, am, c); err != nil || recipient == nil {
 				return rpc.NotSent(err)
 			}
-			now, _ := s.todos.activeTodo([2]string{am.ID, c.SessionID})
+			now, _ := s.book().ActiveTodo([2]string{am.ID, c.SessionID})
 			return rpc.NotSent(recipient.CheckAssignment(now.ID, task.todo.ID))
 		}
 		priorEffort, priorPending := agentwait.PriorEffortSnapshot(c)
@@ -1050,7 +1052,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		inputID := ""
 		nextSendID := func() string { inputID = agentwait.FormatSendMsgID(wait > 0, randomHex(16)); return inputID }
 		if handoff != nil {
-			inputID = handoff.ID
+			inputID = handoff.Task().ID
 		} else {
 			nextSendID()
 		}
@@ -1101,7 +1103,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				return result, err
 			}
 			if resumeUndo.todoID != "" {
-				s.takeUpResumed(ctx, resumeUndo, markUnchanged)
+				s.takeUpResumed(ctx, resumeUndo, markBasis)
 			}
 			if resumeUndo.reopened != nil {
 				result = "Reopened " + resumeUndo.todoID + ". " + result
@@ -1149,30 +1151,24 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			if err != nil {
 				if northstar.ErrCode(err) == proto.CodeCompactFailed && !sendUnknown(err) {
-					return "", task.sendFailed(ctx, s, compensateEffort(compactFailed(c, am, err, false), false))
+					store, _ := s.store().(systemEventStore)
+					refusal := agentdelivery.KeepUnsentText(ctx, compactFailed(c, am, err, false),
+						s.canonical(machine), self, inputID, a.Text, store, s.relayCanExpandEvent)
+					return "", task.sendFailed(ctx, s, compensateEffort(refusal, false))
 				}
 				return "", task.sendFailed(ctx, s, compensateEffort(err, sendUnknown(err)))
 			}
 			if handoff != nil {
-				return finish(lctx, agentdelivery.HandoffSendReceipt(handoff.ID, handoff.origin, handoff.Target.Title, agentLabel(c), sent.Queued, sent.CompactAfterTurn)+
-					handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, todobook.ReviewParked))
+				return finish(lctx, agentdelivery.HandoffSendReceipt(handoff.Task().ID, handoff.Origin(), handoff.Task().Target.Title, agentLabel(c), sent.Queued, sent.CompactAfterTurn)+
+					handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.Origin(), todobook.ReviewParked))
 			}
-			if sent.CompactAfterTurn {
-				return finish(lctx, fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and its context is nearly full, so once "+
-					"the turn ends it is compacted with its own /compact and then reads the message.", agentLabel(c), am.Name)+
-					handed.said()+task.sent(ctx, s, a.Text))
-			}
-			if sent.Compacted {
+			reply := agentdelivery.LiveSendReceipt(agentLabel(c), am.Name, sent.CompactAfterTurn, sent.Compacted, sent.Queued) +
+				handed.said() + task.sent(ctx, s, a.Text)
+			if sent.Compacted && !sent.CompactAfterTurn {
 				s.compactionCycles.RecordCompaction(am.ID, c.SessionID, time.Now())
-				reply := fmt.Sprintf("Sent to %s on %s after compacting its nearly full context with its own /compact.",
-					agentLabel(c), am.Name) + handed.said() + task.sent(ctx, s, a.Text)
-				return finish(lctx, agentdelivery.AppendCheckpointHandoffAdvice(reply, &s.compactionCycles, am.ID, c.SessionID))
+				reply = agentdelivery.AppendCheckpointHandoffAdvice(reply, &s.compactionCycles, am.ID, c.SessionID)
 			}
-			if sent.Queued {
-				return finish(lctx, fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and reads the message once what it is doing now ends.",
-					agentLabel(c), am.Name)+handed.said()+task.sent(ctx, s, a.Text))
-			}
-			return finish(lctx, fmt.Sprintf("Sent to %s on %s.", agentLabel(c), am.Name)+handed.said()+task.sent(ctx, s, a.Text))
+			return finish(lctx, reply)
 		}
 		// Not running and not read-only: a branch nothing has started yet (node fork.go), or a node from before #4754
 		// that still resumes a stopped agent. Its node starts it first, which can take minutes and goes on if this call
@@ -1194,11 +1190,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "agent_modes": // adjusts a running agent's model, effort, or permission mode (agent_modes.go, #17863)
 		return s.toolAgentModes(ctx, machine, self, args)
 	case "agent_switch": // moves a running agent to another launcher and goes on with it (agent_switch.go, #5973)
-		sw := agentswitch.New(agentSwitchHost{s}, &s.switchQ)
-		return sw.AgentSwitch(ctx, machine, self, args)
+		return s.agentSwitch().AgentSwitch(ctx, machine, self, args)
 	case "agents_switch": // moves many running agents to another launcher at once (agents_switch.go, #6008)
-		sw := agentswitch.New(agentSwitchHost{s}, &s.switchQ)
-		return sw.AgentsSwitch(ctx, machine, self, args)
+		return s.agentSwitch().AgentsSwitch(ctx, machine, self, args)
 	case "agent_interrupt":
 		return s.toolAgentInterrupt(ctx, machine, self, args) // agent_control.go
 	case "agent_supervise":
@@ -1207,7 +1201,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolAgentTransfer(ctx, self, args) // agent_route.go: the App's Move to path
 	case "agent_archive", "agent_unarchive":
 		return reqbody.EachOf(args, "session_id", "session_ids", 50, func(one json.RawMessage) (string, error) {
-			return s.toolAgentArchive(ctx, machine, self, one, name == "agent_archive")
+			return s.archives().Tool(ctx, s.agentArchiveHost(), machine, self, one, name == "agent_archive")
 		}) // agent_archive_tools.go; session_ids (#36519)
 	case "agent_autoname":
 		return s.agentNaming().ToolAutoname(ctx, machine, self, args) // agentnaming/agent_naming_tool.go
@@ -1267,7 +1261,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err != nil {
 			return "", err
 		}
-		reviewsMayAsk := rolePipeline != nil && !rolePipeline.HoldReviews && s.trustsReviews(ctx, firstNonEmpty(targetTodo.Origin, self), targetTodo.InboxItem, false) // on instructions alone where nothing holds the Agent
+		reviewsMayAsk := rolePipeline != nil && !rolePipeline.HoldReviews && s.trustsPlan(ctx, self, &PlanTask{TodoID: targetTodo.ID}) // on instructions alone where nothing holds the Agent
 		intent.TodoID = targetTodo.ID
 		if _, err := s.checkPlanRepositoryDuplicateWarnings(ctx, []PlanTask{intent}, nil); err != nil {
 			return "", err
@@ -1362,10 +1356,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		callerCeiling, callerCeilingSource := s.callerCapabilityCeiling(ctx, machine, self, true)
 		decision := newPlacement(am.ID, "enforce")
-		ctx = context.WithValue(ctx, placementKey{}, decision)
+		ctx = withPlacement(ctx, decision)
 		var fit models.StartAgent
 		req := models.LaunchResolveReq{
-			Draft: draftIn, DraftFn: launchadapt.DraftFromAgentStart, EntryPoint: "agent_start", DescribePreset: true, TaskDispatch: s.collaborationRolesEnabled(ctx), Space: callerSpace, DirectionID: s.callerDirection(ctx, self), Target: &am, OutAgent: &fit, RequireLauncher: a.Pool != "", FailClosedReadonly: true, InheritFullAccessOverBareWorkspace: confirmed == nil && !targetReadonly && targetTodo.InboxItem == "" && s.callerRestrictions(ctx, s.canonical(machine), self) == (callerRestrictions{}), Caller: assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, Outbound: "allowed"},
+			Draft: draftIn, DraftFn: launchadapt.DraftFromAgentStart, EntryPoint: "agent_start", DescribePreset: true, TaskDispatch: s.collaborationRolesEnabled(ctx), Space: callerSpace, DirectionID: s.callerDirection(ctx, self), Target: &am, OutAgent: &fit, RequireLauncher: a.Pool != "", FailClosedReadonly: true, InheritFullAccessOverBareWorkspace: confirmed == nil && !targetReadonly && targetTodo.InboxItem == "" && s.callerRestrictions(ctx, s.canonical(machine), self, true) == (callerRestrictions{}), Caller: assistantwire.LaunchCallerInput{Ceiling: callerCeiling, CeilingSource: callerCeilingSource, Outbound: "allowed"},
 		}
 		resolved, tierChoice, err := s.models().ResolveLaunch(ctx, req)
 		// Resolve a failed default on the actual destination before confirmation.
@@ -1495,8 +1489,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Ultracode {
 			params["ultracode"] = true
 		}
-		picked := gated
-		launcher := s.models().StartLauncher(ctx, picked)
+		launcher := s.models().StartLauncher(ctx, gated)
 		s.models().ApplyResolvedToParams(sctx, resolved, params, fit)
 		companion := confirmed == nil && resolved.Host == "companion" && strings.TrimSpace(a.Host) == ""
 		prompt = agentprompt.ApplyAgyMode(fit.Agent, a.AgyMode, prompt)
@@ -1507,7 +1500,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if resolved.Sources.Capability == "launcher_default" && resolved.Capability != "readonly" && fit.AllowAll() && fit.StartMode(proto.ModeBypass) != "" {
 			params["permission_mode"] = "bypassPermissions"
 		}
-		rolepipeline.NameReviewMode(resolved, fit, params)
+		if err := rolepipeline.NameDirectMode(resolved, fit, launcher, params, s.callerRestrictions(ctx, s.canonical(machine), self).waking, func() bool { return targetTodo.ID != "" && s.planOnlyTodo(ctx, targetTodo) }, func() bool { return s.trustsPlan(ctx, self, &PlanTask{TodoID: targetTodo.ID}) }); err != nil {
+			return "", err
+		}
 		if !models.StartTakesEffort(fit.Agent) {
 			delete(params, "effort")
 		} else if _, set := params["effort"]; !set {
@@ -1671,7 +1666,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// fixed when the Agent starts, and linking it to the to-do afterwards does not reach them.
 		params["model_source"] = models.PlanModelSource(task.ID, "")
 		if startRun != nil {
-			if _, err := s.changeTaskRuntime(sctx, task.ID, func(_ *Todo, f stages.Follower) (bool, error) {
+			if _, err := s.changeTaskRuntime(sctx, task.ID, func(_ *todobook.Todo, f stages.Follower) (bool, error) {
 				return s.stages().StartSent(sctx, task.ID, startRun, f)
 			}); err != nil {
 				failBeforeStart(err.Error())
@@ -1762,7 +1757,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if startResultUnknown(err) {
 				// The node may already have the session and a running agent although the answer never came back:
 				// do not report failure (the model would start it again, duplicating the run).
-				return s.startedWithoutAnswer(autonomy.WithContentTaintContext(ctx, startTaint), decision, am, picked, fit.Snapshot, a.Cwd, note, expectID, knownIDs, task, told, params["tab_name"].(string), a.Prompt, startRun) + dups, nil
+				return s.startedWithoutAnswer(autonomy.WithContentTaintContext(ctx, startTaint), decision, am, gated, fit.Snapshot, a.Cwd, note, expectID, knownIDs, task, told, params["tab_name"].(string), a.Prompt, startRun) + dups, nil
 			}
 			if !reusingTodo {
 				if ferr := s.failAgentStartTodo(ctx, task.ID, clip(oneLine(err.Error()), 200), startRun); ferr != nil {
@@ -1852,19 +1847,19 @@ var agentStartAdoptRetry = 200 * time.Millisecond
 
 // resolveAgentStartTodo resolves explicit association or the unambiguous prompt fallback. Inferred IDs that are
 // unknown or outside this conversation's task scope are ignored; an explicit one is an authorization/state error.
-func (s *Service) resolveAgentStartTodo(ctx context.Context, self, explicit, prompt string) (Todo, error) {
+func (s *Service) resolveAgentStartTodo(ctx context.Context, self, explicit, prompt string) (todobook.Todo, error) {
 	explicit = strings.TrimSpace(explicit)
 	if explicit != "" {
 		t, err := s.taskTodoForConversation(ctx, self, explicit)
 		if err != nil {
-			return Todo{}, fmt.Errorf("todo_id: %w; no agent was started", err)
+			return todobook.Todo{}, fmt.Errorf("todo_id: %w; no agent was started", err)
 		}
 		if t.ClosedForGood() {
-			return Todo{}, fmt.Errorf("todo_id: %s is already done or cancelled; no agent was started", explicit)
+			return todobook.Todo{}, fmt.Errorf("todo_id: %s is already done or cancelled; no agent was started", explicit)
 		}
 		return t, nil
 	}
-	var candidates []Todo
+	var candidates []todobook.Todo
 	for _, id := range dispatchguard.PromptTodoIDs(prompt) {
 		if t, err := s.taskTodoForConversation(ctx, self, id); err == nil && !t.ClosedForGood() {
 			candidates = append(candidates, t)
@@ -1875,12 +1870,12 @@ func (s *Service) resolveAgentStartTodo(ctx context.Context, self, explicit, pro
 		for _, t := range candidates {
 			ids = append(ids, t.ID)
 		}
-		return Todo{}, fmt.Errorf("the prompt names several accessible todos (%s); pass todo_id explicitly; no agent was started", strings.Join(ids, ", "))
+		return todobook.Todo{}, fmt.Errorf("the prompt names several accessible todos (%s); pass todo_id explicitly; no agent was started", strings.Join(ids, ", "))
 	}
 	if len(candidates) == 1 {
 		return candidates[0], nil
 	}
-	return Todo{}, nil
+	return todobook.Todo{}, nil
 }
 
 // failAgentStartTodo records a definite no-start even if the caller's context was cancelled.
@@ -1891,22 +1886,12 @@ func (s *Service) failAgentStartTodo(ctx context.Context, id, reason string, run
 }
 
 // startResultUnknown: the answer to session.start never came back (the wait ran out or the link dropped while it
-// was out), though the node may already have built the session and launched the agent. An offline machine, a
-// missing one or a request the node refused is definite and stays an error; rpc.ErrDropped answers the same words
-// as rpc.ErrClosed (a relay passes them through), so the rpc.Error message form counts too.
-func startResultUnknown(err error) bool {
-	if p, ok := errors.AsType[*taskworkspace.Problem](err); ok {
-		return p.Code == "operation_unknown"
-	}
-	var re *rpc.Error
-	return nodeDelivered(err) != "none" && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
-		errors.Is(err, rpc.ErrClosed) || errors.As(err, &re) &&
-		(re.Message == rpc.ErrClosed.Error() || re.Code == proto.CodeStartOutcomeUnknown))
-}
+// was out), though the node may already have built the session and launched the agent.
+func startResultUnknown(err error) bool { return callerror.StartResultUnknown(err) }
 
 // linkStartedAgentTask attaches a confirmed session to its prepared task. If the user closed that card while the start
 // was in flight, retain the Agent on the done card for the close loop to retire, for answered and unknown starts alike.
-func (s *Service) linkStartedAgentTask(ctx context.Context, task Todo, m Device, cwd, sid, agent string, runs ...*db.TodoRun) (bool, error) {
+func (s *Service) linkStartedAgentTask(ctx context.Context, task todobook.Todo, m Device, cwd, sid, agent string, runs ...*db.TodoRun) (bool, error) {
 	err := s.linkPreparedAgentTask(ctx, task, m, cwd, sid, agent, runs...)
 	if err == nil {
 		s.retractStartUnknown(ctx, task.ID)
@@ -1922,38 +1907,8 @@ func (s *Service) linkStartedAgentTask(ctx context.Context, task Todo, m Device,
 	return true, nil
 }
 
-// sendUnknown reports whether a failed node write may have taken effect. An explicit delivery result takes
-// precedence over the transport's words. An uncoded error relayed across the bus keeps only its message.
-func sendUnknown(err error) bool {
-	if _, ok := errors.AsType[*completedNodeWriteError](err); ok {
-		return true // a later validation error describes a different operation
-	}
-	if err == nil || errors.Is(err, rpc.ErrNotSent) {
-		return false
-	}
-	if _, ok := errors.AsType[*toolnodewait.SilentError](err); ok {
-		return true // the request went out and no answer came back in time (tool_node_wait.go)
-	}
-	switch nodeDelivered(err) {
-	case "none":
-		return false
-	case "unknown", "yes":
-		return true
-	}
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		if re.Code != "" {
-			return re.Code == devicewire.CodeDeadline || re.Code == devicewire.CodeNodeClosed
-		}
-		return noSendAnswer(re.Message)
-	}
-	return startResultUnknown(err) || noSendAnswer(err.Error())
-}
-
-// Only the transport's complete, canonical message substitutes for a lost Go error type.
-func noSendAnswer(message string) bool {
-	return message == context.DeadlineExceeded.Error() || message == context.Canceled.Error() || message == rpc.ErrClosed.Error()
-}
+// sendUnknown reports whether a failed node write may have taken effect.
+func sendUnknown(err error) bool { return callerror.SendUnknown(err) }
 
 // A node already answered a write successfully, but the manager could not validate or decode the answer.
 // Keep the original error for diagnostics without turning it into permission to send again.
@@ -1981,10 +1936,7 @@ func afterNodeWrite(method string, err error) error {
 }
 
 // nodeMayHaveTaken counts only a delivery the node itself marked as possible or confirmed.
-func nodeMayHaveTaken(err error) bool {
-	d := nodeDelivered(err)
-	return d == "unknown" || d == "yes"
-}
+func nodeMayHaveTaken(err error) bool { return callerror.MayHaveTaken(err) }
 
 func nodeDelivered(err error) string { return callerror.Delivered(err) }
 
@@ -1994,7 +1946,7 @@ var liveSendWait = 90 * time.Second
 
 // Unconfirmed starts can use the legacy adoption heuristic. Confirmed
 // replacements require an exact session match before reaching this fallback.
-func (s *Service) startedWithoutAnswer(ctx context.Context, decision *placement, m Device, launcher, launcherKind, cwd, note, expectID string, knownIDs map[string]bool, task Todo, told, requestedName, nameFrom string, run *db.TodoRun) string {
+func (s *Service) startedWithoutAnswer(ctx context.Context, decision *placement, m Device, launcher, launcherKind, cwd, note, expectID string, knownIDs map[string]bool, task todobook.Todo, told, requestedName, nameFrom string, run *db.TodoRun) string {
 	confirmed := func(sess proto.Session, source string) string {
 		// The machine confirmed this identity even if linking its task fails.
 		s.autonomyEngine().SetSessionContentTaint(s.canonical(m.ID), sess.SessionID, autonomy.ContentTaintFromContext(ctx), time.Now())
@@ -2019,8 +1971,8 @@ func (s *Service) startedWithoutAnswer(ctx context.Context, decision *placement,
 	return s.pendingAgentStart(ctx, task, m, cwd, note)
 }
 
-func (s *Service) pendingAgentStart(ctx context.Context, task Todo, m Device, cwd, note string) string {
-	current, ok := s.todoNow(task.ID)
+func (s *Service) pendingAgentStart(ctx context.Context, task todobook.Todo, m Device, cwd, note string) string {
+	current, ok := s.book().Now(task.ID)
 	closed := ok && current.DoneAt != nil
 	if !closed {
 		s.signal(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigUnjudged, Key: "start-unknown@" + task.ID, Detail: relay.StartUnknownDetail})
@@ -2078,9 +2030,6 @@ type question struct {
 	releaseCheck *time.Timer
 }
 
-// errUserSpoke is what ask returns for a question withdrawn because the user wrote in the conversation.
-var errUserSpoke = errors.New("the user wrote in the conversation")
-
 // questions are the questions out to the user, by interaction id: they go to the hub in the snapshot.
 type questions struct {
 	mu       sync.Mutex
@@ -2104,8 +2053,8 @@ func (b *questions) OwnQuestionOut(machine, id string) bool {
 
 func (s *Service) reserveDecision(ctx context.Context, id, todo string, i *decisionbrief.Intent) (func(), error) {
 	s.loadAskLater(ctx)
-	t, _ := s.todoNow(todo)
-	v := cmp.Or(t.Supervision, &Supervision{})
+	t, _ := s.book().Now(todo)
+	v := cmp.Or(t.Supervision, &todobook.Supervision{})
 	*i = i.In(ctx, v.Round)
 	s.questions.mu.Lock()
 	err := s.questions.cards.Reserve(id, *i, time.Now())
@@ -2204,7 +2153,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 		return text, err
 	}
 	r, err := s.Ask(ctx, ix)
-	if errors.Is(err, errUserSpoke) {
+	if errors.Is(err, cardanswer.ErrUserSpoke) {
 		return prompts.RenderQuestionUserSpoke(), nil
 	}
 	if errors.Is(err, errWithdrawnByOrigin) {
@@ -2297,7 +2246,7 @@ func (s *Service) Ask(ctx context.Context, ix proto.Interaction) (proto.Resoluti
 		reason := q.withdrawnReason
 		s.questions.mu.Unlock()
 		if spoke && r.Dismiss && r.Reason == proto.DismissedInChat { // not an answer that got in first
-			return r, errUserSpoke
+			return r, cardanswer.ErrUserSpoke
 		}
 		if withdrawn && r.Cancel {
 			r.Reason = reason
@@ -2946,7 +2895,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 					"e.g. herdr's bare resume after a restart, so not on %s; agent_switch to %s brings it back)", c.Launcher, c.Launcher)
 			}
 		}
-		if to := agentswitch.New(agentSwitchHost{s}, &s.switchQ).QueuedLauncher(r.m.ID, c.SessionID); to != "" { // agents_switch queued it for the end of its turn
+		if to := s.agentSwitch().QueuedLauncher(r.m.ID, c.SessionID); to != "" { // agents_switch queued it for the end of its turn
 			fmt.Fprintf(&b, " · switch_queued=%s", to)
 		}
 		if reset, ok := limitwait.UsageLimitReset(c); ok { // stopped on its subscription's usage limit (limitwait)

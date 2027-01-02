@@ -10,12 +10,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 )
 
-// age makes the path transcriptPath found for id older than pathRecheck, so the next lookup looks again.
+// age makes the path transcriptPath found for id older than stream.PathRecheck, so the next lookup looks again.
 func age(n *Node, id string) {
 	n.mu.Lock()
-	n.localTranscripts.Paths().SetTimestamp(id, time.Now().Add(-2*pathRecheck))
+	n.localTranscripts.Paths().SetTimestamp(id, time.Now().Add(-2*stream.PathRecheck))
 	n.mu.Unlock()
 }
 
@@ -27,7 +29,7 @@ func TestTranscriptPathKeepsAFoundRolloutWithoutReadingProjects(t *testing.T) {
 	const thread = "0e000000-0000-4000-8000-0000000000a1"
 	writeTranscript(t, home, "/work/other", "0e000000-0000-4000-8000-0000000000a2", time.Now())
 	writeMetaRollout(t, n.traexHome(), thread, `{"id":"`+thread+`","cwd":"/work/app","source":"cli"}`, time.Now())
-	want := rolloutPath(n.traexHome(), thread)
+	want := codexhistory.RolloutPath(n.traexHome(), thread)
 	if got := n.TranscriptPath(thread); got != want || want == "" {
 		t.Fatalf("first lookup %q, want the rollout %q", got, want)
 	}
@@ -63,10 +65,10 @@ func TestTranscriptPathOfARolloutAgentReadsNoProjects(t *testing.T) {
 	seedLiveAgent(n, codex, host.Agent{Agent: "codex"})
 	seedLiveAgent(n, gone, host.Agent{Agent: traexAgent})
 	before := n.projectGlobs.Load()
-	if got, want := n.TranscriptPath(traex), rolloutPath(n.traexHome(), traex); got != want || want == "" {
+	if got, want := n.TranscriptPath(traex), codexhistory.RolloutPath(n.traexHome(), traex); got != want || want == "" {
 		t.Fatalf("compatible CLI thread: %q, want %q", got, want)
 	}
-	if got, want := n.TranscriptPath(codex), rolloutPath(n.codexHome(), codex); got != want || want == "" {
+	if got, want := n.TranscriptPath(codex), codexhistory.RolloutPath(n.codexHome(), codex); got != want || want == "" {
 		t.Fatalf("Codex thread: %q, want %q", got, want)
 	}
 	if got := n.TranscriptPath(gone); got != "" {
@@ -86,13 +88,13 @@ func TestTranscriptPathFollowsContinuationForRolloutAgent(t *testing.T) {
 	// coarse clock, up to a tick behind time.Now(), so the continuation written next read as the older file (#7381).
 	writeRollout(t, home, thread, "/work/app", time.Now(), time.Now().Add(-time.Hour))
 	seedLiveAgent(n, thread, host.Agent{Agent: "codex"})
-	base := rolloutPath(n.codexHome(), thread)
+	base := codexhistory.RolloutPath(n.codexHome(), thread)
 	if got := n.TranscriptPath(thread); got != base || base == "" {
 		t.Fatalf("cached base = %q, want %q", got, base)
 	}
 	path := strings.TrimSuffix(base, ".jsonl") + "_" + continuationSegment + ".jsonl"
 	continuationFixture(t, path, thread, "")
-	expireRollouts(n.codexHome(), true)
+	codexhistory.Expire(n.codexHome(), true)
 	age(n, thread)
 	before := n.projectGlobs.Load()
 	if got := n.TranscriptPath(thread); got != path {
@@ -117,12 +119,12 @@ func TestSessionListOfParkedRolloutRowsReadsProjectsOnce(t *testing.T) {
 		seedLiveAgent(n, id, host.Agent{Agent: traexAgent, AgentStatus: "offline"})
 		ids = append(ids, id)
 	}
-	n.sessionList(context.Background(), false) // finds every path
+	n.listing().List(context.Background(), false) // finds every path
 	for _, id := range ids {
 		age(n, id)
 	}
 	before := n.projectGlobs.Load()
-	n.sessionList(context.Background(), false)
+	n.listing().List(context.Background(), false)
 	if read := n.projectGlobs.Load() - before; read > 2 {
 		t.Fatalf("a list of %d parked rollout rows read the projects directories %d times, want at most 2 (the offline scan)", len(ids), read)
 	}

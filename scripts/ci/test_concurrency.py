@@ -119,7 +119,7 @@ class ConcurrencyTests(unittest.TestCase):
 
     def test_heavy_matrices_keep_all_shards_with_bounded_parallelism(self):
         for filename, job, maximum, size in [('server-test.yml', 'server', 8, 8),
-                                              ('android-test.yml', 'android', 33, 33),
+                                              ('android-test.yml', 'android', 39, 39),
                                               ('core-test.yml', 'core', 3, 3),
                                               ('scripts-tests.yml', 'scripts', 12, 12),
                                               ('runtimes-test.yml', 'runtimes', 9, 9)]:
@@ -146,20 +146,38 @@ class ConcurrencyTests(unittest.TestCase):
     def test_core_workflow_saves_cargo_cache_on_main_push_and_dispatch(self):
         job = workflow('core-test.yml')['jobs']['core']
         self.assertEqual(job['strategy']['matrix']['lane'], ['host', 'harmony', 'release'])
+        self.assertEqual(job['env']['CARGO_INCREMENTAL'], '0')
         steps = job['steps']
         cargo_env = next(step for step in steps if step.get('id') == 'cargo-env')
         self.assertIn('${CARGO_HOME:-$HOME/.cargo}', cargo_env['run'])
-        restore = next(step for step in steps if step.get('name') == 'Restore Cargo caches')
-        save = next(step for step in steps if step.get('name') == 'Save Cargo caches')
+        restore_idx, restore = next((i, step) for i, step in enumerate(steps) if step.get('name') == 'Restore Cargo caches')
+        trim_idx, trim = next((i, step) for i, step in enumerate(steps) if step.get('name') == 'Trim Cargo target cache')
+        save_idx, save = next((i, step) for i, step in enumerate(steps) if step.get('name') == 'Save Cargo caches')
+        self.assertLess(restore_idx, trim_idx)
+        self.assertLess(trim_idx, save_idx)
+        expected_key = (
+            "core-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-"
+            "${{ hashFiles('native/app-core/Cargo.lock', 'native/app-core/rust-toolchain.toml') }}"
+        )
+        self.assertEqual(restore['with']['key'], expected_key)
+        self.assertNotIn('crates/**', restore['with']['key'])
+        self.assertEqual(
+            restore['with']['restore-keys'].strip(),
+            'core-cargo-v3-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-',
+        )
+        self.assertIn('scripts/ci/trim-cargo-cache.py', trim['run'])
+        self.assertIn('--workspace native/app-core', trim['run'])
+        self.assertIn('--target-dir native/app-core/target', trim['run'])
         for step in (restore, save):
             self.assertIn('${{ steps.cargo-env.outputs.cargo_home }}/registry/index', step['with']['path'])
             self.assertIn('${{ steps.cargo-env.outputs.cargo_home }}/registry/cache', step['with']['path'])
             self.assertNotIn('~/.cargo', step['with']['path'])
-        cond = save['if']
-        self.assertIn("github.event_name == 'workflow_dispatch'", cond)
-        self.assertIn("github.event_name == 'push'", cond)
-        self.assertIn("github.ref == 'refs/heads/main'", cond)
-        self.assertIn("steps.cargo-cache.outputs.cache-hit != 'true'", cond)
+        for step in (trim, save):
+            cond = step['if']
+            self.assertIn("github.event_name == 'workflow_dispatch'", cond)
+            self.assertIn("github.event_name == 'push'", cond)
+            self.assertIn("github.ref == 'refs/heads/main'", cond)
+            self.assertIn("steps.cargo-cache.outputs.cache-hit != 'true'", cond)
 
     def test_core_sh_lanes_partition_all_checks_disjointly_and_harmony_host_concurrency(self):
         with tempfile.TemporaryDirectory(prefix='persona-core-sh-') as tmp:
@@ -460,6 +478,7 @@ class ConcurrencyTests(unittest.TestCase):
         restore_keys = [s['with']['key'] for s in linux_steps if s.get('uses') == 'actions/cache/restore@v4']
         self.assertTrue(any('server-go-mod-v2-' in k for k in restore_keys), restore_keys)
         self.assertTrue(any('web-node-modules-v1-' in k for k in restore_keys), restore_keys)
+        self.assertTrue(any('desktop-electron-cache-v1-' in k for k in restore_keys), restore_keys)
         desktop_step = next(s for s in linux_steps if s.get('name') == 'Desktop checks')
         self.assertEqual(desktop_step['run'], 'scripts/ci/desktop.sh')
         web_step = next(s for s in linux_steps if s.get('name') == 'Build the web client for the desktop smoke')
@@ -471,6 +490,75 @@ class ConcurrencyTests(unittest.TestCase):
             and s.get('with', {}).get('name') == 'persona-desktop-web-dist'
         )
         self.assertIn('!inputs.linux_only', upload_dist['if'])
+
+    def test_desktop_electron_cache_uses_readonly_restore_and_main_only_save(self):
+        desktop_wf = workflow('desktop-test.yml')
+        raw_text = (ROOT / '.github/workflows/desktop-test.yml').read_text()
+        self.assertNotIn('actions/cache@', raw_text)
+        expected_key = (
+            "desktop-electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-"
+            "${{ hashFiles('desktop/package-lock.json') }}"
+        )
+        expected_paths = {
+            'linux': '~/.cache/electron',
+            'macos': '~/Library/Caches/electron',
+            'windows': '~/AppData/Local/electron/Cache',
+        }
+        for job_name, expected_path in expected_paths.items():
+            steps = desktop_wf['jobs'][job_name]['steps']
+            restore_idx, restore = next(
+                (i, s) for i, s in enumerate(steps)
+                if s.get('uses') == 'actions/cache/restore@v4'
+                and s.get('id') == 'electron-cache'
+            )
+            smoke_idx = next(i for i, s in enumerate(steps) if s.get('id') == 'desktop-smoke')
+            save_idx, save = next(
+                (i, s) for i, s in enumerate(steps)
+                if s.get('uses') == 'actions/cache/save@v4'
+                and s.get('name') == 'Save Electron binary cache'
+            )
+            self.assertLess(restore_idx, smoke_idx)
+            self.assertLess(smoke_idx, save_idx)
+            self.assertEqual(restore['with']['path'], expected_path)
+            self.assertEqual(restore['with']['key'], expected_key)
+            self.assertNotIn('restore-keys', restore['with'])
+            self.assertEqual(save['with']['path'], expected_path)
+            self.assertEqual(save['with']['key'], '${{ steps.electron-cache.outputs.cache-primary-key }}')
+            save_if = save['if']
+            self.assertIn("github.ref == 'refs/heads/main'", save_if)
+            self.assertIn("github.event_name == 'workflow_dispatch' || github.event_name == 'push'", save_if)
+            self.assertIn("steps.electron-cache.outputs.cache-hit != 'true'", save_if)
+            self.assertNotIn("outcome == 'failure'", save_if)
+            if job_name == 'linux':
+                self.assertIn('success()', save_if)
+            else:
+                package_idx = next(i for i, s in enumerate(steps) if s.get('id') == 'desktop-package')
+                self.assertLess(package_idx, save_idx)
+                self.assertIn('!cancelled()', save_if)
+                self.assertIn("steps.desktop-package.outcome == 'success'", save_if)
+                if job_name == 'macos':
+                    self.assertNotIn('steps.desktop-smoke.outcome', save_if)
+                else:
+                    self.assertIn("steps.desktop-smoke.outcome == 'success'", save_if)
+
+        update_steps = desktop_wf['jobs']['update']['steps']
+        update_restore_idx, update_restore = next(
+            (i, s) for i, s in enumerate(update_steps)
+            if s.get('uses') == 'actions/cache/restore@v4'
+            and s.get('name') == 'Restore Electron binary cache'
+        )
+        update_test_idx = next(i for i, s in enumerate(update_steps) if s.get('name') == 'Update test')
+        self.assertLess(update_restore_idx, update_test_idx)
+        self.assertEqual(update_restore['with']['path'], '${{ matrix.electron_cache }}')
+        self.assertEqual(update_restore['with']['key'], expected_key)
+        self.assertNotIn('restore-keys', update_restore['with'])
+        self.assertFalse(any(s.get('uses') == 'actions/cache/save@v4' for s in update_steps))
+        matrix_paths = {entry['name']: entry['electron_cache'] for entry in desktop_wf['jobs']['update']['strategy']['matrix']['include']}
+        self.assertEqual(matrix_paths, {
+            'Linux': '~/.cache/electron',
+            'macOS': '~/Library/Caches/electron',
+            'Windows': '~/AppData/Local/electron/Cache',
+        })
 
     def test_desktop_web_sh_reuses_preinstalled_node_modules_and_builds_bundle_directly(self):
         with tempfile.TemporaryDirectory(prefix='persona-desktop-web-sh-') as tmp:

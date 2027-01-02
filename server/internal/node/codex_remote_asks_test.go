@@ -38,12 +38,6 @@ func codexRemoteAskFixture(t *testing.T) (*Node, *fakeHub, *codexdriver.Server, 
 	return n, hub, f, c, id
 }
 
-func (h *fakeHub) answers(f func(proto.Interaction) proto.Resolution) {
-	h.mu.Lock()
-	h.answer = f
-	h.mu.Unlock()
-}
-
 func codexRemoteAskAnswer(t *testing.T, hub *fakeHub, f *codexdriver.Server, c *codexdaemon.Remote, m agentexec.CodexMessage, res proto.Resolution) (proto.Interaction, map[string]any) {
 	t.Helper()
 	hub.answers(func(proto.Interaction) proto.Resolution { return res })
@@ -403,8 +397,8 @@ func TestCodexRemotePlanDismissedOnComputerActivity(t *testing.T) {
 				params["item"] = map[string]any{"type": "userMessage", "id": "computer-input"}
 			}
 			codexRemoteAskEvent(c, method, params)
-			waitFor(t, "plan card withdrawn", func() bool { return !n.activeAsks.Active(id) })
-			if n.activeAsks.Active(id) {
+			waitFor(t, "plan card withdrawn", func() bool { return !n.flow.Asks().Active(id) })
+			if n.flow.Asks().Active(id) {
 				t.Fatal("computer activity retained the old plan")
 			}
 			yes := true
@@ -452,7 +446,7 @@ func TestCodexRemotePlanRechecksDaemonBeforeContinuation(t *testing.T) {
 			})
 			codexRemotePendingPlan(t, c, hub)
 			waitFor(t, "plan history checked", func() bool { return len(read) == 1+tc.wantPrepare })
-			waitFor(t, "plan decision finished", func() bool { return !n.activeAsks.Active(id) })
+			waitFor(t, "plan decision finished", func() bool { return !n.flow.Asks().Active(id) })
 			if f.Count("thread/prepareApprovedPlan") != tc.wantPrepare || f.Count("turn/start") != 0 || f.Count("turn/steer") != 0 {
 				t.Fatal("stale plan executed")
 			}

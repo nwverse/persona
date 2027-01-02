@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
 	"slices"
 	"strings"
 	"time"
@@ -26,6 +25,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -127,10 +128,10 @@ func (n *Node) runtimeEvent(h *runtimeowner.Conn, event string, params json.RawM
 		if n.peer != nil {
 			scopeKey := n.runtimeTrackKey(h, pushGen, p.SessionID)
 			allow := func() bool { return n.runtimes.OwnsAtGen(h, p.SessionID, pushGen) }
-			raw := n.echoedRawOwned(scopeKey, h.Serial(), pushGen, params, "items", allow) // echo.go
+			raw := n.messages().RawOwned(scopeKey, h.Serial(), pushGen, params, "items", allow) // echo.go
 			raw = n.toolViews.attachRawOwnedChecked(scopeKey, h.Serial(), pushGen, raw, "items", true, allow)
 			raw = n.ttft.annotateRawOwnedChecked(scopeKey, h.Serial(), pushGen, raw, "items", true, allow)
-			raw = markTextLangRaw(raw, "items")
+			raw = stream.MarkTextLangRaw(raw, "items")
 			if !allow() {
 				return
 			}
@@ -173,7 +174,7 @@ func (n *Node) runtimeEvent(h *runtimeowner.Conn, event string, params json.RawM
 		n.runtimeLiveEvent(h, params)
 	case "interaction.cancel":
 		if n.peer != nil {
-			_ = n.peer.Notify("interaction.cancel", n.activeAskTable().CancelNotice(params))
+			_ = n.peer.Notify("interaction.cancel", n.flow.Asks().CancelNotice(params))
 		}
 	}
 }
@@ -186,14 +187,14 @@ func normalizeRuntimeSessions(h *runtimeowner.Conn, list []proto.Session) []prot
 }
 
 func (n *Node) normalizeRuntimeSessionsWithForkDenied(h *runtimeowner.Conn, list []proto.Session, forkDenied map[string]bool) ([]proto.Session, runtimeowner.RowNotes) {
-	return n.normalizeRuntimeRowsWithForkDenied(h, list, h.RuntimePreviews(), forkDenied)
+	return n.NormalizeRuntimeRowsWithForkDenied(h, list, h.RuntimePreviews(), forkDenied)
 }
 
 // normalizeRuntimeRows keeps the sessions a runtime may list (valid ids, once each) and fills what the apps expect:
 // the agent and its label, the space kind (the runtime's id). It works in place: the rows kept are list's first ones,
 // in list's own array, the rest cleared, so list is the caller's to give up. Rows share read-only capabilities when equal.
 func normalizeRuntimeRows(h *runtimeowner.Conn, list []proto.Session, preview func(id, text string) string) []proto.Session {
-	rows, notes := (*Node)(nil).normalizeRuntimeRowsWithForkDenied(h, list, preview, nil)
+	rows, notes := (*Node)(nil).NormalizeRuntimeRowsWithForkDenied(h, list, preview, nil)
 	h.Note(notes)
 	return rows
 }
@@ -204,7 +205,7 @@ func normalizeRuntimeRows(h *runtimeowner.Conn, list []proto.Session, preview fu
 
 // noteLocked keeps what h's rows said beside themselves. Callers hold h.mu.
 
-func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeowner.Conn, list []proto.Session, preview func(id, text string) string, forkDenied map[string]bool) (rows []proto.Session, notes runtimeowner.RowNotes) {
+func (n *Node) NormalizeRuntimeRowsWithForkDenied(h *runtimeowner.Conn, list []proto.Session, preview func(id, text string) string, forkDenied map[string]bool) (rows []proto.Session, notes runtimeowner.RowNotes) {
 	var prevUpdated map[string]time.Time
 	hasZeroUpdated := slices.ContainsFunc(list, func(s proto.Session) bool { return s.UpdatedAt.IsZero() })
 	at := h.Facts()
@@ -224,7 +225,7 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeowner.Conn, list []p
 	hostRuntime := rt == paseoRuntimeID || rt == cindyRuntimeID || rt == t3code.RuntimeID || (rt == orcaRuntimeID && !daemon)
 	panesMap := map[string]string{}
 	rows = runtimeextras.NormalizeRuntimeRows(
-		list, panesMap, prevUpdated, rt, agent, label, agyProfilePrefix, cursorAgent, paseoRuntimeID, subagentSep,
+		list, panesMap, prevUpdated, rt, agent, label, agyProfilePrefix, cursorAgent, paseoRuntimeID, stream.SubagentSep,
 		daemon, ownWorkspaces, hostRuntime, noSendReason,
 		caps.Send, caps.Interrupt, caps.Assistant, caps.SupervisionPolicy, caps.Close, caps.ReversibleClose,
 		caps.Rename, caps.Rewind, caps.Fork, caps.QueueEdit, caps.QueueSendNow, caps.RemoteAgent, caps.Modes,
@@ -236,7 +237,7 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeowner.Conn, list []p
 			state, ok := n.state.PersonaStart(id)
 			return state.Launcher(), ok
 		},
-		n.runtimeQuotaScope, preview, snippet,
+		n.runtimeQuotaScope, preview, metadata.Snippet,
 		maxRuntimeSubagents, maxRuntimeBackground, agyBackgroundEndedLimit,
 		agyStopped,
 		func(id string, cause proto.StopCause) {
@@ -416,7 +417,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeowner.Conn, params json
 		}
 	}
 	res, ok, err := n.ask(ctx, ix)
-	if errors.Is(err, errNodeGone) {
+	if errors.Is(err, hooks.ErrDisconnected) {
 		return nil, &rpc.Error{Message: "node going away", Code: "node_gone"}
 	}
 	if err != nil {
@@ -432,7 +433,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeowner.Conn, params json
 	if err != nil || roRechecked {
 		return res, err
 	}
-	if ix.Kind == proto.IxPlan && h.Traits().PlansHere && !h.IsDaemon() && !strings.Contains(ix.SessionID, subagentSep) {
+	if ix.Kind == proto.IxPlan && h.Traits().PlansHere && !h.IsDaemon() && !strings.Contains(ix.SessionID, stream.SubagentSep) {
 		if isGuest, _, _, _, _ := n.guests(nil).Resolve(ix.SessionID, cmp.Or(sessionCwd, ix.Cwd)); isGuest {
 			h.ClearPendingPlanMode(ix.SessionID)
 			return proto.Resolution{Dismiss: true}, nil
@@ -491,7 +492,7 @@ func (n *Node) agyPlanModeAllowed(id, mode string) bool {
 
 // applyAgyPlanApprovedMode persists only the exact approved mode (or allowed auto->bypass fallback) after plan approval.
 func (n *Node) applyAgyPlanApprovedMode(h *runtimeowner.Conn, id string, pending runtimewire.PendingPlanMode, applied string) bool {
-	if h == nil || !h.Traits().PlansHere || h.IsDaemon() || id == "" || strings.Contains(id, subagentSep) {
+	if h == nil || !h.Traits().PlansHere || h.IsDaemon() || id == "" || strings.Contains(id, stream.SubagentSep) {
 		return false
 	}
 	if n.isReadonlyProtected(h, id) {
@@ -544,14 +545,14 @@ func (n *Node) applyAgyPlanApprovedMode(h *runtimeowner.Conn, id string, pending
 }
 
 func (n *Node) runtimeBoundaryDecision(ctx context.Context, ix proto.Interaction, sid, cwd, stCwd string) (proto.Resolution, bool) {
-	return runtimeextras.BoundaryDecision(ctx, n.sessionBoundaryConstraints(sid), n.home, stCwd, cwd, ix,
-		n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd }), n.workRoots.StateAndWorkDirs(n.home, n.dir)...)
+	return runtimeextras.BoundaryDecision(ctx, n.SessionBoundaryConstraints(sid), n.home, stCwd, cwd, ix,
+		n.commandGate().ReadonlyClassifier(ctx, sid, func() string { return stCwd }), n.workRoots.StateAndWorkDirs(n.home, n.dir)...)
 }
 
 func (n *Node) runtimeDispatchReadonlyDecision(ctx context.Context, ix proto.Interaction, sid, cwd, stCwd string, osSandboxed bool) (proto.Resolution, error) {
 	return runtimeextras.DispatchReadonlyDecision(ctx, ix, cwd,
 		n.workRoots.StateAndWorkDirs(n.home, n.dir), osSandboxed,
-		n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd }))
+		n.commandGate().ReadonlyClassifier(ctx, sid, func() string { return stCwd }))
 }
 
 // runtimeAssistantCommandGate runs a local assistant_environment runtime's Bash command through Persona's shared
@@ -584,7 +585,7 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 	call, _, original, editable := n.commandGate().EditableCall(cfg, command, gateCwd)
 	gateIx.EditableText = runtimeextras.GateEditableText(editable, original)
 	out, err := n.commandGate().Evaluate(ctx, session, gateCwd, command, gateIx)
-	if errors.Is(err, errNodeGone) {
+	if errors.Is(err, hooks.ErrDisconnected) {
 		return nil, true, &rpc.Error{Message: "node going away", Code: "node_gone"}
 	}
 	if err != nil {

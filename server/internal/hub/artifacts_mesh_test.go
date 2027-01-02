@@ -26,7 +26,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
-	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -35,6 +34,7 @@ import (
 	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
@@ -390,7 +390,12 @@ type memberBusWebPublishHost struct {
 	waiters map[string]chan proto.Resolution
 }
 
-func (h *memberBusWebPublishHost) AssistantID() string              { return assistantwire.AssistantID }
+func (h *memberBusWebPublishHost) portOptions() []webpublishadapt.Option {
+	return []webpublishadapt.Option{
+		webpublishadapt.WithAssistantID(func() string { return assistantwire.AssistantID }),
+		webpublishadapt.WithHubClient(func() webpublishadapt.HubClient { return h.hubClient }),
+	}
+}
 func (h *memberBusWebPublishHost) CanonicalMachine(m string) string { return m }
 func (h *memberBusWebPublishHost) ExecutionMachine(_ context.Context, m, _ string, _ bool) string {
 	return m
@@ -399,21 +404,11 @@ func (h *memberBusWebPublishHost) Session(_ context.Context, _, id string) (prot
 	s, ok := h.sessions[id]
 	return s, ok
 }
-func (h *memberBusWebPublishHost) GuestOf(context.Context, string, string) ([]string, bool, error) {
-	return nil, false, nil
+func (h *memberBusWebPublishHost) SessionOriginTrust(context.Context, string, string, bool, bool, bool) (webpublishadapt.SessionOriginTrust, error) {
+	return webpublishadapt.SessionOriginTrust{}, nil
 }
-func (h *memberBusWebPublishHost) OutwardReader(context.Context, string, string) bool { return false }
-func (h *memberBusWebPublishHost) ConversationOrigin(context.Context, string, string) (string, string, string, string, bool, error) {
-	return "", "", "", "", false, nil
-}
-func (h *memberBusWebPublishHost) IsReporter(context.Context, string) (bool, error) {
-	return false, nil
-}
-func (h *memberBusWebPublishHost) ExternalAgentOrigin(context.Context, string, string) (string, string, bool, error) {
-	return "", "", false, nil
-}
-func (h *memberBusWebPublishHost) InboxSessionLinked(context.Context, string, string, bool) (bool, error) {
-	return false, nil
+func (h *memberBusWebPublishHost) AssistantActivity(context.Context, string, string) (bool, bool, bool, error) {
+	return false, false, false, nil
 }
 func (h *memberBusWebPublishHost) AgentTodoLinks(_ context.Context, _, session, _ string) ([]webpublishadapt.TodoOriginInfo, error) {
 	if session == "ag-entry-1" {
@@ -426,14 +421,6 @@ func (h *memberBusWebPublishHost) AgentTodoLinks(_ context.Context, _, session, 
 func (h *memberBusWebPublishHost) AgentParentSession(context.Context, string, string) (string, string, string, bool, error) {
 	return "", "", "", false, nil
 }
-func (h *memberBusWebPublishHost) PageRoutineOf(context.Context, string, string) (string, string, bool, error) {
-	return "", "", false, nil
-}
-func (h *memberBusWebPublishHost) RoutineConversation(context.Context, string, string) (bool, error) {
-	return false, nil
-}
-func (h *memberBusWebPublishHost) IsBackground(context.Context, string) bool         { return false }
-func (h *memberBusWebPublishHost) SupervisionHoldKey(context.Context, string) string { return "" }
 func (h *memberBusWebPublishHost) ConfirmOutboundOrErr(context.Context, string, string, string, string, string, string, string, json.RawMessage, string) error {
 	return nil
 }
@@ -443,7 +430,6 @@ func (h *memberBusWebPublishHost) ReadViewHTML(context.Context, string, string, 
 func (h *memberBusWebPublishHost) DeviceList(context.Context) []assistantwire.Device {
 	return []assistantwire.Device{{ID: h.machineID, Name: "Entry Workstation", Online: true}}
 }
-func (h *memberBusWebPublishHost) PhysicalDevices() filetransfer.Physical     { return nil }
 func (h *memberBusWebPublishHost) MachineTrust(context.Context, string) error { return nil }
 func (h *memberBusWebPublishHost) Call(_ context.Context, device, method string, params, out any) error {
 	if device != h.machineID {
@@ -474,7 +460,6 @@ func (h *memberBusWebPublishHost) Call(_ context.Context, device, method string,
 		return errors.New("unexpected node method " + method)
 	}
 }
-func (h *memberBusWebPublishHost) HubClient() webpublishadapt.HubClient { return h.hubClient }
 func (h *memberBusWebPublishHost) AskQuestion(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	ch := make(chan proto.Resolution, 1)
 	h.mu.Lock()
@@ -507,7 +492,6 @@ func (h *memberBusWebPublishHost) DismissQuestion(_ context.Context, id string) 
 	_ = h.busClient.Notify(assistantwire.EventFleetResolved, assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(id)})
 }
 func (h *memberBusWebPublishHost) Lang(context.Context) i18n.Lang { return i18n.En }
-func (h *memberBusWebPublishHost) Now() time.Time                 { return time.Now().UTC() }
 
 type busClientProvider struct{ c *bus.Client }
 
@@ -619,7 +603,7 @@ func TestArtifactsTwoHubManagerBusAndWebPublishing(t *testing.T) {
 			},
 		},
 	}
-	p := webpublishadapt.NewPort(host)
+	p := webpublishadapt.NewPort(host, host.portOptions()...)
 	portMu.Lock()
 	port = p
 	portMu.Unlock()
@@ -1060,7 +1044,7 @@ func TestArtifactsTwoHubAgyDesktopWebPublish(t *testing.T) {
 		},
 	}
 	manager := integration.Manager(t)
-	p := webpublishadapt.Bind(host, func() any { return manager }, nil)
+	p := webpublishadapt.Bind(host, func() any { return manager }, nil, host.portOptions()...)
 	portMu.Lock()
 	port = p
 	portMu.Unlock()
@@ -1572,13 +1556,12 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 		Key:              "streak",
 		Value:            assistantwire.ArtifactStateValue(`{"days":7}`),
 	})
-	if err != nil || setMine.Status != assistantwire.WebPublishOutcomeStateWritten ||
-		setMine.DataTrust != assistantwire.ArtifactStateDataTrust ||
-		setMine.StateItem == nil || setMine.StateItem.UpdatedBy != db.ArtifactStateByAssistant {
+	if err != nil || setMine.Status != assistantwire.WebPublishOutcomeStateWritten || setMine.DataTrust != assistantwire.ArtifactStateDataTrust || setMine.StateItem == nil || setMine.StateItem.UpdatedBy != statestore.ArtifactStateByAssistant {
 		t.Fatalf("member agent mine state_set = (%+v, %v)", setMine, err)
 	}
-	dbItem, ok, err := store.GetArtifactState(ctx, issuer, sub.Subject, string(agentArtID), db.ArtifactStateMine, "streak")
-	if err != nil || !ok || dbItem.UpdatedBy != db.ArtifactStateByAssistant || string(dbItem.Value) != `{"days":7}` {
+	ss := statestore.NewFromDB(store)
+	dbItem, ok, err := ss.GetArtifactState(ctx, issuer, sub.Subject, string(agentArtID), statestore.ArtifactStateMine, "streak")
+	if err != nil || !ok || dbItem.UpdatedBy != statestore.ArtifactStateByAssistant || string(dbItem.Value) != `{"days":7}` {
 		t.Fatalf("center DB item = (%+v, %v, %v)", dbItem, ok, err)
 	}
 
@@ -1589,8 +1572,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 		Scope:            assistantwire.ArtifactStateScopeMine,
 		IncludeValues:    true,
 	})
-	if err != nil || listMine.Status != assistantwire.WebPublishOutcomeStateListed ||
-		listMine.DataTrust != assistantwire.ArtifactStateDataTrust || len(listMine.StateItems) != 1 {
+	if err != nil || listMine.Status != assistantwire.WebPublishOutcomeStateListed || listMine.DataTrust != assistantwire.ArtifactStateDataTrust || len(listMine.StateItems) != 1 {
 		t.Fatalf("member assistant state_list = (%+v, %v)", listMine, err)
 	}
 	getMine, err := p.Execute(ctx, asstCaller, assistantwire.WebPublishRequest{
@@ -1599,8 +1581,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 		Scope:            assistantwire.ArtifactStateScopeMine,
 		Key:              "streak",
 	})
-	if err != nil || getMine.Status != assistantwire.WebPublishOutcomeStateRead ||
-		getMine.DataTrust != assistantwire.ArtifactStateDataTrust || getMine.StateItem == nil {
+	if err != nil || getMine.Status != assistantwire.WebPublishOutcomeStateRead || getMine.DataTrust != assistantwire.ArtifactStateDataTrust || getMine.StateItem == nil {
 		t.Fatalf("member assistant state_get = (%+v, %v)", getMine, err)
 	}
 
@@ -1701,7 +1682,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 		resp, raw := doArtifactNodeReq(t, member, "entry.example.com", http.MethodGet, "/api/v1/interactions", ownerTok, "", nil, nil)
 		return resp.StatusCode == http.StatusOK && strings.Contains(string(raw), "artstate_")
 	})
-	if _, exists, _ := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule"); exists {
+	if _, exists, _ := ss.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), statestore.ArtifactStatePublicRead, "schedule"); exists {
 		t.Fatal("public-read key must not exist in center DB before owner confirms")
 	}
 
@@ -1710,14 +1691,14 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 	case out := <-pubSetDone:
 		if out.err != nil || out.res.Status != assistantwire.WebPublishOutcomeStateWritten ||
 			out.res.DataTrust != assistantwire.ArtifactStateDataTrust ||
-			out.res.StateItem == nil || out.res.StateItem.UpdatedBy != db.ArtifactStateByAssistant {
+			out.res.StateItem == nil || out.res.StateItem.UpdatedBy != statestore.ArtifactStateByAssistant {
 			t.Fatalf("member public-read state_set outcome = (%+v, %v)", out.res, out.err)
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for public-read state_set settlement across mesh")
 	}
-	pubItem, ok, err := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule")
-	if err != nil || !ok || pubItem.UpdatedBy != db.ArtifactStateByAssistant || string(pubItem.Value) != `{"day":"Friday"}` {
+	pubItem, ok, err := ss.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), statestore.ArtifactStatePublicRead, "schedule")
+	if err != nil || !ok || pubItem.UpdatedBy != statestore.ArtifactStateByAssistant || string(pubItem.Value) != `{"day":"Friday"}` {
 		t.Fatalf("center DB public-read item after confirm = (%+v, %v, %v)", pubItem, ok, err)
 	}
 
@@ -1747,7 +1728,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for public-read state_delete decline across mesh")
 	}
-	if _, ok, _ := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule"); !ok {
+	if _, ok, _ := ss.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), statestore.ArtifactStatePublicRead, "schedule"); !ok {
 		t.Fatal("declined public-read delete must keep key in center DB")
 	}
 
@@ -1776,7 +1757,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for public-read state_delete confirm across mesh")
 	}
-	if _, ok, _ := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule"); ok {
+	if _, ok, _ := ss.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), statestore.ArtifactStatePublicRead, "schedule"); ok {
 		t.Fatal("confirmed public-read delete must remove key from center DB")
 	}
 

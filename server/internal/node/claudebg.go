@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -128,9 +129,9 @@ func (n *Node) recoverPaneActivity(rows []proto.Session, procs []claudeProc, pas
 		// the same revision.
 		if s.Rev > 0 {
 			path := n.transcriptPathIn(s.SessionID, pass)
-			if st, err := pass.files().stat(path); err == nil && st.Size() == s.Rev {
-				m := n.meta(path, st)
-				s.SetQueue(m.queue, m.queueInternal)
+			if st, err := pass.files().Stat(path); err == nil && st.Size() == s.Rev {
+				m := n.metadata().Read(path, st)
+				s.SetQueue(m.Tail().Queue, m.Tail().QueuedInternal)
 			}
 		}
 		delete(pending, c.SessionID)
@@ -176,14 +177,14 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		}
 		proc := claudeEvidence(c)
 		p := n.transcriptPathIn(id, pass)
-		var m quickMeta // stays empty before the first transcript
+		var m metadata.Meta // stays empty before the first transcript
 		read := false
 		updatedAt, rev := claude.OutsideUpdatedAt(proc), int64(0)
 		if p != "" {
-			st, err := pass.files().stat(p)
+			st, err := pass.files().Stat(p)
 			if err == nil {
-				m, read = n.meta(p, st), true
-				updatedAt, rev = lastUsed(m, st), st.Size()
+				m, read = n.metadata().Read(p, st), true
+				updatedAt, rev = metadata.LastUsed(m, st), st.Size()
 			} else if !os.IsNotExist(err) {
 				continue
 			}
@@ -208,8 +209,8 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 			}
 		}
 		s := proto.Session{
-			SessionID: id, Cwd: c.Cwd, Status: status, Agent: "claude", Title: m.title, SourceKind: source,
-			Model: n.shownModel(id, m.model), LastText: snippet(m.lastText), UpdatedAt: updatedAt, Rev: rev, AgentSurface: m.surface,
+			SessionID: id, Cwd: c.Cwd, Status: status, Agent: "claude", Title: m.Tail().Title, SourceKind: source,
+			Model: n.shownModel(id, m.Tail().Model), LastText: metadata.Snippet(m.Tail().LastText), UpdatedAt: updatedAt, Rev: rev, AgentSurface: m.Tail().Surface,
 		}
 		if source == "" {
 			s = claude.UnboundRow(s)
@@ -240,8 +241,8 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		if archived && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
 			runtimeextras.SettleDownstreamArchived(&s)
 		}
-		hasCard := n.activeAskTable().Active(id) || n.approvalLedger().HasActive(id)
-		asked := s.Capabilities.Send && s.PaneID == "" && n.cx.hasOutsideAsk(id)
+		hasCard := n.flow.Asks().Active(id) || n.approvalLedger().HasActive(id)
+		asked := s.Capabilities.Send && s.PaneID == "" && n.questionBook.HasOutsideAsk(id)
 		// Reconcile the pane-less held records before deriving the card capability.
 		held := s.PaneID == "" && n.heldConfirmed(id, c)
 		if hasCard || asked || held {
@@ -255,21 +256,21 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 			}
 		}
 		if s.Cwd == "" {
-			s.Cwd = m.cwd
+			s.Cwd = m.Tail().Cwd
 		}
 		// The transcript's title first, then a chosen name, then the first message.
 		if s.Title == "" && c.NameSource != "derived" {
 			s.Title = c.Name
 		}
-		untitled(&s, m)
+		metadata.Untitled(&s, m)
 		if s.Title == "" {
 			s.Title = c.Name
 		}
 		if read {
 			n.setSessionContext(&s, m)
-			n.orcaHeads.note(id, m.first, p) // a worker Orca dispatched
+			n.orcaHeads.note(id, m.Tail().First, p) // a worker Orca dispatched
 		}
-		if m.agentIntroduced || index.Scheduled[id] || transcript.ClaudeOneShot(c.Entrypoint) && source != proto.SourceClaudeDesktop {
+		if m.Tail().AgentIntroduced || index.Scheduled[id] || transcript.ClaudeOneShot(c.Entrypoint) && source != proto.SourceClaudeDesktop {
 			s.SetAgentIntroduced(true)
 		}
 		if c.pid > 0 {
@@ -290,14 +291,14 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		}
 		s.PermissionMode, s.Effort = n.currentModesWithEffort(id, m, level, observedAt)
 		if read {
-			s.ModelFallback = m.modelFallback
-			m.putActivity(&s)
-			m.turnErr.set(&s)
+			s.ModelFallback = m.Tail().ModelFallback
+			m.PutActivity(&s)
+			m.Failure().Set(&s)
 			if status == proto.StatusWorking || status == proto.StatusBlocked {
-				s.SetQueue(m.queue, m.queueInternal)
+				s.SetQueue(m.Tail().Queue, m.Tail().QueuedInternal)
 			}
-			s.WokeByTask = m.wake
-			s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
+			s.WokeByTask = m.Tail().Wake
+			s.Loop, s.Goal, s.Plan = m.Loop(), m.Goal(), m.Plan()
 			n.setBackground(&s, m)
 		}
 		n.backgroundWatch.Settle(&s, n.backgroundClaudes)
@@ -527,8 +528,8 @@ func peerSessionModeAt(ctx context.Context, n *Node, c claudeProc, id string) st
 	var mode string
 	var at time.Time
 	if path, st := claude.NewestTranscript(configDir, id); st != nil {
-		m := n.metaNow(path, st)
-		mode, at = claude.TranscriptMode(path, st.Size(), m.mode, m.modeAt, m.modeFromHead)
+		m := n.metadata().Fresh(path, st)
+		mode, at = claude.TranscriptMode(path, st.Size(), m.Tail().Mode, m.Tail().ModeAt, m.Tail().ModeFromHead)
 	}
 	if claude.LaunchDecidesMode(claudeEvidence(c), mode, at) {
 		if args, err := processArgv(c.pid); err == nil {
@@ -761,7 +762,7 @@ func (c claudeCLI) canBypass(s *proto.Session, pass *listRound) bool {
 func (c claudeCLI) toolLoop(s *proto.Session, pass *listRound) {
 	s.ToolLoop = c.n.toolLoopOfIn(s.SessionID, pass)
 }
-func (c claudeCLI) desktopArchived(id string) bool { return c.n.offlineDesktopArchived(id) }
+func (c claudeCLI) desktopArchived(id string) bool { return c.Offline().Desktop().Archived(id) }
 
 func (c claudeCLI) contextSources(s *proto.Session, detail bool) (profile, transcriptPath string, tools, deferred []string) {
 	n := c.n
@@ -780,9 +781,9 @@ func (c claudeCLI) contextSources(s *proto.Session, detail bool) (profile, trans
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if transcriptPath != "" {
-		deferred = n.transcriptMetaCache.Metas().Value(transcriptPath).contextStats.DeferredMCPTools()
+		deferred = n.transcriptMetaCache.Metas().Value(transcriptPath).Tail().ContextStats.DeferredMCPTools()
 	}
-	return profile, transcriptPath, n.assistantState.ctxTools[s.SessionID], deferred
+	return profile, transcriptPath, n.processes.ContextTools(s.SessionID), deferred
 }
 
 // claudePaneRow is the row of a live Claude Code pane.
@@ -810,8 +811,8 @@ func (r claudePaneRow) settled() {
 	r.n.atRest(r.id, r.s.Status)
 }
 
-func (r claudePaneRow) said(m quickMeta) (title, model string) {
-	r.meta.turnOpen = m.claudeTurn // Claude stores its open turn separately from Codex.
+func (r claudePaneRow) said(m metadata.Meta) (title, model string) {
+	r.meta = r.meta.WithTurnOpen(m.Tail().ClaudeTurn) // Claude stores its open turn separately from Codex.
 	return r.listedPane.said(m)
 }
 

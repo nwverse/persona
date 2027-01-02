@@ -45,6 +45,7 @@ type wireAudioState struct {
 	gaps        [][2]int64
 	confirmedTo int64
 	final       bool
+	audioUntil  time.Time
 }
 
 // Spans returns the held sample ranges as a union.
@@ -59,11 +60,15 @@ func (s wireAudioState) ConfirmedTo() int64 { return s.confirmedTo }
 // Final reports whether the recording is locked against new writes.
 func (s wireAudioState) Final() bool { return s.final }
 
+// AudioUntil returns the optional day-audio staging deadline.
+func (s wireAudioState) AudioUntil() time.Time { return s.audioUntil }
+
 type wireAudiostateWire struct {
 	Spans       [][2]int64 `json:"spans"`
 	Gaps        [][2]int64 `json:"gaps"`
 	ConfirmedTo int64      `json:"confirmed_to"`
 	Final       bool       `json:"final"`
+	AudioUntil  string     `json:"audio_until"`
 }
 
 // UnmarshalJSON decodes the host's snake_case state document.
@@ -73,6 +78,9 @@ func (s *wireAudioState) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	s.spans, s.gaps, s.confirmedTo, s.final = w.Spans, w.Gaps, w.ConfirmedTo, w.Final
+	if w.AudioUntil != "" {
+		s.audioUntil, _ = time.Parse(time.RFC3339Nano, w.AudioUntil)
+	}
 	return nil
 }
 

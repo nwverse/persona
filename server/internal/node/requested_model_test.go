@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -132,7 +133,7 @@ func TestAssistantStartReportsRequestedModelAndKeepsProcessOnFollowUp(t *testing
 		t.Fatalf("pre-reply session state lost requested model: ok=%v st=%+v", ok, st)
 	}
 	var listed *proto.Session
-	for _, s := range f.n.assistantSessionsIn(nil) {
+	for _, s := range f.n.AssistantSessionsIn(nil) {
 		if s.SessionID == id {
 			cp := s
 			listed = &cp
@@ -175,8 +176,8 @@ func TestRequestedModelFollowsAConfirmedTerminalSwitch(t *testing.T) {
 	path := writeTranscript(t, home, cwd, sidA, time.Now(), `{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","message":{"model":"launch-model","content":[{"type":"text","text":"Done"}]}}`)
 	n.localTranscripts.Paths().SetNow(sidA, path)
 	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Model: "launch-model", ModelFingerprint: "fp-config", Cwd: cwd})
-	n.hooks = newHookTurns()
-	n.hooks.Agent(sidA, os.Getpid(), procStartMark(os.Getpid()), time.Now()) // this test process is the running claude
+	n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
+	n.flow.Turns().Agent(sidA, os.Getpid(), procStartMark(os.Getpid()), time.Now()) // this test process is the running claude
 	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusDone, cxPane, "w1:t1", "w1", cwd, ""))
 	for _, want := range []string{"launch-model", "picked-model", ""} {
 		if want != "launch-model" {

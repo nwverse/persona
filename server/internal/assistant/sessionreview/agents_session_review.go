@@ -150,7 +150,7 @@ func cloneSessionReviewDocument(doc sessionReviewDocument) sessionReviewDocument
 
 // Records reads the book once. A failed read never becomes an empty book that a later write could erase.
 func (s *Component) Records(ctx context.Context) ([]Review, error) {
-	if !s.host.StoreInstalled() {
+	if !s.storeInstalled() {
 		return nil, ErrStore
 	}
 	b := &s.sessionReviews
@@ -176,7 +176,7 @@ func (s *Component) Records(ctx context.Context) ([]Review, error) {
 // ReviewerKeys returns a monotonic revision and read-only set of (machine, reviewer_session_id) pairs
 // from the review book. A zero revision signals a transient read failure that callers must not cache.
 func (s *Component) ReviewerKeys(ctx context.Context) (uint64, map[[2]string]bool) {
-	if !s.host.StoreInstalled() {
+	if !s.storeInstalled() {
 		return 1, nil
 	}
 	b := &s.sessionReviews
@@ -205,7 +205,7 @@ func (s *Component) ReviewerKeys(ctx context.Context) (uint64, map[[2]string]boo
 // changeSessionReviews serializes local writers, uses acknowledged CAS on the real store, and updates memory only
 // after the write succeeds. The in-memory test store uses its acknowledged PutSetting; production always has CAS.
 func (s *Component) changeSessionReviews(ctx context.Context, change func(*sessionReviewDocument) error) error {
-	if !s.host.StoreInstalled() {
+	if !s.storeInstalled() {
 		return ErrStore
 	}
 	b := &s.sessionReviews
@@ -321,7 +321,7 @@ func (s *Component) startSessionReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	lang := s.host.Models().RequestCtxLang(ctx)
+	lang := s.requestLang(ctx)
 	c, ok := s.host.Session(ctx, machine, r.PathValue("sid"))
 	if !ok || c.Assistant {
 		apierr.WriteCode(w, http.StatusNotFound, "no_session", codereview.Err(lang, "no_session"))
@@ -336,7 +336,13 @@ func (s *Component) startSessionReview(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteCode(w, http.StatusConflict, "no_change", codereview.Err(lang, "no_change_not_git"))
 		return
 	}
-	reviewCode, err := s.host.Models().ResolveModel(ctx, models.PurposeReviewCode)
+	mods := s.models()
+	coord, host, hasCodeReview := s.codeReviewCollaborators()
+	if mods == nil || !hasCodeReview {
+		apierr.Write(w, http.StatusServiceUnavailable, codereview.Err(lang, "store_failed"))
+		return
+	}
+	reviewCode, err := mods.ResolveModel(ctx, models.PurposeReviewCode)
 	if err != nil {
 		reviewCode = assistantwire.ModelBinding{}
 	}
@@ -362,7 +368,7 @@ func (s *Component) startSessionReview(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	rev, scope, err := s.host.ReviewChange(ctx, machine, cwd)
+	rev, scope, err := s.reviewChange(ctx, machine, cwd)
 	if err != nil {
 		s.abortSessionReview(ctx, e, "no_diff")
 		apierr.Call(w, err)
@@ -385,7 +391,7 @@ func (s *Component) startSessionReview(w http.ResponseWriter, r *http.Request) {
 	}
 	// Resolve and validate read-only support BEFORE creating a disposable worktree snapshot (zero snapshot leaks).
 	rctx, rcancel := context.WithTimeout(ctx, sessionReviewStartWait)
-	resolved, _, err := s.host.Models().ResolveLaunch(rctx, models.LaunchResolveReq{
+	resolved, _, err := mods.ResolveLaunch(rctx, models.LaunchResolveReq{
 		Draft: assistantwire.LaunchDraftInput{
 			Machine: machine, Workdir: cwd, Launcher: target.Launcher, Model: target.Model, Effort: target.Effort,
 			Capability: "readonly", ReadonlyWork: true,
@@ -412,7 +418,6 @@ func (s *Component) startSessionReview(w http.ResponseWriter, r *http.Request) {
 	e.Model = cmp.Or(resolved.EffectiveModel(), e.Model)
 	e.Effort = cmp.Or(resolved.Effort, e.Effort)
 
-	coord, host := s.host.CodeReviewCoord(), s.host.CodeReviewHost()
 	sfKey := codereview.BuildKey(wireids.MachineID(machine), cmp.Or(rev.Root, cwd), *rev, e.Launcher, e.Model, e.Effort, proto.ModePlan)
 	fl, waiterID, isLeader := coord.Flights().Acquire(sfKey)
 	coord.BindFlight(e.ID, fl, waiterID)
@@ -447,7 +452,7 @@ func (s *Component) startSessionReview(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		go s.followSessionReviewFlight(e, fl)
-		s.host.PublishSoon()
+		s.publishSoon()
 		apierr.WriteJSON(w, assistantwire.SessionReviewStartResponse{
 			Running: true, ReviewerSessionID: wireids.SessionID(e.ReviewerID), StartedAt: now.Format(time.RFC3339),
 		})
@@ -545,7 +550,7 @@ func (s *Component) startSessionReview(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusServiceUnavailable, codereview.Err(lang, "store_failed"))
 		return
 	}
-	s.host.PublishSoon()
+	s.publishSoon()
 	apierr.WriteJSON(w, assistantwire.SessionReviewStartResponse{
 		Running:           true,
 		ReviewerSessionID: wireids.SessionID(e.ReviewerID),
@@ -554,14 +559,18 @@ func (s *Component) startSessionReview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Component) sessionReviewOptions(ctx context.Context, machine string) []assistantwire.SessionReviewOption {
+	mods := s.models()
+	if mods == nil {
+		return nil
+	}
 	lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	launchers, err := s.host.Models().PickerLaunchers(lctx, machine)
+	launchers, err := mods.PickerLaunchers(lctx, machine)
 	if err != nil {
 		return nil
 	}
-	return codereview.ListReadonlyReviewers(launchers, s.host.Models().StoredLaunchers(ctx), s.host.Models().HiddenLaunchers(ctx), func(l models.StoredLauncher) bool {
-		return s.host.Models().UsableOn(lctx, l, machine)
+	return codereview.ListReadonlyReviewers(launchers, mods.StoredLaunchers(ctx), mods.HiddenLaunchers(ctx), func(l models.StoredLauncher) bool {
+		return mods.UsableOn(lctx, l, machine)
 	})
 }
 
@@ -572,7 +581,7 @@ func (s *Component) sessionReviewState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	lang := s.host.Models().RequestCtxLang(ctx)
+	lang := s.requestLang(ctx)
 	c, ok := s.host.Session(ctx, machine, r.PathValue("sid"))
 	if !ok || c.Assistant {
 		apierr.WriteCode(w, http.StatusNotFound, "no_session", codereview.Err(lang, "no_session"))
@@ -583,7 +592,12 @@ func (s *Component) sessionReviewState(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusServiceUnavailable, codereview.Err(lang, "store_failed"))
 		return
 	}
-	reviewCode, err := s.host.Models().ResolveModel(ctx, models.PurposeReviewCode)
+	mods := s.models()
+	if mods == nil {
+		apierr.Write(w, http.StatusServiceUnavailable, codereview.Err(lang, "store_failed"))
+		return
+	}
+	reviewCode, err := mods.ResolveModel(ctx, models.PurposeReviewCode)
 	if err != nil {
 		reviewCode = assistantwire.ModelBinding{}
 	}
@@ -604,7 +618,7 @@ func (s *Component) sessionReviewState(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, out)
 		return
 	}
-	if err := codereview.FillSessionReviewState(&out, cmp.Or(c.WorkspaceCwd, c.Cwd), func(dir string) (*proto.GitReview, string, error) { return s.host.ReviewChange(ctx, machine, dir) }); err != nil {
+	if err := codereview.FillSessionReviewState(&out, cmp.Or(c.WorkspaceCwd, c.Cwd), func(dir string) (*proto.GitReview, string, error) { return s.reviewChange(ctx, machine, dir) }); err != nil {
 		apierr.Call(w, err)
 		return
 	}
@@ -620,7 +634,7 @@ func (s *Component) abortSessionReview(ctx context.Context, e Review, why string
 		return nil
 	})
 	e.State = sessionReviewFailed
-	s.host.PublishSoon()
+	s.publishSoon()
 	s.cleanSessionReview(ctx, e)
 }
 
@@ -628,7 +642,11 @@ func (s *Component) cleanSessionReview(ctx context.Context, e Review) {
 	if e.State == Running || e.CleanedAt != nil {
 		return
 	}
-	if s.host.CodeReviewCoord().CleanEnded(ctx, s.host.CodeReviewHost(), e.ID, e.MachineID, e.ReviewerID, e.Worktree, assistantwire.CodeReviewCloseSessionStop, "") {
+	coord, host, ok := s.codeReviewCollaborators()
+	if !ok {
+		return
+	}
+	if coord.CleanEnded(ctx, host, e.ID, e.MachineID, e.ReviewerID, e.Worktree, assistantwire.CodeReviewCloseSessionStop, "") {
 		now := time.Now().UTC()
 		_ = s.mutateSessionReview(context.Background(), e.ID, func(v *Review) error {
 			v.CleanedAt = &now

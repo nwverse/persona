@@ -50,7 +50,7 @@ func LarkRouteIsOutbound(method, p string) bool {
 		return true
 	}
 	if r := LarkGateRules(); r != nil {
-		if r.IsMessageSend(method, p) || r.IsOutboundEmit(method, p) {
+		if r.IsOutboundEmit(method, p) {
 			return true
 		}
 	}
@@ -59,7 +59,7 @@ func LarkRouteIsOutbound(method, p string) bool {
 			return true
 		}
 		if r := LarkGateRules(); r != nil {
-			if r.IsMessageSend(method, lower) || r.IsOutboundEmit(method, lower) {
+			if r.IsOutboundEmit(method, lower) {
 				return true
 			}
 		}

@@ -46,6 +46,11 @@ var rtcDarwinFFmpegCommand = func(path string, args []string) *exec.Cmd {
 // so the encoder's memory, queue and network use stay bounded. A variable for tests.
 var rtcDarwinFFmpegArgs = buildRTCDarwinFFmpegArgs
 
+// rtcDarwinBeforeRetireProcess is called while lifeMu is held, after a geometry-change reinitialization has detached
+// the active process and before that process is retired. Production leaves it nil; a test uses it to interleave an
+// unexpected process exit deterministically.
+var rtcDarwinBeforeRetireProcess func(*rtcDarwinFFmpegProcess)
+
 // rtcDarwinScaleFilter clamps the output to at most width by height and forces both output dimensions to even
 // numbers at least 2, so odd viewports and odd capture sizes never reach an H.264 encoder that rejects odd sizes.
 func rtcDarwinScaleFilter(width, height int) string {
@@ -152,21 +157,57 @@ func (b *rtcDarwinBoundedBuffer) Truncated() bool {
 	return b.truncated
 }
 
-// rtcDarwinFFmpegEncoder is one running FFmpeg encoder process with its pump and reaper goroutines.
+// rtcDarwinFFmpegProcess is one running FFmpeg encoder process with its pipes and its own output pump and reaper.
+// A preview geometry change retires the current process and starts a fresh one under the same encoder, so the scale
+// filter is initialized with the new input dimensions.
+type rtcDarwinFFmpegProcess struct {
+	cmd      *exec.Cmd
+	stdin    io.WriteCloser
+	stdout   io.ReadCloser
+	stderr   *rtcDarwinBoundedBuffer
+	stop     chan struct{}
+	stopping atomic.Bool
+	stopOnce sync.Once
+	done     chan struct{}
+}
+
+// markStopping retires the process: its pump stops delivering samples and the reaper no longer reports its exit as
+// an encoder failure.
+func (p *rtcDarwinFFmpegProcess) markStopping() {
+	p.stopping.Store(true)
+	p.stopOnce.Do(func() { close(p.stop) })
+}
+
+func (p *rtcDarwinFFmpegProcess) isStopping() bool { return p.stopping.Load() }
+
+func (p *rtcDarwinFFmpegProcess) signalGroup(sig syscall.Signal) {
+	if p.cmd == nil || p.cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-p.cmd.Process.Pid, sig)
+}
+
+// rtcDarwinFFmpegEncoder is one encoder for the preview video track. It owns the stable samples channel and the
+// current FFmpeg process; WriteFrame replaces the process when the input frame dimensions change.
 type rtcDarwinFFmpegEncoder struct {
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	stdout    io.ReadCloser
-	stderr    *rtcDarwinBoundedBuffer
-	cfg       rtcVideoConfig
-	samples   chan rtcVideoSample
-	closed    chan struct{}
-	done      chan struct{}
-	closing   atomic.Bool
-	closeOnce sync.Once
-	writeMu   sync.Mutex
-	errMu     sync.Mutex
-	err       error
+	path string
+	kind string
+	cfg  rtcVideoConfig
+
+	writeMu    sync.Mutex
+	lastWidth  int
+	lastHeight int
+
+	lifeMu sync.Mutex
+	proc   *rtcDarwinFFmpegProcess
+
+	samples     chan rtcVideoSample
+	closed      chan struct{}
+	closing     atomic.Bool
+	closeOnce   sync.Once
+	samplesOnce sync.Once
+	errMu       sync.Mutex
+	err         error
 }
 
 // startRTCDarwinFFmpeg starts one FFmpeg encoder process for path, kind and cfg. The process runs argv-only in its
@@ -176,8 +217,26 @@ func startRTCDarwinFFmpeg(ctx context.Context, path string, kind string, cfg rtc
 		return nil, ctx.Err()
 	}
 	cfg = cfg.normalized()
-	args := rtcDarwinFFmpegArgs(kind, cfg)
-	cmd := rtcDarwinFFmpegCommand(path, args)
+	e := &rtcDarwinFFmpegEncoder{
+		path:    path,
+		kind:    kind,
+		cfg:     cfg,
+		samples: make(chan rtcVideoSample, rtcVideoSampleBuffer),
+		closed:  make(chan struct{}),
+	}
+	p, err := e.startProcess()
+	if err != nil {
+		return nil, err
+	}
+	e.proc = p
+	return e, nil
+}
+
+// startProcess spawns one FFmpeg process and its pump/reaper goroutine. The caller publishes the returned process
+// under lifeMu.
+func (e *rtcDarwinFFmpegEncoder) startProcess() (*rtcDarwinFFmpegProcess, error) {
+	args := rtcDarwinFFmpegArgs(e.kind, e.cfg)
+	cmd := rtcDarwinFFmpegCommand(e.path, args)
 	if cmd == nil {
 		return nil, errors.New("preview H.264 encoder command is unavailable")
 	}
@@ -198,18 +257,16 @@ func startRTCDarwinFFmpeg(ctx context.Context, path string, kind string, cfg rtc
 		_ = stdout.Close()
 		return nil, fmt.Errorf("preview H.264 encoder start: %w", err)
 	}
-	e := &rtcDarwinFFmpegEncoder{
-		cmd:     cmd,
-		stdin:   stdin,
-		stdout:  stdout,
-		stderr:  stderr,
-		cfg:     cfg,
-		samples: make(chan rtcVideoSample, rtcVideoSampleBuffer),
-		closed:  make(chan struct{}),
-		done:    make(chan struct{}),
+	p := &rtcDarwinFFmpegProcess{
+		cmd:    cmd,
+		stdin:  stdin,
+		stdout: stdout,
+		stderr: stderr,
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
 	}
-	go e.reap()
-	return e, nil
+	go e.reap(p)
+	return p, nil
 }
 
 func (e *rtcDarwinFFmpegEncoder) Samples() <-chan rtcVideoSample { return e.samples }
@@ -220,8 +277,16 @@ func (e *rtcDarwinFFmpegEncoder) Err() error {
 	return e.err
 }
 
+// currentProcess returns the active encoder process, or nil after Close or a failed start.
+func (e *rtcDarwinFFmpegEncoder) currentProcess() *rtcDarwinFFmpegProcess {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+	return e.proc
+}
+
 // WriteFrame writes one complete JPEG frame to the encoder's stdin pipe. It serializes concurrent writers and is
-// unblocked by Close closing the pipe.
+// unblocked by Close closing the pipe. When the frame's dimensions or aspect ratio differ from the previous frame,
+// the encoder process is restarted first so the output geometry follows the new viewport.
 func (e *rtcDarwinFFmpegEncoder) WriteFrame(frame screenport.PreviewVideoFrame) error {
 	if e.closing.Load() {
 		return errRTCVideoEncoderStopped
@@ -234,12 +299,76 @@ func (e *rtcDarwinFFmpegEncoder) WriteFrame(frame screenport.PreviewVideoFrame) 
 	if e.closing.Load() {
 		return errRTCVideoEncoderStopped
 	}
-	if _, err := e.stdin.Write(frame.JPEG); err != nil {
-		if e.closing.Load() {
+	if err := e.ensureGeometryLocked(frame.Width, frame.Height); err != nil {
+		return err
+	}
+	p := e.currentProcess()
+	if p == nil {
+		return errRTCVideoEncoderStopped
+	}
+	if _, err := p.stdin.Write(frame.JPEG); err != nil {
+		if e.closing.Load() || p.isStopping() {
 			return errRTCVideoEncoderStopped
 		}
 		return fmt.Errorf("preview H.264 encoder input: %w", err)
 	}
+	return nil
+}
+
+// ensureGeometryLocked restarts the encoder process when width or height changes between consecutive frames. The
+// ffmpeg scale filter evaluates iw and ih only when the filter graph is initialized, so a running process would keep
+// the first frame's output size after a WebRTC resize or rotation. The caller holds writeMu.
+func (e *rtcDarwinFFmpegEncoder) ensureGeometryLocked(width, height int) error {
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	if e.lastWidth == 0 {
+		e.lastWidth, e.lastHeight = width, height
+		return nil
+	}
+	if e.lastWidth == width && e.lastHeight == height {
+		return nil
+	}
+	if err := e.Err(); err != nil {
+		return err
+	}
+	if err := e.reinitialize(); err != nil {
+		return err
+	}
+	e.lastWidth, e.lastHeight = width, height
+	return nil
+}
+
+// reinitialize retires the current process with bounded teardown and spawns a fresh one with the same runtime argv.
+// The scale filter in that argv keeps the output dimensions even and at least 2, and now reads the new input size.
+func (e *rtcDarwinFFmpegEncoder) reinitialize() error {
+	e.lifeMu.Lock()
+	defer e.lifeMu.Unlock()
+	if e.closing.Load() {
+		return errRTCVideoEncoderStopped
+	}
+	old := e.proc
+	e.proc = nil
+	if old != nil {
+		if hook := rtcDarwinBeforeRetireProcess; hook != nil {
+			hook(old)
+		}
+		e.retireProcess(old)
+	}
+	if e.closing.Load() {
+		return errRTCVideoEncoderStopped
+	}
+	// The retired process may have exited unexpectedly before retireProcess marked it stopping. Its reaper then
+	// recorded the failure and closed the shared sample stream, so starting a replacement would send on a closed
+	// channel. Report that failure instead.
+	if err := e.Err(); err != nil {
+		return err
+	}
+	p, err := e.startProcess()
+	if err != nil {
+		return err
+	}
+	e.proc = p
 	return nil
 }
 
@@ -248,49 +377,74 @@ func (e *rtcDarwinFFmpegEncoder) Close() error {
 	e.closeOnce.Do(func() {
 		e.closing.Store(true)
 		close(e.closed)
-		_ = e.stdin.Close()
-		e.signalGroup(syscall.SIGTERM)
-		select {
-		case <-e.done:
-		case <-time.After(rtcDarwinCloseGrace):
-			e.signalGroup(syscall.SIGKILL)
-			<-e.done
+		e.lifeMu.Lock()
+		p := e.proc
+		e.proc = nil
+		if p != nil {
+			e.retireProcess(p)
 		}
+		e.lifeMu.Unlock()
+		e.closeSamples()
 	})
 	return nil
 }
 
-func (e *rtcDarwinFFmpegEncoder) signalGroup(sig syscall.Signal) {
-	if e.cmd == nil || e.cmd.Process == nil {
+// retireProcess stops sample delivery, signals the process group's process, and waits up to rtcDarwinCloseGrace for
+// it to be reaped before killing the group. The wait is bounded by the grace period plus process reap.
+func (e *rtcDarwinFFmpegEncoder) retireProcess(p *rtcDarwinFFmpegProcess) {
+	p.markStopping()
+	select {
+	case <-p.done:
 		return
+	default:
 	}
-	_ = syscall.Kill(-e.cmd.Process.Pid, sig)
+	_ = p.stdin.Close()
+	p.signalGroup(syscall.SIGTERM)
+	timer := time.NewTimer(rtcDarwinCloseGrace)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+		return
+	case <-timer.C:
+	}
+	p.signalGroup(syscall.SIGKILL)
+	<-p.done
 }
 
-func (e *rtcDarwinFFmpegEncoder) reap() {
-	parseErr := e.pumpSamples()
+func (e *rtcDarwinFFmpegEncoder) closeSamples() {
+	e.samplesOnce.Do(func() { close(e.samples) })
+}
+
+func (e *rtcDarwinFFmpegEncoder) reap(p *rtcDarwinFFmpegProcess) {
+	parseErr := e.pumpSamples(p)
 	if parseErr != nil {
-		e.signalGroup(syscall.SIGKILL)
+		p.signalGroup(syscall.SIGKILL)
 	}
-	waitErr := e.cmd.Wait()
-	e.errMu.Lock()
-	if !e.closing.Load() {
+	waitErr := p.cmd.Wait()
+	var unexpected error
+	if !p.isStopping() && !e.closing.Load() {
 		switch {
 		case parseErr != nil:
-			e.err = parseErr
+			unexpected = parseErr
 		case waitErr != nil:
-			e.err = fmt.Errorf("preview H.264 encoder exited: %w%s", waitErr, e.stderrDetail())
+			unexpected = fmt.Errorf("preview H.264 encoder exited: %w%s", waitErr, e.stderrDetail(p))
 		default:
-			e.err = errRTCVideoEncoderStopped
+			unexpected = errRTCVideoEncoderStopped
 		}
 	}
-	e.errMu.Unlock()
-	close(e.samples)
-	close(e.done)
+	if unexpected != nil {
+		e.errMu.Lock()
+		if e.err == nil {
+			e.err = unexpected
+		}
+		e.errMu.Unlock()
+		e.closeSamples()
+	}
+	close(p.done)
 }
 
-func (e *rtcDarwinFFmpegEncoder) stderrDetail() string {
-	s := strings.TrimSpace(e.stderr.String())
+func (e *rtcDarwinFFmpegEncoder) stderrDetail(p *rtcDarwinFFmpegProcess) string {
+	s := strings.TrimSpace(p.stderr.String())
 	if s == "" {
 		return ""
 	}
@@ -300,19 +454,19 @@ func (e *rtcDarwinFFmpegEncoder) stderrDetail() string {
 	return ": " + s
 }
 
-func (e *rtcDarwinFFmpegEncoder) pumpSamples() error {
+func (e *rtcDarwinFFmpegEncoder) pumpSamples(p *rtcDarwinFFmpegProcess) error {
 	parser := newRTCDarwinH264Parser(e.cfg.MaxSampleBytes)
 	buf := make([]byte, 32<<10)
 	duration := time.Second / time.Duration(rtcDarwinClampInt(e.cfg.FPS, 1, 60))
 	for {
-		n, err := e.stdout.Read(buf)
+		n, err := p.stdout.Read(buf)
 		if n > 0 {
 			units, perr := parser.Feed(buf[:n])
 			if perr != nil {
 				return perr
 			}
 			for _, unit := range units {
-				if !e.deliverSample(rtcVideoSample{Data: unit, Duration: duration}) {
+				if !e.deliverSample(p, rtcVideoSample{Data: unit, Duration: duration}) {
 					return nil
 				}
 			}
@@ -324,13 +478,13 @@ func (e *rtcDarwinFFmpegEncoder) pumpSamples() error {
 					return perr
 				}
 				for _, unit := range units {
-					if !e.deliverSample(rtcVideoSample{Data: unit, Duration: duration}) {
+					if !e.deliverSample(p, rtcVideoSample{Data: unit, Duration: duration}) {
 						return nil
 					}
 				}
 				return nil
 			}
-			if e.closing.Load() {
+			if e.closing.Load() || p.isStopping() {
 				return nil
 			}
 			return fmt.Errorf("preview H.264 encoder output: %w", err)
@@ -338,9 +492,11 @@ func (e *rtcDarwinFFmpegEncoder) pumpSamples() error {
 	}
 }
 
-func (e *rtcDarwinFFmpegEncoder) deliverSample(sample rtcVideoSample) bool {
+func (e *rtcDarwinFFmpegEncoder) deliverSample(p *rtcDarwinFFmpegProcess, sample rtcVideoSample) bool {
 	select {
 	case <-e.closed:
+		return false
+	case <-p.stop:
 		return false
 	default:
 	}
@@ -348,6 +504,8 @@ func (e *rtcDarwinFFmpegEncoder) deliverSample(sample rtcVideoSample) bool {
 	case e.samples <- sample:
 		return true
 	case <-e.closed:
+		return false
+	case <-p.stop:
 		return false
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -107,3 +108,127 @@ func BackgroundBusyRefusal(lang i18n.Lang, key string, details []proto.Backgroun
 	return queueRefusal(assistantwire.CodeConversationBusy, msg, map[string]any{"reason": assistantwire.BusyReasonBackgroundTasks,
 		"background_tasks": blocking, "background_tasks_count": len(details)})
 }
+
+// CanKeepSettings reports whether p may go on with its own settings under a queued conversation edit: a live Claude or
+// Codex process that no recovery replaces. Whether an edit is blocked is the caller's to ask, and only then.
+func (p *Process) CanKeepSettings(recovery bool) bool {
+	return p != nil && p.Alive() && (p.start.Agent == "claude" || p.start.Agent == "codex") && !recovery
+}
+
+// RoutineChanged reports whether a Codex process runs a different routine scope.
+func (p *Process) RoutineChanged(execution modelswitch.Execution, want string) bool {
+	return p != nil && p.StartedWith().Agent == "codex" &&
+		p.StartedWith().CodexRoutine != CodexRoutineScope(execution, want)
+}
+
+// ToolsChanged reports whether the tool set or resume-tool visibility differs.
+func (p *Process) ToolsChanged(toolSet string, resumeToolsDisabled bool) bool {
+	return p != nil && (p.StartedWith().ToolSet != toolSet || p.WithoutResumeTools() != resumeToolsDisabled)
+}
+
+// NoAskStale reports that p lacks the no-ask rules it should have or, for Claude, that the MCP mounts prepared for cwd
+// changed since it started.
+func (o *Owner) NoAskStale(p *Process, cwd string) bool {
+	return p != nil && (p.NoAskStale() || p.start.Agent == "claude" && p.start.MCPRevision != o.MCPRevision(cwd))
+}
+
+// WritePolicyStale reports that p runs under another write boundary than launch, the policy a start would get now. With
+// no policy to go by (none fetched, or invalidated), or one that cannot be verified and would drop p's OS sandbox, p
+// keeps the boundary it was started with and is never restarted without it.
+func (p *Process) WritePolicyStale(launch proto.AssistantWriteBoundary, known, verified bool) bool {
+	started := p.start.WritePolicy
+	if !known && launch.IsZero() || !verified && execpolicy.KeepSandbox(started, launch) {
+		return false
+	}
+	return !started.Equal(launch)
+}
+
+// replacementPlan is the one-moment decision for a bound process after its work and inventory were read. Its alive
+// snapshot is taken once after ReplacementNeed and reused by settlement and exit selection.
+type replacementPlan struct {
+	p        *Process
+	ask      agentexec.ReplacementAsk
+	need     agentexec.ReplacementNeed
+	alive    bool
+	recovery bool
+}
+
+// ReplacementPlan reads the process comparison and captures the post-need alive snapshot.
+func (p *Process) ReplacementPlan(execution modelswitch.Execution, ask agentexec.ReplacementAsk, recovery bool) replacementPlan {
+	return replacementPlan{
+		p:        p,
+		ask:      ask,
+		need:     p.ReplacementNeed(execution, ask),
+		alive:    p.Alive(),
+		recovery: recovery,
+	}
+}
+
+// Need is the locked comparison the plan was built from.
+func (plan replacementPlan) Need() agentexec.ReplacementNeed { return plan.need }
+
+// StaleReasons records why the replacement path was entered, using the pre-refresh alive snapshot.
+func StaleReasons(ask agentexec.ReplacementAsk, modeStale, noAskStale, toolSearchStale, alive, recovery bool) nodekit.RestartWhy {
+	var reasons nodekit.RestartWhy
+	reasons.When(!alive, "dead")
+	reasons.When(ask.ExecutionChanged, "execution")
+	reasons.When(modeStale, "mode")
+	reasons.When(ask.McpSchemaStale, "mcp_schema")
+	reasons.When(noAskStale, "no_ask")
+	reasons.When(ask.OtherTools, "tools")
+	reasons.When(toolSearchStale, "tool_search")
+	reasons.When(ask.CategoriesStale, "categories")
+	reasons.When(ask.WritePolicyStale, "write_boundary")
+	reasons.When(recovery, "recovery")
+	return reasons
+}
+
+// NeedsSettle reports whether root must wait for the process to settle before cutting it.
+func (plan replacementPlan) NeedsSettle() bool {
+	return (plan.ask.OtherTools || plan.ask.McpSchemaStale) && !plan.need.Active &&
+		plan.alive && !plan.recovery && plan.p.StartedWith().Agent != "codex"
+}
+
+// CategoryResync reports whether the idle-category task inventory resync is relevant.
+func (plan replacementPlan) CategoryResync() bool {
+	return plan.ask.CategoriesStale && plan.need.Active && !plan.recovery &&
+		plan.p.StartedWith().Agent == "claude"
+}
+
+// Exit selects the Codex exit path from the captured alive snapshot.
+func (plan replacementPlan) Exit(roleChanged bool) (roleChangeCodex, ordinaryCodex, cleanCodexTasks bool) {
+	p := plan.p
+	roleChangeCodex = roleChanged && p.Codex() != nil && plan.alive
+	ordinaryCodex = p.NativeCodex() != nil && plan.alive && !plan.recovery && !roleChangeCodex
+	cleanCodexTasks = !plan.recovery && plan.need.CleanCodexTasks && plan.alive
+	return roleChangeCodex, ordinaryCodex, cleanCodexTasks
+}
+
+// NeedsProcessRestart combines the model switch with root-probed stale tool search or categories.
+func (a *Attempt) NeedsProcessRestart(toolSearchStale, categoriesStale bool) bool {
+	return a.Switches() || toolSearchStale || categoriesStale
+}
+
+// SendContext marks the execution origin decision and attaches the recovery chain.
+func (r *Recovery) SendContext(ctx context.Context, restart bool, execution modelswitch.Execution) (context.Context, modelswitch.Execution) {
+	execution.OriginDecisionRequired = true
+	return WithRecovery(ctx, r, restart), execution
+}
+
+// Holds reports whether chain still is conversation id's and, if so, whether it moved the conversation to another model.
+func (rs *Recoveries) Holds(id string, chain *Recovery) (current, switched bool) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	current = chain != nil && rs.byID[id] == chain
+	return current, current && chain.switched
+}
+
+// RecoveryRestarts reports whether a recovery's send replaces p: it was asked to, or p's cache proxy gave up. p nil is no
+// process, which the caller refuses when a restart was asked for.
+func (p *Process) RecoveryRestarts(asked bool) bool { return asked || p.CacheWarmTripped() }
+
+// Alive is the single post-need process snapshot used by the plan.
+func (plan replacementPlan) Alive() bool { return plan.alive }
+
+// SetActive records whether p still works, as the settle probe or the re-read task inventory found it.
+func (plan *replacementPlan) SetActive(active bool) { plan.need.Active = active }

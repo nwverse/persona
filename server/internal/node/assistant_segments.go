@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
@@ -20,7 +21,7 @@ func (n *Node) workspaceRuntime(h *runtimeowner.Conn, launcher string) bool {
 }
 
 func (n *Node) segmentOps() nodeassistant.Segments {
-	return nodeassistant.NewSegments(n.assistantExec(), &n.processes, n.recoveries(), n)
+	return nodeassistant.NewSegments(n.assistantExec(), &n.processes, n.processes.Recoveries(), n)
 }
 
 func (n *Node) assistantSegment(ctx context.Context, method string, raw json.RawMessage) (any, error) {
@@ -145,7 +146,7 @@ func (c agyCLI) segmentSettled(id, status string) (string, bool) {
 }
 
 func (n *Node) segmentHasInteraction(id string) bool {
-	return n.hasPendingInteraction(id) || n.activeAskTable().Active(id)
+	return n.hasPendingInteraction(id) || n.flow.Asks().Active(id)
 }
 
 func (n *Node) SegmentPending(id string) (interaction, compacting bool) {
@@ -156,7 +157,7 @@ func (n *Node) RefreshSegmentTasks(ctx context.Context, p *nodeassistant.Process
 	refreshCodexTasks(ctx, p, true, false)
 }
 func (n *Node) SegmentRetired(ctx context.Context, id string) {
-	n.cancelAssistantRecovery(id)
+	n.seat().CancelRecovery(id)
 	go n.SendHeld(context.WithoutCancel(ctx), id)
 }
 

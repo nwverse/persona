@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/browsercookieswire"
 )
 
 // Computer is a Mac the assistant may operate through Cua Driver (the built-in plugin cua, docs/extensions/computer-use.md). In
@@ -68,6 +70,49 @@ type Computer struct {
 // PersonaControlError holds a short, non-secret refusal reason from the persona_native control backend.
 type PersonaControlError string
 
+// PersonaDisplayBackend is the closed set of Linux display input backends reported in PersonaControlStatus.
+type PersonaDisplayBackend string
+
+// PersonaControlStatus.DisplayBackend values.
+const (
+	PersonaDisplayBackendWaylandPortal PersonaDisplayBackend = "wayland-portal"
+	PersonaDisplayBackendX11           PersonaDisplayBackend = "x11"
+	PersonaDisplayBackendUnavailable   PersonaDisplayBackend = "unavailable"
+)
+
+// Valid reports whether b is empty (not reported by this platform) or one of the closed display backends.
+func (b PersonaDisplayBackend) Valid() bool {
+	switch b {
+	case "", PersonaDisplayBackendWaylandPortal, PersonaDisplayBackendX11, PersonaDisplayBackendUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// PersonaConsentState is the closed set of XDG Desktop Portal RemoteDesktop consent states reported in
+// PersonaControlStatus.
+type PersonaConsentState string
+
+// PersonaControlStatus.Consent values.
+const (
+	PersonaConsentRequired    PersonaConsentState = "required"
+	PersonaConsentGranted     PersonaConsentState = "granted"
+	PersonaConsentDenied      PersonaConsentState = "denied"
+	PersonaConsentUnavailable PersonaConsentState = "unavailable"
+	PersonaConsentNotRequired PersonaConsentState = "not_required"
+)
+
+// Valid reports whether s is empty (not reported by this platform) or one of the closed consent states.
+func (s PersonaConsentState) Valid() bool {
+	switch s {
+	case "", PersonaConsentRequired, PersonaConsentGranted, PersonaConsentDenied, PersonaConsentUnavailable, PersonaConsentNotRequired:
+		return true
+	default:
+		return false
+	}
+}
+
 // PersonaControlStatus is the first-party persona_native control backend's capability and arbiter state. It is
 // produced by the node and is always optional: an older node omits it and the hub falls back to cua/lcu.
 type PersonaControlStatus struct {
@@ -94,6 +139,12 @@ type PersonaControlStatus struct {
 	// DiffSupported reports whether the helper can return an observation image for the frame tracker. PR1
 	// Persona Input carries no screen frames; the hub must not claim dirty-rect diffs for this backend.
 	DiffSupported bool `json:"diff_supported,omitempty"`
+	// DisplayBackend is the Linux display input backend: "wayland-portal", "x11", or "unavailable". Empty on
+	// platforms that do not report it. Additive and optional.
+	DisplayBackend PersonaDisplayBackend `json:"display_backend,omitempty"`
+	// Consent is the XDG Desktop Portal RemoteDesktop consent state: "required", "granted", "denied",
+	// "unavailable", or "not_required". Empty on platforms that do not report it. Additive and optional.
+	Consent PersonaConsentState `json:"consent,omitempty"`
 	// Grounding is the visual grounding protocol version this node can serve ("persona_grounding_v1") when a
 	// VisionGrounder is configured; empty means visual grounding fallback is unavailable. Optional and additive.
 	Grounding string `json:"grounding,omitempty"`
@@ -976,6 +1027,48 @@ type BrowserCookie struct {
 	HostOnly bool    `json:"host_only,omitempty"`
 }
 
+// UnmarshalJSON accepts both the Persona snake_case cookie keys and the Playwright camelCase keys (httpOnly,
+// sameSite, hostOnly). An explicit hostOnly/host_only value is always honored. When it is absent, Playwright-shaped
+// input (the camelCase httpOnly/sameSite markers) infers host-only scope from a domain without a leading dot, matching
+// browser semantics. Legacy snake_case input keeps the historical default of a domain cookie (HostOnly false), so the
+// hub-to-node forwarding of an explicit false value (omitted by omitempty after marshalling) decodes back to false
+// instead of being re-inferred.
+func (c *BrowserCookie) UnmarshalJSON(data []byte) error {
+	type alias BrowserCookie
+	var aux struct {
+		alias
+		HTTPOnlyCamel *bool   `json:"httpOnly"`
+		SameSiteCamel *string `json:"sameSite"`
+		HostOnlyCamel *bool   `json:"hostOnly"`
+		HostOnlySnake *bool   `json:"host_only"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*c = BrowserCookie(aux.alias)
+	if aux.HTTPOnlyCamel != nil {
+		c.HTTPOnly = *aux.HTTPOnlyCamel
+	}
+	if aux.SameSiteCamel != nil {
+		c.SameSite = *aux.SameSiteCamel
+	}
+	switch {
+	case aux.HostOnlyCamel != nil:
+		c.HostOnly = *aux.HostOnlyCamel
+	case aux.HostOnlySnake != nil:
+		c.HostOnly = *aux.HostOnlySnake
+	default:
+		playwrightShape := aux.HTTPOnlyCamel != nil || aux.SameSiteCamel != nil
+		if playwrightShape {
+			domain := strings.ToLower(strings.TrimSpace(c.Domain))
+			c.HostOnly = !strings.HasPrefix(domain, ".")
+		} else {
+			c.HostOnly = false
+		}
+	}
+	return nil
+}
+
 // BrowserCookieSite is a site with cookies in ego lite's profile (browser.cookies.list): never a value or a name.
 type BrowserCookieSite struct {
 	Domain  string    `json:"domain"` // the registrable part shown to the user: example.com for .example.com and www.example.com
@@ -1055,27 +1148,56 @@ func (p *BrowserCookieProfile) UnmarshalJSON(b []byte) error {
 
 // BrowserCookiesParams is the request body shared by browser.cookies.list, import, clear and export. Profile is
 // optional; an older client omits it and gets the assistant browser, and a hub sends a non-empty profile only to a
-// node that advertises remote_browser_cookies_v1.
+// node that advertises remote_browser_cookies_v1. IncludeStorage is sent only to a node advertising
+// remote_browser_storage_state_v1 and makes browser.cookies.clear also clear the revoked sites' origin storage.
 type BrowserCookiesParams struct {
-	Profile BrowserCookieProfile `json:"profile,omitempty"`
-	Cookies []BrowserCookie      `json:"cookies,omitempty"`
-	Sites   []string             `json:"sites,omitempty"`
-	All     bool                 `json:"all,omitempty"`
+	Profile        BrowserCookieProfile `json:"profile,omitempty"`
+	Cookies        []BrowserCookie      `json:"cookies,omitempty"`
+	Sites          []string             `json:"sites,omitempty"`
+	All            bool                 `json:"all,omitempty"`
+	IncludeStorage bool                 `json:"include_storage,omitempty"`
 }
 
 // BrowserCookies answers browser.cookies.*: the sites now (after an import or a clear), and what was done.
 type BrowserCookies struct {
-	Sites    []BrowserCookieSite  `json:"sites"`
-	Imported int                  `json:"imported,omitempty"`
-	Skipped  int                  `json:"skipped,omitempty"` // expired or malformed
-	Removed  int                  `json:"removed,omitempty"`
-	Profile  BrowserCookieProfile `json:"profile,omitempty"`
+	Sites          []BrowserCookieSite  `json:"sites"`
+	Imported       int                  `json:"imported,omitempty"`
+	Skipped        int                  `json:"skipped,omitempty"` // expired or malformed
+	Removed        int                  `json:"removed,omitempty"`
+	ClearedOrigins int                  `json:"cleared_origins,omitempty"`
+	Profile        BrowserCookieProfile `json:"profile,omitempty"`
 }
 
 // BrowserCookieExport answers browser.cookies.export for cross-machine sync: only cookies for requested sites.
 type BrowserCookieExport struct {
 	Cookies []BrowserCookie      `json:"cookies"`
 	Profile BrowserCookieProfile `json:"profile,omitempty"`
+}
+
+// BrowserStorageState is the Playwright-compatible storage state payload accepted by the remote-profile
+// storage-state route: every entry must belong to one of the declared registrable sites (or an explicit loopback
+// origin matching a loopback site entry).
+type BrowserStorageState struct {
+	Sites   []string                                `json:"sites"`
+	Cookies []BrowserCookie                         `json:"cookies,omitempty"`
+	Origins []browsercookieswire.StorageStateOrigin `json:"origins,omitempty"`
+}
+
+// BrowserStorageStateImportParams is the request body of the node method browser.storage_state.import.
+type BrowserStorageStateImportParams struct {
+	Profile BrowserCookieProfile                    `json:"profile,omitempty"`
+	Sites   []string                                `json:"sites"`
+	Cookies []BrowserCookie                         `json:"cookies,omitempty"`
+	Origins []browsercookieswire.StorageStateOrigin `json:"origins,omitempty"`
+}
+
+// BrowserStorageStateImportResult answers browser.storage_state.import with value-free counts and the sites now.
+type BrowserStorageStateImportResult struct {
+	Sites               []BrowserCookieSite  `json:"sites"`
+	ImportedCookies     int                  `json:"imported_cookies"`
+	ImportedOrigins     int                  `json:"imported_origins"`
+	ImportedStorageKeys int                  `json:"imported_storage_keys"`
+	Profile             BrowserCookieProfile `json:"profile,omitempty"`
 }
 
 // ComputerJob is one install or grant the node runs in the background (docs/extensions/computer-use.md "One-tap installation").
@@ -1149,4 +1271,33 @@ type ComputerResult struct {
 	PID        int                       `json:"pid,omitempty"`
 	WindowID   int                       `json:"window_id,omitempty"`
 	Ambiguous  *ComputerInspectAmbiguous `json:"ambiguous,omitempty"`
+}
+
+// ComputerClipboardResult is the wire reply of computer.clipboard (built-in cua clipboard):
+// {"ok":true} when setting the clipboard, or {"text":"..."} when reading it (preserving {"text":""} when empty).
+type ComputerClipboardResult struct {
+	OK   bool    `json:"ok,omitempty"`
+	Text *string `json:"text,omitempty"`
+}
+
+// ComputerClipboardSet returns the wire reply for a successful clipboard write ({"ok":true}).
+func ComputerClipboardSet() ComputerClipboardResult {
+	return ComputerClipboardResult{OK: true}
+}
+
+// ComputerClipboardText returns the wire reply for a clipboard read ({"text":"..."}, including {"text":""}).
+func ComputerClipboardText(text string) ComputerClipboardResult {
+	return ComputerClipboardResult{Text: &text}
+}
+
+// ComputerCursorResult is the wire reply of computer.cursor (built-in cua cursor): whether the Cua Driver daemon was
+// restarted to toggle its agent cursor overlay.
+type ComputerCursorResult struct {
+	Restarted bool `json:"restarted"`
+}
+
+// ComputerNoLockResult is the wire reply of computer.nolock (built-in cua nolock): whether the "do not auto-lock"
+// hold is currently active on the node.
+type ComputerNoLockResult struct {
+	Held bool `json:"held"`
 }

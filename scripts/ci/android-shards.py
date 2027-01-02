@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""Map literal Gradle project includes to thirty-three balanced CI lanes with disjoint, exhaustive lint and unit tests."""
+"""Map literal Gradle project includes to thirty-nine balanced CI lanes with disjoint, exhaustive lint and unit tests."""
 import argparse
 from pathlib import Path
 import re
 import sys
 
 # Each lane is one Gradle invocation, so the upstream tasks its parts share run once per lane. The parts are
-# balanced by measured task time across thirty-three lanes to keep the critical path <=3m30s even on
+# balanced by measured task time across thirty-nine lanes to keep the critical path <=3m30s even on
 # partial/cold PR cache misses: nine disjoint Android lint lanes (splitting heavy `:feature:chat`, `:feature:settings`,
 # `:feature:agents`, `:feature:assistant`, `:app`, and `:spacepro` into dedicated pods while `:platform:*` and fallback
 # modules run in `lint-platform`), split
-# APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), seventeen disjoint unit-test lanes
-# splitting `:feature:chat`, `:feature:assistant`, `:app` debug, and `:app` release into complementary Shots/Core
-# shards (`testDebugUnitTestShots` / `testDebugUnitTestCore` and `testReleaseUnitTestShots` /
-# `testReleaseUnitTestCore`), splitting `:feature:settings` into three strictly complementary shards
-# (`testDebugUnitTestShotsA`, `testDebugUnitTestShotsB`, and `testDebugUnitTestCore`), isolating `:feature:agents`,
-# `:core:hub`, the remaining `:core:*` modules, and `:module:*`, split empty-module-list test (Shots/Core) and lint
-# lanes, and two parallel disposable real-hub client lanes (core-only and full).
+# APK assembly (`build-apk`) and Python/build-logic guard checks (`build-guards`), twenty-two disjoint unit-test lanes
+# splitting `:feature:chat` into three strictly complementary shards (`Shots`, `CoreA`, and `CoreB`),
+# splitting `:app` debug and release into three strictly complementary shards (`Shots`, `CoreA`, and `CoreB`),
+# splitting `:feature:settings` into four strictly complementary shards (`ShotsA`, `ShotsB`, `CoreA`, and `CoreB`),
+# splitting `:feature:assistant` into three strictly complementary shards (`ShotsA`, `ShotsB`, and `Core`),
+# isolating `:feature:agents`, `:core:hub`, the remaining `:core:*` modules, and `:module:*`, split empty-module-list
+# test (Shots/CoreA/CoreB) and lint lanes, and two parallel disposable real-hub client lanes (core-only and full).
 PARTS = {
     "lint-core-module": ("lint-core", "lint-module"),
     "lint-feature-chat": ("lint-feature-chat",),
@@ -30,11 +30,14 @@ PARTS = {
     "build-apk": ("build",),
     "build-guards": (),
     "test-feature-chat-shots": ("feature-chat-shots",),
-    "test-feature-chat-core": ("feature-chat-core",),
+    "test-feature-chat-core-1": ("feature-chat-core-1",),
+    "test-feature-chat-core-2": ("feature-chat-core-2",),
     "test-feature-settings-shots-1": ("feature-settings-shots-1",),
     "test-feature-settings-shots-2": ("feature-settings-shots-2",),
-    "test-feature-settings-core": ("feature-settings-core",),
-    "test-feature-assistant-shots": ("feature-assistant-shots",),
+    "test-feature-settings-core-1": ("feature-settings-core-1",),
+    "test-feature-settings-core-2": ("feature-settings-core-2",),
+    "test-feature-assistant-shots-1": ("feature-assistant-shots-1",),
+    "test-feature-assistant-shots-2": ("feature-assistant-shots-2",),
     "test-feature-assistant-core": ("feature-assistant-core",),
     "test-feature-agents": ("feature-agents",),
     "test-feature-other": ("feature-other",),
@@ -42,12 +45,15 @@ PARTS = {
     "test-core-other": ("core-other",),
     "test-modules": ("module",),
     "test-app-debug-shots": ("app-debug-shots",),
-    "test-app-debug-core": ("app-debug-core",),
+    "test-app-debug-core-1": ("app-debug-core-1",),
+    "test-app-debug-core-2": ("app-debug-core-2",),
     "test-app-release-shots": ("app-release-shots",),
-    "test-app-release-core": ("app-release-core",),
+    "test-app-release-core-1": ("app-release-core-1",),
+    "test-app-release-core-2": ("app-release-core-2",),
     "test-platform-spacepro": ("platform-other",),
     "core-alone-test-shots": (),
-    "core-alone-test-core": (),
+    "core-alone-test-core-1": (),
+    "core-alone-test-core-2": (),
     "core-alone-lint": (),
     "hub-edition-core-only": (),
     "hub-edition-full": (),
@@ -61,11 +67,14 @@ DEDICATED_LINT_FEATURES = {
 }
 SHARDED_TEST_FEATURES = {
     "feature-chat-shots": (":feature:chat", ":feature:chat:testDebugUnitTestShots"),
-    "feature-chat-core": (":feature:chat", ":feature:chat:testDebugUnitTestCore"),
+    "feature-chat-core-1": (":feature:chat", ":feature:chat:testDebugUnitTestCoreA"),
+    "feature-chat-core-2": (":feature:chat", ":feature:chat:testDebugUnitTestCoreB"),
     "feature-settings-shots-1": (":feature:settings", ":feature:settings:testDebugUnitTestShotsA"),
     "feature-settings-shots-2": (":feature:settings", ":feature:settings:testDebugUnitTestShotsB"),
-    "feature-settings-core": (":feature:settings", ":feature:settings:testDebugUnitTestCore"),
-    "feature-assistant-shots": (":feature:assistant", ":feature:assistant:testDebugUnitTestShots"),
+    "feature-settings-core-1": (":feature:settings", ":feature:settings:testDebugUnitTestCoreA"),
+    "feature-settings-core-2": (":feature:settings", ":feature:settings:testDebugUnitTestCoreB"),
+    "feature-assistant-shots-1": (":feature:assistant", ":feature:assistant:testDebugUnitTestShotsA"),
+    "feature-assistant-shots-2": (":feature:assistant", ":feature:assistant:testDebugUnitTestShotsB"),
     "feature-assistant-core": (":feature:assistant", ":feature:assistant:testDebugUnitTestCore"),
 }
 DEDICATED_TEST_FEATURES = {
@@ -243,12 +252,16 @@ def part_tasks(projects, part, *, lint_projects=None):
         ]
     if part == "app-debug-shots":
         return [":app:testDebugUnitTestShots"] if ":app" in projects else []
-    if part == "app-debug-core":
-        return [":app:testDebugUnitTestCore"] if ":app" in projects else []
+    if part == "app-debug-core-1":
+        return [":app:testDebugUnitTestCoreA"] if ":app" in projects else []
+    if part == "app-debug-core-2":
+        return [":app:testDebugUnitTestCoreB"] if ":app" in projects else []
     if part == "app-release-shots":
         return [":app:testReleaseUnitTestShots"] if ":app" in projects else []
-    if part == "app-release-core":
-        return [":app:testReleaseUnitTestCore"] if ":app" in projects else []
+    if part == "app-release-core-1":
+        return [":app:testReleaseUnitTestCoreA"] if ":app" in projects else []
+    if part == "app-release-core-2":
+        return [":app:testReleaseUnitTestCoreB"] if ":app" in projects else []
     if part == "platform-other":
         return [
             project + ":test"

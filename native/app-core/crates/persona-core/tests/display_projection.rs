@@ -290,6 +290,24 @@ fn all_extensions_case_paths_hidden_names_and_unknown_suffixes() {
 }
 
 #[test]
+fn ascii_fast_paths_keep_unicode_spelling_and_boundaries() {
+    use file_kinds::FileKind::{Code, Other};
+    assert_eq!(file_kinds::classify("report.mK"), Code);
+    for n in [15, 16, 17, 4096] {
+        assert_eq!(file_kinds::classify(&format!("report.{}", "X".repeat(n))), Other);
+    }
+    assert_eq!(
+        model_names::display("β/lite-ßeta AnD SAVED AS later").name,
+        "Lite SSeta"
+    );
+    assert_eq!(model_names::display("ßeta AND SAVED AS later").name, "SSeta");
+    assert_eq!(
+        model_names::display(" and saved as next and saved as last").name,
+        "And Saved As Next And Saved As Last"
+    );
+}
+
+#[test]
 fn malformed_requests_are_not_successful_empty_results() {
     for invalid in ["", "null", "{}", "[]", "not JSON", r#"{"expected":"x"}"#] {
         assert!(model_names::project_json(invalid).is_err());

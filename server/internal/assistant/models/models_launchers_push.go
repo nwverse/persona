@@ -20,22 +20,15 @@ import (
 
 // ---- the nodes ----
 
-// NodeConnectCalls is the new-connection configuration callback (devices.Options.NodeCalls): the node's own settings
-// (node.configure: Antigravity idle compaction and the sessions with cards waiting, agyNodeConfigureCall; the BotMux
-// Owner Union ID, BotmuxOwnerNodeCall; whether it lists its Cursor CLI history, CursorHistoryNodeCall), then its providers (managedNodeCalls). A read that fails holds back only its
-// own call. A computer waiting to be confirmed gets nothing.
+// NodeConnectCalls returns the model-owned new-connection configuration calls for machine: Cursor history and default
+// permission mode settings, then managed providers. A read that fails holds back only its own call. A computer waiting
+// to be confirmed gets nothing.
 func (c *Component) NodeConnectCalls(ctx context.Context, machine string) []devicewire.NodeCall {
 	providers := c.ManagedNodeCalls(ctx, machine)
 	if len(providers) == 0 && c.host.MachinePending(ctx, machine) {
 		return nil
 	}
 	var calls []devicewire.NodeCall
-	if cfgCall, ok := c.host.AgyNodeConfigureCall(ctx, machine); ok {
-		calls = append(calls, cfgCall)
-	}
-	if ownerCall, ok := c.host.BotmuxOwnerNodeCall(ctx, machine); ok {
-		calls = append(calls, ownerCall)
-	}
 	if cursorCall, ok := c.CursorHistoryNodeCall(ctx, machine); ok {
 		calls = append(calls, cursorCall)
 	}
@@ -329,7 +322,7 @@ func (c *Component) startLauncherRefreshLocked(ctx context.Context, timeout time
 	st.ZshrcRefreshing = true
 	go func() {
 		live, _ := devicelist.LiveContext(ctx)
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(c.host.WithoutRequestDeviceMemo(live)), timeout)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(WithoutRequestDeviceMemo(live)), timeout)
 		defer cancel()
 		defer func() {
 			st.ZshrcMu.Lock()
@@ -377,7 +370,7 @@ func (c *Component) zshrcLaunchersRead(ctx context.Context, refresh bool, only .
 				externalDevices = c.host.DeviceList(live)
 			}
 			// All external workers share this refresh's live inventory and may outlive its caller.
-			externalCtx := c.host.WithRequestDevices(c.host.WithoutRequestDeviceMemo(live), externalDevices...)
+			externalCtx := devicelist.WithSeededDevices(WithoutRequestDeviceMemo(live), externalDevices...)
 			for _, d := range externalDevices {
 				if selected(d) && d.ExternalInventory {
 					c.refreshExternalDirectory(externalCtx, d, false) // never queue behind a slow login shell

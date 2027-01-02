@@ -114,7 +114,7 @@ func (b *Bridge) visualization(ctx context.Context, orca, id string) (string, er
 	if it.Visualization == nil {
 		return "", visualGone("no page in item " + id)
 	}
-	return ReadVisual(ctx, b.c, orca, it.Visualization.Path, b.local.PicturePreview)
+	return ReadVisual(ctx, b.c, orca, it.Visualization.Path, b.picturePreview)
 }
 
 // visualPictures fills the pictures of one page in.

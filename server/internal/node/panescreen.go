@@ -4,10 +4,9 @@ import (
 	"context"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -28,12 +27,7 @@ func (n *Node) readScreen(ctx context.Context, id string, lines int, source stri
 	if n.isAssistantSession(id) {
 		return "", proto.StatusIdle, false, nil // headless: no terminal; live text arrives as session.delta
 	}
-	if source != "recent" {
-		source = "visible"
-	}
-	if limit := map[string]int{"visible": 400, "recent": 20000}[source]; lines <= 0 || lines > limit {
-		lines = min(max(lines, 60), limit)
-	}
+	source, lines = scan.ScreenRange(source, lines)
 	a, ok := n.agent(id)
 	if !ok {
 		// A claude the user started in tmux has no host agent: its own record names the pane (#2562).
@@ -51,13 +45,8 @@ func (n *Node) readScreen(ctx context.Context, id string, lines int, source stri
 	if source == "recent" {
 		// A host that keeps the output apart from the screen (Orca): its earlier output above the screen, as herdr's
 		// "recent" read gives its scrollback.
-		if all, _, ok := n.scrollback(ctx, a.PaneID, lines); ok {
-			all = all[max(0, len(all)-lines):]
-			eol := "\n"
-			if ansi {
-				eol = "\r\n" // plain rows, ended as colored ones are
-			}
-			return strings.Join(all, eol) + eol, a.AgentStatus, false, nil
+		if text, ok := scan.New(n.hosts, &n.panes).Recent(ctx, a.PaneID, lines, ansi); ok {
+			return text, a.AgentStatus, false, nil
 		}
 	}
 	if ansi && n.plainScreen(a.PaneID) {
@@ -76,10 +65,10 @@ func (n *Node) readScreen(ctx context.Context, id string, lines int, source stri
 		classify := card && codexask.LiveApprovalPane(a)
 		var checkpoint uint64
 		if classify {
-			checkpoint = n.cx.childApprovalCheckpoint()
+			checkpoint = n.questionBook.ChildApprovalCheckpoint()
 		}
 		text, err := n.dialogRead(card)(ctx, a.PaneID)
-		owned := err == nil && classify && n.codexOwnsApprovalScreen(id, a, n.codexApprovalCardView(ctx, a.PaneID, text), checkpoint)
+		owned := err == nil && classify && n.codexQuestions().OwnsApprovalScreen(id, a, n.codexQuestions().ApprovalCardView(ctx, a.PaneID, text), checkpoint)
 		return text, a.AgentStatus, owned, err
 	}
 	text, err := n.readPane(ctx, a.PaneID, source, lines)
@@ -114,19 +103,7 @@ func (n *Node) readOutsideScreen(ctx context.Context, id, pane, source string, l
 	return text, status, err
 }
 
-// herdr keeps about 1000 lines per pane readable (pane read caps there whatever --lines asks); older output is only
-// in Claude's transcript.
-const herdrScrollbackLines = 1000
-
-// screenBefore returns up to `lines` lines of the pane's scrollback right before the anchor (the first lines the phone
-// already shows). Located by content, not by offset from the end, so output arriving meanwhile shifts nothing.
-// loaded is how many lines the phone already has (from the end): Claude's redraws push the same screens into the
-// scrollback again and again, so the anchor can match in several places — the one nearest len-loaded is ours.
-// With ansi the page keeps its colors; the anchor is still matched on the plain text.
-func (n *Node) screenBefore(ctx context.Context, id string, anchor []string, lines, loaded int, ansi bool) (map[string]any, error) {
-	if lines <= 0 || lines > 500 {
-		lines = 200
-	}
+func (n *Node) screenBefore(ctx context.Context, id string, anchor []string, lines, loaded int, ansi bool) (any, error) {
 	a, ok := n.agent(id)
 	if !ok {
 		pane, err := n.terminalPane(ctx, id) // also a "pane:" address (panes.go)
@@ -136,73 +113,8 @@ func (n *Node) screenBefore(ctx context.Context, id string, anchor []string, lin
 		a, _ = n.agent(id)
 		a.PaneID = pane
 	}
-	if all, dropped, ok := n.scrollback(ctx, a.PaneID, 0); ok {
-		text, hasMore, atLimit, outDropped := termhost.PageBefore(all, anchor, lines, loaded, dropped)
-		return map[string]any{"text": text, "has_more": hasMore, "at_limit": atLimit, "dropped": outDropped}, nil
-	}
-	text, err := n.readPane(ctx, a.PaneID, "recent", herdrScrollbackLines)
-	if err != nil {
-		return nil, err
-	}
-	all := strings.Split(strings.TrimRight(text, "\n"), "\n")
-	at := termhost.NearestBlock(all, anchor, len(all)-loaded)
-	if at < 0 { // the anchor scrolled out of the kept window: nothing older can be placed before it
-		return map[string]any{"text": "", "has_more": false, "at_limit": len(all) >= herdrScrollbackLines-20}, nil
-	}
-	start := max(at-lines, 0)
-	page := all[start:at]
-	if ansi {
-		// The same rows with their colors: herdr reads both from one grid, so row i is row i — unless output arrived
-		// between the two reads (a full scrollback then keeps its row count but shifts), so the colored rows are used
-		// only when they show the plain page's text; otherwise the plain page is still right.
-		if colored, err := n.ReadPaneANSI(ctx, a.PaneID, "recent", herdrScrollbackLines); err == nil {
-			rows := strings.Split(strings.TrimRight(strings.ReplaceAll(colored, "\r\n", "\n"), "\n"), "\n")
-			if len(rows) == len(all) && sameRows(page, rows[start:at]) {
-				page = rows[start:at]
-			}
-		}
-	}
-	return map[string]any{
-		"text":     strings.Join(page, "\n"),
-		"has_more": start > 0,
-		// The start of what herdr keeps: older output was dropped (long panes) or never existed (short ones).
-		"at_limit": start == 0 && len(all) >= herdrScrollbackLines-20,
-	}, nil
+	return scan.New(n.hosts, &n.panes).Before(ctx, a.PaneID, anchor, lines, loaded, ansi, n.ReadPaneANSI)
 }
-
-// scrollback is what a client shows of a pane whose host keeps the output apart from the screen (host.Scrollbacker,
-// Orca): the host's earlier output down to where the screen begins, then the screen as the plain read gives it — what
-// the client polling it shows, so its anchor is found there. lines (0: all the host has) is how many lines from the
-// end the caller wants. dropped: the host has no output older than the first line any more. ok false: the host has
-// nothing to give (another kind of host, nothing above the screen, a failed read), and the caller reads as before.
-func (n *Node) scrollback(ctx context.Context, pane string, lines int) (all []string, dropped, ok bool) {
-	sb, ref, err := paneCap[host.Scrollbacker](n, pane)
-	if err != nil {
-		return nil, false, false
-	}
-	want := 0
-	if lines > 0 {
-		// The output's last lines are the screen's again (with blank lines the screen read leaves out): room for them.
-		want = lines + scrollbackScreenRoom
-	}
-	out, dropped, err := sb.Scrollback(ctx, ref, want)
-	if err != nil || len(out) == 0 {
-		return nil, false, false
-	}
-	text, err := n.readPane(ctx, pane, "visible", 400)
-	if err != nil {
-		return nil, false, false
-	}
-	var shown []string
-	if strings.TrimSpace(text) != "" {
-		shown = strings.Split(strings.TrimRight(text, "\n"), "\n")
-	}
-	return termhost.AboveScreen(out, shown), dropped, true
-}
-
-// scrollbackScreenRoom: the lines of output a screen may take, asked for on top of what a caller wants (Orca's screen
-// read sends at most 120 rows, and leaves blank ones out).
-const scrollbackScreenRoom = 250
 
 // screenRefresh is how often a client watching the session's screen may read it again, in milliseconds (0: the usual
 // once a second): the pane's host's own pace (host.QuickScreen) when its screen read is cheap. A client reads this
@@ -211,22 +123,12 @@ func (n *Node) screenRefresh(id string) int64 {
 	pane := ""
 	if a, ok := n.agent(id); ok {
 		pane = a.PaneID
-	} else if p, ok := strings.CutPrefix(id, panePrefix); ok {
+	} else if p, ok := strings.CutPrefix(id, scan.PanePrefix); ok {
 		pane = p
 	} else if p, ok := n.reclaimer().KeptPane(id); ok {
 		pane = p.PaneID
 	}
-	if pane == "" {
-		return 0
-	}
-	h, _, err := n.paneHost(pane)
-	if err != nil {
-		return 0
-	}
-	if q, ok := h.(host.QuickScreen); ok {
-		return q.ScreenRefresh().Milliseconds()
-	}
-	return 0
+	return scan.New(n.hosts, &n.panes).ScreenRefresh(pane)
 }
 
 func abs(x int) int {

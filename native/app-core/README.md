@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `recents`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents` / `agent_bots` / `attention`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `graph_layout` / `minutes_wait` / `prompt_cache`, `bot_sessions` / `passed_up_cards` / `chat_export`, `due_groups` / `attention_decay` / `screen_input`, `approval_policy` / `screen_link` / `screen_video` / `screen_tiers`, `todo_writes` / `comments` / `map_tiles`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -125,6 +125,7 @@ emulator results never fill the physical-device column.
 | `transport` / `wire_envelope` | 17 wire cases plus the 64 source-derived Envelope cases and nested-scalar regressions (#8955, #8995, #9082, #9187) | Full wire runtime plus diagnostic Envelope replay | Partial: `persona_core_transport_frame` covers the shared-scalar gate and Other routing, not the complete wire corpus | No raw-transport Swift binding/replay implemented; generic action codecs are not a full wire replay | Full wire decoder plus selected production Envelope refusals | Generic runtime NAPI unexecuted; separate wire/Envelope NAPI projection not implemented | Native everywhere; no production client sends `WirePayload` | No domain-specific physical run; acceptance blocked |
 | `sort` / `state` / `recents` | 60 sort, 13 state and 21 recents cases; 23 `agent-view` cases through the old-hub AgentView fallback (`state::legacy_views`) and the sort's five-phase mode (`settings.agent_view`, #15397 P5d) | Sort 60 + state 13 (#9110); recents not implemented | Sort smoke; recents 11 conversation + 10 setup (#9654); state not implemented | Sort 60 on macOS (#9110); state/recents not implemented | Sort 60 + state 13 + agent-view 23; recents 11 conversation + 10 setup (#9584) | Sort/recents/`coreProjectAgentViews` exports committed, actual NAPI not measured | Native / native + DEBUG sort shadow (#8954) / **core Agents-list sort in production** (#8957, #8966, #9066), five-phase mode and AgentView fallback (P5d); no recents migration | No domain-specific physical run; acceptance blocked |
 | `needs_you` | [18 canonical Agents cases](../../spec/fixtures/needs-you/README.md), ordering, ownership and rejection tests | Full 18, debug/test only | Full 18, independent C11 client | | Full 18 through the helper and registered badge adapter | Export and declaration checked, device NAPI not run | Native / native with Debug comparison / old-hub badge fallback (#51762, #52150) | No domain-specific physical run; acceptance blocked |
+| `agent_bots` / `attention` | [8 bot rows, 2 orders and 3 chat lists](../../spec/fixtures/agent-bots/README.md), [6 Link summaries](../../spec/fixtures/attention/README.md) and bounded invariants | All 19, debug/test only | All 19, independent C11 client | | All 19 through the helper and registered hooks | Exports and declarations checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52456) | No device run |
 | `entries` | [64 Assistant snapshots and 13 tray-only cases](../../spec/fixtures/entries/README.md), bounded ownership, plan scope, folded-child and triage matrices | Full 77, debug/test only | Full 77, independent C11 client | | Full 77 through the helper and registered hook | Export and declaration checked; no device NAPI run | Android Debug comparison of local rows and comparable tray counts; HarmonyOS replay only (#51873, #51978, #52366) | No device run |
 | `triage` | [75 decisions, 14 lists and 3 key sets](../../spec/fixtures/triage/README.md), precedence and grouping properties | All 92, debug/test only | All 92, independent C11 client | | All 92 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug comparison of decisions, groups and related keys; HarmonyOS replay only (#52131, #52366) | No device run |
 | `sidebar_chats` | [39 shared sidebar snapshots](../../spec/fixtures/sidebar-chats/README.md), malformed inputs and 4,704 bounded states | Full 39, debug/test only | Full 39, independent C11 client | | Full 39 through the helper and registered hook | Export and declaration checked, module not loaded | HarmonyOS Recent ordering on compatible snapshots, with immediate TypeScript fallback (#52106, #52366) | No device run |
@@ -134,12 +135,25 @@ emulator results never fill the physical-device column.
 | `inbox` | [65 list and section bar cases](../../spec/fixtures/inbox/README.md), malformed inputs and four bounded state matrices | Full 65, debug/test only | Full 65, independent C11 client | | Full 65 through both the helper and registered hook | Export and declaration checked, module not loaded | Android Debug comparison; HarmonyOS filtered section bar (#52150) | No device run |
 | `fold_changes` / `fold_sources` | [13 changed-file](../../spec/fixtures/fold-changes/README.md) and [11 source](../../spec/fixtures/fold-sources/README.md) cases, malformed inputs and bounded matrices | All 24, debug/test only | All 24, independent C11 client | | All 24 through the helper and optional hooks | Export and declaration checks only | HarmonyOS validated change aggregation only; sources remain replay-only (#52259, #52366) | No device run |
 | `deep_links` | [28 paths, 4 link pairs and 78 parses](../../spec/fixtures/deep-links/README.md), 12 Settings owner paths, encoding, paired hub and refusal matrices | 110 + 12, debug/test only | 110 + 12, independent C11 client | | 110 + 12 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug comparison of shared parses and refusals; HarmonyOS replay only (#52246, #52322, #52366) | No device run |
-| `side_fold` | [15 inventories and pages](../../spec/fixtures/side-fold/README.md), bounded graph and state models | Full 15, debug/test only | Full 15, independent C11 client | | Full 15 through both the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52194) | No device run |
-| `card_actions` | [33 pending cards and 4 direction and review cases](../../spec/fixtures/card-actions/README.md), bounded decisions and interaction states | 33 + 4, debug/test only | 33 + 4, independent C11 client | | 33 + 4 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52322) | No device run |
-| `link_routing` / `permission_title` | [50 hosts](../../spec/fixtures/link-routing/url-classification.json) and [16 titles](../../spec/fixtures/permission-title/cases.json), malformed inputs and bounded matrices | All 66, debug/test only | All 66, independent C11 client | | All 66 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production consumer (#52421) | No device run |
-| `model_names` / `file_kinds` | [164 model operations](../../spec/fixtures/model-names/README.md), [208 extensions in two spellings and 10 plain files](../../spec/fixtures/file-kinds/README.md), rejection and bounded matrices | All 590, debug/test only | All 590, independent C11 client | | All 590 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52423) | No device run |
-| `counts_views` / `token_count` | [14 kept-view events](../../spec/fixtures/counts/README.md#kept-views), [26 labels](../../spec/fixtures/token-count/README.md), malformed requests and bounded matrices | All 40, debug/test only | All 40, independent C11 client | | All 40 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52479) | No device run |
-| `tool_names` | [81 shared tool call cases](../../spec/fixtures/tool-names/README.md), malformed requests and bounded matrices | All 81 and a Kotlin differential, debug/test only | All 81, independent C11 client | | All 81 through the helper and registered hook | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hook only (#52404) | No device run |
+| `side_fold` | [15 inventories and pages](../../spec/fixtures/side-fold/README.md), bounded graph and state models | Full 15, debug/test only | Full 15, independent C11 client | | Full 15 through both the helper and registered hook | Export and declaration checked, module not loaded | Android Debug compares rows, panel membership and card targets; HarmonyOS reuses validated page and route plans (#52194, #52492) | No device run |
+| `card_actions` | [33 pending cards and 4 direction and review cases](../../spec/fixtures/card-actions/README.md), bounded decisions and interaction states | 33 + 4, debug/test only | 33 + 4, independent C11 client | | 33 + 4 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug compares interaction offers and declared task cards; HarmonyOS replay only (#52322, #52492) | No device run |
+| `link_routing` / `permission_title` | [50 hosts](../../spec/fixtures/link-routing/url-classification.json) and [16 titles](../../spec/fixtures/permission-title/cases.json), malformed inputs and bounded matrices | All 66, debug/test only | All 66, independent C11 client | | All 66 through both the helper and registered hooks | Export and declaration checked, module not loaded | Android Debug compares chat link classes and comparable title choices; HarmonyOS reuses validated title specs only (#52421, #52602) | No device run |
+| `injected` / `star_prompt` | [18 current notices or non-matches](../../spec/fixtures/injected/README.md) and [13 device steps](../../spec/fixtures/star-prompt/README.md), malformed inputs and bounded matrices | All 31, debug/test only | All 31, independent C11 client | | All 31 through both the helper and registered hooks | Export and declaration checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52502) | No device run |
+| `model_names` / `file_kinds` | [164 model operations](../../spec/fixtures/model-names/README.md), [208 extensions in two spellings and 10 plain files](../../spec/fixtures/file-kinds/README.md), rejection and bounded matrices | All 590, debug/test only | All 590, independent C11 client | | All 590 through both the helper and registered hooks | Export and declaration checked, module not loaded | Android Debug compares model operations; HarmonyOS reuses validated model results only. File kinds remain replay-only (#52423, #52492) | No device run |
+| `counts_views` / `token_count` | [14 kept-view events](../../spec/fixtures/counts/README.md#kept-views), [26 labels](../../spec/fixtures/token-count/README.md), malformed requests and bounded matrices | All 40, debug/test only | All 40, independent C11 client | | All 40 through both the helper and registered hooks | Export and declaration checked, module not loaded | Android Debug compares kept views; HarmonyOS reuses validated token labels, parsed views and scoped badges (#52479, #52602, #52981) | No device run |
+| `tool_names` | [81 shared tool call cases](../../spec/fixtures/tool-names/README.md), malformed requests and bounded matrices | All 81 and a Kotlin differential, debug/test only | All 81, independent C11 client | | All 81 through the helper and registered hook | Export and declaration checked, module not loaded | Android Debug compares names, subjects, commands and arguments; HarmonyOS reuses validated names and labels (#52404, #52602) | No device run |
+| `reply_language` / `look_colors` | [22 replies](../../spec/fixtures/reply-language/README.md), [five PNGs](../../spec/fixtures/look-colors/README.md), malformed inputs and bounded matrices | All 27 and 66 Kotlin offers, debug/test only | All 27, independent C11 client | | All 27 through the helper and registered hooks | Exports and declarations checked, module not loaded | No production switch; optional HarmonyOS hooks only (#52572) | No device run |
+| `forward` / `time_rule` / `input_clip` | [12 forward operations](../../spec/fixtures/forward/README.md), [12 time forms](../../spec/fixtures/time-rule/README.md), [21 arguments per encoder](../../spec/fixtures/input-clip/README.md) and bounded matrices | All 66 under CheckJNI, debug/test only | All 66, independent C11 client | | All 66 through both the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52736) | No device run |
+| `rewind_edit` | [36 edit decisions, 26 rewind points and 8 branch views](../../spec/fixtures/rewind-edit/README.md), bounded matrices and malformed inputs | All 70 under CheckJNI, plus Kotlin edit and branch comparisons | All 70, independent C11 client | | All 70 through the helper, optional hook and TypeScript fallback | Compile and declaration checks only | No production reader switch (#52822) | No device run |
+| `graph_layout` / `minutes_wait` / `prompt_cache` | [19 layouts](../../spec/fixtures/graph-layout/README.md), [17 lines](../../spec/fixtures/minutes-wait/README.md) and [6 estimates](../../spec/fixtures/prompt-cache/README.md), bounded matrices and refusals | All 42 under CheckJNI, debug/test only | All 42, independent C11 client | | All 42 through the helper and optional hooks | Compile and declaration checks only | Android Debug compares layouts; HarmonyOS reuses validated wait lines (#52981) | No device run |
+| `session_info` / `provider_import_link` / `inbox_sources` | [53 session decisions](../../spec/fixtures/session-info/README.md), [61 link cases](../../spec/fixtures/provider-import-link/README.md), [six visibility decisions](../../spec/fixtures/inbox-sources/presence.json), [one options list](../../spec/fixtures/inbox-sources/options.json) and bounded matrices | All 121 under CheckJNI, host/debug only | All 121, independent C11 client | | All 121 through the helper and optional hooks | Compile and declaration checks only | Android Debug compares session replies and Inbox presence; HarmonyOS reuses validated presence and choices (#52981) | No device run |
+| `bot_sessions` / `passed_up_cards` / `chat_export` | [30 rows](../../spec/fixtures/bot-sessions/README.md), [13 trays](../../spec/fixtures/passed-up-cards/README.md), [5 documents](../../spec/fixtures/chat-export/README.md), bounded matrices and refusals | All 48 under CheckJNI, plus Kotlin readers | All 48, independent C11 client | | All 48 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52945) | No device run |
+| `todo_writes` / `comments` / `map_tiles` | [24 replies and three settlements](../../spec/fixtures/todo-writes/README.md), [14 comment blocks](../../spec/fixtures/comments/README.md), [nine descriptors and 11 coordinates](../../spec/fixtures/map-tiles/README.md) and bounded matrices | All 61 under CheckJNI, host/debug only | All 61, independent C11 client | | All 61 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52982) | No device run |
+| `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
+| `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
+| `approval_policy` / `screen_link` / `screen_video` | [80 approval cells](../../spec/fixtures/approval/README.md), [17 link](../../spec/fixtures/screen-link/README.md) and [20 video](../../spec/fixtures/screen-video/README.md) frames, bounds and malformed records | All 117 under CheckJNI, host/debug only | All 117, independent C11 client | | All 117 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53038) | No device run |
+| `screen_tiers` | [13 ladders, 14 receiver timelines and 29 policy timelines](../../spec/fixtures/screen-tiers/README.md), threshold and refusal tests | All 56 under CheckJNI, host/debug only | All 56, independent C11 client | | All 56 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53105) | No device run |
+| `todo_counts` / `pref_scope` / `file_types` | [11 filed lists](../../spec/fixtures/todo-counts/README.md), [nine snapshots](../../spec/fixtures/pref-scope/cases.json), [two real files](../../spec/fixtures/file-types/README.md), bounded matrices and refusals | All 22, host/debug only | All 22, independent C11 client | | All 22 through the helper and optional hooks | Exports and declarations checked, module not loaded | Replay only (#52668) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `stream_chunks` / `stream_repair` | Split 21; repair covers fence, table, final-marker, inline, math-end and plain-open-fence source-derived assertions | Split 21; repair 21 fence + 6 end, 22 table + 15 end, 14 final-marker, 51 explicit inline + 13 boundary, 6 explicit math end + 57 boundary expectations and 342 mixed-reply prefixes; plain fence 5 explicit + 31 boundary | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split 21 on macOS; repair not implemented | Split 21; repair 80 complete objects (#9241); plain fence 5 explicit + 31 boundary (#9563) | Split NAPI unexecuted; repair and plain-fence NAPI exports committed, real NAPI not executed | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -186,6 +200,42 @@ local badge and bot tally only. `counts_view` still wins. Before the current int
 `Session.view`, beyond the synchronous adapter budget (200 session, card and quiet-key records combined), or on
 an absent or rejected hook, the app keeps its existing AgentView path without truncation. The `host_replay`
 projection `needs_you` runs the same Rust logic, not the device NAPI runtime.
+
+## Bot rows and attention (#52456)
+
+These are off-thread, input-only replays of existing hub decisions for native client developers. They neither
+contact a computer nor send a notification. The hub still handles permissions, live state and delivery.
+The [manifest](tests/agent_summaries_manifest.json) pins the case names and order, not the answers.
+
+`agent_bots` takes one tagged request. Supply the authorized roster or chat list **after** folder filtering.
+
+| `operation` | Other fields | Result |
+| --- | --- | --- |
+| `row` | `computer`, `roster` | `title`, `previewText?`, `canSend`, `rankTimeMs`, `bot`. The roster's `blocked` flag disables sending; `state: "blocked"` means a chat needs the user. |
+| `order` | `rows`, `pins` | `order` (row IDs) and `needsYou` (waiting bots, not the sum of their open items). Waiting leads, then pinned within each group, then most recent activity, then ID. An unfamiliar status reads as idle. |
+| `chats` | `machineId`, `node`, `mayCreate` | The first 200 chats in node order. `canCreate` requires both the node capability and the caller's grant. The machine ID comes from the registration, not the answer. |
+
+The default `agent-bots` feature shares the visible Markdown reader with session search without lowercasing
+labels. The Android Release build omits that feature. The projection drops empty optional fields, not zero counts.
+
+`attention` takes `{sessions, interactions, mutes, cap?}` from one manager. The sessions already carry `state`;
+all pending cards have been announced. Unlike `needs_you`, this is Persona Link's summary: muted agents, children
+and agents awaiting an assistant decision count. Hidden, quiet, assistant and supervisor-only rows do not.
+An eligible row uses its oldest standing card handed to the user, or its oldest standing card if none was handed
+over. A handed form alone can notify but cannot stand for the row. In that case, or without a card, the item is
+`screen`. The summary orders by UTC nanoseconds before rendering whole seconds. The default `cap` is 20;
+`needs_you` counts all rows and `more` counts the omitted ones, even for `cap: 0`.
+
+Run `PERSONA_AGENT_SUMMARIES_TRACE=1 cargo test --locked -p persona-core --test agent_summaries_projection -- --nocapture --test-threads=1`
+to emit requests only. Compare `agent_bots-input:` with Go's `RowOfBot` through `BotSource.Sessions`, `orderBots`
+and `Service.BotChats`; Web reads the rows, sorts with `personalOrder` and checks the chat responses. Compare
+`attention-input:` with `fleetlive.LinkAttention` after dropping texts and envelope metadata. For a custom cap,
+take the requested prefix of the full Go order. Web checks the badge, membership, mutes, notification and route,
+not the representative or ordering. The fixtures remain the shared, independent expectations.
+
+Rejected input returns an empty owned C buffer, an empty JNI string or a NAPI error. The optional HarmonyOS
+hooks use `projectAgentBotsOrFallback` and `projectAttentionOrFallback` with the caller's decoder and pure-TS
+fallback. No production page switches readers. Neither pair of C/JNI functions ships in Android Release.
 
 ## Assistant entries (#51873)
 
@@ -332,8 +382,19 @@ reject the request rather than borrowing another call's result.
 A closing answer takes precedence over the last failure for marking. Later work clears progress prose, not a
 failure. Every `schedule_run_quiet` call needs a valid receipt to suppress the closing answer. A clipped
 dispatch envelope invalidates that evidence and a clean supervision finish, even for a non-action tool.
-Only a clean supervision finish can suppress subsequent runtime noise. A refusal or interruption still counts. A lock need
-not imply a mark: Web needs the hub's page lock to keep a run cut off mid-command outside the group.
+Only a clean supervision finish can suppress subsequent runtime noise. A refusal or interruption still counts. A
+missing `task_review`, `task_plan` or `ask_escalate` receipt is an owner alert attempt even before a later silent
+finish. A lock need not imply a mark: Web needs the hub's page lock to keep a run cut off mid-command outside the group.
+
+A reaction segment must bind both `relay_id` and `reaction_id` to its delivery. Without an independent class it
+has an `unknown` timeline lock even when the failure is marked. A bound subscribed notice protects the owner's
+input even if its body looks like a follow-up.
+
+`{items}` follows raw `prompts.ItemSource` and `FormalReplies`. Neither recovers a scheduler segment from
+metadata alone. For a separate structured history replay, `{items, display: "structured"}` also preserves the
+last failure of a bound patrol, follow-up or scheduled task when there is no closing answer. Compare this case
+with `prompts.StructuredItemSource` and `lastRoundFailure` on the **original** items. This is not an assertion
+about raw `FormalReplies`. The choice of display reader never authorizes folding or changes the timeline lock.
 
 The bounded tests cross four sources, prior errors, tool outcomes and final items, then vary silent receipts,
 tool failures and resumed work. Run `PERSONA_BACKGROUND_FOLD_TRACE=1 cargo test --locked -p persona-core --test background_fold_projection -- --nocapture --test-threads=1`
@@ -680,6 +741,68 @@ as the Rust result, so an upstream policy change fails the test rather than sile
 - HarmonyOS matches 11 extra commands involving task aliases, deletions or multiple trailing slashes. Rust follows
   the shared Web table and falls back to the command. Platform-specific routes stay outside the shared core.
 
+## Legacy notices and device prompts (#52502)
+
+These two replays are for native client maintainers. Run them off the UI thread. They have no clock, storage,
+network, navigation or UI dependency. The [native manifest](tests/injected_star_prompt_manifest.json) records only
+names in order. Rust, C11, host JNI and the ArkTS host compare the entire result, not just the state name.
+
+- `injected` accepts `{text}` **after** the caller has selected unmarked user text without an app message ID or
+  peer sender. The hub's structured metadata wins. Never pass a whole item or use this compatibility parser to
+  infer provenance for a new message. It strips only leading context blocks. An owner marker or unreadable metadata
+  in the first source block vetoes recognition. It matches the [legacy grammar](../../docs/protocol/protocol.md#messages-injected-by-persona).
+  A match includes `kind`, `state` and the canonical fixture `line`, omitting empty `title`, `machine` and `detail`.
+  Only scheduled runs can have detail. There is no inferred `todo_id`. Ordinary text successfully returns JSON
+  `null`. Reject more than 64 KiB of UTF-8 text or a request over 512 KiB rather than classifying a prefix.
+- `star_prompt` accepts `{state,now,event}` (at most 4 KiB), returning `{state,pill,card,toast}`. All fields are
+  required, including explicit nulls for no event or no cooldown. Supply nonnegative signed 32-bit launch counts
+  and thresholds and nonnegative signed 64-bit Unix milliseconds. Keep the original JSON digits across JS bridges
+  outside the safe integer range. The first threshold is 20. Later doubles at least once from `max(1,threshold)`
+  until past the count or capped at the signed maximum, and waits 259,200,000 ms. The card can return at equality.
+  Star suppresses all three prompts, not the launch count. Onboarding records `welcomed` even after Star. Screen
+  conditions and persistence stay with the host.
+
+An invalid request returns an empty C buffer, a non-null empty JNI string or a NAPI error. The optional
+`projectInjectedOrFallback` and `projectStarPromptOrFallback` hooks call the supplied fallback on an unavailable
+symbol, an exception, an empty string or a decoder returning `undefined`, **not** on a decoded `null`. Neither C/JNI
+pair ships in Android Release. No production page switches readers.
+
+The [injected corpus](../../spec/fixtures/injected/README.md) removes the frozen `system_lost_tasks` from its
+original position and appends [the current case](../../spec/fixtures/injected/split/lost_tasks.json) last. Of the
+18 results, 15 are notices and three are null. The optional [Go/Web batch](tests/injected_differential.mjs) checks
+these and 3,280 combinations of context, source, title, marker, schedule, body, wake and restart inputs against
+`prompts.ParseInjected` and Web `parseInjected` with the real zh-Hans catalog. Three additional probes pin Go-only
+recognition of the English stopped-task variant, localized wake marker and usage-limit continuation. Rust and Web
+leave those three as ordinary text. Ten other probes cover ambiguous leading context or source metadata. The
+native fallback keeps all ten visible. These readers still match the task notice after each prefix:
+
+| Prefix condition | Go | Web | Android Kotlin |
+| --- | --- | --- | --- |
+| `/>` inside a quoted title | yes | no | no |
+| `>` in a title before the user source attribute | no | yes | yes |
+| Reaction with a conflicting relay ID | yes | yes | no |
+| Owner `author` followed by non-owner `Author` | yes | no | no |
+| Non-owner `author` followed by owner `Author` | no | yes | yes |
+| Only `Kind`, or a whitespace-only `kind` | yes | no | no |
+| Numeric `author` | no | yes | no |
+| Null `author` | yes | yes | no |
+| Numeric source title | no | yes | yes |
+
+Run from `native/app-core` with Go, Python 3, Node.js 24 and the locked Web dependencies installed:
+
+```sh
+cargo test --locked -p persona-core --test injected_star_prompt -- --include-ignored --nocapture
+```
+
+`InjectedStarPromptBindingFixtureTest` compares the host JNI results with Android's Kotlin implementations. Its
+legacy fallback still says the node restarted, not Persona on the assistant's computer. Check the frozen line
+separately on the one fixture and on 0 through 6 stopped tasks, plus 2,336 matching text variations. All
+[13 prompt cases](../../spec/fixtures/star-prompt/README.md) match. The 18,480-step matrix covers six event inputs,
+eight flag combinations, five cooldowns, eleven launch counts and seven thresholds. Of these, 18,200 match Kotlin;
+280 try to increment the maximum count. A separate pair checks the last safe cooldown start and the next millisecond.
+Where Kotlin wraps an increment or a deadline negative, Rust rejects the transition instead of persisting a negative
+state. No Android reader changes.
+
 ## Model names and file kinds (#52423)
 
 For client maintainers comparing local display rules, not for choosing a model or opening a file. Both projections
@@ -722,8 +845,8 @@ PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test te
 
 ## Kept views and token counts (#52479)
 
-For maintainers comparing native readers offline. Neither projection subscribes to events, changes stored views
-or replaces a production reader. The manager still owns the numbers; a surface still decides which managers it needs.
+For maintainers comparing native readers. Neither projection subscribes to events or changes stored views.
+The manager still owns the numbers; a surface still decides which managers it needs.
 
 - `counts_views` takes only `{given:{kept},when}` from [the kept-view cases](../../spec/fixtures/counts/README.md#kept-views)
   and returns `{kept,totals}`. The eight events follow D10/D13. A null arrival, offline manager or restarted hub
@@ -781,7 +904,7 @@ with the clients. Run this synchronous replay off the main thread. An absent lab
 an empty subject is `""` and an empty argument list is `[]`. Failure is an empty buffer from
 `persona_core_project_tool_names`, an empty string from `NativeBridge.projectToolNames`, or a NAPI error from
 `coreProjectToolNames`. Android Release enables neither the `tool-names` feature nor the two exports. HarmonyOS
-registers the optional hook without a page consumer. `projectToolNamesOrFallback` uses the caller's reader on
+uses the optional hook for background name and label reads. `projectToolNamesOrFallback` uses the caller's reader on
 absence, error or unsupported output, not on a valid empty result.
 
 Rust, C11, host JNI and the ArkTS host compare complete results in [manifest order](tests/tool_names_manifest.json).
@@ -790,7 +913,528 @@ Rust, C11, host JNI and the ArkTS host compare complete results in [manifest ord
 `ToolNaming.ts`. Separate controls keep differences outside the corpus visible: Kotlin caps code points rather
 than graphemes, uses scalar formatting for nested negative zero and large integers, and handles some prefixed
 built-ins and whitespace differently. ArkTS uses the inner server of a relay for its browser labels. Neither
-reader is changed. Run `scripts/ci/core.sh` at the repository root and `./gradlew :core:rustcore:test` in `android/`.
+reader changes those rules. Run `scripts/ci/core.sh` at the repository root and `./gradlew :core:rustcore:test` in `android/`.
+
+## Reply language and avatar seed (#52572)
+
+For native maintainers comparing existing readers offline. These synchronous projections run off the UI thread.
+They neither replace the node's `text_lang` on live replies nor change a client's image pipeline.
+
+- `reply_language` takes `{text, full_size?}` and returns `{lang, offer}` with all three keys (`zh-Hans`, `en`, `ja`).
+  `full_size` must fit the node's nonnegative signed 64-bit byte count. As in `transcript.Unclipped`, only a
+  positive size removes the last clip note. `textlang.Of` samples the first
+  8 KiB at a UTF-8 boundary. Fences, code spans, link targets and tags are removed before address-like runs.
+  Han and kana count individually, Latin by word. The leader needs twice the other units combined. Six or more
+  Han and kana give Japanese at 20% kana or above, Chinese below 10%. English needs four Latin words, at least
+  two common words and a common-word share of at least 20%. No decision returns `lang: null` with all offers true.
+  The script ranges follow the server's Unicode 17.0, including the letter and digit additions to the locked
+  Unicode 16 category table. Compare the first hyphen-separated subtag without regard to case, as on Web and Apple.
+  Android and HarmonyOS also trim and split on underscores. A future family such as `fr` compared with `fr-CA`
+  would hide the button on Web; the typed native reader keeps it for an unknown family on either side.
+- `look_colors` takes **bytes**, not a JSON array or an encoded image. Pass a nonempty whole number of straight
+  sRGB RGBA8 pixels, at most 1,048,576 (one 1024-square still crop). The first pass selects a peak in 36 hue bins,
+  favoring the lowest tied index. The second counts channel values in the peak and its two circular neighbors.
+  Taking the lower median in each 256-value histogram needs no per-pixel allocation. The JSON string `"#787878"`
+  is a valid sparse crop, not the response to a partial pixel. Web ignores trailing bytes and has no crop-size
+  guard in its pixel function; the native boundary rejects empty, misaligned and over-budget buffers.
+
+Rust, C11, host JNI and the ArkTS host check [the ordered cases](tests/reply_language_look_colors_manifest.json).
+PNG decoding is test-only: Python 3 standard-library zlib for Rust and the ArkTS host, system zlib for the
+independent Linux C11 client, and ImageIO for the JVM. The C ABI returns an empty owned buffer on failure,
+JNI a non-null empty string, and NAPI an error. Android Release exports none of these C or JNI functions.
+`coreProjectReplyLanguage` and `coreProjectLookColors` are optional. The ArkTS helpers use a caller-supplied
+pure TypeScript fallback on absence, failure or unusable output. The host uses the Rust helper, not a device module.
+
+The bounded tests cover 56,056 language mixtures and 12,776 filter and hue cases. The optional
+[differential](tests/reply_language_look_colors_differential.mjs) adds the fixtures, prose probes and 2,048
+mixed samples per domain. It calls the Go node and hub functions via a test overlay, then Web's `offersTranslation`
+on the Go languages and `extractLookColor` on the same bytes. Run from `native/app-core` with the Go toolchain
+required by `server/go.mod` (Unicode 17.0), Node.js 24 and the locked Web dependencies installed:
+
+```sh
+cargo test --locked -p persona-core --test reply_language_look_colors differential_against_go_and_web -- --ignored --nocapture
+```
+
+## Sidebar and usage replays (#52648)
+
+For maintainers comparing native readers offline. Pass a single input object, never the fixture's answer or
+metadata. Run these synchronous projections off the UI thread. No production page calls them.
+
+- `navigation`: `{catalog,record}` returns `shown` (flattened in section order), `more`, `visible_keys`
+  (page order before grouping) and `sections` with ordered page keys. Supply the host's available catalog after
+  eligibility checks and module-specific migrations. A missing or empty `sidebar_enabled` hides **all** entries.
+  Omission wins even for Settings. Placement reserves explicit extension slots before filling up to three grouped
+  extensions automatically, before masking. A new page travels with its next ordered neighbor. `{pages}` instead
+  normalizes [legacy aliases](../../spec/fixtures/navigation/sidebar-page-aliases.json) without consulting the catalog.
+  Shared assignments win over aliases; a repeated JSON key is not an alias. Null lists and assignments behave
+  as empty ones. Unavailable keys, group metadata and unrecognized fields survive. A saved empty group ID means
+  the built-in section. It cannot declare an extension group (`UIGroup` in the extension manifest schema), so
+  in a malformed catalog it cannot claim one of the three automatic slots.
+- `usage_windows`: `{now,accounts}` takes the [manager's response](../../spec/fixtures/usage-windows/visibility.json)
+  and an explicit RFC 3339 instant. `rows` retains each input ID in sequence, its `stale` decision and the indices
+  of visible windows. `visible` lists IDs with at least one such window. No account labels or quota values are
+  copied. `{now,account}` returns just the stale boolean: the flag or a valid `stale_at` at or before `now`.
+  Only `hide_stale_windows` retires a meter on that basis. Independently, samples older than three days and
+  windows that have reset are excluded. As in Web, a missing or empty reset stays open; a nonempty reset must
+  parse and be in the future. Missing or invalid sample and stale timestamps impose no deadline.
+- `agent_names`: `{kind}` returns a name; `{kinds}` returns a parallel array, including repeats. All readers use
+  the [ten product spellings](../../spec/fixtures/agent-names/names.json). The default `session` trims and folds
+  known aliases, treats a blank ID as the original default agent, and keeps a trimmed unknown ID in its original
+  case. For a single session `display_name` overrides the product and `label` is an unknown-ID fallback. Use
+  `reader: "apple_usage"` or `"android_usage"` for historical shares: an empty ID is JSON `null` and an unknown
+  ID is verbatim. Apple folds icon aliases; Android matches program IDs without trimming and keeps the reported
+  spelling for pi and opencode. Additional local marks and live driver discovery remain outside this catalog.
+
+The [manifest](tests/sidebar_usage_manifest.json) pins fixture identities, ordered section metadata and individual
+meter decisions. C11, host JNI and the ArkTS host replay all four files. A malformed request returns an empty
+C buffer or a non-null empty JNI string, and raises a NAPI error. None of these C or JNI exports ship in Android
+Release. The optional HarmonyOS hooks use the caller's pure TypeScript fallback when absent or unsuccessful.
+
+The [differential](tests/sidebar_usage_differential.mjs) runs the same input matrices against Web's `readPrefs`,
+`arrangeSections`, `displayUsageAccounts` and `agentName`. A Go test overlay checks the actual masks before and
+after `Record.Apply`, the manager's published policy, per-account staleness and the names with built-in driver
+descriptors. Go does not lay out sections or supply the entire client name catalog. Run from `native/app-core`
+with Go, Python 3, Node.js 24 and the locked Web dependencies:
+
+```sh
+cargo test --locked -p persona-core --test sidebar_usage_projection differential_against_go_and_web -- --ignored --nocapture
+```
+
+## Forwarding, relative time and tool arguments (#52736)
+
+For native maintainers replaying existing message contracts offline. Run these synchronous operations off the UI
+thread. They do not open a link, read a clock, consult a timezone database or change what a production page shows.
+
+- `forward` accepts an `operation`. `budget` takes `count` (1–30) and returns the per-message code point limit.
+  `url` takes `machine`, `session` and `item`. It writes a session link and escapes `#`, `&` and `+` in an item so
+  neither a fragment nor form decoding can change its identity. `write` accepts `blocks` in the
+  [fixture shape](../../spec/fixtures/forward/README.md), optional `chat_order` (transcript item IDs, missing
+  picks last), `note` and `cut_note`. The host supplies display text, titles and localized notes; a shortened
+  block requires a nonblank cut note. Omit the note to serialize just the blocks. `read` takes `message` and
+  returns `{blocks, groups, rest}`. Groups index the original leading blocks, including positions occupied by
+  non-forward separators. An unresolvable forward stands alone. Unknown attributes survive; no role is inferred.
+- `time_rule` takes RFC 3339 `at` and `now`, plus `calendar`. Use `{source:"timestamps"}` only if both offsets
+  already describe the viewing zone, `{source:"offset", minutes}` for a fixed offset east of UTC, or
+  `{source:"local", at:[y,m,d], now:[y,m,d]}` for two host-resolved Gregorian days in any IANA zone.
+  The result is the [form](../../spec/fixtures/time-rule/README.md), not localized text. Clock skew ahead reads
+  `just_now`. A past time across midnight reads as a date even within 45 seconds (as in the native calendar
+  readers; Web checks the 45-second threshold first). On the same day use the exact elapsed time, not a
+  pre-rounded second, and cap hours at 23 even on a long daylight-saving day.
+- `input_clip` takes `{encoding:"go"|"sdk", json:string}` and returns the actual JSON bytes. The hub counts
+  original wire bytes and keeps in-budget documents byte for byte. The SDK counts the object as encoded by
+  `JSON.stringify`. Non-objects pass through. Each mode reproduces its own handling of separators and numeric
+  notation. Two string passes precede one priority queue of attached containers: arrays before objects, then
+  largest width, then UTF-8-key preorder. Only detached subtrees are summed again. The marker is outside the
+  queue, but its root comma and every additional count digit cost bytes. The [escaped object](../../spec/fixtures/input-clip/README.md)
+  keeps 254 fields in Go and 271 in the SDK; comparing either against the other's serialized size is incorrect.
+
+The four host clients use the [ordered manifest](tests/message_projection_manifest.json) and a Python 3
+[fixture expander](tests/message_projection_cases.py) that never calls Rust. The 12 forward operations include
+one URL reconstructed from the read case and the reversed pick order of the multi-message write. Compare entire
+results, including all retained fields and exact encoded bytes for both sets of 21 tool inputs. C returns an empty
+buffer on error, JNI a non-null empty string, and NAPI an error. The optional ArkTS hooks take a decoder and a
+pure TypeScript fallback. Android Release exports none of the six new C and JNI functions.
+
+Run the [reader differential](tests/message_differential.mjs) from `native/app-core` with Go, Node.js 24,
+Python 3 and the locked Web dependencies. It calls Web's context, grouping, ordering and date readers, the
+runtime SDK's `clipInput` and the actual Go `clipJSON` through a test overlay:
+
+```sh
+cargo test --locked -p persona-core --test message_projections differential_against_web_go_and_runtime -- --ignored --nocapture
+```
+
+## Rewind and in-place editing (#52822)
+
+For maintainers comparing native decisions offline. Pass `{operation, input}` off the UI thread. `input` is the
+normalized request in the [shared fixtures](../../spec/fixtures/rewind-edit/README.md), not a full session or a
+fixture row. Results include explicit nulls. Neither a successful projection nor a failure authorizes a mutation.
+
+- `eligibility` separates the action label from availability. An idle Assistant may have no running process;
+  a starting one is busy. With a capability record, missing `send` denies access as on Go, Apple and Android.
+  A missing `rewind` never grants Assistant access. For legacy Agent terminals only, use an explicit driver
+  behavior or the original terminal heuristic. Unknown roles grant no access; unknown activity contributes no
+  busy signal. Supply normalized source and withdrawal flags so relayed or withdrawn text is not recalled.
+  Two guest combinations outside the shared cases differ across existing readers. Like Web and Apple, Rust
+  checks guest access before ownership and hides editing for image-only input. HarmonyOS checks ownership
+  first; Kotlin and Go offer Edit as new even for guest pictures. All refuse to rewind. The boundary tests
+  pin these choices separately from the common differential.
+- `rewind_points` uses the edit decision until `rewind_any_point` is advertised. With it, an explicit `rewind`
+  is still required. Running turns need a stop, waiting messages do not, and only owner text can be restored.
+- `branch_view` takes active items, feed, detached tails and a map of loaded payloads. An unloaded selection
+  leaves the active projection intact. A loaded one always locks the composer. Only the prefix through the
+  anchor and the recorded suffix are visible. An omitted payload anchor can come from the group. An explicit
+  empty anchor starts before the first message. An unparseable timestamp disables time-based placement, not
+  explicit card anchors. Merged versions take precedence over node-local numbering; a standalone snapshot
+  without counts stays read-only with no numbered banner. The output carries IDs, not message bodies.
+
+The [manifest](tests/rewind_edit_manifest.json) pins all 70 requests by name and order. Host JNI also calls
+Kotlin's `Rewind.evaluate` on all 62 message inputs and `BranchView.resolve` on the eight snapshots. Kotlin
+has no separate any-point reader. The local [differential](tests/rewind_edit_differential.mjs) compares all
+three projections plus bounded combinations against Web and HarmonyOS. From `native/app-core` with Node.js 24
+and the locked Web packages installed:
+
+```sh
+trace_dir=$(mktemp -d)
+PERSONA_REWIND_TRACE="$trace_dir/requests.json" cargo test --locked -p persona-core --test rewind_edit differential_against_web_and_harmony -- --ignored --nocapture
+../../android/gradlew -p ../../android :core:rustcore:test -PpersonaRewindTrace="$trace_dir/requests.json"
+```
+
+The trace contains the fixture and matrix requests only. Omit both trace options to run each suite separately.
+
+`persona_core_project_rewind_edit` returns an empty buffer on failure. `NativeBridge.projectRewindEdit` returns
+an empty string, never a successful decision. Neither symbol ships in Android Release. The HarmonyOS hook
+`coreProjectRewindEdit` is optional. `projectRewindEditOrFallback` runs the caller's pure TypeScript reader
+once on an unavailable hook, native failure or rejected result. The live readers supply a cache, not a synchronous replay.
+
+## Graph layout, pending minutes and cache estimates (#52893)
+
+For maintainers comparing readers off the UI thread. Each entry accepts one normalized snapshot, not a fixture row.
+The [manifest](tests/graph_layout_minutes_wait_prompt_cache_manifest.json) fixes the order and names, not the answers.
+
+- `graph_layout` accepts the fixture's `graph` with the current `folded` set. It validates the topology before applying
+  folds (1–300 nodes, up to 600 edges). Missing layout and direction mean `tree` and `right`. Unsupported modes or
+  directions refuse the replay rather than guessing geometry. A stale fold for a removed node has no effect. Reading
+  depth is the first grouped depth-first visit, independent of longest-path layers. A folded control counts distinct
+  hidden descendants, not those still reachable from elsewhere. `options.maxLeafRows` packs wide leaf runs into
+  columns; `options.groupByTitle` groups across parents within a layer. Both are opt-in Web canvas options only.
+- `minutes_wait` takes `{transcription?, minutes_state?, has_minutes}`. Only pending results with nothing already shown
+  have a line. Only a finishing hub pass can show progress. Floor seconds done to minutes and cap at the rounded
+  total (at least one). Bad or missing numeric hints omit both counts. Separately, `{hub}` replays the four fields
+  checked by the ten publication examples: mode, state and, only for a started finishing pass with a known end,
+  `final_done` clamped to `[0, end]` and `end`. The fixture shorthand implies hub mode; an explicit device or
+  future mode yields only that mode, and an undecided empty mode yields JSON null. This replay never publishes data.
+- `prompt_cache` takes `{prompt_cache, now, price?}`. Compare RFC 3339 instants inclusively; an unreadable expiry
+  never expires. Compute the incremental USD amount even before expiry, pricing the write and read separately per
+  million tokens and flooring the difference at zero. Only an explicit `one_hour` can use the optional hourly rate.
+  No tokens, ordinary write rate or read rate means `extra_usd: null`. The retired notice stays retired.
+
+C returns an empty buffer on failure. JNI returns a non-null empty string. Android Release exports none of these
+six symbols. An unavailable HarmonyOS hook, a failed call or a rejected decode invokes the supplied pure TypeScript
+reader once. The minutes reader supplies a cache; no page calls a native hook directly.
+
+Run the [differential](tests/graph_layout_minutes_wait_prompt_cache_differential.mjs) from `native/app-core` with
+Node.js 24, the locked Web dependencies and Python 3. It compares Python, Web and HarmonyOS layouts, Web canvas
+options, both TypeScript wait readers and Web `modelCost`. The optional Android step compares the real Kotlin
+layout against the same Python reference, without linking a feature into Core:
+
+```sh
+trace_dir=$(mktemp -d)
+PERSONA_GRAPH_TRACE="$trace_dir/graphs.json" cargo test --locked -p persona-core --test graph_layout_minutes_wait_prompt_cache -- --include-ignored --nocapture
+../../android/gradlew -p ../../android -PpersonaGraphTrace="$trace_dir/graphs.json" :feature:settings:testDebugUnitTest --tests '*ExtensionGraphLayoutTest'
+```
+
+## Session detail, provider import links and retained Inbox sources (#52938)
+
+For native maintainers checking existing contracts without a running hub. All three off-thread projections take
+`{operation, input}` (at most 512 KiB of UTF-8). A malformed request returns an empty C buffer, an empty JNI string
+or a NAPI error. The optional ArkTS hooks run the supplied TypeScript reader once on missing symbols, call failure
+or rejected results. Inbox readers consume only verified, completed results. Android Release excludes all three pairs of C and JNI exports.
+
+- `session_info` takes `target: {machine_id, session_id}` inside `input`. `detail` adds `lookup` and the original
+  JSON `body`. Reject conflicting IDs before reading deletion markers, archives or capabilities. Fill a missing
+  machine on an archived Agent, never on unlisted history. An unlisted row needs an explicit read grant and send
+  denial. Replace its capability table rather than merging it. `errors` takes the HTTP `status` and body **text**:
+  only a readable, confirmed not-found response allows a prefix lookup. A 200 tombstone has no row; its native
+  `deleted` classification is not an instruction to clear an outbox. Web records deletion only on a matching
+  404/410 error. `server` replays `ResolveInfo` with the owner, listed row if present, optional deletion ledger
+  and either `raw_body` or `call_error`. Keep the original body on passthrough. The hub treats a null session ID as
+  absent and an empty status as unspecified. A failed RPC returns the archived row's own machine ID (empty for an
+  old snapshot); a client fills the machine on accepting that row. A zero archive timestamp never replaces a node
+  timestamp. Native clients clear pending switches on unlisted rows; Web retains that metadata without enabling it.
+- `provider_import_link` accepts `encode` with a listed provider and an optional separately pasted key. It never
+  reads a stored key. Preserve insertion order, compact UTF-8 and unpadded base64url. Try model details, IDs only,
+  then no models. A non-shareable provider returns `payload: null`. The copy dialog follows browser URL syntax;
+  the hub rejects malformed path escapes and percent-encoded ASCII host letters when importing. `links` accepts
+  `{text}` and returns format, ordered draft fields and notes. Validate all endpoints before picking one. A valid
+  payload with a shell expression in its endpoint names the provider in `url_shell`, not the rejected address;
+  omit a name that itself resembles a credential or contains the pasted key. Never log the request, fragment or
+  reply: a valid link may carry a key. This reader never opens a URL or runs a command. The hub remains the
+  authority for parsing and saving. Shell and configuration-file imports are outside the link contract.
+- `inbox_sources` accepts `presence` with a map of offers, including false entries, and optional `stored_sources`.
+  Unknown retention keeps an entry visible. Source IDs come from the caller, not a compiled connector list.
+  `options` trims and deduplicates `source_options` in wire order and returns the name, label and display label.
+
+The [fixture adapter](tests/session_provider_inbox_cases.py) expands the [ordered manifest](tests/session_provider_inbox_manifest.json)
+without calling Rust. Each host compares complete results, not only the decision tags. The optional
+[differential](tests/session_provider_inbox_differential.mjs) also drives Go through test overlays and Kotlin through
+isolated test sources, with no feature dependency in Core. It compares the real Web readers and ArkTS Inbox helpers.
+It checks non-links separately when the general paste route goes on to parse a shell assignment after `&`.
+From `native/app-core` with Go, JDK 21, the Android SDK, Node.js 24, Python 3 and the locked Web dependencies:
+
+```sh
+cargo build --locked -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/session_provider_inbox_differential.mjs
+```
+
+## Bot chats, passed-up cards and Markdown export (#52945)
+
+For native maintainers comparing the existing implementations offline. The [ordered manifest](tests/chat_projections_manifest.json)
+contains names, not answers. Run these synchronous replays off the UI thread. No app page calls them. Both the
+session-row and pending-card requests use the 512 KiB limit; transcript export uses the larger frame budget below.
+
+- `bot_sessions` accepts one **undecorated** `{row, seen_at}` as in the Go fleetstate test. An empty receipt means
+  unseen. A bot has no inferred or retained question and its result counts as seen. Explicit runtime reminders still
+  stand, and a pending card can still take priority. The result spells out `state`, `awaits_reply`, `unseen_result`,
+  `asks` and `bot` even when the wire omits a zero value. Published rows still use the manager's decisions.
+- `passed_up_cards` takes `{main, lead, manager, sessions, interactions, mutes?}` for the default manager on the primary
+  hub. It returns the two conversations' **own** authoritative request IDs in input order, not Agent/task rows,
+  display copies or a badge total. A folded child's home selects the conversation. Only the asker supplies the mute
+  and hide switches. Compare both ordered lists with Android; Web docks its own cards first, so compare Main membership.
+- `chat_export` takes `{meta, words, work, partial, items, time}` and returns one JSON string including its final
+  newline. Supply `time: "utc"` to display RFC 3339 instants at UTC minute precision, or `"formatted"` for already
+  formatted `ts` values. Provide the fixture's word templates and `partialUnknown` for partial history with no
+  usable time. Withdrawn items are not retained: exclude them before choosing the first timestamp, grouping messages
+  or pairing tool outputs. The first readable time on other items counts even for hidden work. Pass unique retained
+  IDs and the original JSON field order for tool input. The SDK encoder preserves property order and number spelling;
+  clip the pretty input and the result separately at 4,000 code points. A server cut takes the unnumbered warning.
+  The host frame budget is 16 MiB; refuse oversize exports instead of claiming a complete file. Reading pages, device
+  redaction, clipboard size limits and file writes stay with the caller.
+
+Outside the fixtures, the reference readers differ. Web exports the raw history, including withdrawn drafts. Space
+Pro skips their bodies but can still use their timestamps and tool attachments. The differential sends **retained**
+items to both readers and also feeds Rust the unfiltered input to check that the result is the same. For malformed
+scalar tool inputs the projection follows Web's `Object.keys`: a nonempty string has indexed characters, a boolean,
+number or empty string has no keys. Space Pro instead serializes every non-null scalar. The raw Web checks also cover
+CRLF notices and historical recovery tags; these are not claims of identical device clipboard behavior.
+
+The `chat-replay` feature reuses the existing regex dependency and stays out of Android Release. An invalid request
+returns an empty C buffer, a non-null empty JNI string or a NAPI error. Each optional ArkTS hook calls the supplied
+pure TypeScript reader once on absence, exception or rejected decode. These are host checks, not device evidence.
+
+Run the [live differential](tests/chat_projections_differential.mjs) from the repository root with Node.js 24, the
+locked Web dependencies and Go. A test overlay calls fleetstate, `closeout.AskOf` and the wire encoder. The optional
+trace carries Web Markdown for the real Space Pro reader, not Rust answers. The Host-JNI test independently compares
+both trays with Android on all six delegation fields and 256 combinations each.
+
+```sh
+trace_dir=$(mktemp -d)
+cargo build --locked --manifest-path native/app-core/Cargo.toml -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/native/app-core/target/debug/examples/host_replay" \
+  PERSONA_CHAT_EXPORT_TRACE="$trace_dir/exports.json" node --test native/app-core/tests/chat_projections_differential.mjs
+android/gradlew -p android :core:rustcore:test
+android/gradlew -p android -PpersonaChatExportTrace="$trace_dir/exports.json" :spacepro:testDebugUnitTest \
+  --tests '*SpaceProWave39TranscriptMutationsTest.canonicalChatExport*'
+```
+
+## To-do write receipts, comment blocks and map tiles (#52982)
+
+For native maintainers comparing existing contracts off the UI thread. The [ordered names](tests/todo_comments_map_manifest.json)
+and [adapter](tests/todo_comments_map_cases.py) only repackage the original cases. Each call takes `{operation, input}`
+(up to 512 KiB of UTF-8). Invalid requests return empty bytes in C, a non-null empty string in JNI or a NAPI error.
+JSON `null` is a successful result. Each optional ArkTS reader runs its supplied TypeScript fallback once if the symbol
+is missing, a call fails or the decoder rejects the result. No live reader changes. Android Release excludes the six
+C and JNI replay symbols.
+
+- `todo_writes`: `outcome` takes `route` (`message` or `answer`), `op_id` from the header, and the manager's `status`,
+  `code?`, `delivered?` and `recorded?`. The fixture's manager fields are **inputs**, just as in the hub test. Never
+  infer them from a scene name. The result separates the final `state`, logical `receipt` and `retention` (keep or
+  forget the ID). An empty ID has no receipt (`null`). A successful handoff is delivered; only a pending 2xx with a
+  matching manager and reference can settle later. `settle` takes that `write`, `todo_id`, `manager`, `delivery_ref`
+  and ordered `events` (`role`, `manager`, `ref`, `delivered`, `handed?`). `settled_at` is the zero-based index of
+  the first applicable event. This does not authorize a write or replace the hub's digest, claim, storage or retry.
+- `comments`: `write` and `read` take the [shared draft and message shapes](../../spec/fixtures/comments/README.md).
+  Clamp notes at 4,000 UTF-16 units before trimming. A quoted blank separates a note from the selection. A bare blank
+  separates blocks; the next plain quote stays in the rest. Preserve the typed body on write, trim the rest on read.
+  No leading block returns `null`. Web-only attachments and Markdown anchor metadata are outside this shared model.
+- `map_tiles`: `descriptor` takes `config`, `lang` and the host's `defaults` (`url`, `en`, `ja`, `zh-Hans`). The
+  manager owns the default template and translations. Distinguish no section from an explicitly blank or refused
+  template. Reproduce the version from the trimmed source, coordinate system and zooms, not the attribution. Never
+  log the offline source or open it. `read_base` accepts `{map_tiles}` with the hub reply alone. Only a supported
+  hub path yields a base map. A zero upper zoom is a default in configuration and an actual limit in the reply.
+  `is_shifted`, `gcj02` and `from_gcj02` take `{lat, lon}` in degrees. Exclusions win on shared rectangle edges.
+
+The [optional differential](tests/todo_comments_map_differential.mjs) compares production readers using Go test
+layers, a test-only Kotlin source set and Web modules loaded without a browser. It checks manager notifications
+against the actual hub bus handler and passes the observed final state to Android both before and after tracking.
+From `native/app-core` with Go, JDK 21, the Android SDK, Node.js 24, Python 3 and the locked Web dependencies:
+
+```sh
+cargo build --locked -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/todo_comments_map_differential.mjs
+```
+
+## Filed counts, preference scope and file types (#52668)
+
+For native maintainers checking existing contracts offline. These synchronous replays belong off the UI thread.
+They do not change live counts, settings, file previews or any production reader.
+
+- `todo_counts` takes `{rows, projects?, reader?}`. Each row requires `id`, `section`, `closed`, `quiet`. The other inputs
+  are `part_of`, `project`, `reason`, `for_briefing`, `ask_present`, `supervision_needs_user`, `delivery_owner`
+  and `independent_ask`. The result is `TodoPlaces`: `counts` (including all eight `sections` keys) and `places`.
+  As in `TodoCountsFallbackTests`, hosts use `expected.order` only to file each ID. A stored `done_at` means
+  closed in `just_finished` or `done`, not for a failed start filed elsewhere. No ranking, canonical placement,
+  recheck or time policy is inferred from these rows. Quiet and held decisions remain listed. Only an explicit
+  false releases the briefing flag; an independent request or owner delivery also alerts. A non-closed parent
+  carries its steps, not outside decisions. `someday` does not contribute to open or to project places.
+  For the default `hub` reader an open, alerting step lifts a non-quiet `needs_you` parent out of a
+  briefing hold for counting. Count the parent and its project once even if several steps alert. The
+  `apple_fallback` reader instead uses only the carrier's own alert, as `TodoCountsFallback` does.
+  This replay assumes ordinary carried steps, not a canonical parent's separately displayed decisions.
+  For `{managers: [{manager, rows, projects?, reader?}, ...]}` pass participating lists in hub order, default first.
+  The projection adds counts, keeps one set of fixed places and stamps each manager's byte-sorted projects.
+  IDs must be unique within a list. Shared slugs and IDs in different managers stay independent.
+- `pref_scope` accepts the fixture input `{enabled?, preference}` (`operation: "resolve"` by default). For
+  `resolve_all` and `drift`, pass `preferences` instead and read `{items}` in request order. The JSON limit is
+  64 KiB. Up to 64 distinct keys can be submitted; only theme, language, text size and settings scroll mode
+  support resolution. Missing or empty policy means device-only. Disabled resolution ignores policy and account
+  values but still validates device and default values. Disabled drift returns an empty report before list or
+  value validation. Enabled drift reports both snapshots and the resolution only for present, differing pairs.
+- `file_types_ext` takes `{ext}` and returns a boolean for the exact lower-case `.ts`, `.mts`, `.cts` spellings.
+  `file_types` takes **raw bytes**, usually 512 or 576. The host boundary allows up to 64 KiB for complete short
+  samples. Every sync position supplied must match, including a partial final packet. Without a NUL, valid UTF-8
+  or a valid truncated final code point is text. A non-null empty probe is also text. Unknown MIME is the JSON
+  string `""`, not a failed call. This is separate from `file_kinds`, which selects an icon by filename.
+
+Rust, C11, host JNI and ArkTS replay [the ordered cases](tests/todo_counts_pref_scope_file_types_manifest.json).
+Failures return an empty C buffer, a non-null empty JNI string or a NAPI error. All four hooks are optional and
+fall back to the caller's TypeScript reader. None of the C or JNI symbols are in Android Release.
+
+The optional [differential](tests/todo_counts_pref_scope_file_types_differential.mjs) runs the manager's actual
+filing on all 11 cases, compares every pair through the Go hub join, compiles Apple's `TodoFiled` and
+`TodoCountsFallback` with the wire types, and checks HarmonyOS's `TodoHubCounts` reader. For synthetic rows with
+a stale `can_wait` reason and an explicit release, Go's `View` supplies the updated reason before counting.
+For 64 held-parent lists, Go files the entire list via `Views`. The two readers differ on 18 lists;
+the test compares the hub result to Go and the fallback counts and per-project alerts to Swift separately.
+Go also resolves the preference matrices and inspects the original probe bytes. From `native/app-core` with
+Node.js 24, the Go version in `server/go.mod` and Swift 6.2+ (`swiftc` on PATH or `SWIFTC_BIN`):
+
+```sh
+cargo test --locked -p persona-core --test todo_counts_pref_scope_file_types -- --include-ignored --nocapture
+```
+
+## Approval policy and single-frame codecs (#53038)
+
+For client maintainers comparing existing contracts offline. These synchronous calls belong off the UI thread.
+The [manifest](tests/approval_screen_manifest.json) pins names and order, not answers. No caller changes the
+live approval flow, opens a transport or decodes media. Do not log route credentials or frame bodies.
+
+- `approval_policy` takes `{profile, entry, kind, locked}` and returns `{actions}` in fixture order. The two
+  profiles describe current iOS and the proposed unified behavior separately. A locked device without an
+  explicit authentication rule produces **null** for both `requires_unlock` and `available_now`. Only `true`
+  means immediately available on this dimension. Even then, content requirements and answer checks still
+  apply. An omitted `requirements` field differs from an explicit empty array.
+- `screen_link` and `screen_video` take `{frame_hex}` for decoding and `{encode: message}` for encoding.
+  Each call processes one frame. Its big-endian length includes the type byte, not the four-byte prefix;
+  the upper limits are 1 MiB and 4 MiB respectively. The host JSON budget is twice that limit plus 4 KiB.
+  A second frame, leftover bytes in a fixed layout, an invalid JSON body or an out-of-range integer fails
+  the call. The stream parser on a device may instead wait for the rest of an incomplete message.
+- The ordered channel lists reject duplicate and zero channels as the node does. Unknown link types project
+  only `type: "unknown"` and `code`; supply the original opaque `body_hex` separately to encode one. Unknown
+  video messages already include `body_hex`. Link codes 12 and 13 belong to the separate UDP negotiation
+  and remain opaque in this fixture vocabulary. Incoming JSON bodies ignore unrecognized fields. Local
+  `encode` requests reject unexpected keys, including nested keys, so a typo cannot silently drop a setting.
+  Both directions omit absent options and preserve finite measurement literals. Keep unsigned 64-bit values
+  as raw JSON when a host number cannot represent them exactly. `resumed` on the video wire encodes `{}`;
+  `keyframe` has no body.
+
+The `frame-replay` feature can be left out of the build. Android Release disables it and excludes all three
+replay exports. Malformed requests return empty C bytes or an empty JNI string. The optional HarmonyOS
+hooks use the caller's pure TypeScript fallback once on absence, exception, empty output or decoder rejection.
+
+Run the [seeded differential](tests/approval_screen_differential.mjs) with Node.js 24 and Go from the repository
+root. It loads the actual Web parser, encoder and decoder and runs two temporary Go test overlays. The Go
+resolution test validates a finite fixture table, not an OS authentication service: the comparison exhausts
+the 80 cells and varies request serialization. The Go fixture helper and Web reader share the exact integer
+range through `2^53 - 1`; separate Rust and binding tests cover wider integers. Of the 37 frame cases, 22
+require identical bytes. The other 15 require the same decoded contents after encoding.
+
+```sh
+(cd native/app-core && cargo build --locked -p persona-core-ohos --example host_replay)
+PERSONA_CORE_HOST_REPLAY="$PWD/native/app-core/target/debug/examples/host_replay" \
+  node --experimental-transform-types --test native/app-core/tests/approval_screen_differential.mjs
+```
+
+## Display quality timelines (#53105)
+
+For native client maintainers reproducing a decision offline. The `screen-tiers` feature runs one read-only
+projection per call. It does not capture frames, sample a clock, choose a transport or change a live reader.
+Use the [original scenario format](../../spec/fixtures/screen-tiers/README.md), omitting names, descriptions
+and answers. The [manifest](tests/screen_tiers_manifest.json) pins filenames only.
+
+- `screen_tier_ladder`: pass `input` directly. The result is the best-first array. Round the scaled short
+  edge before making both dimensions even. Merge by actual size and fps before filtering by bitrate. Keep
+  the last distinct tier with a floor of 200 kbit/s. `pixelsPerPoint`, not the requested scale, limits detail.
+  The only codecs are `hevc` and `h264` (ASCII case-insensitive). Omission selects `hevc`; JSON null is invalid.
+- `screen_tier_signals`: pass `{steps}` with times in microseconds. The array contains one snapshot per
+  `take`. A route change clears the delay floor, queue, arrivals and keyframe window. Decode and replacement
+  measurements survive, as do unread bursts. A missing measurement stays null.
+- `screen_tier_policy`: pass `{init, steps}` with times in seconds. The result is `{start, changes}`. A
+  helper report has no reply. All other steps append a complete change or null. The helper's bitrate proves
+  headroom once; skips count for less than 1.25 seconds from the first tick that consumes the report.
+  A missing or null `maxScale` removes the scale limit, both at initialization and in `setBudget`.
+
+Measurement inputs should be finite and nonnegative. Non-finite numbers fail decoding. For finite negative
+RTT, queue, rate or decode samples the replay follows the browser's literal comparisons, not the additional
+invalid-sample handling in the Apple reader. Byte counts and microsecond timestamps are unsigned.
+
+The shared cases do not distinguish two receiver rules. For this bounded offline replay the Web reader is
+also the differential reference: a new keyframe replaces the wake deadline, and `take` drains all unread
+bursts. Apple keeps the later deadline and the newest 256 bursts. Separate tests pin both differences;
+this is not a claim of parity outside the shared inputs on a device.
+
+Requests over 512 KiB, unknown tags and malformed records fail the call. Free the C buffer even on failure.
+Android Release excludes the feature and all six C/JNI symbols. The HarmonyOS hooks are optional and call
+the supplied fallback once on failure. Run the [differential](tests/screen_tiers_differential.mjs) from the
+repository root with Node.js 24. It invokes the actual TypeScript readers on the 56 files and 8,192 seeded
+inputs, including successive keyframes, more than 256 unread bursts and multi-step policy changes.
+
+```sh
+(cd native/app-core && cargo build --locked -p persona-core-ohos --example host_replay)
+PERSONA_CORE_HOST_REPLAY="$PWD/native/app-core/target/debug/examples/host_replay" \
+  node --test native/app-core/tests/screen_tiers_differential.mjs
+```
+
+## Due dates, attention and pixel scrolling (#52866)
+
+For native maintainers replaying existing contracts offline. Calls are synchronous and belong off the UI thread.
+No page uses these projections. The hub still owns filing, settings, delivery and audit history. These operations
+have no runtime, storage, system clock, timezone database or transport dependency.
+
+- `due_groups` takes an `operation`. For `groups`, supply `reader` (`board`, `personal` or `calendar`), RFC 3339
+  `now`, `today` (the actual start of the local day), the `zone` label, and ordered `items`. Each item has `id`,
+  `open`, optional `someday_until` and optional `due: {due_day, due_at, all_day}`. Resolve a timed deadline first;
+  otherwise an all-day deadline ends at the start of the following day. Pass both boundaries with their **own**
+  offsets. An unreadable date is undated. The board already knows which rows are open and skips empty IDs. Only
+  the personal reader schedules a future deferral before the year-end sentinel. The calendar skips deferred rows
+  and formats whole seconds. The shared `Local` label is `""`: Go omits an empty label, whereas the device calendar
+  returns the machine's resolved zone name. The differential checks those representations before comparing.
+  The result includes all three ordered groups and an optional `next_boundary`.
+- `join` takes `groups` in hub format, `narrowed` and `items` in the client's `DueBucketItemMeta` format.
+  Unknown keys, unseen and repeated IDs do not contribute. `fallback` takes that metadata, `now_ms` and the
+  host-resolved `tomorrow_ms`. Supply `dueAtMs` (the day start for all-day rows) and `dueEndMs` for dated rows;
+  absent or null end times are undated. A future end with no finite start stays dated in `later`. When sorting,
+  an explicit null start coerces to zero, while a missing start without a day keeps its input position. Only
+  these client projections omit empty groups. For `wait`, pass
+  `now_ms`, `tried` and a parsed `boundary_ms` (null or absent for no usable boundary). The result is milliseconds
+  or JSON `null` to stop. A step strictly beyond six hours does not consume a read attempt.
+- `attention_decay` accepts `{stats: {config, now, events}}` or `{policy: {config, notice, stats, restored?}}`.
+  Use the corresponding fixture fields, with only the relevant settings. The first simulates recording each
+  event, one read of the inclusive 30-day window and a separate prune. Presentations never enter the denominator.
+  The second uses the first matching non-null rate, at least four terminal outcomes and a rate in `[0.8, 1]`.
+  Disabled or exempt requests never inspect statistics. Advice includes the recommendation. Apply returns a
+  projected action and audit counts assuming successful storage, unless the host says the category was restored.
+  These are not instructions to send, suppress or persist anything. A real downgrade needs a successful audit.
+- `screen_input` has a byte API (`PixelScroll::decode` / `encode`). The bridges take `{operation:"decode",hex}`
+  for one record and return `kind`, `phase`, `momentum`, `dy`, `dx` and canonical `hex`. `encode` takes those five
+  fields and returns a hex string. Refusals are `{error: check}`. Both deltas must be finite. Their exact binary32
+  bits, including negative zero, survive; bytes 5 through 7 are ignored on read and zero on write.
+
+The [ordered names](tests/due_decay_scroll_manifest.json) and [host expansion](tests/due_decay_scroll_cases.py)
+produce 93 complete comparisons per host: nine lists through five projections, nine waits, four windows,
+11 policy decisions, nine decodes, nine encodes and six refusals. A malformed request returns an empty C buffer,
+a non-null empty JNI string or a NAPI error. Optional HarmonyOS hooks keep the caller's TypeScript fallback.
+Android Release exports none of the six C/JNI symbols.
+
+Run the [reader differential](tests/due_decay_scroll_differential.py) from `native/app-core` with Python 3.9+
+with zone data, Node.js 24, the server's Go toolchain and Swift 6.2+ (`swiftc` on PATH or `SWIFTC_BIN`). It uses
+an isolated Go test overlay, the original TypeScript readers, Swift's scroll codec and the non-UI join and wait
+methods from `TodoDueSections.swift` with generated wire types. The methods receive IDs as opaque row payloads.
+The Swift codec preserves non-finite values. The test checks that separately and requires the node's `delta`
+refusal in Rust. It does not load SwiftUI or a device NAPI module.
+
+```sh
+cargo test --locked -p persona-core --test due_decay_scroll -- --include-ignored --nocapture
+```
 
 ## Android comparisons and HarmonyOS consumers (#52150)
 
@@ -800,7 +1444,9 @@ Kotlin decisions. The worker rejects inputs over 4,096 records or 4 MiB of UTF-8
 `PersonaCoreShadow` diagnostics include only closed domain and rule
 codes, input sizes and counters. Unsupported inputs, native rejections, worker failures and queue drops are not
 matches. Release compiles out the calls and excludes the separate binding jar. `check-android-sort-shadow.py`
-still requires exactly 12 production JNI exports on each ABI.
+still requires exactly 12 production JNI exports on each ABI. `RustCoreSort` also lives in the shadow jar:
+no replay wrapper or synthetic observer closure depends on R8 for removal. The pre-existing `NativeBridge`
+declarations are not callers; the unsigned Release APK must contain neither the wrappers nor the replay methods.
 
 - `agentViewedSessions` sees both the original old-hub rows and their resolved views. The shell cannot distinguish
   a manager view from a local one. The observer runs the existing Kotlin row and badge readers on the resolved
@@ -836,6 +1482,126 @@ operations, 67 and 90 respectively match. The remaining 10 and 2 are explicitly 
 injects changed fields and failures and checks the log sink. The Release JVM tests check both absence
 of the observer classes and absence of call-site references before R8. No new C, JNI or NAPI export is needed.
 
+### Side sessions, pending cards and model labels (#52492)
+
+For developers checking the Assistant and Agents clients, this follows #51991, #52059, #52228 and #52443:
+**zero UI, visual, layout or interaction changes on either client**. No new C, JNI or NAPI exports, Release
+allowlist entries, settings or user actions. The manager still owns placements, counts, permissions and offers.
+
+- `scopedAgentList` supplies the actual Kotlin `foldRows` result before the task forest. Compare the ordered
+  roots and states against the stamped page. Separately, compare the side panel's membership, count and
+  attention flag using its flat parent relationship, not a new ancestry guess or the local recency order.
+  `chatPageCards` supplies stamped interactions before the side's own page drops its parent. Compare `homeKey`
+  and `sideHome ?: homeKey`, not the set of pages that may display a card. Cross-machine placements, legacy
+  delegation, local Seen overrides and incompatible through-child attention stay outside the corresponding checks.
+- `isLocalDiscard` supplies the existing unblocked decision. The worker compares supported secondary offers
+  using the conversation policy and the generated `PendingCard` vocabulary. It also checks ordinary declared
+  task cards against current leader IDs and review facts. Never send a draft, question, option text, review
+  text or terminal command. A missing declaration, expired form or unsupported client action is not a match.
+- At reply attribution and pill construction, sample the answering ID, raw picked/answered pair and full label.
+  Only the worker invokes the Kotlin name, window, comparison and compact readers for replay. The final mismatch
+  warning is not the raw comparison: it also accounts for reported aliases and orchestration. Bound references
+  to 512 UTF-16 units and coalesce repeats before queue admission. No comparison changes a label or model ID.
+
+[Android JNI tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/SideCardModelProjectionTest.kt)
+cover all 15 decorated inventories, stamped cards, supported and incompatible panel rollups, the interaction
+and task inputs of both card tables, all 164 model operations, injected drift and saturation. Draft and write-back
+feed records are not Android interaction inputs. The two Release tests also check the new classes and callers.
+
+### Count views, tools, links and permission titles (#52602)
+
+For maintainers checking the existing readers used by Assistant and Agents. Like #51991, #52059, #52228,
+#52443 and #52552, this round makes **zero UI, layout or interaction changes**. No new C, JNI or NAPI exports,
+Rust changes, count definitions, permission rules, network requests or navigation actions.
+
+- Android Debug observes `CountsViewRepository` on initial delivery, live updates, restore and sign-out.
+  Compare the actual before/event/after triple, including retained views, complete ordered rows and totals
+  from `sumKeptCountsTotals`, not the manager's optional copy. Only the generated fields available after
+  Kotlin decoding can be replayed. A roster change replays at most 16 removals, checking the final map
+  including offline rows without synthesizing transitions for them. A disk restore samples the last eligible
+  arrival. Skip over 128 sources, over 16 KiB per encoded view, or totals outside the Kotlin integer range.
+- `toolPresentation` supplies a name and tool input. Repeated tool, link and permission observations
+  use bounded weak samples. One accepted tool item occupies one queue slot for all five comparisons.
+  The worker calls `ToolNaming` and `toolSubjectText`
+  for `humanize`, `mcp_label`, `tool_subject`, `command_line` and `arguments`. Compare the English reference
+  for localizable subjects, not a translated row. Count differences in word boundaries, row precedence,
+  whitespace, paths, nested numbers, clipping, argument keys and style without logging the strings.
+  JSON `null` is allowed only for an absent label or command. Empty native responses are failures.
+- `ChatLinks.webUrl` supplies the original URL and its syntax decision. Compare the existing numeric-host
+  and public-origin checks; report metadata separately because Android has no such class. Never open or
+  resolve a URL. `formatSemanticPermissionTitle` supplies the local action before localization. Compare
+  supported single verbs or the bare headline fallback, not a translated sentence. Custom headlines,
+  secret prompts and incompatible actions cannot count as matches. The feature's Debug source set owns
+  the mappings and closures. Release callers retain no references, including synthetic lambda bodies.
+
+[Observer tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/CountsToolLinkProjectionTest.kt)
+exercise real host JNI, invalid shapes, differences, bounds and a blocked worker. The chat module tests its
+own mappings. No new dependency from data to navigation or features is needed.
+
+### Sidebar, usage windows and reply language (#52757)
+
+- `SidebarNavigationRepository` compares restored keys and the pre-write canonical key, including aliases.
+  The Settings Debug adapter supplies the effective enabled and omitted masks and the actual hidden rows.
+  Only keys cross the adapter boundary. Android expands its Health alias before replay; `visible_keys` is
+  catalog order before grouping, not the concatenation of the main list and More.
+- `QuotaSync` feeds `subscriptions`, which compares the `liveAccounts` result before building quota rows.
+  Only ordinal account IDs, flags and timestamps enter the replay. Check surviving windows by their original
+  positions, not by label, and compare staleness even on filtered rows. Duplicate account IDs are ambiguous.
+  Invalid resets, pre-2000 dates and subsecond sample ages can disagree with Android; Kotlin still decides.
+- `ReplyTranslationHost` observes the actual language decision on assistant text before the active-footer
+  override. Compare all three offers and the detected family with the node's hint. A missing hint can mean
+  an older node. Report that difference separately; never infer the production hint or fetch full text.
+
+[Observer tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/SidebarUsageLanguageProjectionTest.kt)
+exercise the same bounded FIFO with real JNI, failure injection and a blocked worker. Diagnostics contain
+only closed codes and counts. No callback is constructed in shared source sets for these observations.
+
+### Legacy notices, device prompts and agent names (#52883)
+
+- `sourceLabelIds` and `searchFields` sample the same item through `LineItem.injected` and `injectedOf`.
+  Only complete, unmarked user text without an app or peer sender is eligible. Leave explicit sources,
+  extension events and supervision local. The observer compares the entire notice or JSON `null` and
+  reports the frozen restart wording separately. It cannot change who sent a message or hide a row.
+- `StarPromptStore` supplies the actual immutable state, event, one clock reading and the returned step.
+  The worker compares all persisted fields, the pill, card and toast. It never reads preferences or opens a link.
+- The Debug app binds the design system to the data worker, not the reverse. Compare static session marks
+  and progress names separately, after the progress reader has chosen a provider. A descriptor or model
+  vendor badge is not a product name. Preserve local spellings even when only the case differs.
+
+[Observer tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/NoticePromptNameProjectionTest.kt)
+cover real host JNI, malformed replies and a stalled queue. All comparisons use the existing Debug switch.
+[Release checks](../../android/app/src/testRelease/java/persona/android/ProjectionReleaseCallSitesTest.kt)
+inspect the callers, generated siblings and inert stubs before shrinking.
+
+### Edit eligibility, branch views, forwarding and relative time (#52927)
+
+- The Android domain jar is shared. Observe `Rewind.eligibility` at the chat menu before its action-service
+  override, and `BranchView.resolve` with the same selected branch and loaded snapshot. The worker sends
+  ownership marks, effective live flags, anchors, versions and IDs, not message text, previews or feed bodies.
+  Kotlin can show a guest image action or infer a detached branch banner that the native result lacks.
+- `ChatLinkContext.xml` supplies each encoded forward. `ForwardMessage.read` and `readAll` supply the full
+  parse before filtering. The Debug chat adapter maps attributes, origins, adjacent groups and remaining text
+  on the worker. Preserve differences in whitespace, entities and non-leading blocks. Never read photo data.
+- `relativeTime` in chat and Agents compares the actual pre-localization choice using the supplied instants.
+  The worker resolves both calendar dates with the captured zone. Whole units, yesterday, elapsed days and
+  month/day without a year remain local choices, even when the native reader rounds up or shows a date.
+
+[Observer tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/RewindForwardTimeProjectionTest.kt)
+exercise host JNI, validation, disagreement and dropped work. Release removes the guarded calls before R8.
+
+### Graphs, session links and Inbox visibility (#52981)
+
+- Compare the graph returned to the renderer with the current folds, including an explicitly empty set.
+  Check both coordinates and the canvas within `1e-9` slots, then edges, reading order and depth, hidden
+  counts and frames. The worker maps the generated wire nodes and edges without titles, actions or links.
+- The hub jar has no Android variants. Debug wraps only link lookups, before group ID translation, using
+  the existing request constructor. Keep a bounded copy of the already buffered response per lookup.
+  The worker replays the internal classifiers and checks the actual returned row, permissions, fallback or
+  propagation. Distinguish list errors from `/info` errors. Never make another request for comparison.
+- Check both Inbox offers and the typed retained flags at the visibility decision. Unknown storage keeps
+  both channels visible. [Observer tests](../../android/core/data/src/testDebug/kotlin/persona/core/data/GraphSessionSourcesProjectionTest.kt)
+  cover competing lookups, response validation, closed diagnostics and queue overflow.
+
 ### HarmonyOS: equivalent computations, unchanged UI
 
 As with `CoreSyncDriver` (#51991), `CoreStorageDriver` (#52059) and `AssistantSearch` / `InboxWorkspace` (#52228),
@@ -844,10 +1610,13 @@ row objects in the same order and the same file summaries with or without the na
 layout, theme, copy, control, navigation or interaction changes. No screen waits for a result or receives a second
 update from Rust. A background completion only fills a disposable cache; it cannot mutate a row or publish UI state.
 
-`NativeCore` registers optional `@Concurrent` functions and passes only strings to `taskpool`. The synchronous reader immediately
+`NativeCore` registers optional `@Concurrent` functions and passes strings or an owned file prefix to `taskpool`.
+The synchronous reader immediately
 uses the existing TypeScript implementation on a miss, rejection, missing hook, incompatible input or invalid reply.
-A later read can reuse a validated result only for the exact same input. Each projection retains at most one
-input and result pair, no original row objects. Reset, rebinding and memory pressure invalidate in-flight replies.
+A later read can reuse a validated result only for the exact same input. Large snapshots and permission
+specs keep one pair. Short tool names keep eight per operation and token labels keep 32, evicting the oldest
+entry first. Each slot admits at most one job at a time. Reset, rebinding and memory pressure invalidate
+in-flight replies. The caches retain no original row objects.
 Above 128 rows the reader keeps the entire TypeScript result, never a truncated list.
 
 - `AssistantSearchSheet` uses `localAgentSearchMatches`. It matches literal words, including machine and tab names.
@@ -868,6 +1637,64 @@ Above 128 rows the reader keeps the entire TypeScript result, never a truncated 
   The first read also computes the expected counts in TypeScript: only a byte-identical native response enters
   the cache. For example, the shared diff can retain an unchanged middle line that the local estimate replaces.
   A missing receipt, existing fold, incompatible tool or over-budget run keeps the whole original calculation.
+- `SideFold` reuses a validated root order and member-to-parent and chat mappings on held pages. With only
+  paged side counts it reuses the folded parent states. `RequestSource` uses the stamped home when side folding
+  is enabled and the answering chat otherwise. A different computer, ambiguous parent or mixed manager keeps
+  the original TypeScript lookup. All row objects, pending counts, timestamps, ordering within the panel and
+  unread titles still come from the current input, never the previous page.
+- `ModelDisplay` has independent single-entry caches for display plus context, compact labels and comparisons.
+  Both the new side and model readers require the exact JSON shape and result of the cold TypeScript plan
+  before reuse. A raw empty response is failure; JSON `false` and `""` can match. A route ending in a slash
+  can produce a different native label or identity. Keep the original result in that case.
+  [Host tests](../../harmony/tests/core-host/side-model-consumers.test.mjs) check actual cache consumption,
+  including changed inputs, unbound hooks, malformed results, real disagreements and late completions.
+- `PermissionTitle` keeps the hub summary first and caches only the exact title spec, not a localized string.
+  `TokenFormat.count` uses `binary64` for nonnegative safe integers; fractions, negative numbers, non-finite
+  values and larger magnitudes stay local. `ToolNaming` has separate slots for `humanize`, `server_name` and
+  `mcp_label`; a JSON `null` maps to no label. All five slots require byte-for-byte agreement with the
+  independent cold encoding before reuse. Clear, reset and rebind invalidate completed and pending answers.
+  [Consumer tests](../../harmony/tests/core-host/title-token-tool-consumers.test.mjs) count skipped local work
+  and preserve all 11 extra permission matches and 17 naming differences (nested relays, Unicode word breaks
+  and a canonically repeated server). No HarmonyOS page or `ClientModel.ets` changes.
+- `arrangeHarmonyNavigationPages` projects just the canonical page order after local eligibility and Health
+  migration. Explicit hides and legacy spaces are resolved on each read. `selectTightestQuotaSummary` reuses
+  only stale flags and active window indices for the exact instant and timing fields. A hit still ranks the
+  current accounts and computes current labels, percentages and reset text. Neither cache retains row objects.
+- `detectRichFileKind` can reuse one of eight validated preview choices. The key includes the original filename,
+  MIME and text flag; only the filename goes to the worker. A complete, non-sensitive remote preview can prime
+  the same reader. The shared icon kind is not a MIME type or permission: a spreadsheet does not become a CSV
+  viewer and SVG does not become a bitmap. Text and binary fallback, edit eligibility and all permissions stay
+  local. [Host tests](../../harmony/tests/core-host/navigation-usage-file-consumers.test.mjs) verify hits,
+  disagreement, invalidation, malformed replies and late completion for all three readers.
+- `forwardPrefix` and `wireForwardBlock` (#52883) use separate one-entry slots for reading and writing.
+  A read must agree on every attribute, origin, adjacent group and the remaining message. Restore fresh
+  records in the local field order or keep the original parser. Only wire fields enter a write, never
+  local image or transfer handles. Do not reinterpret a different whitespace or escaping decision.
+- `whenForm` uses both exact instants and both host-resolved days. Different rounding and future-day
+  decisions stay local. `knownEngineOrEmpty` and `normalizeAgentID` can reuse only a product that maps
+  to the same static driver ID. Blank defaults, unknown IDs and descriptors still follow the client.
+  Each scalar slot keeps at most 16 answers. [Consumer tests](../../harmony/tests/core-host/forward-time-agent-consumers.test.mjs)
+  check skipped local work, rejected answers and stale tasks after clear, reset and rebind.
+- `evaluateRewindEligibility` and `evaluateRewindPoint` (#52927) have separate eight-entry caches. Keep
+  descriptor-dependent legacy decisions local. Only an any-point request needs the text for draft restoration.
+  `projectBranchView` caches one complete ID projection with at most 128 rows and 128 versions. Resolve IDs
+  against the current snapshot, keep its partial flag and bypass ambiguous identities. Never execute a rewind.
+- `offersReplyTranslation` uses the finished reply already held by the model. Four entries distinguish the
+  exact text, hint and target. Require agreement on the hint family and all three offers. The model has no
+  original byte count, so do not infer one from a clip marker or try to hydrate a reply.
+- `detectRichFileKind` can skip rich preview checks for a validated script/stream extension. MIME and text
+  flags still decide the result. `decodeArchivePreviewText` can skip the NUL scan of a matching prefix of
+  at most 576 bytes. It still checks the suffix and decodes text locally. An unknown MIME cannot choose
+  either path. [Host tests](../../harmony/tests/core-host/rewind-language-file-consumers.test.mjs) cover
+  all six slots, including subarray offsets, late completion and the original local fallback.
+- `resolveMinutesWait` (#52981) reuses up to eight display lines keyed by the published hints and minutes
+  state, never a hub publication or the transcript. Inbox uses eight presence keys and one ordered set of
+  source choices. Reconstruct fresh model entries and keep the first display label for each source key.
+- `parseCountsViewObject` checks the 16 KiB UTF-8 limit before looking up either of two validated views.
+  The shared reducer retains raw fields, so a local transformation such as an unknown held reason stays in
+  TypeScript. Six scoped badge keys include roster eligibility, manager selection and each selected metric's
+  value, not just the revision. A missing metric cannot produce a partial sum. [Host tests](../../harmony/tests/core-host/minutes-inbox-counts-consumers.test.mjs)
+  check all five slots, including malformed replies, cleared generations and hits that skip local work.
 
 [Sidebar and change tests](../../harmony/tests/core-host/sidebar-fold-consumers.test.mjs) use the real Rust helper
 with both readers per domain. They check all 39 sidebar and 13 change inputs, 2,016 sidebar combinations and
@@ -974,6 +1801,7 @@ and `--print-records` prints the validated raw records. Keep the complete generi
 `tests/c_abi_smoke.c` as a separate C11 client against the checked-in header, dynamically links it to the exact release
 `libpersona_core.so`, and checks that the header's declared functions have dynamic exports. The client replays the
 unchanged fixtures through every pure C projection: sort's `empty_list` and the three iOS-derived held cases (#9033),
+`persona_core_project_agent_bots` for 8 rows, 2 orders and 3 chat lists, `persona_core_project_attention` for 6 summaries,
 `persona_core_project_needs_you` for all 18 Agents cases, `persona_core_project_entries` for the 64 Assistant
 snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 14 lists and 3 related-key sets,
 `persona_core_project_session_search` for 32 shared and two Web-specific result arrays,
@@ -984,11 +1812,34 @@ snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 
 `persona_core_project_file_kinds` for 426 filename results including explicit null colors,
 `persona_core_project_counts_views` for 14 transitions and `persona_core_project_token_count` for 26 labels,
 `persona_core_project_tool_names` for all 81 tool display results,
+`persona_core_project_reply_language` for 22 replies and `persona_core_project_look_colors` for five decoded PNGs,
+`persona_core_project_forward` for 12 operations, `persona_core_project_time_rule` for 12 forms and
+`persona_core_project_input_clip` for 21 complete documents in each encoding,
+`persona_core_project_rewind_edit` for 36 eligibility decisions, 26 rewind points and eight branch views,
+`persona_core_project_graph_layout` for 19 graphs, `persona_core_project_minutes_wait` for 17 lines and ten
+published snapshots, `persona_core_project_prompt_cache` for six estimates,
+`persona_core_project_session_info` for 53 lookups, `persona_core_project_provider_import_link` for seven encodes
+and 54 pastes, `persona_core_project_inbox_sources` for six presence cases and one list of choices,
+`persona_core_project_bot_sessions` for 30 rows, `persona_core_project_passed_up_cards` for 13 pairs of lists and
+`persona_core_project_chat_export` for five Markdown documents,
+`persona_core_project_due_groups` for 54 results, `persona_core_project_attention_decay` for 15 results and
+`persona_core_project_screen_input` for 24 results,
+`persona_core_project_approval_policy` for 80 cells, `persona_core_project_screen_link` for 17 frames and
+`persona_core_project_screen_video` for 20 frames, with both codecs checked in both directions,
+`persona_core_project_screen_tier_ladder` for 13 ladders, `persona_core_project_screen_tier_signals` for 14 receiver
+timelines and `persona_core_project_screen_tier_policy` for 29 decision timelines,
+`persona_core_project_todo_writes` for 24 replies and three settlements, `persona_core_project_comments` for
+14 message cases, `persona_core_project_map_tiles` for nine sources and 11 points,
+`persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
+for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
+`persona_core_project_todo_counts` for 11 lists, `persona_core_project_pref_scope` for nine snapshots and both reports,
+`persona_core_project_file_types` for two raw files and `persona_core_project_file_types_ext` for eight extensions,
 `persona_core_project_inbox` for 65 item, list and bar results, `persona_core_project_sidebar_chats` for the 39 sidebar
 snapshots, `persona_core_project_fold_changes` and `persona_core_project_fold_sources` for the 13 and 11 work
 summaries (including swapped-manifest controls), `persona_core_project_side_fold` for all 15 inventories and pages,
 `persona_core_project_background_fold` for all 20 settled rounds,
 `persona_core_project_link_routing` for 50 classifications and `persona_core_project_permission_title` for 16 titles,
+`persona_core_project_injected` for the 18 current cases and `persona_core_project_star_prompt` for 13 steps,
 `persona_core_project_answer` and
 `persona_core_display_answer` for all 15 question + 9 recommendation cases (complete conditional expected objects,
 invalid page/option and the U+200B boundaries), `persona_core_project_stream_chunks` for all 21 complete
@@ -1013,12 +1864,17 @@ consume the C ABI; it is not a Swift importer, Apple ABI, NAPI/HAP, physical-dev
 inputs and the executable stay under the ignored `native/app-core/target/` directory.
 
 Android's `:core:rustcore` tests build a host copy of
-the library and replay the same continuity, transport, sort, Needs You, entries, triage, sidebar chats, session search,
+the library and replay the same continuity, transport, sort, Needs You, agent bots, attention, entries, triage,
+sidebar chats, session search,
 chat search, Inbox, fold changes and sources, deep links, side fold, card actions, background folds, model names,
-file kinds, link classification, permission titles, kept views, token counts, tool names, state and static-turn fixtures through the real JNI
-binding. `StateBindingFixtureTest` (#9691) compares the exact two `session_state` and eleven `hub_state` complete
-expected objects through `NativeBridge.projectState`. The pure fixture adapter in `persona_core::state` is shared with
-the ArkTS host helper; no second state machine, persisted client state or production adapter is introduced. The JNI
+file kinds, link classification, permission titles, kept views, token counts, tool names, reply language, avatar seeds,
+injected messages, star prompts, sidebar visibility and aliases, usage windows, agent names, rewind/edit, forwarding, relative
+time, tool input clipping, session details, provider links, source choices, filed to-do counts, preference scope,
+raw file probes, extension checks, due groups, attention statistics and policy, pixel scrolls, state and
+static-turn fixtures through the real JNI binding under CheckJNI. `StateBindingFixtureTest` (#9691) compares the
+complete expected objects for two `session_state` and eleven `hub_state` fixtures through `NativeBridge.projectState`.
+The pure fixture adapter in `persona_core::state` is shared with the ArkTS host helper; no second state machine,
+persisted client state or production adapter is introduced. The JNI
 entry is debug/test-only and excluded from the Release Android export. The
 turn replay compares complete expected `turns` arrays using the checked-in `spec/fixtures/lines/ios/differences.json`.
 Its 57 cases include three that compare empty arrays only; they do not verify layout. It does not compare rendered
@@ -1293,12 +2149,22 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectEntries`, `coreProjectTriage`, `coreProjectSidebarChats`, `coreProjectFoldChanges`, `coreProjectFoldSources`,
 `coreProjectBackgroundFold`, `coreProjectSessionSearch`, `coreProjectChatSearch`,
 `coreProjectInbox`, `coreProjectDeepLinks`, `coreProjectSideFold`, `coreProjectCardActions`, `coreProjectLinkRouting`,
-`coreProjectPermissionTitle`, `coreProjectModelNames`, `coreProjectFileKinds`, `coreProjectToolNames`, `coreProjectAnswer`,
-`coreDisplayAnswer`, `coreProjectMarkdown`,
+`coreProjectPermissionTitle`, `coreProjectInjected`, `coreProjectStarPrompt`, `coreProjectModelNames`,
+`coreProjectFileKinds`, `coreProjectToolNames`, `coreProjectReplyLanguage`, `coreProjectLookColors`,
+`coreProjectNavigation`, `coreProjectUsageWindows`, `coreProjectAgentNames`,
+`coreProjectForward`, `coreProjectTimeRule`, `coreProjectInputClip`, `coreProjectRewindEdit`,
+`coreProjectGraphLayout`, `coreProjectMinutesWait`, `coreProjectPromptCache`,
+`coreProjectBotSessions`, `coreProjectPassedUpCards`, `coreProjectChatExport`,
+`coreProjectDueGroups`, `coreProjectAttentionDecay`, `coreProjectScreenInput`,
+`coreProjectApprovalPolicy`, `coreProjectScreenLink`, `coreProjectScreenVideo`,
+`coreProjectScreenTierLadder`, `coreProjectScreenTierSignals`, `coreProjectScreenTierPolicy`,
+`coreProjectTodoCounts`, `coreProjectPrefScope`, `coreProjectFileTypesExt`, `coreProjectFileTypes`,
+`coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),
 `coreProjectViewedImages` (#9577), `coreProjectRecents` (#9584), `coreProjectTaskIndex` and `coreProjectTurns`; their
-generated declarations are checked for drift. `coreDisplayAnswer` takes a bare option label, while the others take
-JSON documents.
+generated declarations are checked for drift. `coreDisplayAnswer` takes a bare option label. `coreProjectLookColors`
+takes straight RGBA8 and `coreProjectFileTypes` takes raw probe bytes, both as `Uint8Array`. The other projections
+take JSON documents.
 `harmony/tests/core-host/recents.test.mjs` (#9584) replays all 11 conversation and 10 setup fixture cases through the
 real `recents` host dispatcher, comparing complete expected objects and exact manifests. The fixture supplies the shown
 operation's existing-key list in place of a persistence closure; no storage, clock or production adapter is introduced.
@@ -1319,14 +2185,14 @@ mistake, so it is not a substitute. These host projections do not execute the NA
 a loaded NAPI module, NAPI argument conversion or callbacks, a HAP/HDC run or a physical device. In particular,
 turn helper evidence does not replace #8808's real Linux NAPI addon loader. The production HarmonyOS `coreProjectSort`
 consumer is a separate merged adapter (#9066), exercised on the host by `agent-sort-adapter.test.mjs`.
-The HarmonyOS entries, triage, fold sources, deep links, card actions, side and background folding,
-chat search, link classification, permission title, model-name, file-kind and tool-name hooks remain replay-only.
+The HarmonyOS entries, triage, fold sources, deep links, card actions, background folding,
+chat search, link classification, injected, star prompt, kept-view and file-kind hooks remain replay-only.
 For the equivalent client computations,
 see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmonyos-consumers-52150).
 
 ## Release hot paths on a Linux host
 
-From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs five ignored tests serially with
+From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs eighteen ignored tests serially with
 `cargo test --locked --offline --release`. Populate the pinned toolchain and Cargo cache first (on a fresh connected
 host, run `cargo fetch --locked` in `native/app-core`). No new crate, runtime instrumentation or CI time limit is
 required. Set `PERSONA_BENCH_RAW=1` for the per-iteration nanoseconds as well as the summary. Compare builds on the
@@ -1373,6 +2239,247 @@ are outside the clock. Corpus rows time the entire loop, including dropping each
   backlog is available and its allocations are counted. Time through worker exit, including real syncs; exclude
   setup, dispatch and the final CRC, generation and last-turn checks. A separate live-reader stress test covers
   interleaving with disk IO. Do not compare backlog timing to a single launch save or to a dispatch-only span.
+
+### Twelve shared projection workloads (#52526)
+
+For native client maintainers. These exercise the existing pure Rust APIs on the host, not necessarily production
+readers on a phone. No new client switch. Prepare each input once. Single-snapshot results live past the stop
+time; a corpus iteration includes dropping each result. The outer JSON codecs are not timed. JSON **inside** a
+projection, such as a count view or search receipt, is part of its work.
+
+| Case | One timed iteration |
+| --- | --- |
+| `side_fold.512+128` | 128 groups, each with a root, a side, its child, a tab worker and a card on the child. Check the separate home and chat targets. |
+| `background_fold.514` | One settled patrol with 256 call/result pairs, including 64 dispatch envelopes, 16 failed tools and a final reply. |
+| `fold_changes.96` | 32 patches and 64 single-line replacements in 25-line edits, grouped into 32 files. |
+| `fold_sources.68` | Four opened pages and 64 six-hit searches alternating JSON and text, with overlapping URLs and late titles. |
+| `deep_links.parse78` | All 78 parse cases, requesting Desktop filtering for the 29 cases with a route or refusal. |
+| `link_routing.urls50` | Classify the 50 original hosts and malformed URLs without resolving or opening them. |
+| `model_names.corpus164` | 56 display labels, 31 attribution comparisons and 77 compact labels. |
+| `file_kinds.paths426` | 208 extensions as lowercase filenames and uppercase paths, plus 10 plain names. |
+| `card_actions.corpus37` | 33 pending card inputs and four direction and review cases. |
+| `permission_title.corpus16` | All 16 tool, command and fallback choices, without translation. |
+| `counts_views.8x8` | A newer revision in a reverse-ordered snapshot of eight hubs with eight managers each, six metrics per view. |
+| `token_count.labels52` | Both rounding policies on the 26 shared signed token counts. |
+
+### Seven native projections and host codecs (#52776)
+
+For maintainers comparing client-side computation with the codecs used by native hosts. Each row below is one
+whole batch. [The shared inputs](tests/hotpath_corpus.rs) use the checked-in requests and invented larger samples,
+not user data or a frequency estimate. Python 3 decodes the five original PNGs with the existing fixture decoder
+before measurement. Each projection result is dropped inside its batch. The typed rows exclude request decoding.
+
+| Typed case | One iteration |
+| --- | --- |
+| `reply_language.replies26` | All 22 requests plus four longer English, Chinese and Japanese replies with prose, code, links and the 8 KiB sample limit. |
+| `look_colors.png5`, `look_colors.crop128` | Five 16 × 16 straight RGBA images together, then a separate 128 × 128 masked gradient with texture, muted colors and competing peaks. |
+| `navigation.sidebars6` | The five visibility snapshots plus 128 distinct keys, a repeated alias, 64 order anchors, group overrides, one removal, 96 enabled keys and 16 omissions. |
+| `navigation.keys137` | The order lists from both alias records plus all 129 catalog keys, using the owned canonical key API. |
+| `usage_windows.accounts4+64` | Four original accounts and 64 accounts with four windows each, including open-ended, expired and hidden meters. |
+| `agent_names.3x138` | Each of the three readers handles ten product IDs and 128 further names including aliases, unknowns, blanks and case variants. |
+| `injected.messages146` | All 18 current requests (including the replacement restart row) plus 128 ordinary, protected, wrapped and unwrapped messages, including long lines. |
+| `star_prompt.steps141` | Thirteen original requests and 128 independent snapshots spanning queries, launches, cooldowns, onboarding, dismissals and completed prompts. |
+
+The `ffi_codec` and `ohos_codec` rows exercise the production `project_json` functions on the same batches. Each
+has one combined raw RGBA row and a separate `aliases` row for both complete normalization requests **instead of**
+`keys137`. Other requests start as pre-encoded JSON. The byte path validates UTF-8 and returns owned bytes; the
+string path starts with a borrowed string. Both use the existing host meter. They do **not** include foreign calls,
+exception handling, JNI conversion or a NAPI engine. The existing `ffi.sort400` still enters through C. The byte
+differential below calls the actual C exports. No timings measure UI rendering, feedback latency or device speed.
+
+The detector streams filtered text into a fixed-size stem counter. It must keep word breaks around dropped
+addresses and full-width letters. The seed still uses two passes with no heap storage for pixels or bins. It
+compares a rotated hue numerator to a three-bin span instead of dividing again. Sidebar runs use ordered slots;
+invisible extensions can still consume automatic slots before the cap. Usage skips unnecessary timestamps but
+always reports staleness. Borrowed text keeps an owned fallback for JSON escapes. Prompt sizing changes the
+writer, not the device state machine. See the PR linked to #52776 for all paired results including controls.
+
+### Messages, filed lists, preferences and file probes (#52886)
+
+For native maintainers. The [shared batches](tests/hotpath_batches.rs) are deterministic examples, not a model of
+traffic. Each sample includes every request in the row and drops its results. Run `message_and_list_hotpaths` on
+the first three executables below to profile just these 32 cases. Do not mix that profile into a paired run.
+
+| Core case | One iteration |
+| --- | --- |
+| `forward.budgets30`, `forward.prefix2` | All 30 legal pick counts. Separately, the shared private prefix scanner via `injected::parse` with a known trailing notice, including recognition of that notice. One 32-deep block and one run of 30. |
+| `forward.write_json2`, `forward.read_json2` | The public read and write operations include JSON even in the core rows. Write one and 30 reversed picks, cutting after 20,000 and 2,000 scalars per block, with attribute and context escapes. Read both nested and grouped messages, including six origin groups, entities and other markup. |
+| `time_rule.parse280`, `time_rule.forms140` | Both RFC 3339 instants in each of 12 fixture and 128 fractional requests. Separately, classify all 140 pairs including parsing, all three calendar sources and date formatting. |
+| `input_clip.go5`, `input_clip.sdk5` | Per encoder: 24,576 and 24,577 bytes, 384 object rows, 320 fields, and two long strings containing escapes and Unicode separators. Start from the inner document and return the actual bytes. |
+| `todo_counts.filed8`, `todo_counts.merge2x256` | Eight filed rows, then two managers with the same 256 IDs, both readers, sibling alerts, closed parents, all sections and overlapping project slugs. |
+| `pref_scope.resolve9`, `pref_scope.reports32` | Nine fixture snapshots, then resolution and drift for each of 16 masks over four distinct keys, including disabled reports. |
+| `file_types.extensions12`, `file_types.probes12` | Three matching and nine nonmatching spellings. Each fixture at 512 bytes, 576 bytes and full length, then six 64 KiB probes: truncated and invalid UTF-8 tails, intact and damaged 188- and 192-byte streams. |
+
+Each codec has nine rows: forward write and read, time forms, each clip encoder, both filed lists together, all
+preference operations together, extensions and probes. As above, the byte path validates the input before calling
+`project_json` and the string path does not. Both take raw probes. These are host computations, not VM or C calls.
+
+A forward cut counts Unicode scalars before any escaping. The prefix scanner skips runs of ordinary text without
+changing the shallowest-close fallback. The timestamp parser widens seconds to `i128` before converting to
+nanoseconds. Clipping borrows canonical tokens only after validation. Escapes, noncanonical numbers, duplicate
+keys and unpaired surrogates retain their separate normalization paths. Strictly increasing decoded names need
+no duplicate table. The filed-row index is per manager; the short preference check still compares raw keys before
+validating values. Only whole blocks of nonzero ASCII can skip both text checks. Binary sync always starts at the
+original probe offsets. See the PR linked to #52886 for the paired tables, including regressions and controls.
+
+### Snapshot replays (#52970)
+
+For native maintainers. `snapshot_hotpaths` uses [24 batches](tests/hotpath_replays.rs) in each of the three
+integration-test executables. Each sample projects and drops all results in one row. The first four readers
+only expose `project_json`, so their Rust names end in `.json`: they include both parsing and serialization.
+`bots` and `attention` time `project` on parsed requests; chat and waiting-title cleanup at decode time is **not**
+in those typed rows. Each `ffi_codec.` row also includes UTF-8 validation and returns bytes; `ohos_codec.`
+starts and ends with strings. Both codecs include JSON. Neither measures a foreign call or a device.
+
+| Batch | One iteration |
+| --- | --- |
+| `rewind.edit36`, `points26`, `views8`, `history512` | Three separate fixture batches, then 512 active rows with a mismatched anchor suffix, 128 feed cards and 128 history rows. Keep 384 active IDs and 97 distinct cards. |
+| `graph.tree6`, `grid97`, `fold200`, `layer90`, `layer300` | A small tree, three packed leaf groups, two folded subtrees (154 visible), then two downward DAGs. Compare grouping by parents and title with title-only regrouping at 300 nodes and 600 edges. |
+| `minutes.publish10`, `lines17`, `progress64` | Retained rounds, display fixtures and finishing passes with fractional, exact, overrun and nonnumeric progress hints. |
+| `cache.rates6`, `expiry96` | The six catalog examples, then four lifetime spellings and four expiry relationships, including an offset tie, missing hourly rates and zero tokens. |
+| `bots.rows8`, `preview`, `order7`, `order256`, `lists3`, `chats201` | Fixture rows, a flattened table and clipped Unicode, two pinned sorts with ties, fixture lists and a 201-chat list with plain and formatted titles. Validate the entire list before taking 200. |
+| `attention.single`, `badge`, `full64`, `capped256` | A handed form and delegated question, the mixed badge example, then 64 and 256 sessions with two cards each. Include mirrored cards, tied fractions, mute exceptions and escaped routes. Keep all 56 eligible rows or the default 20 of 224. |
+
+The graph uses its ID index for wire key order, not for edge order, grouping or the first depth-first visit.
+Count hidden nodes on the unpruned adjacency before reusing it for layout. A history feed similarly consults
+only the prefix index, before inserting the selected suffix. See the PR linked to #52970 for the fixed-CPU
+results, including earlier rows and the separate C11 runs through the dynamic libraries.
+
+### Native reader replays (#53046)
+
+For maintainers of the native clients. `reader_hotpaths` uses [the same 27 batches](tests/hotpath_readers.py)
+for direct Rust `project_json`, the UTF-8 byte codec, the string codec and a separately linked C11 client.
+The string codec and direct Rust intentionally measure the same work in different builds. They do not include
+NAPI, JNI or a device. The Rust test also measures `PixelScroll` on 256 binary records in each direction and
+`boundary_wait_ms` on nine scalar inputs. One sample is an entire named batch, including dropping results.
+
+- Session detail, HTTP errors, hub decisions and a wide pending switch; link parsing, copying and model fallback;
+  Inbox presence and ordered choices with 512 rows and 256 distinct keys.
+- Bot and plain rows (one call per session), 512 cards folded across 256 sessions with mutes, Markdown documents,
+  128 tool calls with results and Unicode text on both sides of the 4,000-scalar limit.
+- Local day boundaries and client lists, waits, a 512-item spring transition, policy decisions, 2,048 events
+  spanning both ends of the 30-day window, and scroll records including refusals, signed zero and reserved bytes.
+
+Use the Cargo executables below with `reader_hotpaths` in place of `hotpaths` (omit the runtime) for these
+84 Rust rows only. For first use, run each integration binary twice more in new processes, setting
+`PERSONA_BENCH_COLD=time` and then `PERSONA_BENCH_COLD=count`. This measures just the first request per
+reader, before preflight, not process start or cold disk. Keep these nine single observations per process
+separate from the warm distributions. Use Python 3.10+ and a time zone database. On Linux with glibc, from
+`native/app-core`, use a distinct absolute `CARGO_TARGET_DIR` per revision for the following additional runs:
+
+```sh
+cargo build --locked --offline --release -p persona-core-ffi
+cargo build --locked --offline --release -p persona-core-ohos --example host_replay
+lib="$CARGO_TARGET_DIR/release"
+python3 -I tests/hotpath_readers.py > "$lib/readers.tsv"
+for mode in time count; do
+    flag=
+    if [ "$mode" = count ]; then flag=-DCOUNT_ALLOC; fi
+    cc -O3 -std=c11 -Wall -Wextra -Werror -pedantic $flag -Icrates/persona-core-ffi/include \
+        tests/hotpath_readers.c -L"$lib" -Wl,-rpath,'$ORIGIN' -lpersona_core -o "$lib/c11-$mode" || exit 1
+done
+ldd "$lib/c11-time"
+# In each alternating run, pin both executables to the same CPU as Rust.
+for mode in time count; do taskset -c "$cpu" "$lib/c11-$mode" < "$lib/readers.tsv" || exit 1; done
+```
+
+C includes the exported call and `persona_core_bytes_free`. Only the separate counting executable interposes
+glibc `malloc`, `calloc`, `realloc` and `posix_memalign`; `alloc` reports totals divided by the sample count
+at analysis time. `cold_ns` and `cold_alloc` precede each reader's first warm-up. Compare identical input files,
+use all raw warm samples for nearest-rank p50 and p95, and average allocation passes separately. To check both
+Rust `host_replay` binaries and their C11 clients, pass the two trusted `release` directories to
+`python3 -I tests/hotpath_reader_diff.py "$before" "$after"`. The script compares bytes before parsing,
+checks all 262 expanded fixture answers, then the measured batches, 4,096 generated requests per reader
+(seed 53046) and mutations including duplicate keys and every single-byte scroll substitution. Keep all inputs
+synthetic. Do not capture or print real provider links.
+
+### Reproducing the paired host measurements
+
+Use two clean trees with the same lockfile and features. The optional `--no-run` flag emits Cargo JSON so an
+experiment can pin the exact executables rather than globbing stale files. In each tree, from its root:
+
+```sh
+native/app-core/scripts/bench-hotpaths.sh --no-run > "$out/build.jsonl"
+jq -sr '[.[] | select(.reason == "compiler-artifact" and .profile.test and .executable != null)
+    | select(.target.name == "hotpaths" or .target.name == "persona_core_runtime")]
+    | sort_by(.manifest_path | split("/")[-2])[] | .executable' "$out/build.jsonl" > "$out/binaries"
+```
+
+Use separate, empty output directories outside the checkout. For each run use the same logical CPU and fixed
+crate order on both builds. Each run uses the four selected executables:
+
+```sh
+while IFS= read -r binary; do
+    PERSONA_BENCH_RAW=1 taskset -c "$cpu" "$binary" hotpaths --ignored --nocapture --test-threads=1 || exit 1
+done < "$out/binaries"
+```
+
+Collect all eighteen tests and 259 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
+nanoseconds across six runs per build and take rank `ceil(n * p / 100)` for p50 and p99, without trimming.
+Average the corresponding six allocation passes separately. Neither a CI timing gate nor a device latency estimate.
+
+For a byte comparison, build `cargo build --locked --offline --release -p persona-core-ffi` in `native/app-core`
+on both revisions. From the candidate root, pass **trusted local builds** to the optional host check:
+
+```sh
+python3 -I native/app-core/tests/hotpath_differential.py "$before/libpersona_core.so" "$after/libpersona_core.so"
+```
+
+The check compares returned C buffers before decoding them, including empty error buffers, JSON refusal reasons
+and the original bytes of kept views. It also checks the original expectations and exercises session search,
+which shares the model reference parser. It requires different binaries and counts successful generated requests
+per projection so that two broken adapters cannot pass by rejecting every input. The seven additional domains use
+an independent seed (52776) and include 103 fixture requests. Raw RGBA, unlike JSON, accepts any four-byte pixel.
+The generated success check for these domains excludes JSON `null` and the gray fallback. The original seed
+and 13-domain stream remain unchanged. Seed 52886 adds the six domains above, including 122 fixture and extension
+checks. Compare both encoders to the exact expected documents, not re-parsed JSON. A valid unknown MIME is a
+nonempty JSON string encoding an empty value. The file-probe guard rejects oversized buffers, not invalid UTF-8.
+Seed 52970 adds the six snapshot readers. Check 141 fixture results (including ten publications) and require all
+28,672 generated requests to succeed. Compare malformed and reordered requests separately, including duplicate
+keys, folded cycles, both graph limits and duplicate chat IDs beyond the visible prefix.
+
+### Paired results for the twelve new projections (#52526)
+
+The initial profile on `a158e6458247` ranked eight cases above 20 µs at p50; the other four were below 9 µs.
+For the paired experiment both trees include the later tool-name implementation and its default features. A is
+`d0955a90b4b4` plus just that benchmark commit. B is `6c174d07b607`. The same 95 Cargo artifacts matched on
+profiles, features and targets. Both builds used Rust 1.98.0 on Linux x86_64 (Xeon Platinum 8457C, ext4), fat LTO,
+one codegen unit, the same directory and the same lockfile. The experiment ran the saved executables on logical
+CPU 55, in the order above, without a concurrent build or profiler. All 739,584 raw timings are included. Values
+are **A → B** per iteration; positive reductions mean faster. The last column counts pairs with a lower B median.
+
+| Case | p50 (µs) | p50 reduction | p99 (µs) | Alloc calls | Requested bytes | Lower p50 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `side_fold.512+128` | 226.299 → 161.370 | +28.7% | 394.831 → 258.829 | 2,552 → 1,005 | 376,410 → 290,370 | 6/6 |
+| `fold_changes.96` | 176.155 → 116.826 | +33.7% | 272.341 → 175.962 | 825 → 60 | 192,712 → 9,726 | 6/6 |
+| `background_fold.514` | 99.491 → 63.182 | +36.5% | 184.281 → 94.501 | 118 → 10 | 27,632 → 18,720 | 6/6 |
+| `counts_views.8x8` | 81.424 → 56.847 | +30.2% | 114.869 → 97.822 | 1,241 → 207 | 74,689 → 66,872 | 6/6 |
+| `deep_links.parse78` | 80.768 → 70.030 | +13.3% | 126.462 → 135.514 | 874 → 350 | 34,461 → 17,531 | 6/6 |
+| `model_names.corpus164` | 75.289 → 44.441 | +41.0% | 123.991 → 85.552 | 1,583 → 660 | 34,385 → 10,274 | 6/6 |
+| `fold_sources.68` | 62.636 → 7.733 | +87.7% | 129.877 → 12.809 | 422 → 50 | 11,664 → 4,890 | 6/6 |
+| `file_kinds.paths426` | 19.708 → 18.771 | +4.8% | 28.990 → 28.488 | 423 → 0 | 1,510 → 0 | 6/6 |
+| `link_routing.urls50` | 8.927 → 8.530 | +4.4% | 17.228 → 14.696 | 0 → 0 | 0 → 0 | 6/6 |
+| `token_count.labels52` | 3.419 → 3.366 | +1.6% | 5.877 → 6.065 | 52 → 52 | 504 → 504 | 5/6 |
+| `card_actions.corpus37` | 1.404 → 1.367 | +2.6% | 1.540 → 1.949 | 36 → 36 | 6,614 → 6,614 | 6/6 |
+| `permission_title.corpus16` | 0.518 → 0.522 | -0.8% | 0.554 → 0.558 | 0 → 0 | 0 → 0 | 3/6 |
+
+All eight edited workloads had lower medians in every pair (48/48) and fewer requests and bytes. The other
+38 rows were unchanged in both allocation columns. Side placements borrow IDs and reuse edge slots; background
+rounds keep seen IDs but drop settled call details. Changes reuse line tables and the Myers frontier, preserving
+the original limits before removing equal ends. Sources stop only after every retained page has a title and the
+list is full. That happens early in this workload; a late title can still require every search. Deep links and
+count views borrow unescaped fields. Model labels append words directly. Short ASCII suffixes use the stack;
+Unicode and long suffixes retain the original lowercase path.
+
+**Limits.** Seven optimized p99s fell. The deep-link p99 rose 7.2% despite six lower medians and 524 fewer
+requests per batch. Of the four unmodified new workloads, permission titles rose at p50 and p99, and card actions
+and token count rose at p99. Of the 34 earlier controls, 19 rose at p50 (range: 6.7% faster to 4.3% slower) and
+20 at p99 (largest rise: 41.4% for `triage.retries256`). `triage.groups256`, both Inbox rows, `chat_search.context`
+and `turns.append` were slower at p50 in every pair. These shared-host results do not isolate the reason for
+control drift or predict device latency. The PR linked to #52526 lists every control.
+
+The C differential (seed 52526) matched all 16,652 outputs, including 948 original inputs, 222 empty buffers and
+1,569 nonempty URL refusals. The twelve domains account for 15,586 comparisons; the rest cover session search.
 
 ### Before and after (#51759)
 

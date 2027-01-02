@@ -55,7 +55,7 @@ func (s *Service) ensureLegacySubagentsLoaded(ctx context.Context) {
 	// run todo startup side effects (supervision backfills, session-list republishing) nor pull
 	// ensureTodosLoaded into decorateInventory's static call-graph SCC (which causes escape
 	// analysis to spill listedSession's single-row []proto.Session{row} onto the heap).
-	links, todosLoaded := s.todos.agentLinks()
+	links, todosLoaded := s.book().AgentLinks()
 	todosOK := false
 	st := s.todoDB()
 	if todosLoaded || st == nil {
@@ -106,7 +106,7 @@ func (s *Service) ensureSubagentsChecked(ctx context.Context, machine string, se
 	s.applyLoadedA2ALaunches(machine, missing, rows)
 }
 
-func (s *Service) applyLoadedA2ALaunches(machine string, checked []string, rows []db.A2ARow) {
+func (s *Service) applyLoadedA2ALaunches(machine string, checked []string, rows []assistantwire.A2ARow) {
 	seenTarget := map[string]bool{}
 	for i := range rows {
 		t, err := a2ahop.DecodeA2A(&rows[i], nil)
@@ -225,30 +225,18 @@ func (s *Service) pruneSubagentChecked(machine string, list []proto.Session, arc
 	if idx.Count(machine) == 0 {
 		return
 	}
-	listed := make(map[string]struct{}, len(list)+len(archived.Rows))
+	listed := make(map[string]struct{}, len(list)+len(archived.Rows()))
 	for i := range list {
 		if sid := list[i].SessionID; sid != "" {
 			listed[sid] = struct{}{}
 		}
 	}
-	for i := range archived.Rows {
-		if sid := archived.Rows[i].SessionID; sid != "" {
+	for i := range archived.Rows() {
+		if sid := archived.Rows()[i].SessionID; sid != "" {
 			listed[sid] = struct{}{}
 		}
 	}
-	// Query archived.Records directly via the zero-allocation lookupRuntimeListID path so
-	// Hello.ArchivedApart publishes never copy or iterate thousands of archive-only tail keys.
-	defer archived.Read()()
-	checkArchiveRecords := len(archived.Keys) > 0 && len(archived.Records) > 0
-	archiveHit := func(sid string) bool {
-		if !checkArchiveRecords {
-			return false
-		}
-		if rec, ok := lookupRuntimeListID(archived.Records, machine, sid); ok && rec.Archived && rec.Session.MachineID == machine && rec.Session.SessionID == sid {
-			return true
-		}
-		return false
-	}
+	archiveHit := func(sid string) bool { return archived.Retains(machine, sid) }
 	idx.Prune(machine, func(sid string) bool { _, ok := listed[sid]; return ok }, archiveHit)
 }
 

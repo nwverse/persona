@@ -5,15 +5,15 @@ import (
 	"errors"
 	"strconv"
 
-	"github.com/nwverse/persona/server/internal/osproc"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -44,7 +44,7 @@ func (o inventoryOwners) State() (records doctor.RetainedRecords, complete, load
 }
 
 func (o inventoryOwners) SubagentDir(id, launcher string) (dir string, byCodex bool) {
-	if _, codex := o.n.codexPool.Source(id); codex || launcherAgentType(launcher) == "codex" {
+	if _, codex := o.n.codexPool.Source(id); codex || string(agentexec.FamilyForName(launcher)) == "codex" {
 		return "", true
 	}
 	return subagentlife.Directory(o.n.TranscriptPath(id)), false
@@ -60,12 +60,7 @@ func (o inventoryOwners) Assistants() ([]doctor.InventoryAssistant, string) {
 }
 
 func (o inventoryOwners) Starting() bool {
-	o.n.starts.mu.Lock()
-	starting := false
-	for _, rec := range o.n.starts.m {
-		starting = starting || rec.ended.IsZero()
-	}
-	o.n.starts.mu.Unlock()
+	starting := o.n.sessionLaunch.Busy()
 	_, codexStarting := o.n.panes.View().Counts()
 	return starting || codexStarting > 0
 }
@@ -110,7 +105,7 @@ func (o inventoryOwners) CodexServers() (proto.CodexConfig, map[string]doctor.In
 func (o inventoryOwners) Hosts() (hosts []host.Host, settled, configured bool) {
 	n := o.n
 	n.eng.mu.Lock()
-	ready, chosen := n.eng.ready, n.eng.botmux != nil
+	ready, chosen := n.eng.ready, n.eng.botmux.Chosen()
 	n.eng.mu.Unlock()
 	if ready != nil && chosen {
 		select {

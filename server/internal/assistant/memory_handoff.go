@@ -23,7 +23,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	if err != nil {
 		s.logf("task %s: memory: %v", t.TodoID, err)
 	}
-	initial, found := s.todoNow(t.TodoID)
+	initial, found := s.book().Now(t.TodoID)
 	explicit := cmp.Or(t.Origin, t.Supervisor)
 	origin := cmp.Or(explicit, initial.Origin)
 	bound, agrees := kbtools.HandoffLeader(origin, t.Project, initial.Origin, initial.Project, found, s.isLeader, s.leaderBoundProject)
@@ -61,7 +61,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 				return false
 			}
 			if t.TodoID != "" {
-				todo, ok := s.todoNow(t.TodoID)
+				todo, ok := s.book().Now(t.TodoID)
 				if !ok || todo.CancelledAt != nil || todo.DoneAt != nil || todo.InboxItem != "" || !memoryapp.HandoffTodoProjectAllowed(todo.Project, t.Project) {
 					return false
 				}

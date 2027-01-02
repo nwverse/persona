@@ -76,7 +76,7 @@ func (f *fakeInbox) conn(c net.Conn) {
 		switch {
 		case mode == "discard":
 			continue // refused, dropped or expired: nothing written
-		case mode == "take" || (mode == peerModeBypass || mode == peerModePrompting) && claudeTakes(mode, content):
+		case mode == "take" || (mode == peerModeBypass || mode == peerModePrompting) && peer.Takes(mode, content):
 			line, _ = json.Marshal(map[string]any{"type": "queue-operation", "operation": "enqueue",
 				"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "content": "Another Claude session sent a message:\n" + content})
 		default: // held for approval: Claude Code's notice in the transcript (peerHeldSeen)
@@ -141,7 +141,7 @@ type fakeInbox struct {
 	transcript string // where a taken message is written
 
 	mu    sync.Mutex
-	mode  string           // "take" (default), "hold" (its notice written), "discard" (nothing written), "drop-auth" (close at once, like a bad auth line), or a session's class, "bypass" / "prompting" (claudeTakes, else hold); setMode
+	mode  string           // "take" (default), "hold" (its notice written), "discard" (nothing written), "drop-auth" (close at once, like a bad auth line), or a session's class, "bypass" / "prompting" (peer.Takes, else hold); setMode
 	lines []map[string]any // every line read, auth lines included
 }
 
@@ -183,9 +183,7 @@ func writeInboxKey(t *testing.T, home string, pid int, socket, token string) {
 
 func dialBuiltinAgyForInbox(t *testing.T, n *Node, instance string, capOverrides map[string]any) (*fakeRuntime, *runtimeowner.Conn) {
 	t.Helper()
-	n.runtimeHost.agy().mu.Lock()
-	n.runtimeHost.agy().instance = instance
-	n.runtimeHost.agy().mu.Unlock()
+	stageAgy(t, n.runtimeHost, instance, 0, "")
 	// Use serveStream with the test runner's PID so spawnTestWorkerChild(t) is verified as a strict descendant.
 	fr := dialRuntimeAs(t, n, "", os.Getpid(), true, builtinAgyInboxHello(instance, capOverrides))
 	var conn *runtimeowner.Conn

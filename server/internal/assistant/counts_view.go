@@ -42,8 +42,7 @@ func (s *Service) fleetLive() *fleetlive.Component {
 		return c
 	}
 	l.component.CompareAndSwap(nil, assembly.NewFleetLive(s, assembly.FleetLivePorts{
-		Computers: func() ports.Devices { return s.devs },
-		Cutoffs:   func() map[[2]string]time.Time { return s.supersededCutoffs() },
+		Cutoffs: func() map[[2]string]time.Time { return s.supersededCutoffs() },
 		DecoratedInto: func(machine string, buf []proto.Session, cutoffs map[[2]string]time.Time) []proto.Session {
 			return s.decoratedInto(machine, buf, inventoryOption{round: &roundCutoffs{m: cutoffs}})
 		},
@@ -55,21 +54,21 @@ func (s *Service) fleetLive() *fleetlive.Component {
 			}
 			return out
 		},
-		FleetOn:                   s.fleetOn,
-		ForgetCountsTold:          l.counts.view.ForgetTold,
-		HideAgentIntroducedUnread: s.hideAgentIntroducedUnread,
-		Hub:                       func() ports.Hub { return s.hub },
-		MachineName:               s.machineName,
-		MutedAs:                   s.mutedAs,
-		PruneRemovedFoldMachines:  s.pruneRemovedFoldMachines,
-		TellCounts:                s.tellCounts,
-		TellTrays:                 s.tellTrays,
-		TodoCounts:                l.counts.todos.tracker.Kept,
-		TurnStarts:                func() func(key string) time.Time { return s.fleet.done.StartOf },
+		MutedAs:                  s.mutedAs,
+		PruneRemovedFoldMachines: s.pruneRemovedFoldMachines,
+		TellCounts:               s.tellCounts,
+		TellTrays:                s.tellTrays,
 		VisiblePendingCards: func(cutoffs map[[2]string]time.Time) ([]proto.Interaction, map[string]bool) {
 			return s.visiblePendingCards(inventoryOption{round: &roundCutoffs{m: cutoffs}})
 		},
-	}))
+	}, fleetlive.WithCollaborators(
+		func() ports.Devices { return s.devs },
+		func() ports.Hub { return s.hub },
+		func() fleetlive.DisplayPrefs { return s.agentPrefs() },
+		l.counts.view.ForgetTold,
+		l.counts.todos.tracker.Kept,
+		&s.fleet.done,
+	)))
 	return l.component.Load()
 }
 
@@ -222,23 +221,25 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	defer s.todos.window.Pin()()
 	cfg, _ := s.settingsLastGood(ctx)
 	now, loc := s.viewBook.Now(), cfg.Zone.Location()
 	lister, _ := s.store().(traytell.CanonicalLifecycleLister)
 	stateLister, _ := s.store().(traytell.TodoStateLister)
 	nonClosed, err := traytell.LoadNonClosedLifecycles(ctx, lister, stateLister, func() []string {
-		return s.todos.coldCandidates(now)
+		return s.book().ColdCandidates(now)
 	})
 	if err != nil {
 		return err
 	}
-	live := s.todos.liveTodos(now, nonClosed)
-	list, liveIDs := live.rows, live.ids
-	absent, err := live.countAbsent(ctx)
+	live, absent, err := s.book().CountLightLive(ctx, now, nonClosed)
 	if err != nil {
 		return err
 	}
+	list := make([]listedTodo, 0, len(live.Rows()))
+	for _, row := range live.Rows() {
+		list = append(list, listedTodo{Todo: formatOwnedTodo(row.Todo()), hasChildren: row.HasChildren()})
+	}
+	liveIDs := live.IDs()
 	list, err = s.hydrateTodoReadRows(ctx, list, false, true, true, liveIDs, loc)
 	if err != nil {
 		return err
@@ -253,13 +254,13 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 		return p.err
 	}
 	applyTodoProjection(list, p)
-	if s.todoViewsSeen(gen, writes, p, liveIDs) {
-		s.viewBook.Differ(s)
-	}
 	if p.taskListErr == nil && writes == s.revision.Writes() && gen == s.viewBook.Gen() {
+		s.viewBook.SeedStartupViews(s, &s.revision, gen, writes, len(p.facts), func(i int) (string, assistantwire.TodoSummary, time.Time, *assistantwire.TaskSummary, bool, time.Time) {
+			return p.facts[i].ID, p.views[i], p.facts[i].DecisionLaterUntil, &p.tasks[i].summary, p.tasks[i].listed || p.tasks[i].own, p.tasks[i].nextChangeAt
+		})
 		counts := p.counts()
 		// Every excluded cold row is closed-for-good beyond LiveWindow with no live parent/dep/agent link, so it belongs strictly to Sections.Done.
-		counts.Sections.Done += live.coldDone + absent
+		counts.Sections.Done += live.ColdDone() + absent
 		s.todosCountedWith(gen, writes, counts, p, list, now)
 	}
 	return nil

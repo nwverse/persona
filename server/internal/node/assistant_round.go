@@ -35,7 +35,7 @@ func (n *Node) InstalledClaude(ctx context.Context) string {
 }
 
 func (n *Node) roundActivity(p *nodeassistant.Process) bool {
-	return n.subagentUnder(p) || n.hookFlights.active(p.ID())
+	return n.subagentUnder(p) || n.flow.InFlight(p.ID())
 }
 
 // settleSoon has p, a round's process that just printed a line, looked at once it may have settled (roundSettled).
@@ -51,7 +51,7 @@ func (n *Node) lookSettled(p *nodeassistant.Process, wait time.Duration) {
 }
 
 // roundSettled looks at p, a round's process, until it settled: then its row goes to the manager as no longer working
-// (assistantSessionsIn), so a supervision message it kept back goes in now, and p, marked to retire, is let go, so the
+// (AssistantSessionsIn), so a supervision message it kept back goes in now, and p, marked to retire, is let go, so the
 // conversation's next message starts a process with every tool (admitAssistant). Under the conversation's assistantLife
 // lock, as a send replaces a process; the owner looks again before removal.
 func (n *Node) roundSettled(p *nodeassistant.Process) {
@@ -69,7 +69,7 @@ func (n *Node) roundSettled(p *nodeassistant.Process) {
 	}
 	n.settleConversationEdit(p)
 	if retire {
-		n.seat().RetireRound(n.assistantExec(), n.state, n.recoveries(), p, settleFor(), n.roundActivity)
+		n.seat().RetireRound(n.assistantExec(), n.state, n.processes.Recoveries(), p, settleFor(), n.roundActivity)
 	}
 	n.notifySessionsSoon()
 }

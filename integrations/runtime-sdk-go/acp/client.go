@@ -27,6 +27,12 @@ const (
 	// received from an ACP peer (16 MiB).
 	DefaultMaxLineBytes = 16 << 20
 
+	// defaultMaxNotifyQueueLen and defaultMaxNotifyQueueBytes bound the
+	// pending notification queue so a slow OnNotification callback applies
+	// backpressure to the read loop instead of buffering unboundedly.
+	defaultMaxNotifyQueueLen   = 256
+	defaultMaxNotifyQueueBytes = DefaultMaxLineBytes
+
 	// JSON-RPC 2.0 standard error codes.
 	CodeParseError     = -32700
 	CodeInvalidRequest = -32600
@@ -165,15 +171,27 @@ type Options struct {
 	// MaxLineBytes bounds a single incoming JSON-RPC line. Zero or negative
 	// values default to DefaultMaxLineBytes (16 MiB).
 	MaxLineBytes int
-	// OnNotification handles peer → client JSON-RPC notifications.
+	// OnNotification handles peer → client JSON-RPC notifications in arrival
+	// order on a dedicated goroutine with bounded queuing (applying read-loop
+	// backpressure when full), so callbacks may safely call Client.Close
+	// without deadlocking the read loop.
 	OnNotification NotificationHandler
 	// OnRequest handles peer → client bidirectional JSON-RPC requests. Each
-	// incoming request runs in its own goroutine so waiting on user approval
-	// never blocks reading subsequent notifications or responses.
+	// incoming request starts after any earlier notifications have completed
+	// and runs in its own goroutine so waiting on user approval never blocks
+	// reading subsequent notifications or responses.
 	OnRequest RequestHandler
-	// OnClose is invoked once when the read loop exits, with the terminal error
-	// (io.EOF on clean peer close, ErrClosed on local Close, or the read/line error).
+	// OnClose is invoked once after the read loop exits and any queued
+	// notifications have completed, with the terminal error (io.EOF on clean
+	// peer close, ErrClosed on local Close, or the read/line error). Because it
+	// runs after Done is closed, OnClose may safely call Client.Close.
 	OnClose func(err error)
+}
+
+type notifyItem struct {
+	method  string
+	params  json.RawMessage
+	barrier chan struct{}
 }
 
 // Client is a concurrency-safe, line-delimited JSON-RPC 2.0 client for ACP v1.
@@ -190,12 +208,25 @@ type Client struct {
 	writeMu sync.Mutex
 	nextID  atomic.Int64
 
+	transportCloseOnce sync.Once
+	transportCloseErr  error
+
 	mu         sync.Mutex
 	pending    map[int64]chan rpcMessage
 	closed     bool
 	closeErr   error
+	closing    chan struct{}
 	done       chan struct{}
 	handlersWG sync.WaitGroup
+
+	hasCallbacks bool
+	notifyMu     sync.Mutex
+	notifyCond   *sync.Cond
+	notifyQueue  []notifyItem
+	notifyBytes  int
+	notifyBusy   bool
+	notifyClosed bool
+	notifyDrop   bool
 }
 
 // NewClient attaches a Client to transport and starts its background read loop.
@@ -221,7 +252,13 @@ func NewClient(transport Transport, opts Options) (*Client, error) {
 		ctx:          ctx,
 		cancel:       cancel,
 		pending:      make(map[int64]chan rpcMessage),
+		closing:      make(chan struct{}),
 		done:         make(chan struct{}),
+		hasCallbacks: opts.OnNotification != nil || opts.OnClose != nil,
+	}
+	if c.hasCallbacks {
+		c.notifyCond = sync.NewCond(&c.notifyMu)
+		go c.callbackLoop()
 	}
 	go c.readLoop()
 	return c, nil
@@ -245,41 +282,60 @@ func (c *Client) Err() error {
 
 // Close closes the underlying transport, cancels in-flight bidirectional request
 // handlers, unblocks pending Call waiters, and waits for the read loop and
-// request handler goroutines to exit. Close is safe to call multiple times.
+// request handler goroutines to exit. Close is safe to call multiple times and
+// from inside OnNotification or OnClose callbacks.
 func (c *Client) Close() error {
 	if c == nil {
 		return nil
 	}
-	c.markClosed(ErrClosed)
+	if c.markClosed(ErrClosed) {
+		c.dropPendingNotifications()
+	}
 	c.cancel()
-	err := c.transport.Close()
+	c.transportCloseOnce.Do(func() {
+		c.transportCloseErr = c.transport.Close()
+	})
 	<-c.done
 	c.handlersWG.Wait()
-	return err
+	return c.transportCloseErr
 }
 
-func (c *Client) markClosed(err error) {
+func (c *Client) markClosed(err error) bool {
 	if err == nil {
 		err = ErrClosed
 	}
 	c.mu.Lock()
-	if !c.closed {
+	first := !c.closed
+	if first {
 		c.closed = true
 		c.closeErr = err
+		close(c.closing)
 		for id, ch := range c.pending {
 			delete(c.pending, id)
 			close(ch)
 		}
 	}
 	c.mu.Unlock()
+	return first
+}
+
+func (c *Client) isClosed() bool {
+	select {
+	case <-c.closing:
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Client) readLoop() {
-	defer close(c.done)
-
 	br := bufio.NewReaderSize(c.transport.Reader(), min(64<<10, max(4096, c.maxLineBytes)))
 	var termErr error
 	for {
+		if c.isClosed() {
+			termErr = ErrClosed
+			break
+		}
 		line, err := readLineLimited(br, c.maxLineBytes)
 		if err != nil {
 			termErr = err
@@ -298,9 +354,8 @@ func (c *Client) readLoop() {
 
 	c.markClosed(termErr)
 	c.cancel()
-	if c.onClose != nil {
-		c.onClose(c.Err())
-	}
+	c.finishCallbacks()
+	close(c.done)
 }
 
 func readLineLimited(r *bufio.Reader, limit int) ([]byte, error) {
@@ -328,6 +383,7 @@ func (c *Client) dispatch(msg rpcMessage) {
 	hasID := len(msg.ID) > 0 && string(bytes.TrimSpace(msg.ID)) != "null"
 	switch {
 	case msg.Method != "" && hasID:
+		c.waitNotificationsDrained()
 		c.startRequest(msg)
 	case msg.Method != "":
 		if c.onNotify != nil {
@@ -335,13 +391,14 @@ func (c *Client) dispatch(msg rpcMessage) {
 			if len(params) == 0 {
 				params = json.RawMessage(`{}`)
 			}
-			c.onNotify(msg.Method, params)
+			c.enqueueNotification(msg.Method, params)
 		}
 	case hasID:
 		var id int64
 		if json.Unmarshal(msg.ID, &id) != nil {
 			return
 		}
+		c.waitNotificationsDrained()
 		c.mu.Lock()
 		ch, ok := c.pending[id]
 		if ok {
@@ -351,6 +408,120 @@ func (c *Client) dispatch(msg rpcMessage) {
 		if ok {
 			ch <- msg
 		}
+	}
+}
+
+func notifyItemBytes(method string, params json.RawMessage) int {
+	return len(method) + len(params)
+}
+
+func (c *Client) notifyQueueFull(itemBytes int) bool {
+	if len(c.notifyQueue) == 0 {
+		return false
+	}
+	return len(c.notifyQueue) >= defaultMaxNotifyQueueLen || c.notifyBytes+itemBytes > defaultMaxNotifyQueueBytes
+}
+
+func (c *Client) enqueueNotification(method string, params json.RawMessage) {
+	itemBytes := notifyItemBytes(method, params)
+	c.notifyMu.Lock()
+	for !c.notifyClosed && !c.notifyDrop && c.notifyQueueFull(itemBytes) {
+		c.notifyCond.Wait()
+	}
+	if !c.notifyClosed && !c.notifyDrop {
+		c.notifyQueue = append(c.notifyQueue, notifyItem{method: method, params: params})
+		c.notifyBytes += itemBytes
+		c.notifyCond.Broadcast()
+	}
+	c.notifyMu.Unlock()
+}
+
+func (c *Client) dropPendingNotifications() {
+	if !c.hasCallbacks {
+		return
+	}
+	c.notifyMu.Lock()
+	c.notifyDrop = true
+	for _, item := range c.notifyQueue {
+		if item.barrier != nil {
+			close(item.barrier)
+		}
+	}
+	c.notifyQueue = nil
+	c.notifyBytes = 0
+	c.notifyCond.Broadcast()
+	c.notifyMu.Unlock()
+}
+
+func (c *Client) waitNotificationsDrained() {
+	if c.onNotify == nil {
+		return
+	}
+	c.notifyMu.Lock()
+	if (len(c.notifyQueue) == 0 && !c.notifyBusy) || c.notifyDrop || c.notifyClosed {
+		c.notifyMu.Unlock()
+		return
+	}
+	barrier := make(chan struct{})
+	c.notifyQueue = append(c.notifyQueue, notifyItem{barrier: barrier})
+	c.notifyCond.Broadcast()
+	c.notifyMu.Unlock()
+
+	select {
+	case <-barrier:
+	case <-c.closing:
+	}
+}
+
+func (c *Client) finishCallbacks() {
+	if !c.hasCallbacks {
+		return
+	}
+	c.notifyMu.Lock()
+	c.notifyClosed = true
+	c.notifyCond.Broadcast()
+	c.notifyMu.Unlock()
+}
+
+func (c *Client) callbackLoop() {
+	c.notifyMu.Lock()
+	for {
+		c.notifyBusy = false
+		for len(c.notifyQueue) == 0 && !c.notifyClosed {
+			c.notifyCond.Wait()
+		}
+		if len(c.notifyQueue) == 0 && c.notifyClosed {
+			c.notifyMu.Unlock()
+			break
+		}
+		item := c.notifyQueue[0]
+		c.notifyQueue[0] = notifyItem{}
+		c.notifyQueue = c.notifyQueue[1:]
+		if len(c.notifyQueue) == 0 {
+			c.notifyQueue = nil
+		}
+		if item.barrier == nil {
+			c.notifyBytes -= notifyItemBytes(item.method, item.params)
+		}
+		c.notifyCond.Broadcast()
+		drop := c.notifyDrop
+		if item.barrier == nil && !drop && c.onNotify != nil {
+			c.notifyBusy = true
+		}
+		c.notifyMu.Unlock()
+
+		if item.barrier != nil {
+			close(item.barrier)
+		} else if !drop && c.onNotify != nil {
+			c.onNotify(item.method, item.params)
+		}
+
+		c.notifyMu.Lock()
+	}
+
+	if c.onClose != nil {
+		<-c.done
+		c.onClose(c.Err())
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -58,9 +59,9 @@ func TestAssistantDoesNotRecoverARefusalStopWithoutFallback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m := readQuickMeta(path, st)
-			if m.modelFallback != nil || m.turnErr.code == proto.TurnErrorModelFallbackUnavailable {
-				t.Fatalf("a stop without fallback read as a fallback: %+v, code %q", m.modelFallback, m.turnErr.code)
+			m := metadata.Read(path, st)
+			if m.Tail().ModelFallback != nil || m.Failure().Code == proto.TurnErrorModelFallbackUnavailable {
+				t.Fatalf("a stop without fallback read as a fallback: %+v, code %q", m.Tail().ModelFallback, m.Failure().Code)
 			}
 			kinds := n.claudeResultKinds(id)
 			if slices.Contains(kinds, assistantrecovery.RecordKind) != tc.recorded || len(kinds) > 0 && kinds[0] == proto.TurnErrorUsageLimit {
@@ -88,8 +89,8 @@ func TestAssistantLeavesAnUnservedFallbackToTheUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := readQuickMeta(path, st); m.turnErr.code != proto.TurnErrorModelFallbackUnavailable {
-		t.Fatalf("the unserved fallback's 404: code %q", m.turnErr.code)
+	if m := metadata.Read(path, st); m.Failure().Code != proto.TurnErrorModelFallbackUnavailable {
+		t.Fatalf("the unserved fallback's 404: code %q", m.Failure().Code)
 	}
 	if kinds := n.claudeResultKinds(id); assistantrecovery.Recoverable(true, missing, kinds) {
 		t.Fatalf("the unserved fallback's 404 is replayed (kinds %v)", kinds)
@@ -141,8 +142,8 @@ esac; done`)
 			if got := len(strings.Split(strings.TrimSpace(f.file("cli-argv")), "\n")); got != 1 {
 				t.Fatalf("refusal restarted CLI %d times, want 1", got)
 			}
-			if p := f.proc(id); p == nil || nowOf(p).Busy || !strings.Contains(p.LastState().TurnErr.Text, tc.text) || f.n.recoveries().Of(id) != nil {
-				t.Fatalf("idle state after refusal: proc=%+v recovery=%v", p, f.n.recoveries().Of(id))
+			if p := f.proc(id); p == nil || nowOf(p).Busy || !strings.Contains(p.LastState().TurnErr.Text, tc.text) || f.n.processes.Recoveries().Of(id) != nil {
+				t.Fatalf("idle state after refusal: proc=%+v recovery=%v", p, f.n.processes.Recoveries().Of(id))
 			}
 			path := filepath.Join(f.dir, id+".jsonl")
 			kept := []string{
@@ -191,7 +192,7 @@ esac; done`)
 	if got := strings.Count(f.file("user.jsonl"), `"type":"user"`); got != 3 || strings.Contains(f.file("cli-argv"), "--model third-model") {
 		t.Fatalf("mid-chain refusal: attempts=%d argv=\n%s", got, f.file("cli-argv"))
 	}
-	if p := f.proc(id); p == nil || nowOf(p).Busy || !strings.Contains(p.LastState().TurnErr.Text, "safeguards flagged") || f.n.recoveries().Of(id) != nil {
-		t.Fatalf("mid-chain refusal state: proc=%+v recovery=%v", p, f.n.recoveries().Of(id))
+	if p := f.proc(id); p == nil || nowOf(p).Busy || !strings.Contains(p.LastState().TurnErr.Text, "safeguards flagged") || f.n.processes.Recoveries().Of(id) != nil {
+		t.Fatalf("mid-chain refusal state: proc=%+v recovery=%v", p, f.n.processes.Recoveries().Of(id))
 	}
 }

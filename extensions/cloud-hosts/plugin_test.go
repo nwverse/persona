@@ -44,7 +44,7 @@ func TestManifest(t *testing.T) {
 	}
 	ids, custom := declared()
 	want := []string{"aws-ec2", "aws-lightsail", "aws-app-runner", "gcp", "gcp-cloud-run", "oci", "pterodactyl",
-		"solusvm", "solusvm2", "virtualizor", "proxmox", "hetzner", "digitalocean", "vultr", "fly-machines", "render", "lightning", "custom"}
+		"solusvm", "solusvm2", "virtualizor", "proxmox", "hetzner", "digitalocean", "vultr", "fly-machines", "render", "lightning", "liveterminal", "custom"}
 	if !slices.Equal(ids, want) {
 		t.Fatalf("providers %v, want %v", ids, want)
 	}
@@ -95,7 +95,7 @@ func TestManifest(t *testing.T) {
 	// Every secret the program reads is declared, none is required (each provider is optional), and no credential is
 	// a configuration field.
 	names := []string{secretAWS, secretGCP, secretOCIConfig, secretOCIKey, secretPterodactyl, secretSolusVM, secretSolusVM2,
-		secretVirtualizor, secretProxmox, secretHetzner, secretDigitalOcean, secretVultr, secretFly, secretRender, secretLightning, secretCustomToken}
+		secretVirtualizor, secretProxmox, secretHetzner, secretDigitalOcean, secretVultr, secretFly, secretRender, secretLightning, secretLiveTerminal, secretCustomToken}
 	var declaredSecrets []string
 	for _, s := range raw.Secrets {
 		declaredSecrets = append(declaredSecrets, s.Name)
@@ -116,7 +116,7 @@ func TestManifest(t *testing.T) {
 		}
 	}
 	for _, host := range []string{"*.amazonaws.com", "compute.googleapis.com", "run.googleapis.com", "oauth2.googleapis.com", "*.oraclecloud.com",
-		"api.hetzner.cloud", "api.digitalocean.com", "api.vultr.com", "api.machines.dev", "api.render.com", "platform.lightning.ai", "config:pterodactyl_url", "config:solusvm_url",
+		"api.hetzner.cloud", "api.digitalocean.com", "api.vultr.com", "api.machines.dev", "api.render.com", "platform.lightning.ai", "app.liveterminal.ai", "config:pterodactyl_url", "config:solusvm_url",
 		"config:solusvm2_url", "config:virtualizor_url", "config:proxmox_url", "config:custom_webhook_url"} {
 		if !slices.Contains(raw.Permissions.Network, host) {
 			t.Errorf("permissions.network lacks %s", host)

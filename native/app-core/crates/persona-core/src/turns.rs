@@ -100,8 +100,6 @@ pub struct Injected {
     pub state: Option<String>,
 }
 
-/// `MessageSource.protectsUser`: the first leading message-source envelope is authoritative. An explicit user author,
-/// malformed JSON or a non-string/missing kind vetoes legacy injection classification, even over explicit metadata.
 fn context_prefix(text: &str) -> Option<(&'static str, &str)> {
     let text = text.strip_prefix('<')?;
     for tag in CONTEXT_TAGS {
@@ -123,13 +121,9 @@ pub(crate) fn find_balanced_context_end(text: &str) -> Option<(usize, usize)> {
     let mut depth: isize = 1;
     let mut best_depth: isize = isize::MAX;
     let mut best_close: Option<(usize, usize)> = None;
-    let bytes = text.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
+    while let Some(next) = text[i..].find('<') {
+        i += next;
         let slice = &text[i..];
         let mut matched_close: Option<usize> = None;
         for tag in CONTEXT_TAGS {
@@ -185,6 +179,8 @@ pub(crate) fn leading_context(text: &str) -> Option<(&str, &str, &str)> {
     Some((attrs, &contents[..start], &contents[end..]))
 }
 
+/// `MessageSource.protectsUser`: the first leading message-source envelope is authoritative. An explicit user author,
+/// malformed JSON or a non-string/missing kind vetoes legacy injection classification, even over explicit metadata.
 pub(crate) fn protects_user(mut text: &str) -> bool {
     let body = loop {
         let Some((attrs, body, rest)) = leading_context(text) else {
@@ -195,9 +191,13 @@ pub(crate) fn protects_user(mut text: &str) -> bool {
         }
         text = rest;
     };
-    let Ok(metadata) = serde_json::from_str::<Value>(body) else {
-        return true;
-    };
+    unprotected_source(body).is_none()
+}
+
+/// The exact-key native reader. Callers that already found the first source block
+/// pass its body directly; a missing or malformed kind cannot override the owner.
+pub(crate) fn unprotected_source(body: &str) -> Option<Value> {
+    let metadata = serde_json::from_str::<Value>(body).ok()?;
     // Foundation's JSONDecoder rejects non-finite Doubles when serde_json accepts an overflowing number.
     fn has_non_finite_number(value: &Value) -> bool {
         match value {
@@ -207,12 +207,13 @@ pub(crate) fn protects_user(mut text: &str) -> bool {
             _ => false,
         }
     }
-    has_non_finite_number(&metadata)
+    if has_non_finite_number(&metadata)
         || metadata.get("author").and_then(Value::as_str) == Some("user")
-        || !metadata
-            .get("kind")
-            .and_then(Value::as_str)
-            .is_some_and(|kind| !kind.trim().is_empty())
+        || metadata.get("kind")?.as_str()?.trim().is_empty()
+    {
+        return None;
+    }
+    Some(metadata)
 }
 
 pub(crate) fn leading_context_stripped(mut text: &str) -> &str {
@@ -685,7 +686,7 @@ pub(crate) fn timestamp_text(nanoseconds: i128) -> Option<String> {
 }
 
 // Howard Hinnant's inverse civil calendar calculation, with 1970-01-01 as day zero.
-fn civil_from_days(days: i128) -> (i128, i128, i128) {
+pub(crate) fn civil_from_days(days: i128) -> (i128, i128, i128) {
     let days = days + 719_468;
     let era = days.div_euclid(146_097);
     let day_of_era = days - era * 146_097;

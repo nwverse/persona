@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
@@ -611,13 +612,13 @@ func TestRouteEpochCompatibilityAcrossVersions(t *testing.T) {
 	route := proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: "local"}
 	n.execution().Routes().Advance("s", route, "mgr:2")
 	for _, raw := range []string{`{"session_id":"s"}`, `{"session_id":"s","route_epoch":""}`, `{"session_id":"s","route_epoch":"mgr:2"}`} {
-		if _, err := n.admitSession(t.Context(), "s", json.RawMessage(raw)); err != nil {
+		if _, err := n.AdmitSession(t.Context(), "s", json.RawMessage(raw)); err != nil {
 			t.Fatalf("%s: %v", raw, err)
 		}
 	}
 	for _, raw := range []string{`{"route_epoch":"mgr:1"}`, `{"route_epoch":7}`} {
 		var e *rpc.Error
-		if _, err := n.admitSession(t.Context(), "s", json.RawMessage(raw)); !errors.As(err, &e) || e.Code != "stale_route" {
+		if _, err := n.AdmitSession(t.Context(), "s", json.RawMessage(raw)); !errors.As(err, &e) || e.Code != "stale_route" {
 			t.Fatalf("%s: %v", raw, err)
 		}
 	}

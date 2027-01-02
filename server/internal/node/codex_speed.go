@@ -5,6 +5,8 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -18,7 +20,7 @@ func (n *Node) setSessionSpeed(ctx context.Context, id, tier string) error {
 	if !codex.ValidSpeedTier(tier) {
 		return speedUnsupported()
 	}
-	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
+	unlock, err := n.execution().InputTurn(ctx, id, &n.sessionLaunch, n.books().Switches())
 	if err != nil {
 		return err
 	}
@@ -36,13 +38,13 @@ func (n *Node) setSessionSpeed(ctx context.Context, id, tier string) error {
 	if !ok {
 		return n.setTerminalSpeed(ctx, id, tier)
 	}
-	return n.codexPool.SetSpeed(ctx, id, tier, c, thread, n.metaOf(id).model)
+	return n.codexPool.SetSpeed(ctx, id, tier, c, thread, n.metaOf(id).Tail().Model)
 }
 
 // setCodexTerminalSpeed uses the same rollout acknowledgment as terminal model changes, with the input lock held by
 // setSessionSpeed through confirmation.
 func (n *Node) setCodexTerminalSpeed(ctx context.Context, id, tier string) error {
-	t, why, live := n.codexOnTerminalCtx(ctx, id, true)
+	t, why, live := n.terminalModes().OnTerminalCtx(ctx, id, true)
 	if !live {
 		return speedUnsupported()
 	}
@@ -53,9 +55,9 @@ func (n *Node) setCodexTerminalSpeed(ctx context.Context, id, tier string) error
 		}
 		return speedUnsupported()
 	}
-	n.forgetMeta(t.rollout)
-	now := n.codexTerminalSettingsOf(id, t, n.metaOf(id))
-	model, _ := codexModelEffortsIn(t.home, now.model)
+	n.forgetMeta(t.Rollout)
+	now := n.terminalModes().TerminalSettingsOf(id, t, terminalFacts(n.metaOf(id)))
+	model, _ := codexterminal.ModelEffortsIn(t.Home, now.Model)
 	if !slices.ContainsFunc(codex.SpeedChoices(model.Tiers), func(choice proto.ServiceTier) bool { return choice.ID == tier }) {
 		return speedUnsupported()
 	}
@@ -66,7 +68,7 @@ func (n *Node) setCodexTerminalSpeed(ctx context.Context, id, tier string) error
 	case "priority":
 		native = "fast"
 	}
-	_, err := n.applyCodexTerminalSettings(ctx, id, t, "/model --speed="+native, codexTerminalSettings{tier: tier})
+	_, err := n.terminalModes().ApplyTerminalSettings(ctx, id, t, "/model --speed="+native, codexterminal.TerminalSettings{Tier: tier})
 	var outcome *rpc.Error
 	if errors.As(err, &outcome) {
 		switch outcome.Code {

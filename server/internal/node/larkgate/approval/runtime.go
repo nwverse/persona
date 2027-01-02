@@ -32,7 +32,7 @@ func (n Gate) ApproveCLI(ctx context.Context, session string, space, remote bool
 		return
 	}
 	command := "lark-cli " + larkgateport.ShellJoinCLI(in.Args, osproc.ShellQuote)
-	origin := n.sessions.Origin(session)
+	origin, _ := n.sessions.AssistantOriginCwd(session)
 	if origin == originInbox && (!known || larkgate.InboxOutbound(cfg, larkgate.LarkVerdict{Calls: []larkgate.LarkCall{c}}, command)) {
 		reply.Reason = InboxRefusal
 		return

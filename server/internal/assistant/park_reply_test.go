@@ -200,7 +200,7 @@ func TestPersonReplyWakeRequiresUnambiguousSourceTimes(t *testing.T) {
 			if _, err := reviewErr(s, todo.ID, args); err != nil {
 				t.Fatalf("admit fixture park: %v", err)
 			}
-			if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 				v.Reviews[len(v.Reviews)-1].At = personReplyParkAt(now)
 				return true
 			}); err != nil {
@@ -225,7 +225,7 @@ func TestPersonReplyInFlightReparkDoesNotApplyOldObservation(t *testing.T) {
 		}
 		// The read belongs to the older park even when a reply happened after the replacement park too.
 		// A timestamp predicate alone must not satisfy this independent instance-fence regression.
-		_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+		_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 			v.Reviews[len(v.Reviews)-1].At = now.Add(-3 * time.Minute)
 			return true
 		})
@@ -247,7 +247,7 @@ func TestPersonReplyInFlightSupervisorReassignmentPreservesLatestOwner(t *testin
 	now := time.Now().UTC().Truncate(time.Second)
 	parkPersonReply(t, s, todo, now)
 	f.answerAppBlocking(AppConnectors, "connectors.lark_reply", func(json.RawMessage) (any, error) {
-		_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.Supervisor = "conv_latest"; return true })
+		_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool { v.Supervisor = "conv_latest"; return true })
 		return personReplyObservation(now), err
 	})
 	s.sweepDeploys(now)
@@ -266,7 +266,7 @@ func TestPersonReplyInFlightSameTimeBindingReplacementRejectsObservation(t *test
 	now := time.Now().UTC().Truncate(time.Second)
 	parkPersonReply(t, s, todo, now)
 	f.answerAppBlocking(AppConnectors, "connectors.lark_reply", func(json.RawMessage) (any, error) {
-		_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+		_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 			raw, _ := json.Marshal(v.Reviews)
 			var reviews []map[string]any
 			if json.Unmarshal(raw, &reviews) != nil || len(reviews) == 0 {

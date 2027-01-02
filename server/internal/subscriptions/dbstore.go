@@ -7,23 +7,23 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/subscriptions/substore"
 )
 
-// DB is what internal/db keeps subscriptions with (the manager's database).
+// DB is what internal/subscriptions/substore keeps subscriptions with (the manager's database).
 type DB interface {
-	Subscriptions(ctx context.Context) ([]db.SubscriptionRow, error)
-	Subscription(ctx context.Context, id string) (*db.SubscriptionRow, error)
-	CreateSubscription(ctx context.Context, r db.SubscriptionRow) error
-	UpdateSubscription(ctx context.Context, r db.SubscriptionRow, prev int64) (bool, error)
+	Subscriptions(ctx context.Context) ([]substore.SubscriptionRow, error)
+	Subscription(ctx context.Context, id string) (*substore.SubscriptionRow, error)
+	CreateSubscription(ctx context.Context, r substore.SubscriptionRow) error
+	UpdateSubscription(ctx context.Context, r substore.SubscriptionRow, prev int64) (bool, error)
 	DeleteSubscription(ctx context.Context, id string) error
 	DeleteSubscriptionAt(ctx context.Context, id string, prev int64) (bool, error)
 	LeaseSubscription(ctx context.Context, id string, now, until time.Time) (bool, error)
 	SubscriptionSeen(ctx context.Context, id string, uids []string) (map[string]bool, error)
 	CommitSubscriptionRun(ctx context.Context, id string, merge func(data []byte, revision int64, claimed map[string]bool) ([]byte, error),
-		seen []db.SubscriptionSeenRow, items []db.SubscriptionItemRow, read []string, now time.Time) error
-	SubscriptionItems(ctx context.Context, id string, q db.SubscriptionItemsQuery) ([]db.SubscriptionItemRow, error)
-	SubscriptionItem(ctx context.Context, id, uid string) (*db.SubscriptionItemRow, error)
+		seen []substore.SubscriptionSeenRow, items []substore.SubscriptionItemRow, read []string, now time.Time) error
+	SubscriptionItems(ctx context.Context, id string, q substore.SubscriptionItemsQuery) ([]substore.SubscriptionItemRow, error)
+	SubscriptionItem(ctx context.Context, id, uid string) (*substore.SubscriptionItemRow, error)
 	PruneSubscriptionItems(ctx context.Context, id string, before time.Time, keep []string) error
 }
 
@@ -31,6 +31,36 @@ type DB interface {
 type DBStore struct{ db DB }
 
 func NewDBStore(d DB) *DBStore { return &DBStore{db: d} }
+
+// DBOf returns raw as a DB when raw already implements DB, or adapts raw via
+// substore.StoreOf when raw is a *db.DB, db.SQLHandle, or substore provider.
+func DBOf(raw any) (DB, bool) {
+	if raw == nil {
+		return nil, false
+	}
+	if s, ok := raw.(*substore.Store); ok {
+		if s == nil {
+			return nil, false
+		}
+		return s, true
+	}
+	if d, ok := raw.(DB); ok && d != nil {
+		return d, true
+	}
+	if s := substore.StoreOf(raw); s != nil {
+		return s, true
+	}
+	return nil, false
+}
+
+// NewDBStoreOf adapts raw (a DB, *db.DB, db.SQLHandle, or *substore.Store) into
+// a *DBStore, falling back to a fail-closed *substore.Store when raw cannot be adapted.
+func NewDBStoreOf(raw any) *DBStore {
+	if d, ok := DBOf(raw); ok {
+		return NewDBStore(d)
+	}
+	return NewDBStore(substore.New(nil))
+}
 
 // kept is a subscription as its data column holds it: what the API shows, and what the runner keeps beside it.
 type kept struct {
@@ -95,7 +125,7 @@ func decode(data []byte) (Subscription, error) {
 	return s, nil
 }
 
-func fromRow(r db.SubscriptionRow) (Subscription, error) {
+func fromRow(r substore.SubscriptionRow) (Subscription, error) {
 	s, err := decode(r.Data)
 	if err != nil {
 		return Subscription{}, err
@@ -105,9 +135,9 @@ func fromRow(r db.SubscriptionRow) (Subscription, error) {
 	return s, nil
 }
 
-func toRow(s Subscription) (db.SubscriptionRow, error) {
+func toRow(s Subscription) (substore.SubscriptionRow, error) {
 	data, err := encode(s)
-	return db.SubscriptionRow{ID: s.ID, Connector: s.Connector, Source: s.Source, Revision: s.Revision, Data: data,
+	return substore.SubscriptionRow{ID: s.ID, Connector: s.Connector, Source: s.Source, Revision: s.Revision, Data: data,
 		LeaseUntil: s.LeaseUntil, CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt}, err
 }
 
@@ -172,17 +202,17 @@ func (d *DBStore) SeenKeys(ctx context.Context, id string, uids []string) (map[s
 }
 
 func (d *DBStore) CommitRun(ctx context.Context, c RunCommit) (RunCommit, error) {
-	seen := make([]db.SubscriptionSeenRow, len(c.Seen))
+	seen := make([]substore.SubscriptionSeenRow, len(c.Seen))
 	for i, k := range c.Seen {
-		seen[i] = db.SubscriptionSeenRow{UID: k.UID, ContentHash: k.ContentHash}
+		seen[i] = substore.SubscriptionSeenRow{UID: k.UID, ContentHash: k.ContentHash}
 	}
-	items := make([]db.SubscriptionItemRow, 0, len(c.Items))
+	items := make([]substore.SubscriptionItemRow, 0, len(c.Items))
 	for _, it := range c.Items {
 		b, err := json.Marshal(it)
 		if err != nil {
 			return RunCommit{}, err
 		}
-		items = append(items, db.SubscriptionItemRow{UID: it.UID, Data: b})
+		items = append(items, substore.SubscriptionItemRow{UID: it.UID, Data: b})
 	}
 	// A deleted subscription never calls merge, so it has no claimed outcome either.
 	committed := claimedRun(c, nil)
@@ -199,7 +229,7 @@ func (d *DBStore) CommitRun(ctx context.Context, c RunCommit) (RunCommit, error)
 }
 
 func (d *DBStore) HeldItems(ctx context.Context, id string, q ItemQuery) ([]Held, error) {
-	rows, err := d.db.SubscriptionItems(ctx, id, db.SubscriptionItemsQuery{After: q.After, Since: q.Since, Limit: q.Limit, Newest: q.Newest,
+	rows, err := d.db.SubscriptionItems(ctx, id, substore.SubscriptionItemsQuery{After: q.After, Since: q.Since, Limit: q.Limit, Newest: q.Newest,
 		UIDs: q.UIDs})
 	if err != nil {
 		return nil, err
@@ -241,12 +271,12 @@ func (s *Service) QueueSyncNotices(ctx context.Context, id string, at time.Time,
 		return nil
 	}
 	database, ok := store.db.(interface {
-		UpdateSubscriptionWithPushes(context.Context, string, time.Time, func(db.SubscriptionRow) ([]byte, []assistantwire.Notification, error)) error
+		UpdateSubscriptionWithPushes(context.Context, string, time.Time, func(substore.SubscriptionRow) ([]byte, []assistantwire.Notification, error)) error
 	})
 	if !ok {
 		return nil
 	}
-	return database.UpdateSubscriptionWithPushes(ctx, id, at, func(row db.SubscriptionRow) ([]byte, []assistantwire.Notification, error) {
+	return database.UpdateSubscriptionWithPushes(ctx, id, at, func(row substore.SubscriptionRow) ([]byte, []assistantwire.Notification, error) {
 		sub, err := fromRow(row)
 		if err != nil {
 			return nil, nil, err

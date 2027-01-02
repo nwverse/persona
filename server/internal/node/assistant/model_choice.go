@@ -105,16 +105,48 @@ func (o *Owner) endFallback(d MarkRecords, id string, keepRefusal bool) {
 	}
 }
 
-// FinishModel ends the current chain on its result. Record the fallback only
-// when the switched turn actually answered. A configured answer releases
-// its unavailable keys and marker and installs its sticky hold in one
-// transition. Persist after the connection releases its handover fence.
-func (rs *Recoveries) FinishModel(o *Owner, d MarkRecords, p *Process, answered bool) (*Recovery, bool) {
-	id, launcher := p.ID(), p.StartedWith().Launcher
-	r, from, moved := rs.Over(id, launcher)
-	if !answered || !moved {
-		return r, false
+// FinishRecovery returns false when adoption moved the process to a new
+// connection. The caller then supplies that connection's records. Persist
+// a switched answer only after releasing the resident and directory locks.
+func (s Seat) FinishRecovery(d MarkRecords, p *Process, answered bool) bool {
+	if p == nil || p.ID() == "" {
+		return true
 	}
+	id := p.ID()
+	if s.at != nil {
+		s.at.mu.Lock()
+		if on := p.Connection(); on != nil && on != s.on {
+			s.at.mu.Unlock()
+			return false
+		}
+	}
+	o := s.owner
+	rs := o.Recoveries()
+	rs.mu.Lock()
+	o.mu.Lock()
+	r := rs.finishLocked(o, id, p)
+	var from modelswitch.Execution
+	moved := r != nil && answered && r.switched && r.launcher == p.start.Launcher
+	if moved {
+		from = r.from
+	}
+	o.mu.Unlock()
+	rs.mu.Unlock()
+	if s.at != nil {
+		s.at.mu.Unlock()
+	}
+	p.LeaveRecovery(r)
+	if moved && o.keepAnswer(d, p, from) {
+		o.RecordMark(d, id)
+		d.MarksChanged()
+	}
+	return true
+}
+
+// keepAnswer rechecks ownership after reading the record. A delayed
+// answer must not pin a successor's conversation to an earlier model.
+func (o *Owner) keepAnswer(d MarkRecords, p *Process, from modelswitch.Execution) bool {
+	id := p.ID()
 	to := p.Runs()
 	opening := p.OpenedOn()
 	configured := from.Model == to.Model
@@ -124,7 +156,10 @@ func (rs *Recoveries) FinishModel(o *Owner, d MarkRecords, p *Process, answered 
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if o.bySession[id] != p {
+		return false
+	}
 	changed := configured && o.releaseMarkLocked(st, id, from.Model)
-	o.holdLocked(id, launcher, from, to, opening, time.Now())
-	return r, changed
+	o.holdLocked(id, p.start.Launcher, from, to, opening, time.Now())
+	return changed
 }

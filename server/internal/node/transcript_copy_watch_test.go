@@ -1,12 +1,14 @@
 package node
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,9 +36,9 @@ func TestAWatchedSessionFollowsItsNewestCopy(t *testing.T) {
 	if err := os.WriteFile(old, []byte(before), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.rememberTranscript(hookInput{SessionID: id, TranscriptPath: old})
+	n.RememberTranscript(hookwire.Input{SessionID: id, TranscriptPath: old})
 	hub := withHub(t, n)
-	if err := n.watch(id, 0); err != nil {
+	if err := n.WatchFor(context.Background(), id, 0); err != nil {
 		t.Fatal(err)
 	}
 	defer n.unwatch(id)

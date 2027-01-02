@@ -387,8 +387,8 @@ func (c *Component) Store(ctx context.Context, machine, session string, raw json
 	if decodeStore(raw, &a) != nil || validateStoreToolArgs(&a) != nil {
 		return bad("invalid secret storage metadata; use personad tool secret_store --from-file with field files")
 	}
-	hs, ok := c.host.Refs().(secretStorage)
-	if !ok || !c.host.Hello(ctx).SecretHandoffGate || !c.host.KnowsMachine(machine) {
+	hs, ok := c.refs().(secretStorage)
+	if !ok || !c.host.Hello(ctx).SecretHandoffGate || !c.knowsMachine(machine) {
 		return proto.ErrorResult(proto.ToolErrorUnavailable, "secret storage is unavailable on this manager or computer", 0)
 	}
 	row, known, uncertain := c.resolveCallerSession(ctx, machine, session, asAssistant)
@@ -400,7 +400,7 @@ func (c *Component) Store(ctx context.Context, machine, session string, raw json
 	}
 	// Both the id the caller gave and the row's primary id: a guest's session reached under an alias is still a guest's.
 	for _, id := range slices.Compact([]string{session, cmp.Or(row.SessionID, session)}) {
-		guest, err := c.host.IsGuestSession(ctx, machine, id)
+		guest, err := c.isGuestSession(ctx, machine, id)
 		if err != nil {
 			return proto.ErrorResult(proto.ToolErrorUnavailable, "could not verify the session's guest status right now; retry in a moment; nothing was written", 0)
 		}
@@ -439,14 +439,15 @@ func (c *Component) Store(ctx context.Context, machine, session string, raw json
 		}
 		l := c.host.Lang(ctx)
 		operation := i18n.T(l, "assistant-secret_store."+in.Target.Operation)
-		input := proto.SecretHandoffInput{Agent: agent, MachineName: c.host.MachineName(machine), StoreOperation: in.Target.Operation, Prompt: i18n.T(l, "assistant-secret_store.note")}
+		machineName := c.machineName(machine)
+		input := proto.SecretHandoffInput{Agent: agent, MachineName: machineName, StoreOperation: in.Target.Operation, Prompt: i18n.T(l, "assistant-secret_store.note")}
 		for _, f := range in.Target.Fields {
 			input.Variables = append(input.Variables, proto.SecretHandoffVariable{Name: f.Name, Provider: prov.Extension, ProviderName: prov.Name, Title: operation + " › " + vaultLabel + " › " + itemLabel})
 		}
 		cardRaw, _ := json.Marshal(input)
 		now := time.Now().UTC()
 		ix := proto.Interaction{ID: "ix_" + randomHex(12), MachineID: machine, SessionID: session, SessionTitle: row.Title, Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool, ToolTitle: i18n.T(l, "assistant-secret_store.title"), ToolInput: cardRaw,
-			Summary: i18n.T(l, "assistant-secret_store.summary", i18n.Args{"agent": agent, "machine": c.host.MachineName(machine), "operation": operation, "item": itemLabel, "vault": vaultLabel, "count": len(in.Target.Fields)}), CreatedAt: now, ExpiresAt: now.Add(c.host.OwnerCardMaxWait()), SeenTTLSeconds: secondsCeil(c.host.HandoffCardWait())}
+			Summary: i18n.T(l, "assistant-secret_store.summary", i18n.Args{"agent": agent, "machine": machineName, "operation": operation, "item": itemLabel, "vault": vaultLabel, "count": len(in.Target.Fields)}), CreatedAt: now, ExpiresAt: now.Add(c.ownerCardMaxWait()), SeenTTLSeconds: secondsCeil(c.handoffCardWait())}
 		r, err := c.host.AskSecretForm(ctx, ix)
 		approver, vouched := c.host.HandoffApprover(ix.ID)
 		if err != nil {
@@ -610,7 +611,7 @@ func (c *Component) storePrepareBatch(ctx context.Context, hs secretStorage, pro
 		agent = session
 	}
 	l := c.host.Lang(ctx)
-	machineName := c.host.MachineName(machine)
+	machineName := c.machineName(machine)
 	input := proto.SecretHandoffInput{
 		Agent:          agent,
 		MachineName:    machineName,
@@ -678,8 +679,8 @@ func (c *Component) storePrepareBatch(ctx context.Context, hs secretStorage, pro
 			"digest":  shortDigest,
 		}),
 		CreatedAt:      now,
-		ExpiresAt:      now.Add(c.host.OwnerCardMaxWait()),
-		SeenTTLSeconds: secondsCeil(c.host.HandoffCardWait()),
+		ExpiresAt:      now.Add(c.ownerCardMaxWait()),
+		SeenTTLSeconds: secondsCeil(c.handoffCardWait()),
 	}
 	r, err := c.host.AskSecretForm(ctx, ix)
 	approver, vouched := c.host.HandoffApprover(ix.ID)

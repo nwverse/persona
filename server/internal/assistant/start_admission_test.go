@@ -40,7 +40,7 @@ func TestPlanSupervisionFailureDoesNotStart(t *testing.T) {
 			if got := len(f.started()); got != 0 {
 				t.Fatalf("session.start ran %d times without a supervision ledger", got)
 			}
-			todos := s.todosOf(ctx, "*")
+			todos := s.book().ConversationHistory(ctx, "*")
 			if len(todos) != 1 || todos[0].DoneAt == nil || todos[0].StartError == "" || todos[0].Supervision != nil || len(todos[0].Agents) != 0 {
 				t.Fatalf("failed admission left an open unsupervised task: %+v", todos)
 			}
@@ -82,7 +82,7 @@ func TestAgentStartDefiniteFailureSurvivesCallerCancellation(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "open elsewhere") {
 		t.Fatalf("agent_start = %q (%v), want the definite refusal", res, err)
 	}
-	todos := s.todosOf(context.Background(), "*")
+	todos := s.book().ConversationHistory(context.Background(), "*")
 	if len(todos) != 1 || todos[0].DoneAt == nil || todos[0].StartError == "" || len(todos[0].Agents) != 0 {
 		t.Fatalf("caller cancellation lost the failed-start bookkeeping: %+v", todos)
 	}

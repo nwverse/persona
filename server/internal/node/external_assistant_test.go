@@ -13,9 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -65,7 +69,7 @@ func TestExternalAdapterResidentHandoverLoadsColdInventory(t *testing.T) {
 	pid := nowOf(p).Cmd.Process.Pid
 	state, _ := recordtest.Get(f.n.state, id)
 	keeper := residentOf(f.n)
-	f.n.handOverAssistants()
+	f.n.seat().HandOverConnection(f.n.execution())
 	f.n.external.Close()
 	t.Cleanup(keeper.end)
 	update("sha256:" + strings.Repeat("2", 64))
@@ -88,7 +92,7 @@ func TestExternalAdapterResidentHandoverLoadsColdInventory(t *testing.T) {
 	if _, ok := next.external.Lookup(launcher); ok {
 		t.Fatal("new resident connection unexpectedly inherited the old registry cache")
 	}
-	if adopted := next.takeOverAssistants(); len(adopted) != 1 || adopted[0] != p || ownerOf(p, f.n) != next {
+	if adopted := next.seat().TakeOver(); len(adopted) != 1 || adopted[0] != p || ownerOf(p, f.n) != next {
 		t.Fatal("resident handover did not adopt the existing process")
 	}
 	if _, err := next.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "after handover", mode: "default"}, execution); err != nil {
@@ -175,7 +179,7 @@ func TestExternalAdapterAssistantAdmission(t *testing.T) {
 	}
 	requireExternalCode(t, f.n.checkExternalAssistant(context.Background(), id, launcher, execution, true), "adapter_scope_required")
 	for _, value := range []string{"on", "not-a-policy"} {
-		t.Setenv(agentSandboxEnv, value)
+		t.Setenv(doctor.SandboxEnv, value)
 		requireExternalCode(t, f.n.checkExternalAssistant(context.Background(), id, launcher, execution, false), "adapter_sandbox_unsupported")
 	}
 }
@@ -189,7 +193,7 @@ func TestExternalAdapterRefusesCodingProbeAndSDKFallback(t *testing.T) {
 	if f.file("start.json") != "" || f.file("external-argv") != "" {
 		t.Fatal("unsupported SDK selection started a bridge or silently fell back to CLI")
 	}
-	_, err = f.n.startAsync(id, f.n.home, launcher, "hello", "", "default", "", "")
+	_, err = f.n.startAsyncIn("", id, f.n.home, launcher, "hello", "", "default", "", "", modelswitch.Execution{}, nil, nil)
 	requireExternalCode(t, err, "adapter_purpose_unsupported")
 	_, err = f.n.start(context.Background(), f.n.home, launcher, "hello", "", "", "default", "", "", "", "")
 	requireExternalCode(t, err, "adapter_purpose_unsupported")
@@ -198,7 +202,7 @@ func TestExternalAdapterRefusesCodingProbeAndSDKFallback(t *testing.T) {
 	if f.n.launcherConfig().LauncherCommand(launcher) != "false" || f.n.profiles().LauncherCommand(launcher, "", shellQuote) != "false" {
 		t.Fatal("an external identity became a shell command")
 	}
-	if f.n.recoverAssistantResult(testProc(agentexec.ProcessStart{Launcher: launcher}), true, "API Error: overloaded") {
+	if f.n.recoverAssistantResult(testProc(agentexec.ProcessStart{Launcher: launcher}), nil, true, "API Error: overloaded") {
 		t.Fatal("an explicit external pick entered automatic model recovery")
 	}
 }
@@ -263,12 +267,12 @@ func TestExternalAdapterRejectsManagedPolicyPresence(t *testing.T) {
 				if err := os.Mkdir(path, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				claudeManagedSettingsDirs = []string{path}
+				secgate.ClaudeManagedSettingsDirs = []string{path}
 			} else {
 				if err := os.WriteFile(path, []byte(`{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}`), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				claudeManagedSettings = []string{path}
+				secgate.ClaudeManagedSettings = []string{path}
 			}
 			requireExternalCode(t, f.n.externalSettingsModeCheck(t.TempDir(), nil, nil), "adapter_config_conflict")
 		})
@@ -470,10 +474,14 @@ done
 
 func externalAssistantFixture(t *testing.T, warm ...bool) (*cliFixture, string, modelExecution, func(string)) {
 	t.Helper()
-	// Under /tmp with a short name, not the run's TMPDIR: a runner-hosted test's gate socket sits below this root
-	// (<root>/pr4-…/run/runners/<id>.gate), and a unix socket address holds 108 bytes on Linux and 104 on macOS. Under
-	// scripts/test/server_test_env.py's /tmp/pst-…/tmp the path came to 120 bytes or more (#23124).
-	trustRoot, err := os.MkdirTemp("/tmp", "ea-")
+	// Keep the root short for Unix sockets. A sandbox may provide a
+	// user-owned sticky /tmp, which correctly fails the adapter trust check.
+	// Use the test runner's private temporary directory in that case.
+	parent := "/tmp"
+	if info, err := os.Stat(parent); err == nil && !localext.TrustedInfo(info, true, false) {
+		parent = ""
+	}
+	trustRoot, err := os.MkdirTemp(parent, "ea-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -492,7 +500,7 @@ func externalAssistantFixture(t *testing.T, warm ...bool) (*cliFixture, string, 
 	t.Setenv("TMPDIR", trustRoot)
 	t.Setenv("GOTMPDIR", trustRoot)
 	f := cliTest(t)
-	t.Setenv(agentSandboxEnv, "off")
+	t.Setenv(doctor.SandboxEnv, "off")
 	isolateManagedClaudeSettings(t)
 	t.Setenv("ProgramFiles", trustRoot)
 	root, err := filepath.EvalSymlinks(f.dir)
@@ -557,14 +565,14 @@ func externalAssistantFixture(t *testing.T, warm ...bool) (*cliFixture, string, 
 func isolateManagedClaudeSettings(t *testing.T) {
 	t.Helper()
 	oldFiles := claudeManagedSettingsFiles
-	oldMac, oldMacDirs := claudeManagedSettings, claudeManagedSettingsDirs
-	oldLinux, oldLinuxDirs := claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs
+	oldMac, oldMacDirs := secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs
+	oldLinux, oldLinuxDirs := secgate.ClaudeLinuxManagedSettings, secgate.ClaudeLinuxManagedSettingsDirs
 	claudeManagedSettingsFiles = func() []string { return nil }
-	claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
-	claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs = nil, nil
+	secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = nil, nil
+	secgate.ClaudeLinuxManagedSettings, secgate.ClaudeLinuxManagedSettingsDirs = nil, nil
 	t.Cleanup(func() {
 		claudeManagedSettingsFiles = oldFiles
-		claudeManagedSettings, claudeManagedSettingsDirs = oldMac, oldMacDirs
-		claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs = oldLinux, oldLinuxDirs
+		secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = oldMac, oldMacDirs
+		secgate.ClaudeLinuxManagedSettings, secgate.ClaudeLinuxManagedSettingsDirs = oldLinux, oldLinuxDirs
 	})
 }

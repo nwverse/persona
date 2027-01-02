@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/spendcap"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
+	"github.com/nwverse/persona/server/internal/workflowbudget/budgetstore"
 )
 
 type fakeRuntimeHost struct {
@@ -203,13 +204,14 @@ func TestWorkflowBudgetHTTPRoutesAndRealPostgresE2E_T1_to_T7(t *testing.T) {
 	if err := store.TruncateForTest(ctx); err != nil {
 		t.Fatal(err)
 	}
+	bStore := budgetstore.NewFromDB(store)
 
 	t0 := time.Now().UTC()
 	var fullAccess atomic.Bool
 	fullAccess.Store(true)
 	var resumedIDs []assistantwire.WorkflowID
 
-	ctrl := workflowbudget.NewController(store,
+	ctrl := workflowbudget.NewController(bStore,
 		workflowbudget.WithMode(workflowbudget.ModeShadow),
 		workflowbudget.WithDigest(store, time.Hour),
 		workflowbudget.WithClock(func() time.Time { return t0 }),
@@ -329,7 +331,7 @@ func TestWorkflowBudgetHTTPRoutesAndRealPostgresE2E_T1_to_T7(t *testing.T) {
 	// Late node_session catches up to 350/150 -> adds 0!
 	rt.RecordSessionUsage(ctx, "m1", "w1", map[string]proto.UsageCounts{"claude-sonnet-4-6": {Input: 350, Output: 150}}, false)
 	// Simulate Manager restart with fresh Controller + LoadPolicy + HydratePaused.
-	ctrl2 := workflowbudget.NewController(store, workflowbudget.WithDigest(store, time.Hour), workflowbudget.WithClock(func() time.Time { return t0 }))
+	ctrl2 := workflowbudget.NewController(bStore, workflowbudget.WithDigest(store, time.Hour), workflowbudget.WithClock(func() time.Time { return t0 }))
 	if err := workflowbudget.LoadPolicy(ctx, store, ctrl2); err != nil {
 		t.Fatalf("T3 LoadPolicy after restart: %v", err)
 	}
@@ -562,7 +564,7 @@ func TestWorkflowBudgetHTTPRoutesAndRealPostgresE2E_T1_to_T7(t *testing.T) {
 	lim1 := spendcap.New(
 		spendcap.WithClock(getNow),
 		spendcap.WithPricer(func(string) *proto.ModelPrice { return &proto.ModelPrice{Input: 10.0} }),
-		spendcap.WithWindowStore(store),
+		spendcap.WithWindowStore(bStore),
 		spendcap.WithPersistInterval(time.Hour),
 		spendcap.WithSafetyDailyCap(assistantwire.BudgetModeEnforce, 5.0),
 	)
@@ -578,7 +580,7 @@ func TestWorkflowBudgetHTTPRoutesAndRealPostgresE2E_T1_to_T7(t *testing.T) {
 	lim2 := spendcap.New(
 		spendcap.WithClock(getNow),
 		spendcap.WithPricer(func(string) *proto.ModelPrice { return &proto.ModelPrice{Input: 10.0} }),
-		spendcap.WithWindowStore(store),
+		spendcap.WithWindowStore(bStore),
 		spendcap.WithSafetyDailyCap(assistantwire.BudgetModeEnforce, 5.0),
 	)
 	t.Cleanup(func() { _ = lim2.Shutdown(ctx) })

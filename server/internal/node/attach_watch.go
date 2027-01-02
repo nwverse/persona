@@ -38,8 +38,8 @@ var connectionWouldCut = func(ctx context.Context, n *Node) bool {
 		return true
 	}
 	isStarting := func(s proto.Session) bool { return s.Starting }
-	return slices.ContainsFunc(n.sessionList(ctx, true), isStarting) ||
-		slices.ContainsFunc(n.starts.listed(nil), isStarting)
+	return slices.ContainsFunc(n.listing().List(ctx, true), isStarting) ||
+		slices.ContainsFunc(n.sessionLaunch.Listed(nil), isStarting)
 }
 
 // residentListening says whether a resident node accepts on path. The dial is closed before anything is written: a
@@ -59,7 +59,7 @@ func residentListening(path string) bool {
 // relayed) on a computer a resident node has run on: its socket file is there (the uninstallers remove it). The node
 // announces it (nodeproto.ResidentPending), and moves to that node once it listens (moveToResident).
 func (n *Node) residentPending() bool {
-	if n.ResidentSocket == "" || n.handsOn != nil {
+	if n.ResidentSocket == "" || n.processes.Resident() != nil {
 		return false
 	}
 	_, err := os.Lstat(n.ResidentSocket)

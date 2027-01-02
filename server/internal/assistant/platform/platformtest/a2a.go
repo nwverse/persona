@@ -7,13 +7,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // A2AStore holds the task rows for tests that need both admission and later reconciliation.
 type A2AStore struct {
 	mu            sync.Mutex
-	rows          map[string]db.A2ARow
+	rows          map[string]assistantwire.A2ARow
 	launchQueries int
 }
 
@@ -31,11 +31,11 @@ func (m *A2AStore) LaunchQueries() int {
 	return m.launchQueries
 }
 
-func (m *A2AStore) A2ACreate(_ context.Context, r db.A2ARow) (*db.A2ARow, error) {
+func (m *A2AStore) A2ACreate(_ context.Context, r assistantwire.A2ARow) (*assistantwire.A2ARow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.rows == nil {
-		m.rows = make(map[string]db.A2ARow)
+		m.rows = make(map[string]assistantwire.A2ARow)
 	}
 	for _, old := range m.rows {
 		if old.Owner == r.Owner && old.Request == r.Request {
@@ -60,7 +60,7 @@ func (m *A2AStore) A2ACreate(_ context.Context, r db.A2ARow) (*db.A2ARow, error)
 	return &cp, nil
 }
 
-func (m *A2AStore) A2ARequest(_ context.Context, owner, request string) (*db.A2ARow, error) {
+func (m *A2AStore) A2ARequest(_ context.Context, owner, request string) (*assistantwire.A2ARow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, r := range m.rows {
@@ -72,7 +72,7 @@ func (m *A2AStore) A2ARequest(_ context.Context, owner, request string) (*db.A2A
 	return nil, nil
 }
 
-func (m *A2AStore) A2AGet(_ context.Context, id string) (*db.A2ARow, error) {
+func (m *A2AStore) A2AGet(_ context.Context, id string) (*assistantwire.A2ARow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, ok := m.rows[id]
@@ -83,10 +83,10 @@ func (m *A2AStore) A2AGet(_ context.Context, id string) (*db.A2ARow, error) {
 	return &cp, nil
 }
 
-func (m *A2AStore) A2AList(_ context.Context, owner, machine, session, contextID, state, _ string, participant bool, _ *time.Time, limit int) ([]db.A2ARow, error) {
+func (m *A2AStore) A2AList(_ context.Context, owner, machine, session, contextID, state, _ string, participant bool, _ *time.Time, limit int) ([]assistantwire.A2ARow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var out []db.A2ARow
+	var out []assistantwire.A2ARow
 	for _, r := range m.rows {
 		ownerMatch := r.Owner == owner && (participant || machine == "" || (r.TargetMachine == machine && r.TargetSession == session))
 		targetMatch := participant && r.TargetMachine == machine && r.TargetSession == session
@@ -112,7 +112,7 @@ func (m *A2AStore) A2ACount(ctx context.Context, owner, machine, session, contex
 	return len(rows), err
 }
 
-func (m *A2AStore) A2AUpdate(_ context.Context, r *db.A2ARow, _ time.Time, _ *time.Time) (bool, error) {
+func (m *A2AStore) A2AUpdate(_ context.Context, r *assistantwire.A2ARow, _ time.Time, _ *time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	old, ok := m.rows[r.ID]
@@ -124,10 +124,10 @@ func (m *A2AStore) A2AUpdate(_ context.Context, r *db.A2ARow, _ time.Time, _ *ti
 	return true, nil
 }
 
-func (m *A2AStore) A2AClaim(_ context.Context, limit int) ([]db.A2ARow, error) {
+func (m *A2AStore) A2AClaim(_ context.Context, limit int) ([]assistantwire.A2ARow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var out []db.A2ARow
+	var out []assistantwire.A2ARow
 	for _, r := range m.rows {
 		if !relaypriority.A2ATerminal(r.State) && r.State != relaypriority.A2AQueued {
 			out = append(out, r)
@@ -139,10 +139,10 @@ func (m *A2AStore) A2AClaim(_ context.Context, limit int) ([]db.A2ARow, error) {
 	return out, nil
 }
 
-func (m *A2AStore) A2ADispatches(_ context.Context, owner, machine, session string, since time.Time) ([]db.A2ARow, error) {
+func (m *A2AStore) A2ADispatches(_ context.Context, owner, machine, session string, since time.Time) ([]assistantwire.A2ARow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var out []db.A2ARow
+	var out []assistantwire.A2ARow
 	for _, r := range m.rows {
 		var body struct {
 			Launch *json.RawMessage `json:"launch"`
@@ -161,7 +161,7 @@ func (m *A2AStore) A2ADispatches(_ context.Context, owner, machine, session stri
 	return out, nil
 }
 
-func (m *A2AStore) A2ALaunchesForTargets(_ context.Context, machine string, sessions []string) ([]db.A2ARow, error) {
+func (m *A2AStore) A2ALaunchesForTargets(_ context.Context, machine string, sessions []string) ([]assistantwire.A2ARow, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.launchQueries++
@@ -169,7 +169,7 @@ func (m *A2AStore) A2ALaunchesForTargets(_ context.Context, machine string, sess
 	for _, sid := range sessions {
 		want[sid] = true
 	}
-	var out []db.A2ARow
+	var out []assistantwire.A2ARow
 	for _, r := range m.rows {
 		if r.TargetMachine != machine || !want[r.TargetSession] || r.SourceSession == "" {
 			continue

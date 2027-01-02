@@ -6,13 +6,14 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func (n *Node) switchSourcesQuiet() bool {
 	if n.codexPool == nil || n.runtimes == nil || n.state == nil || n.state.IsLoading() || n.sessionScope != nil ||
-		n.inventory.Incomplete() || !n.canPublishSessionList() || AssistantsBusy() {
+		n.inventory.Incomplete() || !n.publisher().Ready() || AssistantsBusy() {
 		return false
 	}
 	select {
@@ -20,14 +21,9 @@ func (n *Node) switchSourcesQuiet() bool {
 	default:
 		return false
 	}
-	n.starts.mu.Lock()
-	for _, r := range n.starts.m {
-		if r.ended.IsZero() {
-			n.starts.mu.Unlock()
-			return false
-		}
+	if n.sessionLaunch.Busy() {
+		return false
 	}
-	n.starts.mu.Unlock()
 	_, starting := n.panes.View().Counts()
 	return starting == 0 && n.runtimes.SwitchPeers() != nil
 }
@@ -43,12 +39,12 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 	}
 	gen := n.outsideListGen.Load()
 	hostsCurrent := func() bool { return len(n.hosts.All()) == 0 }
-	if err := n.refreshHostInventoryWithFailures(ctx, true, nil, &hostsCurrent); err != nil && !errors.Is(err, errNoHost) {
+	if err := n.refreshHostInventoryWithFailures(ctx, true, nil, &hostsCurrent); err != nil && !errors.Is(err, scan.ErrNoHost) {
 		return false
 	}
 	pass := newListRound()
-	rows := n.sessionListIn(ctx, false, pass)
-	if ctx.Err() != nil || !hostsCurrent() || n.sessionListIncomplete(pass, false) || pass.codex.unsettled() ||
+	rows := n.BuildRows(ctx, false, pass)
+	if ctx.Err() != nil || !hostsCurrent() || n.listing().Incomplete(pass, false) || pass.codex.unsettled() ||
 		slices.ContainsFunc(rows, proto.BlocksHubSwitch) {
 		return false
 	}
@@ -94,5 +90,5 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 	same := current != nil && maps.Equal(peers, current)
 	connections, now := r.Connections()
 	same = same && maps.Equal(servers, connections) && slices.Equal(cfg.Homes, now.Homes) && slices.Equal(cfg.Servers, now.Servers)
-	return same && ctx.Err() == nil && n.outsideListGen.Load() == gen && !n.sessionListIncomplete(pass, false) && n.switchSourcesQuiet() && hostsCurrent()
+	return same && ctx.Err() == nil && n.outsideListGen.Load() == gen && !n.listing().Incomplete(pass, false) && n.switchSourcesQuiet() && hostsCurrent()
 }

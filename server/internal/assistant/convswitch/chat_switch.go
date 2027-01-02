@@ -41,7 +41,7 @@ func (c *Component) ChatSwitch(ctx context.Context, q assistantwire.ChatModelSwi
 	machine, sid := t.MachineID, t.SessionID
 	refused := chatResult(ConversationSwitchItem{})
 	unavailable := assistantwire.ChatModelSwitchResult{Outcome: assistantwire.ChatRefused, ReasonKey: "assistant-feishu_cards.model_unavailable"}
-	switches := c.host.ConversationSwitch()
+	switches := c.conversationSwitch()
 	if switches == nil || machine == "" || sid == "" || (t.Kind != assistantwire.ChatMain && t.Kind != assistantwire.ChatPersona) || strings.TrimSpace(string(q.MessageID)) == "" {
 		return unavailable, nil
 	}
@@ -85,8 +85,12 @@ func (c *Component) ChatSwitch(ctx context.Context, q assistantwire.ChatModelSwi
 	item.ResetPick = q.Reset
 	item.ListedPick = q.ListedLauncher != ""
 	if !q.Reset {
+		m := c.models()
+		if m == nil {
+			return unavailable, nil
+		}
 		var alternatives []proto.ExecutionSpec
-		item.Target, alternatives, err = c.host.Models().ChatTargetExecution(ctx, q, item.Before)
+		item.Target, alternatives, err = m.ChatTargetExecution(ctx, q, item.Before)
 		if err != nil {
 			if reason, ok := err.(*i18n.Message); ok && strings.HasPrefix(reason.Key, "assistant-feishu_cards.model_") {
 				refused.ReasonKey = reason.Key
@@ -96,7 +100,7 @@ func (c *Component) ChatSwitch(ctx context.Context, q assistantwire.ChatModelSwi
 		}
 		if row, ok := c.host.Session(ctx, machine, sid); ok {
 			if source, ierr := switches.Inspect(ctx, item.operation(), row); ierr == nil && source.Visitor() &&
-				visitorSwitchNeedsNewSegmentOrLauncher(c.host.Models().ExecDecl(ctx), item.Before, item.Target, false) {
+				visitorSwitchNeedsNewSegmentOrLauncher(m.ExecDecl(ctx), item.Before, item.Target, false) {
 				return chatResult(ConversationSwitchItem{Outcome: Refused, Code: ReasonVisitorSession}), nil
 			}
 		}
@@ -109,7 +113,7 @@ func (c *Component) ChatSwitch(ctx context.Context, q assistantwire.ChatModelSwi
 	if err = c.Advance(ctx, &state); err != nil {
 		return refused, err
 	}
-	c.host.LogicalChanged()
-	c.host.HistoryWake()
+	c.logicalChanged()
+	c.historyWake()
 	return chatResult(state.batch(batch.ID).Items[0]), nil
 }

@@ -4,13 +4,15 @@ package node
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -50,15 +52,15 @@ func TestOfflineCodexAssistantNegativeCache(t *testing.T) {
 			case "ordinary":
 				write(n.home)
 			}
-			if got := n.codexAssistantsAtRestIn(nil, newListRound()); len(got) != 0 {
+			if got := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, newListRound()); len(got) != 0 {
 				t.Fatalf("unexpected offline rows: %+v", got)
 			}
-			cache := rolloutCacheFor(home)
-			cache.lock("test-expire-offline-cache")
+			cache := codexhistory.CacheFor(home)
+			cache.Acquire("test-expire-offline-cache")
 			pass := newListRound()
-			rows := n.codexAssistantsAtRestIn(nil, pass)
-			cache.unlock()
-			if pass.rolloutFacts().homeUnavailable(home) || len(rows) != 0 {
+			rows := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, pass)
+			cache.Release()
+			if pass.rolloutFacts().reads().HomeUnavailable(home) || len(rows) != 0 {
 				t.Fatalf("second poll reached the filesystem cache or returned rows: %+v", rows)
 			}
 
@@ -86,7 +88,7 @@ func TestOfflineCodexAssistantBackfillKeepsConcurrentState(t *testing.T) {
 	writeOfflineAssistantHeader(t, n.home, id, cwd, nil)
 	recordtest.Put(n.state, id, recordtest.Row{Launcher: "codex", Tasks: []string{"previous task"}})
 	changedCwd := filepath.Join(n.home, "new-workspace")
-	n.takeovers.lockHeld = func(codexdaemon.Source) bool { // hangs if the validation holds the records
+	n.writerSystem = lockFixture{n.handoff().OS, func(codexdaemon.Source) bool { // hangs if the validation holds the records
 		recordtest.Edit(n.state, id, func(st *recordtest.Row) bool {
 			st.Cwd = changedCwd
 			st.Tasks = []string{"current task"}
@@ -95,7 +97,7 @@ func TestOfflineCodexAssistantBackfillKeepsConcurrentState(t *testing.T) {
 			return true
 		})
 		return false
-	}
+	}}
 	if got := n.resolvedCodexAssistantDir(id, "", nil); got != "" {
 		t.Fatalf("restored the previous directory despite a concurrent update: %q", got)
 	}

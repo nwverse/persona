@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/db"
@@ -71,7 +72,7 @@ func TestTodoOutboxQueuedAndDispatchedReplayPostgres(t *testing.T) {
 	if _, err := s.editTodo(ctx, child.ID, dbTodoDoneEdit(true)); err != nil {
 		t.Fatal(err)
 	}
-	key := wakeDeliveryKey(supervisequeue.Signal{Todo: parent.ID, Kind: supervisequeue.SigParentCloseout, Key: parentCloseoutKey(parent, []Todo{child})})
+	key := wakeDeliveryKey(supervisequeue.Signal{Todo: parent.ID, Kind: supervisequeue.SigParentCloseout, Key: parentCloseoutKey(parent, []todobook.Todo{child})})
 	requireTodoDeliveryState(t, s, key, todoruntime.Queued())
 	unblockOutboxWrites(t, st)
 

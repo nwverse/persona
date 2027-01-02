@@ -14,7 +14,7 @@ func TestHostCloseTargetAndTaskBackground(t *testing.T) {
 
 	t.Run("matching terminal and already gone on complete inventory", func(t *testing.T) {
 		o := orcarttest.New(t)
-		h := New(&orcart.Client{MetaPath: o.MetaPath}, nil)
+		h := New(&orcart.Client{MetaPath: o.MetaPath}, nil, nil)
 		o.SetTerminals(orcarttest.Terminal("term_1", "tab1", "leaf1", "wt1", "/w", "", "Agent", "claude"))
 		expected := CloseTerminal{Handle: "term_1", IncarnationID: "inc-term_1", WorktreeID: "wt1"}
 		got, err := h.CloseTarget(t.Context(), "orca:tab1:leaf1", expected, false, changed)
@@ -31,7 +31,7 @@ func TestHostCloseTargetAndTaskBackground(t *testing.T) {
 
 	t.Run("rejects incomplete inventory, incarnation mismatch, and foreign orphan", func(t *testing.T) {
 		o := orcarttest.New(t)
-		h := New(&orcart.Client{MetaPath: o.MetaPath}, nil)
+		h := New(&orcart.Client{MetaPath: o.MetaPath}, nil, nil)
 		expected := CloseTerminal{Handle: "term_1", IncarnationID: "inc-term_1", WorktreeID: "wt1"}
 
 		// Truncated inventory must refuse.
@@ -42,7 +42,7 @@ func TestHostCloseTargetAndTaskBackground(t *testing.T) {
 
 		// Reset handler to normal inventory.
 		o2 := orcarttest.New(t)
-		h2 := New(&orcart.Client{MetaPath: o2.MetaPath}, nil)
+		h2 := New(&orcart.Client{MetaPath: o2.MetaPath}, nil, nil)
 		o2.SetTerminals(orcarttest.Terminal("term_1", "tab1", "leaf1", "wt1", "/w", "", "Agent", "claude"))
 		o2.Update("term_1", map[string]any{"incarnationId": "inc-other"})
 		if _, err := h2.CloseTarget(t.Context(), "orca:tab1:leaf1", expected, false, changed); !errors.Is(err, refused) {
@@ -108,7 +108,7 @@ func TestHostCloseTargetAndTaskBackground(t *testing.T) {
 
 func TestHostIdleAndForegroundShellPIDAndRuntimeReplied(t *testing.T) {
 	o := orcarttest.New(t)
-	h := New(&orcart.Client{MetaPath: o.MetaPath}, nil)
+	h := New(&orcart.Client{MetaPath: o.MetaPath}, nil, nil)
 	o.SetTerminals(orcarttest.Terminal("term_1", "tab1", "leaf1", "wt1", "/w", "", "Agent", "claude"))
 	term := CloseTerminal{Handle: "term_1", IncarnationID: "inc-term_1", WorktreeID: "wt1"}
 

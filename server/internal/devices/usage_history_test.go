@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -59,8 +59,8 @@ func TestUsageDayAndHourBounds(t *testing.T) {
 // usageHistoryMemStore keeps the history: it answers UsageSpans with spans and counts the hour rollups.
 type usageHistoryMemStore struct {
 	*usageMemStore
-	spans      []db.UsageSpan // what UsageSpans answers, and agentSpans by agent
-	agentSpans []db.UsageSpan
+	spans      []usagestore.UsageSpan // what UsageSpans answers, and agentSpans by agent
+	agentSpans []usagestore.UsageSpan
 	bounds     []time.Time
 	machine    bool // a call asked by machine
 }
@@ -68,9 +68,9 @@ type usageHistoryMemStore struct {
 func (s *usageHistoryMemStore) RollupUsageHours(context.Context, time.Time) (int64, error) {
 	return 0, nil
 }
-func (s *usageHistoryMemStore) UsageSpans(_ context.Context, bounds []time.Time, by db.UsageBy) ([]db.UsageSpan, error) {
-	s.bounds, s.machine = bounds, s.machine || by == db.UsageByMachine
-	if by == db.UsageByAgent {
+func (s *usageHistoryMemStore) UsageSpans(_ context.Context, bounds []time.Time, by usagestore.UsageBy) ([]usagestore.UsageSpan, error) {
+	s.bounds, s.machine = bounds, s.machine || by == usagestore.UsageByMachine
+	if by == usagestore.UsageByAgent {
 		return s.agentSpans, nil
 	}
 	return s.spans, nil
@@ -140,7 +140,7 @@ func TestUsageHistoryFromStore(t *testing.T) {
 	d.Configure(devicewire.Config{Machines: []json.RawMessage{entry}})
 	now := time.Date(2026, 11, 17, 9, 30, 0, 0, loc)
 
-	st.spans = []db.UsageSpan{{Span: 0, CacheRead: 5}, {Span: 139, Output: 7, Requests: 1}}
+	st.spans = []usagestore.UsageSpan{{Span: 0, CacheRead: 5}, {Span: 139, Output: 7, Requests: 1}}
 	days, err := d.usageDays(context.Background(), usageDaysDefault, now)
 	if err != nil || !days.Stored || len(days.Days) != usageDaysDefault || st.machine || len(st.bounds) != usageDaysDefault+1 {
 		t.Fatalf("days = %d stored %v (%v), by machine %v", len(days.Days), days.Stored, err, st.machine)
@@ -149,7 +149,7 @@ func TestUsageHistoryFromStore(t *testing.T) {
 		t.Fatalf("first %+v last %+v", days.Days[0], days.Days[139])
 	}
 
-	st.spans = []db.UsageSpan{{Span: 1, Machine: "a", Output: 3}, {Span: 2, Machine: "gone", Output: 50}, {Span: 2, Machine: "a", Output: 4}}
+	st.spans = []usagestore.UsageSpan{{Span: 1, Machine: "a", Output: 3}, {Span: 2, Machine: "gone", Output: 50}, {Span: 2, Machine: "a", Output: 4}}
 	hours, err := d.usageHours(context.Background(), 1, now)
 	if err != nil || !st.machine || len(hours.Hours) != 10 || hours.Hours[2].Output != 54 {
 		t.Fatalf("hours = %+v, %v", hours.Hours, err)
@@ -160,7 +160,7 @@ func TestUsageHistoryFromStore(t *testing.T) {
 	if len(hours.Agents) != 0 {
 		t.Fatalf("agents without usage by agent = %+v", hours.Agents)
 	}
-	st.agentSpans = []db.UsageSpan{{Span: 1, Agent: "codex", Output: 3}, {Span: 2, Agent: "claude", Output: 50}, {Span: 2, Agent: "codex", Output: 4},
+	st.agentSpans = []usagestore.UsageSpan{{Span: 1, Agent: "codex", Output: 3}, {Span: 2, Agent: "claude", Output: 50}, {Span: 2, Agent: "codex", Output: 4},
 		{Span: 12, Agent: "pi", Output: 900}} // past the hours asked for
 	if hours, _ = d.usageHours(context.Background(), 1, now); len(hours.Agents) != 2 || hours.Agents[0].Agent != "claude" || hours.Agents[1].Output != 7 {
 		t.Fatalf("agents = %+v", hours.Agents)
@@ -211,7 +211,7 @@ type usageRowsStore struct {
 }
 
 func (s *usageRowsStore) RollupUsageHours(context.Context, time.Time) (int64, error) { return 0, nil }
-func (s *usageRowsStore) UsageSpans(_ context.Context, bounds []time.Time, _ db.UsageBy) ([]db.UsageSpan, error) {
+func (s *usageRowsStore) UsageSpans(_ context.Context, bounds []time.Time, _ usagestore.UsageBy) ([]usagestore.UsageSpan, error) {
 	sums := map[int]int64{}
 	for _, r := range s.rows {
 		for i := 0; i+1 < len(bounds); i++ {
@@ -220,10 +220,10 @@ func (s *usageRowsStore) UsageSpans(_ context.Context, bounds []time.Time, _ db.
 			}
 		}
 	}
-	var out []db.UsageSpan
+	var out []usagestore.UsageSpan
 	for i := range len(bounds) - 1 {
 		if v, ok := sums[i]; ok {
-			out = append(out, db.UsageSpan{Span: i, Output: v})
+			out = append(out, usagestore.UsageSpan{Span: i, Output: v})
 		}
 	}
 	return out, nil
@@ -474,7 +474,7 @@ type strictBoundsCheckStore struct {
 	onBounds func([]time.Time)
 }
 
-func (s *strictBoundsCheckStore) UsageSpans(ctx context.Context, bounds []time.Time, by db.UsageBy) ([]db.UsageSpan, error) {
+func (s *strictBoundsCheckStore) UsageSpans(ctx context.Context, bounds []time.Time, by usagestore.UsageBy) ([]usagestore.UsageSpan, error) {
 	if s.onBounds != nil {
 		s.onBounds(bounds)
 	}

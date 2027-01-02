@@ -375,6 +375,7 @@ internal/botport legacy
 internal/breakerreg core-capability read-only circuit breaker snapshot registry aggregating existing breakers for deep health and hub doctor (PR-W1-3)
 internal/browsercookies core-capability pure stateless cookie and site validation, normalization, filtering, aggregation and CDP conversion rules extracted from the computer-use nodebrowser module (issue-51948)
 internal/browsercookieswire core-capability pure stdlib cookie wire records shared by internal/browsercookies and the computer-use nodebrowser module (issue-51948)
+internal/browserhost refactor-split extracted the headless Chromium discovery, isolated policy profile and authenticated loopback SSRF proxy helpers from internal/node/preview/local so the preview browser and the computer-use nodebrowser module share one leaf library
 internal/browsersite refactor-split Wave 8 P2 W8-2a (#33387) pure HTTPS-origin canonicalization and site-matching rules extracted from internal/extension so the computer-use nodebrowser module can share them through a leaf library
 internal/buildtags legacy
 internal/builtinext legacy
@@ -417,6 +418,7 @@ internal/devicecontrol legacy
 internal/devices legacy
 internal/devicewire legacy
 internal/dialogwire legacy
+internal/directionid core-capability domain-neutral opaque id of a direction, shared by the seat store, the module ports and the task book so that none can take a conversation id for it (issue-52733)
 internal/entityref legacy
 internal/errreport legacy
 internal/execpoolhost legacy
@@ -496,7 +498,6 @@ internal/node/clipshare legacy
 internal/node/codexapptest legacy
 internal/node/codexqueue refactor-split extracted from the node root codex queue files in PR 32591
 internal/node/codexrewrite legacy
-internal/node/codexspare legacy
 internal/node/compactbeforeinput legacy
 internal/node/compactliveness legacy
 internal/node/computerport refactor-split Wave 8 P2 W8-2a (#33387) strongly typed BrowserBridge port and fill-taker seam separating the computer-use nodebrowser module from the node core; the browser implementation moved to internal/modules/computer-use/nodebrowser
@@ -521,7 +522,6 @@ internal/node/screenport legacy
 internal/node/secgate refactor-split coarse security-gate domain (#33387 W8-1d) absorbing the read-only command classifier from node/readonlyguard, the visualization fragment guard from node/vizguard, and the pure secret-redaction engine from the node root (secretenv scrub core)
 internal/node/sessionexec refactor-split Wave 10 W10-2g (#33387) re-home the session execution root with its assistant, goal-pause and transcript-tail packages under internal/node
 internal/node/sessionsearch legacy
-internal/node/startreceipt refactor-split extracted the Agent start receipt store from the node root start_idempotency.go in issue-33341
 internal/node/steerrest legacy
 internal/node/subagentlife legacy
 internal/node/transcriptindex legacy

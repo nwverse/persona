@@ -4,14 +4,16 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
@@ -92,7 +94,7 @@ func inboxOriginDeleted(s *Service, rows map[string]deletedConversation, ids map
 		return ids[sid]
 	}
 	return slices.ContainsFunc(s.PhysicalAliases(machine), func(alias string) bool {
-		_, ok := lookupRuntimeListID(rows, alias, sid)
+		_, ok := archiveread.LookupRuntimeListID(rows, alias, sid)
 		return ok
 	})
 }
@@ -102,7 +104,7 @@ func (s *Service) deliverPending(ctx context.Context) {
 	b := &s.inbox
 	cfg := s.inboxConfig(ctx).Agent
 	now := time.Now()
-	clearInboxDebouncesForCfg(ctx, s, cfg, now)
+	s.inbox.timing.ClearDebounces(ctx, cfg, now)
 	for _, r := range b.OwedNotes(now, cfg, &b.activeChats) {
 		s.deliverNotes(ctx, r)
 	}
@@ -287,10 +289,14 @@ func settleInboxSpawnedTodos(ctx context.Context, s *Service, itemID, trigger st
 	}
 	procSession, candidates, lang := spawned.Session(), spawned.Todos(), s.inbox.UserLang()
 	openItems, sharedTodos, sharedSessions := spawned.Others()
-	todoAgentIDs := func(t Todo) []string {
-		return inboxcontext.MapStrings(t.Agents, func(a TodoAgent) string { return a.SessionID })
+	todoAgentIDs := func(t todobook.Todo) []string {
+		return inboxcontext.MapStrings(t.Agents, func(a todobook.TodoAgent) string { return a.SessionID })
 	}
-	candidates = inboxcontext.AppendOriginFallbackTodos(candidates, s.todosOf(ctx, "*"), procSession, spawned.Agents(), func(t Todo) (string, bool, string, []string) {
+	var originTodos []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		originTodos = s.book().ConversationHistory(ctx, "*")
+	}
+	candidates = inboxcontext.AppendOriginFallbackTodos(candidates, originTodos, procSession, spawned.Agents(), func(t todobook.Todo) (string, bool, string, []string) {
 		return t.ID, t.DoneAt == nil && !t.Cancelled(), t.Origin, todoAgentIDs(t)
 	})
 	if len(candidates) == 0 {
@@ -299,8 +305,8 @@ func settleInboxSpawnedTodos(ctx context.Context, s *Service, itemID, trigger st
 
 	reason := i18n.T(lang, reasonKey)
 	done := true
-	inboxcontext.RunSpawnedTodoSettle(candidates, itemID, trigger, openItems, sharedTodos, sharedSessions, s.todoNow,
-		func(t Todo) (bool, bool, bool, bool, bool, []string, string) {
+	inboxcontext.RunSpawnedTodoSettle(candidates, itemID, trigger, openItems, sharedTodos, sharedSessions, s.book().Now,
+		func(t todobook.Todo) (bool, bool, bool, bool, bool, []string, string) {
 			return t.DoneAt == nil && !t.Cancelled(), t.Origin != "" && inboxOriginMatchesItem(ctx, s, t.Origin, itemID, procSession),
 				inboxTodoStandalone(t), inboxTodoHasActiveAgent(ctx, s, t), inboxTodoHasUnmergedPR(ctx, s, t), todoAgentIDs(t), t.InboxItem
 		},
@@ -308,7 +314,7 @@ func settleInboxSpawnedTodos(ctx context.Context, s *Service, itemID, trigger st
 			return taskapp.ConfirmedInboxItemsForTask(ctx, s.store(), todoID, inboxItem)
 		},
 		func(todoID string) {
-			out, err := s.editTodoChecked(ctx, todoID, db.TodoEdit{Done: &done, DoneReason: &reason}, false, todoBlockerBindings{}, func(cur Todo) error {
+			_, err := s.editTodoChecked(ctx, todoID, db.TodoEdit{Done: &done, DoneReason: &reason}, false, todoBlockerBindings{}, func(cur todobook.Todo) error {
 				if cur.DoneAt != nil || cur.Cancelled() || !inboxTodoStandalone(cur) {
 					return errors.New("inbox settle precondition changed")
 				}
@@ -318,20 +324,17 @@ func settleInboxSpawnedTodos(ctx context.Context, s *Service, itemID, trigger st
 				s.logf("inbox: auto-settle spawned todo %s for %s: %v", todoID, itemID, err)
 				return
 			}
-			if out.Supervision != nil && out.Supervision.State == todobook.ReviewUserCheck {
-				_, _, _ = s.updateSupervision(ctx, todoID, func(v *Supervision) bool {
-					if v.State != todobook.ReviewUserCheck {
-						return false
-					}
-					v.State = todobook.ReviewAccepted
-					return true
-				})
+			if out, changed, writeErr := s.book().SettleInboxSpawnedTodos(ctx, todoID, s.supervisionDB(), s.todoDB() != nil); writeErr == nil {
+				if changed {
+					s.ledgerCommitEffects(ctx, todoID, out)
+					s.notifyLedgerProgress(out.Progress())
+				}
 			}
 			s.askChanged(ctx)
 		})
 }
 
-func inboxTodoStandalone(t Todo) bool {
+func inboxTodoStandalone(t todobook.Todo) bool {
 	return inboxcontext.TodoIsStandalone(t.PlanID, t.PartOf, len(t.After), t.Kind, t.ItemType, t.InboxItem,
 		t.Responsible != nil, t.WaitingKind, t.WaitingOn, t.SplitFrom, t.MergedInto)
 }
@@ -341,10 +344,12 @@ func inboxOriginMatchesItem(ctx context.Context, s *Service, originSession, item
 	return o.Is(conversationhistory.OriginInbox) && (o.Ref() == itemID || (o.Ref() == "" && procSession != "" && originSession == procSession))
 }
 
-func inboxTodoHasActiveAgent(ctx context.Context, s *Service, t Todo) bool {
+func inboxTodoHasActiveAgent(ctx context.Context, s *Service, t todobook.Todo) bool {
 	return s.todoHasActiveAgent(ctx, t) || inboxcontext.HasActiveAgentSession(t.Agents,
-		func(a TodoAgent) bool { return a.ReleasedAt != nil || a.DismissedAt != nil || a.StartError != "" },
-		func(a TodoAgent) bool {
+		func(a todobook.TodoAgent) bool {
+			return a.ReleasedAt != nil || a.DismissedAt != nil || a.StartError != ""
+		},
+		func(a todobook.TodoAgent) bool {
 			if s.relays.QueueCount(a.SessionID) > 0 {
 				return true
 			}
@@ -353,7 +358,7 @@ func inboxTodoHasActiveAgent(ctx context.Context, s *Service, t Todo) bool {
 		})
 }
 
-func inboxTodoHasUnmergedPR(ctx context.Context, s *Service, t Todo) bool {
+func inboxTodoHasUnmergedPR(ctx context.Context, s *Service, t todobook.Todo) bool {
 	delivery, err := s.todoDeliveryPRs(ctx, t)
 	if err != nil {
 		return true
@@ -383,9 +388,9 @@ func (b *inboxBook) richContextSnapshotLocked(it *record.InboxItem, chatID strin
 	)
 }
 
-func inboxContextTasks(raw []Todo) ([]inboxcontext.TaskInput, map[string]Todo) {
-	byID := make(map[string]Todo, len(raw))
-	tasks := inboxcontext.BuildRichTaskInputs(raw, func(t Todo) bool { return t.Cancelled() }, func(t Todo) inboxcontext.TaskInput {
+func inboxContextTasks(raw []todobook.Todo) ([]inboxcontext.TaskInput, map[string]todobook.Todo) {
+	byID := make(map[string]todobook.Todo, len(raw))
+	tasks := inboxcontext.BuildRichTaskInputs(raw, func(t todobook.Todo) bool { return t.Cancelled() }, func(t todobook.Todo) inboxcontext.TaskInput {
 		byID[t.ID] = t
 		var doneAt time.Time
 		if t.DoneAt != nil {
@@ -427,7 +432,11 @@ func (s *Service) inboxCoordinationContext(ctx context.Context, itemID, language
 
 func inboxAgentRichContext(ctx context.Context, s *Service, itemID string, snap inboxcontext.ItemSnapshot, sent inboxcontext.AgentSends, kbc *prompts.KBContext, owner, language string, loc *time.Location, now time.Time) *prompts.InboxAgentRichContext {
 	e, _ := s.knowledge.Get(ctx)
-	tasks, _ := inboxContextTasks(s.todosOf(ctx, "*"))
+	var historyTodos []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		historyTodos = s.book().ConversationHistory(ctx, "*")
+	}
+	tasks, _ := inboxContextTasks(historyTodos)
 	rc := inboxcontext.BuildRichContext(e, snap, kbc, tasks, owner, language, loc, now, false, sent)
 	if coord := s.inboxCoordinationContext(ctx, itemID, language, loc, now); coord != "" {
 		rc = cmp.Or(rc, &prompts.InboxAgentRichContext{})
@@ -444,7 +453,12 @@ func inboxDraftContext(ctx context.Context, s *Service, snap inboxcontext.ItemSn
 	}
 	e, _ := s.knowledge.Get(ctx)
 	sent := inboxcontext.NewAgentSendsWithPolicy(s.ownerstyle().ConversationSends(ctx, styleTarget, snap.DraftHistorySince(now), snap.DraftHistoryUntil(now)))
-	tasks, byID := inboxContextTasks(append(s.todosOf(ctx, "*"), s.todosOf(ctx, "")...))
+	var wildcardTodos, ownTodos []todobook.Todo
+	if s.ensureTodosLoaded(ctx) == nil {
+		wildcardTodos = s.book().ConversationHistory(ctx, "*")
+		ownTodos = s.book().ConversationHistory(ctx, "")
+	}
+	tasks, byID := inboxContextTasks(append(wildcardTodos, ownTodos...))
 	var lists machineSessions
 	enrich := func(todoID string) (string, string) {
 		t, ok := byID[todoID]
@@ -455,7 +469,7 @@ func inboxDraftContext(ctx context.Context, s *Service, snap inboxcontext.ItemSn
 			lists = machineSessions{}
 		}
 		agents := s.taskAgentsIn(ctx, t, lists)
-		st := taskState(t, agents)
+		st := t.TaskState(agents)
 		return st, snapshotTask(t, st, agents, now).Last
 	}
 	dc := inboxcontext.BuildDraftContext(e, snap, tasks, enrich, owner, language, instruction, loc, now, visibilityExcluded, includeOwnerStyle, sent)
@@ -477,7 +491,7 @@ func (s *Service) linkTaskFor(ctx context.Context, r ledger.Ref, tasks []prompts
 		return false
 	}
 	if j.Prior() != "" {
-		if t, ok := s.todoNow(j.Prior()); ok && taskOpen(t) {
+		if t, ok := s.book().Now(j.Prior()); ok && taskOpen(t) {
 			return false
 		}
 	}

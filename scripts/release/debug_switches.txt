@@ -456,7 +456,6 @@ showShareCard
 showShellPagerAt
 showSideSessions
 showSpaceTabs
-showStartGrantSample
 showSubagentDetails
 showSupervisionOpen
 showSwiftUIJumps

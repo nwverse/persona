@@ -10,10 +10,14 @@ D=".cache/persona-test-$(basename "$PWD")"
 # Resolve the hub's state directory, never prepare it: a test run must not create it or its old-name alias (#1424). The
 # resolver exports _PERSONA_STATE_DIR, so db.sh uses that one too.
 python3 scripts/persona_identity.py --service hub --prefix scripts/deploy/db.sh | ssh "$H" 'bash -s' >/dev/null
-ssh "$H" "mkdir -p ~/$D/sdk ~/$D/schema ~/$D/scripts/mock ~/$D/scripts/deploy ~/$D/scripts/ci ~/$D/scripts/release ~/$D/web/src/i18n ~/$D/integrations/antigravity/test ~/$D/integrations/claude-code-plugin/hooks"
+ssh "$H" "mkdir -p ~/$D/sdk ~/$D/extensions ~/$D/schema ~/$D/scripts/mock ~/$D/scripts/deploy ~/$D/scripts/ci ~/$D/scripts/release ~/$D/web/src/i18n ~/$D/integrations/antigravity/test ~/$D/integrations/claude-code-plugin/hooks"
 rsync -a --delete --exclude bin server/ "$H":"$D/server/"
 # Go's local SDK replacement must keep the same sibling path as in this checkout, including embedded schemas.
 rsync -a --delete sdk/go/ "$H":"$D/sdk/go/"
+# Go's local Messages rollback-reader replacement must keep the same sibling path as in this checkout.
+rsync -a --delete extensions/imessage/ "$H":"$D/extensions/imessage/"
+# Building the standalone extensions/imessage test binary also resolves its ../../pluginkit module replacement.
+rsync -a --delete pluginkit/ "$H":"$D/pluginkit/"
 # Manifest example tests parse the extension templates' persona-extension.json (../../../sdk/templates).
 rsync -a --delete sdk/templates/ "$H":"$D/sdk/templates/"
 # The extension page tests bundle guest code with Bun straight from the TypeScript SDK's sources (denohost's adapter.ts

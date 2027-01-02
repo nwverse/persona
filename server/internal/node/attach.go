@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/ownerlines"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -172,10 +173,10 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 	// Process-long Resident kernel (issue-33387 Wave6-1): the node-free L1 aggregate owns the execution
 	// directory and the injectable generic slots. It is shared by every Node generation.
 	kernel := resident.New(filepath.Join(config.DataDir, "run", "perm-occurrences.json"))
-	defer kernel.HandoverHold().Close()
+	defer kernel.Close()
 	share := newResidentShare()
 	carry := &connectionCarry{
-		bg:         &transcriptindex.Carry[quickMeta, *bgScan]{},
+		bg:         &transcriptindex.Carry[metadata.Meta, *metadata.Scan]{},
 		finished:   &finishedCarry{},
 		ownerLines: ownerlines.New(config.DataDir, logf),
 		readonly:   readonlyreport.OpenShared(filepath.Join(config.DataDir, "run", "readonly-report-grants.json"), logf),
@@ -325,10 +326,9 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 			// book outlive this Connection generation. Every Node of the process
 			// binds the same tables before serving plugin/hook requests.
 			n.pluginApprovals = kernel.Approvals()
-			n.activeAsksShared = kernel.ActiveAsks()
+			n.flow.Connect(kernel.ActiveAsks(), sp)
 			n.codexPool.BindResident(kernel.KeptAnswers(), kernel.QuestionArchives())
 			share.joins(n) // conversations go on from one connection to the next (assistant_keep.go)
-			n.spool = sp   // what standby took goes to this connection first (spool.go)
 			// The connection outlives a transport that ends, for the manager to resume (attach_resume.go). It writes on c
 			// until a resume gives its frame writer the new transport (rpc.Peer.AcceptResume).
 			n.resumeWindow, n.onPeer = resumeWindow, a.setPeer

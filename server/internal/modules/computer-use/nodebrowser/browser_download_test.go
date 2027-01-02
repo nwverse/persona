@@ -2,6 +2,7 @@ package nodebrowser
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -450,4 +451,196 @@ func TestBrowserDownloadResolvesPercentEncodedAndDecodedNames(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestAgentBrowserDownloadIsolatedTaskSpaceDirectory(t *testing.T) {
+	fakeEgoHome(t, false, false, false, "")
+	homeDir := browserDownloadsDir()
+	const session = "agent-0123456789abcdef01234567-main"
+	const otherSession = "agent-89abcdef0123456789abcdef-work"
+	if !validAgentSessionName(session) || !validAgentSessionName(otherSession) {
+		t.Fatal("valid agent session rejected")
+	}
+	for _, bad := range []string{"", "persona-1", "agent-", "agent-short-main", "agent-0123456789abcdef0123456z-main", "agent-0123456789abcdef01234567-Bad", "../agent-0123456789abcdef01234567-main", "ext-0123456789abcdef01234567-main"} {
+		if validAgentSessionName(bad) {
+			t.Errorf("invalid agent session %q accepted", bad)
+		}
+	}
+	dir, err := ensureBrowserDownloadsDirFor(session)
+	if err != nil {
+		t.Fatalf("ensure isolated dir: %v", err)
+	}
+	homeReal, err := filepath.EvalSymlinks(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir == homeReal || filepath.Base(dir) != session || !strings.HasPrefix(dir, homeReal+string(filepath.Separator)) || !strings.HasSuffix(dir, session) {
+		t.Fatalf("isolated dir = %q, base %q", dir, homeReal)
+	}
+	otherDir, err := ensureBrowserDownloadsDirFor(otherSession)
+	if err != nil || otherDir == dir {
+		t.Fatalf("other isolated dir = %q: %v", otherDir, err)
+	}
+	if _, err := ensureBrowserDownloadsDirFor("persona-1"); err == nil {
+		t.Fatal("non-agent session got an isolated dir")
+	}
+	data := []byte("agent-download-payload")
+	if err := os.WriteFile(filepath.Join(dir, "report.txt"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Global (non-session) resolution must not see the isolated file.
+	if _, err := browserDownloadInfo(mustJSON(map[string]any{"filename": "report.txt"})); err == nil {
+		t.Fatal("global download resolution exposed an isolated agent file")
+	}
+	info, err := browserDownloadInfo(mustJSON(map[string]any{"filename": "report.txt", "session": session}))
+	if err != nil {
+		t.Fatalf("agent download info: %v", err)
+	}
+	sum := sha256.Sum256(data)
+	if info.Name != "report.txt" || info.Size != int64(len(data)) || info.SHA256 != fmt.Sprintf("%x", sum) || filepath.Base(filepath.Dir(info.Path)) != session {
+		t.Fatalf("agent download info = %+v", info)
+	}
+	chunk, err := browserDownloadChunk(mustJSON(map[string]any{"filename": "report.txt", "session": session, "offset": 0, "length": len(data)}))
+	if err != nil || string(chunk.Data) != string(data) || !chunk.EOF || chunk.Size != int64(len(data)) {
+		t.Fatalf("agent download chunk = %+v, %v", chunk, err)
+	}
+	// Another task space cannot read this file; bad sessions and traversals fail closed.
+	for _, raw := range []map[string]any{
+		{"filename": "report.txt", "session": otherSession},
+		{"filename": "report.txt", "session": "persona-1"},
+		{"filename": "report.txt", "session": "../" + session},
+		{"filename": "../report.txt", "session": session},
+		{"filename": "a/report.txt", "session": session},
+		{"filename": "..", "session": session},
+	} {
+		if _, err := browserDownloadInfo(mustJSON(raw)); err == nil {
+			t.Errorf("download info accepted %v", raw)
+		}
+		if _, err := browserDownloadChunk(mustJSON(raw)); err == nil {
+			t.Errorf("download chunk accepted %v", raw)
+		}
+	}
+	// Symlinks inside the isolated directory are rejected.
+	link := filepath.Join(dir, "link.txt")
+	if err := os.Symlink(filepath.Join(dir, "report.txt"), link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if _, err := browserDownloadInfo(mustJSON(map[string]any{"filename": "link.txt", "session": session})); err == nil {
+		t.Fatal("symlink download accepted")
+	}
+	// A symlinked isolated task-space directory is rejected.
+	badSession := "agent-aaaaaaaaaaaaaaaaaaaaaaaa-main"
+	badDir := filepath.Join(homeDir, badSession)
+	if err := os.Symlink(dir, badDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ensureBrowserDownloadsDirFor(badSession); err == nil {
+		t.Fatal("symlinked agent task-space dir accepted")
+	}
+	if _, err := browserDownloadInfo(mustJSON(map[string]any{"filename": "report.txt", "session": badSession})); err == nil {
+		t.Fatal("symlinked agent task-space dir resolved")
+	}
+}
+
+func TestCDPTaskFinishRunnerWrapperAndCleanupScript(t *testing.T) {
+	wrapper := cdpRunnerWrapperExpr("await task.finish({ keep: [] }); return null;")
+	for _, want := range []string{`finish: (opts) => __callHost("finish", "p1", [opts || {}])`, `task.finish({ keep: [] })`} {
+		if !strings.Contains(wrapper, want) {
+			t.Fatalf("CDP runner wrapper missing %q:\n%s", want, wrapper)
+		}
+	}
+	// The agent cleanup script uses task.finish, which the ego wrapper and the CDP wrapper both expose.
+	if !strings.Contains("await task.finish({ keep: [] }); return null;", "task.finish({ keep: [] })") {
+		t.Fatal("cleanup script mismatch")
+	}
+}
+
+func TestCDPReadOnlyRuntimeGateOmitsMutatingMethodsAndRejectsHostOps(t *testing.T) {
+	wrapper := cdpRunnerWrapperExprMode("return await page.title();", true)
+	for _, forbidden := range []string{"goto:", "reload:", "click:", "fill:", "press:", "evaluate:", "keyboard:", "mouse:", "cdp:", "newPage:", "finish:", "screenshot:"} {
+		if strings.Contains(wrapper, forbidden) {
+			t.Fatalf("read-only CDP wrapper exposed %q:\n%s", forbidden, wrapper)
+		}
+	}
+	for _, allowed := range []string{"snapshot:", "waitForURL:", "waitForSelector:", "title:", "url:"} {
+		if !strings.Contains(wrapper, allowed) {
+			t.Fatalf("read-only CDP wrapper missing %q:\n%s", allowed, wrapper)
+		}
+	}
+
+	withLinuxBrowser(t)
+	tmpHome := t.TempDir()
+	oldHome := egoHome
+	egoHome = func() string { return tmpHome }
+	t.Cleanup(func() { egoHome = oldHome })
+
+	fake := newFakeCDPServer(t)
+	t.Setenv(envBrowserCDPPort, fmt.Sprintf("%d", fake.port()))
+	const session = "sess-cdp-readonly"
+	fake.mu.Lock()
+	fake.onRunnerEval = func(rctx context.Context, fc *fakeCDPConn, runnerSID, expr string) (json.RawMessage, error) {
+		for _, forbidden := range []string{"evaluate:", "goto:", "newPage:", "finish:", "cdp:"} {
+			if strings.Contains(expr, forbidden) {
+				return nil, fmt.Errorf("read-only runner wrapper exposed %q", forbidden)
+			}
+		}
+		if r, err := fc.callHostBinding(rctx, runnerSID, 1, "title", "p1"); err != nil || !r.ok {
+			return nil, fmt.Errorf("read-only title failed: %v %+v", err, r)
+		}
+		if r, err := fc.callHostBinding(rctx, runnerSID, 2, "url", "p1"); err != nil || !r.ok {
+			return nil, fmt.Errorf("read-only url failed: %v %+v", err, r)
+		}
+		blocked := []struct {
+			op   string
+			args []any
+		}{
+			{"goto", []any{"https://allowed.example/"}},
+			{"reload", nil},
+			{"click", []any{"@1"}},
+			{"fill", []any{"@1", "value"}},
+			{"press", []any{"Enter"}},
+			{"keyboard.type", []any{"text"}},
+			{"mouse.click", []any{1.0, 1.0}},
+			{"evaluate", []any{"() => 1", nil, true}},
+			{"screenshot", []any{map[string]any{"path": "/tmp/pwn"}}},
+			{"cdp", []any{"Page.navigate", map[string]any{"url": "https://allowed.example/"}}},
+			{"newPage", nil},
+			{"finish", []any{map[string]any{"keep": []any{}}}},
+		}
+		id := int64(10)
+		for _, b := range blocked {
+			r, err := fc.callHostBinding(rctx, runnerSID, id, b.op, "p1", b.args...)
+			if err != nil {
+				return nil, err
+			}
+			if r.ok || !strings.Contains(string(r.payload), "browser_read_only_denied") {
+				return nil, fmt.Errorf("read-only host op %s = ok=%v payload=%s", b.op, r.ok, r.payload)
+			}
+			id++
+		}
+		return json.RawMessage(`{"value":"read_only_ok"}`), nil
+	}
+	fake.mu.Unlock()
+
+	res, err := Call(context.Background(), json.RawMessage(`{
+		"session":"`+session+`",
+		"script":"return await page.title();",
+		"site_policy":"allowlist",
+		"allowed_sites":["https://allowed.example"],
+		"read_only":true
+	}`))
+	if err != nil || res == nil || !strings.Contains(string(res.Output), "read_only_ok") {
+		t.Fatalf("read-only CDP call = (%+v, %v)", res, err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	for _, seen := range fake.methodsSeen {
+		switch seen.Method {
+		case "Page.navigate", "Page.reload", "Input.insertText", "Input.dispatchMouseEvent", "Input.dispatchKeyEvent":
+			t.Fatalf("blocked read-only method %q reached Chromium on session %q", seen.Method, seen.SessionID)
+		}
+	}
 }

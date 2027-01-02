@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // Universal misc helpers for every node compile shard. Mechanically split from the former
@@ -95,9 +97,9 @@ const startID = "0e000000-0000-4000-8000-0000000000aa"
 func withWindowsRestore(t *testing.T, config string) {
 	t.Helper()
 	withPaneShell(t, "")
-	old := herdrRestoreShells
-	herdrRestoreShells = windowsRestoreShells
-	t.Cleanup(func() { herdrRestoreShells = old })
+	old := termherdr.RestoreShells
+	termherdr.RestoreShells = termherdr.WindowsRestoreShells
+	t.Cleanup(func() { termherdr.RestoreShells = old })
 	withPowerShellTestBash(t)
 	t.Setenv("XDG_CONFIG_HOME", "")
 	path := filepath.Join(t.TempDir(), "config.toml")
@@ -160,13 +162,6 @@ type lockedLog struct {
 
 // fakeModelRunCLIHome creates a temporary HOME with a fake executable named bin (and registers it in the discovery cache with agent)
 // so model.run executes the script through the real login shell without touching host CLIs or user config.
-
-// freshOffline drops the cached scan of offline transcripts (20 s), so the next list sees the ones a test just wrote.
-func freshOffline() {
-	offlineCache.Lock()
-	offlineCache.at, offlineCache.list = time.Time{}, nil
-	offlineCache.Unlock()
-}
 
 func lookupEnv(env []string, key string) (string, bool) {
 	for _, kv := range env {

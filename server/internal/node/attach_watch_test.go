@@ -126,7 +126,7 @@ func TestStdioNodeMovesToAResidentNodeThatStartsLater(t *testing.T) {
 	if err := hub.Call(callCtx, "ping", map[string]any{}, nil); err != nil {
 		t.Fatal(err)
 	}
-	n.sessionConfigReceived() // as node.configure does: the manager took the connection as its own
+	n.publisher().Configured() // as node.configure does: the manager took the connection as its own
 
 	quiet := func(why string) {
 		t.Helper()
@@ -145,7 +145,7 @@ func TestStdioNodeMovesToAResidentNodeThatStartsLater(t *testing.T) {
 	hookBefore := socketFile(t, nodeclient.SocketPath())
 	runtimeBefore := socketFile(t, RuntimeSocketPath())
 	resident := openTestResident(t)
-	ln := resident.sockets.binding(resident.config.AttachPath)
+	ln := resident.sockets.Binding(resident.config.AttachPath)
 	looks := make(chan int64, 64)
 	go func() {
 		for {
@@ -223,8 +223,8 @@ func TestStdioNodeMovesToAResidentNodeThatStartsLater(t *testing.T) {
 		t.Fatal("the connection did not end once the resident node listened")
 	}
 	waitWithin(t, socketCheckEvery+5*time.Second, "resident to acquire the relinquished pair", func() bool {
-		hook := resident.sockets.binding(config.HookPath)
-		runtime := resident.sockets.binding(config.RuntimePath)
+		hook := resident.sockets.Binding(config.HookPath)
+		runtime := resident.sockets.Binding(config.RuntimePath)
 		return hook != nil && runtime != nil && hook.matchesPath() && runtime.matchesPath()
 	})
 	got, err := nodeclient.Dial(t.Context(), sockRequest{Kind: "ping"})

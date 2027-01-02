@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -259,7 +260,7 @@ func TestOutboundAutomaticSendFailsClosedWithoutAudit(t *testing.T) {
 	h.Service.inbox.Hold()
 	defer h.Service.inbox.Release()
 	a := record.SuggestionAttempt(it, it.SuggestSeq)
-	if a == nil || a.Status != suggestionFailed || a.Code != assistantwire.CodeInboxSendUnrecorded {
+	if a == nil || a.Status != record.SuggestionFailed || a.Code != assistantwire.CodeInboxSendUnrecorded {
 		t.Fatalf("audit failure should be recorded as unsent: %+v", a)
 	}
 }
@@ -383,7 +384,7 @@ func TestOutboundInboxDuplicateSettlesSentAndFollowUp(t *testing.T) {
 		t.Errorf("delivered duplicate lost sent/waiting state: handling=%+v agent=%+v follow=%+v", it.Handling, it.Agent, it.Follow)
 	}
 	kinds := chainKinds(it)
-	if len(kinds) < 2 || kinds[len(kinds)-2] != ChainSent || kinds[len(kinds)-1] != ChainWaiting {
+	if len(kinds) < 2 || kinds[len(kinds)-2] != record.ChainSent || kinds[len(kinds)-1] != record.ChainWaiting {
 		t.Errorf("delivered duplicate lost sent/waiting chain: %v", kinds)
 	}
 	h.Service.inbox.Release()
@@ -827,7 +828,7 @@ func TestOutboundRegistryAndLedgerPersistInDatabase(t *testing.T) {
 	if _, err := s.toolMessageSend(ctx, "server", "s1", payload); err != nil {
 		t.Fatal(err)
 	}
-	rows, _, err := database.SentAsUsers(ctx, 0, 10, "larkcli")
+	rows, _, err := sentstore.NewFromDB(database).SentAsUsers(ctx, 0, 10, "larkcli")
 	if err != nil || sends != 1 || len(rows) != 1 || rows[0].Text != text || rows[0].MessageRef != "om_example_durable" ||
 		rows[0].OriginKind != connectorwire.SentOriginAPI || rows[0].NodeID != "server" || rows[0].Lang != proto.VoiceLintLangEn ||
 		rows[0].PipelineVersion != "" || rows[0].LintHits != nil || rows[0].EditReason != "" ||

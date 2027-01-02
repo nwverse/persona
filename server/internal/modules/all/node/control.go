@@ -15,11 +15,15 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/nwverse/persona/server/internal/modules/computer-use/nodecua/linuxcontrol"
 	"github.com/nwverse/persona/server/internal/node/computerport"
 	"github.com/nwverse/persona/server/internal/node/screenport"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const controlHelperName = "Persona Input.app"
+
+var linuxControlHost = linuxcontrol.NewHost()
 
 func init() {
 	computerport.ProvideControlHost(controlHost{})
@@ -28,16 +32,33 @@ func init() {
 type controlHost struct{}
 
 // ControlAvailable reports whether this node can currently serve persona_native: macOS with the Persona Input helper
-// bundle installed. It is the static gate behind proto.PersonaControlStatus.Available; per-call handshake and
-// permission readiness stay enforced on the helper connection.
-func (controlHost) ControlAvailable(context.Context) bool {
+// bundle installed, or Linux with a graphical session and an input backend (wayland-portal or x11). It is the static
+// gate behind proto.PersonaControlStatus.Available; per-call handshake and permission readiness stay enforced on the
+// helper connection.
+func (controlHost) ControlAvailable(ctx context.Context) bool {
+	if runtime.GOOS == "linux" {
+		return linuxControlHost.ControlAvailable(ctx)
+	}
 	return runtime.GOOS == "darwin" && controlHelperPath() != ""
 }
 
-// DialControl opens one authenticated connection to Persona Input in --control mode.
+// ControlStatus reports the Linux adapter's capability, consent and accessibility state without side effects. On
+// macOS the helper handshake owns capability reporting, so the zero status leaves the existing path unchanged.
+func (controlHost) ControlStatus(ctx context.Context) proto.PersonaControlStatus {
+	if runtime.GOOS == "linux" {
+		return linuxControlHost.ControlStatus(ctx)
+	}
+	return proto.PersonaControlStatus{}
+}
+
+// DialControl opens one authenticated connection to Persona Input in --control mode on macOS, or the in-process
+// Linux control adapter on Linux.
 func (controlHost) DialControl(ctx context.Context) (net.Conn, error) {
+	if runtime.GOOS == "linux" {
+		return linuxControlHost.DialControl(ctx)
+	}
 	if runtime.GOOS != "darwin" {
-		return nil, errors.New("persona native control is only available on macOS")
+		return nil, errors.New("persona native control is only available on macOS and Linux")
 	}
 	helper := controlHelperPath()
 	if helper == "" {

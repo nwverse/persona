@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
@@ -23,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/notifygate"
 	"github.com/nwverse/persona/server/internal/assistant/outboundcomposeadapt"
@@ -121,11 +124,7 @@ func readAccess(s *Service) toolscope.Access {
 	})
 }
 
-// sessionMCPTools are machine's conversation session's tools: a guest conversation's only its own (guest.go; the
-// node saying it is one, the hub not knowing it or not able to tell: none), any other's mcpTools. The set the process
-// asked for (mcp.tools tool_set, on ctx: toolSetOf): "supervise", a background supervisor's round, narrows an
-// assistant conversation's list to the round's (roundTools, supervise_round.go); none, or one this manager does not
-// know, is the whole list.
+// sessionMCPTools are machine's conversation session's tools, narrowed by guest scope and the process's tool_set.
 func (s *Service) sessionMCPTools(ctx context.Context, machine, session string, assistant, guestHint bool) []proto.Tool {
 	tools, err := s.sessionMCPToolsChecked(ctx, machine, session, assistant, guestHint)
 	if err != nil { // only a page-routine identity failure comes with tools: the ones not depending on it (guardTools)
@@ -158,9 +157,8 @@ func (s *Service) extensionDiscoveryCaller(ctx context.Context, machine, session
 		s.userOpened(ctx, session) && s.startedAssistantOn(ctx, machine, session))
 }
 
-// homeTerminalListed excludes guests and side chats listing their source's tools (#24424).
-// The first discovery comes while startConversationOn waits on assistant.send, so an identified owner's start
-// includes it in the first message's list. The discovery cursor follows this decision.
+// homeTerminalListed excludes guests and side chats listing their source's tools (#24424). The first discovery
+// comes while startConversationOn waits on assistant.send, so an identified owner's start includes it.
 func (s *Service) homeTerminalListed(ctx context.Context, machine, session string) bool {
 	_, guest, err := s.guestOf(ctx, machine, session)
 	start, starting, _ := s.startingToolCatalog(ctx, machine, session)
@@ -172,7 +170,6 @@ func (s *Service) sessionMCPToolsChecked(ctx context.Context, machine, session s
 	ctx = s.moduleRuntime.Capture(ctx)
 	return s.sessionMCPToolsVisible(ctx, machine, session, assistant, guestHint, s.toolVisibilityDecision(ctx, machine, session, true), s.toolLanguage(ctx))
 }
-
 func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session string, assistant, guestHint bool, visibility assistantwire.ToolVisibilityDecision, language string) (result []proto.Tool, resultErr error) {
 	if extwire.IsWebBundleReviewSession(session) || visibility.Mode == assistantwire.ToolVisibilityFailClosed {
 		return []proto.Tool{}, nil
@@ -354,7 +351,7 @@ func (s *Service) mcpCall(ctx context.Context, machine, session, name string, ar
 	return s.mcpCallWithOrigin(ctx, machine, session, name, args, assistant, "")
 }
 
-// mcpCallWithOrigin also takes the node's attested conversation origin. It is needed before assistant.send returns: the manager's origin book is written from the returned session afterwards.
+// mcpCallWithOrigin also takes the node's attested conversation origin before assistant.send returns.
 func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool, origin string) proto.ToolResult {
 	if alias := webpublishadapt.Alias(name); alias != "" {
 		if _, err := s.toolVisibilityRefusal(ctx, machine, session, alias, assistant); err != nil || !s.webPublish.port.OffersNative(ctx, name) {
@@ -373,7 +370,6 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 		s.noteAssistantDenied(ctx, machine, session, name)
 		return proto.TextResult(i18n.T(s.lang(ctx), "assistant-privacy.assistant_denied"), true)
 	}
-
 	if name == modapi.MessageReactTool {
 		var ok bool
 		if ctx, ok = s.reactionGate().BindTool(ctx, machine, session, origin, assistant, ctx.Value(asideCallerKey{}) != nil); !ok {
@@ -397,6 +393,9 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if meetings.OwnerOnly(name) && (origin != "" && origin != conversationhistory.OriginUser || s.isBackgroundSession(ctx, session) || !s.ownerTurnCaller(ctx, machine, session) ||
 		(shareTurnHost{s}).Unattended(ctx, machine, session) || !s.verifiedOwnerRequestTurn(ctx, machine, session)) {
 		return proto.TextResult(string(meetings.OwnerOnlyRefusal(s.lang(ctx))), true) // it acts for the owner, unconfirmed: on their own turn only
+	}
+	if res, refused := autonomy.LiveToolRefusal(s.ext, name, func() autonomy.TrustDecision { return s.autonomousCaller(ctx, machine, session) }); refused {
+		return res
 	}
 	ctx, delegated := readAccess(s).ForCall(ctx, s.canonical(machine), session, name, assistant)
 	if delegated {
@@ -523,7 +522,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			return res
 		}
 	}
-	if !assistant && isAgentTool(name) {
+	if !assistant && slices.Contains(agentToolNames, name) {
 		return s.agentTool(ctx, machine, session, name, args)
 	}
 	if !assistant && name == "task_spawn" {
@@ -737,31 +736,26 @@ func (s *Service) toolLanguage(ctx context.Context) string {
 // externalSources constructs the stateless externalsources component (#7891).
 func (s *Service) externalSources() *externalsources.Component {
 	return assembly.NewExternalSources(s, s, assembly.ExternalSourcesPorts{
-		AuditFleetAutonomy: s.auditFleetAutonomy,
-		CardWait:           func() time.Duration { return settingCardWait },
-		Direction: func(ctx context.Context, id string) (name string, exists, loaded bool) {
-			d, exists, loaded := s.directions().Snapshot(ctx, id)
-			return d.Name, exists, loaded
-		},
+		AuditFleetAutonomy:            s.auditFleetAutonomy,
 		DispatchScheduleGuard:         s.dispatchScheduleGuard,
 		EnsureTodosLoaded:             s.ensureTodosLoaded,
 		InternalFleetAutonomyCallerOK: s.internalFleetAutonomyCallerOK,
-		IsGuest:                       s.isGuest,
-		IsPageRoutineConversation:     s.isPageRoutineConversation,
 		KnownSpace:                    s.knownSpace,
 		SourceRequiresChosenSender:    s.inboxAccess().RequiresChosenSender,
 		SavedLeaders:                  s.externalSourceLeaders,
 		MainOn:                        s.externalSourceMainOn,
-		OwnerTurnTexts: func(ctx context.Context, machine, session string) ([]string, bool) {
-			return s.schedule().VerifiedOwnerTurnTexts(ctx, machine, session)
-		},
-		TodoTitle:        s.externalSourceTodoTitle,
-		TodosChanged:     s.todosChanged,
-		ToolsNamed:       s.externalSourceToolsNamed,
-		TrackTitle:       s.externalSourceTrackTitle,
-		WaitPreparedCard: preparedFor(s).Wait,
-		WatchesChanged:   s.broadcastWatchesChanged,
-	}).WithSendFactNotifier(s.Durable().NotifySentRow).
+		TodoTitle:                     s.externalSourceTodoTitle,
+		TodosChanged:                  s.todosChanged,
+		TrackTitle:                    s.externalSourceTrackTitle,
+	},
+		externalsources.WithCardWait(func() time.Duration { return settingCardWait }),
+		externalsources.WithDirections(func() externalsources.DirectionSnapshotter { return s.directions() }),
+		externalsources.WithOwnerTurns(func() externalsources.OwnerTurnVerifier { return s.schedule() }),
+		externalsources.WithGuests(func() *meetingbook.Port { p := s.guestBook(); return &p }),
+		externalsources.WithPageRoutine(func() externalsources.PageRoutineChecker { return s.pageRoutine() }),
+		externalsources.WithPreparedCard(func() externalsources.PreparedCardWaiter { return preparedFor(s) }),
+		externalsources.WithWatchesChanged(s.broadcastWatchesChanged),
+	).WithSendFactNotifier(s.Durable().NotifySentRow).
 		WithLeaderCaller(s.externalSourceLeaderCaller)
 }
 
@@ -828,15 +822,10 @@ func (s *Service) externalSourceMainOn(ctx context.Context, machine string, sess
 	return ok && saved.Main == session && s.sameMachine(machine, s.effective(ctx, saved).mainRouteMachine())
 }
 
-// externalSourceTodoTitle is the title of the to-do as it is now (Service.todoNow).
+// externalSourceTodoTitle is the title of the to-do as it is now (the book's Now read).
 func (s *Service) externalSourceTodoTitle(id string) (string, bool) {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	return t.Title, ok
-}
-
-// externalSourceToolsNamed are the tools as prompts/mcp has them (toolsNamed), localized in the tool language.
-func (s *Service) externalSourceToolsNamed(ctx context.Context, names ...string) []proto.Tool {
-	return localizedMCPTools(toolsNamed(names), s.toolLanguage(ctx))
 }
 
 // externalSourceTrackTitle is the registered track's title (Service.trackEntryOf).

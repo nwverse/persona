@@ -340,7 +340,7 @@ can call. It is a window run asked with `dry_run: true` (`POST …/triage/window
 sorts every line that arrived in the window, whatever its state and the owner's corrections, as rounds would find them
 pending; it writes nothing (no verdict, link, task or lease; the batches go through the dry run's in-memory ground,
 `dryGround`, so a later batch is offered what an earlier one would suggest); and a failed model call leaves its batch
-unsorted and the run goes on, until 3 calls in a row failed. One batch at a time, so it takes one of a computer's two
+unsorted and the run goes on, until 3 calls in a row failed. One batch at a time, so it takes one of a computer's
 `model.run` slots. Only one window run, real or dry, runs at a time. Its rows and counts come back as a window run's;
 "left pending" counts the lines a failed call left unsorted. Code: `triage/drywindow.go`.
 

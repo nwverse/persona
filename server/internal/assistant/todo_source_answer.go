@@ -8,13 +8,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // sourceFinalReply reads the current task's finished answer. A shared main conversation is only
 // read by the client message ID of this request. Its latest turn may belong to a different chat.
-func (s *Service) sourceFinalReply(ctx context.Context, t Todo) (text string, wait time.Duration) {
+func (s *Service) sourceFinalReply(ctx context.Context, t todobook.Todo) (text string, wait time.Duration) {
 	if len(t.Agents) == 0 {
 		return s.sourceMainReply(ctx, t)
 	}
@@ -23,7 +24,7 @@ func (s *Service) sourceFinalReply(ctx context.Context, t Todo) (text string, wa
 		start = *t.ReopenedAt
 	}
 	agents := slices.Clone(t.Agents)
-	slices.SortStableFunc(agents, func(a, b TodoAgent) int { return b.LinkedAt.Compare(a.LinkedAt) })
+	slices.SortStableFunc(agents, func(a, b todobook.TodoAgent) int { return b.LinkedAt.Compare(a.LinkedAt) })
 	for _, a := range agents {
 		if a.ReleasedAt != nil || a.DismissedAt != nil {
 			continue
@@ -67,7 +68,7 @@ func sourceTurnInRound(items []proto.Item, start, done time.Time) bool {
 	return !prompt.IsZero()
 }
 
-func (s *Service) sourceMainReply(ctx context.Context, t Todo) (text string, wait time.Duration) {
+func (s *Service) sourceMainReply(ctx context.Context, t todobook.Todo) (text string, wait time.Duration) {
 	handoff := t.Source.Handoff
 	if handoff == "" {
 		handoff = t.Source.Anchor // existing private-chat handoffs already kept this id
@@ -85,9 +86,9 @@ func (s *Service) sourceMainReply(ctx context.Context, t Todo) (text string, wai
 	// wait counted from the close would already have passed and sent the fallback in its place.
 	unknown := func() time.Duration {
 		if heldThrough >= 0 {
-			s.todos.reports.NoteWait(t.ID, channel.HeldMost)
+			s.book().NoteReportWait(t.ID, channel.HeldMost)
 		}
-		return s.todos.reports.WaitFloor(t.ID, sourceReportWait)
+		return s.book().ReportWaitFloor(t.ID, sourceReportWait)
 	}
 	// Asked before the read, so the items read after it hold the turn the node said was over.
 	idle := s.sourceSessionIdle(ctx, machine, t.Origin)
@@ -106,7 +107,7 @@ func (s *Service) sourceMainReply(ctx context.Context, t Todo) (text string, wai
 	reply, wait := sourceMainReplyItems(items[at+1:], heldThrough, idle)
 	if len(reply) == 0 {
 		if wait >= channel.HeldMost {
-			s.todos.reports.NoteWait(t.ID, wait)
+			s.book().NoteReportWait(t.ID, wait)
 		}
 		return "", wait
 	}

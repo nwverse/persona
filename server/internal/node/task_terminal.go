@@ -6,6 +6,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
@@ -16,22 +18,17 @@ import (
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
-type taskTerminalStartKey struct{}
-
-type taskTerminalStart struct {
-	token, pane string
-}
-
 // markTaskTerminal runs only for a tab created by this start. Adopted panes
 // and failed starts reused by a retry never get this marker.
 func markTaskTerminal(ctx context.Context, launch host.Launcher, pane host.PaneRef) {
-	mark, _ := ctx.Value(taskTerminalStartKey{}).(*taskTerminalStart)
+	mark := startflow.TaskFrom(ctx)
 	h, ok := launch.(*herdrHost)
 	if mark == nil || !ok || pane.ID == "" {
 		return
 	}
-	if h.ReportMetadata(ctx, pane, "persona_task", map[string]*string{reclaim.TaskToken: &mark.token}) == nil {
-		mark.pane = pane.String()
+	token := mark.Token()
+	if h.ReportMetadata(ctx, pane, "persona_task", map[string]*string{reclaim.TaskToken: &token}) == nil {
+		mark.Bound(pane.String())
 	}
 }
 
@@ -42,10 +39,10 @@ func (n *Node) TaskActivity(id, pane string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	m := n.meta(p, fi)
-	return m.bgWait || len(m.queue) > 0 || m.queueInternal > 0 || len(m.bg) > 0 || m.loop != nil ||
+	m := n.metadata().Read(p, fi)
+	return m.Pending() || len(m.Tail().Queue) > 0 || m.Tail().QueuedInternal > 0 || len(m.Background()) > 0 || m.Loop() != nil ||
 		slices.ContainsFunc(n.subagentsInPass(id, nil), func(a proto.Subagent) bool { return a.Running }) ||
-		slices.ContainsFunc(subagentlife.Workflows(subagentlife.Directory(n.TranscriptPath(id)), id, m.wf, m.wfScript), func(w proto.Workflow) bool { return w.Running }) ||
+		slices.ContainsFunc(subagentlife.Workflows(subagentlife.Directory(n.TranscriptPath(id)), id, m.Workflows(), m.Scripts()), func(w proto.Workflow) bool { return w.Running }) ||
 		len(n.ports.PanePorts(pane)) > 0, nil
 }
 
@@ -53,10 +50,10 @@ func (n *Node) TaskActivity(id, pane string) (bool, error) {
 // touch the box while a dialog, a queued prompt or an approval owns input.
 func (n *Node) TaskEditor(ctx context.Context, id, pane, agent string) (reclaim.Editor, error) {
 	if agent == "codex" {
-		v, err := n.codexScreen(ctx, pane)
+		v, err := n.composer().Screen(ctx, pane)
 		return reclaim.CodexEditor(v), err
 	}
-	text, err := n.dialogScreen(ctx, pane)
+	text, err := n.DialogScreen(ctx, pane)
 	if err != nil {
 		return reclaim.Editor{}, err
 	}

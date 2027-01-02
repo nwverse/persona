@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -259,7 +261,7 @@ func TestBackendWorkspacePreservesAgyRefusalAndReconcilesLateRuntimeSession(t *t
 		t.Fatal(err)
 	}
 	waitFor(t, "late runtime session listed", func() bool {
-		_, active := n.liveSessionInWorkspace(root)
+		_, active := startflow.LiveSessionInWorkspace(root, n.runtimes, &n.panes)
 		return active
 	})
 	// The hub inspects the receipt before it can retry or release the launch.

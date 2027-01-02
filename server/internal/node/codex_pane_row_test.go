@@ -22,7 +22,7 @@ import (
 // rowsOf are the listed rows of thread id.
 func rowsOf(n *Node, id string) []proto.Session {
 	var out []proto.Session
-	for _, s := range n.sessionList(context.Background(), false) {
+	for _, s := range n.listing().List(context.Background(), false) {
 		if s.SessionID == id || s.SourceThreadID == id {
 			out = append(out, s)
 		}
@@ -267,8 +267,8 @@ func TestCodexPaneFormerTitleNamesAnotherThread(t *testing.T) {
 {"id":"`+cxID+`","thread_name":"Renamed"}
 `)
 			if tc.hook {
-				n.codexHookPanes = map[string]string{cxPane: cxID}
-				n.codexHooks = map[string]codexHookState{cxID: {pane: cxPane, Report: codexhooks.Report{At: now, SessionID: cxID}}}
+
+				n.hookBook.Record(cxID, cxPane, codexhooks.Report{At: now, SessionID: cxID}, false, false)
 			}
 			n.setAgents([]host.Agent{pane})
 			if got := n.sessionOfPane(cxPane); got != cxID {

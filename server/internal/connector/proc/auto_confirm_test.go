@@ -73,7 +73,8 @@ func serveRawAutoConfirm() {
 					}
 					_ = json.Unmarshal(p.Args, &a)
 					res := map[string]any{
-						"action":  map[string]string{"name": p.Name, "visible": "example account"},
+						"action": map[string]string{"name": p.Name, "visible": "example account",
+							"outbound_review_state": "external_operation_complete"},
 						"summary": fmt.Sprintf("Submit %.0f (%s)", a.Amount, a.Label),
 					}
 					issue := func() {

@@ -7,13 +7,14 @@ import (
 	"reflect"
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/quota"
 )
@@ -79,7 +80,7 @@ func (n *Node) launchersList(ctx context.Context, params json.RawMessage) (any, 
 	if p.Host != "" {
 		// What a start in that host can run (the manager's New Agent and its starts, #8140): where it is an engine
 		// runtime that runs only its own launchers, its providers and what starts elsewhere whatever the host.
-		if h := n.exclusiveRuntime(withStartHost(ctx, p.Host)); h != nil {
+		if h := n.exclusiveRuntime(startflow.WithHost(ctx, p.Host)); h != nil {
 			ls := n.withAgyProfileLaunchers(n.engineHostLaunchers(h))
 			if withDesktop, added := n.withDesktopLauncher(ls); added {
 				ls = withDesktop
@@ -87,7 +88,7 @@ func (n *Node) launchersList(ctx context.Context, params json.RawMessage) (any, 
 			if withApp, added := codexdesktop.OfferLauncher(ls, n.sessionScope != nil, n.codexHome(), codexAppCLI); added {
 				ls = withApp
 			}
-			return agentexec.LauncherListReply{Launchers: typedLaunchers(ls, n.driverRegistry), Host: p.Host, HostRuntime: true}, nil
+			return agentexec.LauncherListReply{Launchers: agentexec.TypedLaunchers(ls, n.driverRegistry), Host: p.Host, HostRuntime: true}, nil
 		}
 	}
 	forced := p.Refresh
@@ -111,7 +112,7 @@ func (n *Node) launchersList(ctx context.Context, params json.RawMessage) (any, 
 	}
 	partial, err := agentexec.ResolveLauncherListOutcome(err, shellListMissing, forced, overlay)
 	shell, rcFile := launchers.ShellInfo(loginShellProgram(), shellFlag("bash"))
-	launchers := typedLaunchers(usagequota.LauncherQuotaScopes(cursor.WithAssistantCap(n.withManagedCodexReadonly(ls), n.cursorAssistantCapable()), realPath), n.driverRegistry)
+	launchers := agentexec.TypedLaunchers(usagequota.LauncherQuotaScopes(cursor.WithAssistantCap(n.reportLaunch().WithManagedCodexReadonly(ls), n.cursorAssistantCapable()), realPath), n.driverRegistry)
 	return agentexec.LauncherListReply{Launchers: launchers, Shell: shell, RCFile: rcFile, Host: p.Host, Partial: partial}, err
 }
 
@@ -165,7 +166,7 @@ func (n *Node) launchersModelCheck(ctx context.Context, params json.RawMessage) 
 	if err := n.runnableLauncher(ctx, p.Name, p.Configured); err != nil {
 		return nil, err
 	}
-	probeCtx := launchers.WithPurpose(withStartHost(ctx, p.Host), p.Purpose)
+	probeCtx := launchers.WithPurpose(startflow.WithHost(ctx, p.Host), p.Purpose)
 	roles := p.Orchestrator.Normalized()
 	out := map[string]any{"agent": ""}
 	if p.Model != "" || roles == nil {
@@ -223,7 +224,7 @@ func (n *Node) launchersCheck(ctx context.Context, params json.RawMessage) (any,
 			return nil, err
 		}
 	}
-	return n.launcherCheckWith(launchers.WithPurpose(withStartHost(ctx, p.Host), p.Purpose), p.Name, launcherCheckOpts{model: p.Model,
+	return n.launcherCheckWith(launchers.WithPurpose(startflow.WithHost(ctx, p.Host), p.Purpose), p.Name, launcherCheckOpts{model: p.Model,
 		refreshQuota: p.RefreshQuota, assistantTurn: p.AssistantTurn, effort: p.Effort, conversation: p.Conversation, configDir: p.ConfigDir}), nil
 }
 
@@ -303,10 +304,10 @@ func (n *Node) launchersModels(ctx context.Context, params json.RawMessage) (any
 	if !p.Configured && p.AgentType == "" && !n.knownLauncher(ctx, p.Name) { // either: the hub vouches, from hub.json
 		return nil, fmt.Errorf("unknown launcher %q", p.Name)
 	}
-	modelCtx := launchers.WithPurpose(withStartHost(ctx, p.Host), p.Purpose) // in that host (#8140)
+	modelCtx := launchers.WithPurpose(startflow.WithHost(ctx, p.Host), p.Purpose) // in that host (#8140)
 	res, err := n.launcherModels(modelCtx, p.Name, p.AgentType, p.Refresh)
-	if err == nil && res.Agent == "codex" && n.terminalStartSpeedSupported(modelCtx, p.Name) {
-		_, res.SupportsStartServiceTier = n.codexLauncher(modelCtx, p.Name)
+	if err == nil && res.Agent == "codex" && n.terminalSpeedSupported(modelCtx, p.Name) {
+		_, res.SupportsStartServiceTier = n.codexCommands().Launcher(modelCtx, p.Name)
 	}
 	return res, err
 }
@@ -345,4 +346,18 @@ func init() {
 	nodeRequest("launchers.probe", (*Node).launchersProbe)
 	nodeRequest("launchers.models", (*Node).launchersModels)
 	nodeRequest("launchers.http", (*Node).launchersHttp)
+}
+
+func (n *Node) EnsureLaunchersLoaded(ctx context.Context) {
+	if !mprobe.DefaultDiscovery.Loaded() {
+		_, _ = n.launchers(ctx)
+	}
+}
+
+func (n *Node) AgyLaunchCommand(ctx context.Context, launcher string) string {
+	n.EnsureLaunchersLoaded(ctx)
+	return n.launcherConfig().AgyPaneCommand(launcher, localShellQuote)
+}
+func (n *Node) reportLaunch() readonlyreport.Launch {
+	return readonlyreport.NewLaunch(&n.managed, n.home, n.bin, n.codexCommands())
 }

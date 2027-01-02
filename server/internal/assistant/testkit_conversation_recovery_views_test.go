@@ -23,8 +23,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -103,11 +105,8 @@ func ownerPolicy(t *testing.T, s *Service, id string) string {
 	return policy
 }
 
-// hubSent is the hub's notice of how the owner's message to conversation id went (session.assistant_sent), naming no
-// message: one sent without a client_msg_id, or an older hub's notice.
-func hubSent(s *Service, id, outcome string) {
-	hubSentID(s, id, "", outcome)
-}
+// hubSent is the hub's notice of how the owner's message to conversation id went (session.assistant_sent).
+func hubSent(s *Service, id, outcome string) { hubSentID(s, id, "", outcome) }
 
 // hubSentID is the hub's notice of how the owner's message msg (its client_msg_id) to conversation id went.
 func hubSentID(s *Service, id, msg, outcome string) {
@@ -652,13 +651,13 @@ func sentTextsTo(f *fakeHub, sessionID string) []string {
 type ownerStyleMemLedgerStore struct {
 	*inboxMemStore
 	mu    sync.Mutex
-	rows  []db.SentAsUser
+	rows  []connectorwire.SentAsUser
 	fail  bool
 	delay time.Duration
 	reads atomic.Int32
 }
 
-func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, conn string, since, until time.Time) ([]db.SentAsUser, error) {
+func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, conn string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
 	st.reads.Add(1)
 	st.mu.Lock()
 	delay := st.delay
@@ -675,7 +674,7 @@ func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, c
 	if fail {
 		return nil, errors.New("sent_as_user ledger unavailable")
 	}
-	var out []db.SentAsUser
+	var out []connectorwire.SentAsUser
 	for _, r := range rows {
 		if r.Connector == conn && !r.At.Before(since) && r.At.Before(until) {
 			out = append(out, r)
@@ -684,7 +683,7 @@ func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, c
 	return out, nil
 }
 
-func (st *ownerStyleMemLedgerStore) addSent(rows ...db.SentAsUser) {
+func (st *ownerStyleMemLedgerStore) addSent(rows ...connectorwire.SentAsUser) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.rows = append(st.rows, rows...)
@@ -1290,10 +1289,10 @@ func shortenStartAdoptForTest(t *testing.T) {
 	})
 }
 
-func planDedicatedWorkspaceTask(t *testing.T, s *Service, over map[string]any) Todo {
+func planDedicatedWorkspaceTask(t *testing.T, s *Service, over map[string]any) todobook.Todo {
 	t.Helper()
 	known := map[string]bool{}
-	for _, todo := range s.todosOf(context.Background(), "conv1") {
+	for _, todo := range s.book().ConversationHistory(context.Background(), "conv1") {
 		known[todo.ID] = true
 	}
 	fields := map[string]any{
@@ -1321,9 +1320,9 @@ func planDedicatedWorkspaceTask(t *testing.T, s *Service, over map[string]any) T
 			}
 		}
 	}
-	var found Todo
+	var found todobook.Todo
 	waitFor(t, "the dedicated-workspace task start to settle", func() bool {
-		for _, todo := range s.todosOf(context.Background(), "conv1") {
+		for _, todo := range s.book().ConversationHistory(context.Background(), "conv1") {
 			if known[todo.ID] {
 				continue
 			}
@@ -1353,19 +1352,19 @@ func keptRefusal(code string) error {
 }
 
 // remedyingTask is a task of the main conversation conv1, supervised, on box, whose start failed with failure.
-func remedyingTask(t *testing.T, s *Service, f *fakeHub, failure error) (Todo, *TaskPlan) {
+func remedyingTask(t *testing.T, s *Service, f *fakeHub, failure error) (todobook.Todo, *TaskPlan) {
 	t.Helper()
 	return remedyingTaskAs(t, s, f, failure, "conv1", "plan_r")
 }
 
-func remedyingTaskAs(t *testing.T, s *Service, f *fakeHub, failure error, supervisor, planID string) (Todo, *TaskPlan) {
+func remedyingTaskAs(t *testing.T, s *Service, f *fakeHub, failure error, supervisor, planID string) (todobook.Todo, *TaskPlan) {
 	t.Helper()
 	return remedyingTaskFrom(t, s, f, failure, supervisor, supervisor, planID)
 }
 
 // remedyingTaskFrom starts a task from origin's plan under an explicitly assigned supervisor. Keeping those two facts
 // separate models a main-created task later put under a manual leader without rewriting its persisted plan (#5732).
-func remedyingTaskFrom(t *testing.T, s *Service, f *fakeHub, failure error, origin, supervisor, planID string) (Todo, *TaskPlan) {
+func remedyingTaskFrom(t *testing.T, s *Service, f *fakeHub, failure error, origin, supervisor, planID string) (todobook.Todo, *TaskPlan) {
 	t.Helper()
 	ctx := context.Background()
 	f.setFailStart(failure)
@@ -1437,7 +1436,7 @@ func launcherRetryHub(t *testing.T) (*Service, *fakeHub) {
 
 // failOnWork plans a read-only task on box with launcher work and a model of its own, which the terminal cannot run:
 // the task fails to start, and its plan keeps why. writable plans writable work the owner starts instead (#24899).
-func failOnWork(t *testing.T, s *Service, f *fakeHub, failure error, writable ...bool) (Todo, *TaskPlan) {
+func failOnWork(t *testing.T, s *Service, f *fakeHub, failure error, writable ...bool) (todobook.Todo, *TaskPlan) {
 	t.Helper()
 	f.setFailStart(failure)
 	task := map[string]any{"title": "Inspect", "prompt": "Inspect the logs", "machine": "box",

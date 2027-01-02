@@ -71,6 +71,8 @@ class ManifestTest(unittest.TestCase):
             "agent_prefix": "channel",
             "agent_command_threads": "channel",
             "inbox_triage_chats": "inbox",
+            "inbox_triage_feed_groups": "inbox",
+            "inbox_triage_feed_groups_refresh_seconds": "inbox",
             "inbox_exclude_chats": "inbox",
             "inbox_exclude_direct_chats": "inbox",
             "auto_react_enabled": "inbox",

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -29,28 +30,28 @@ func shellAway() bool { return false }
 
 func TestStartProbeRecognizesWindowsGitBashStartFile(t *testing.T) {
 	const path = "C:/node's dir \u96ea/agent-start-123.sh"
-	p := &startProbe{anchor: probeID, program: "claude", launcher: "claude"}
+	p := testShellProbe(probeID, "claude", "claude", "", nil)
 	line := startfile.StartLine(path, probeID, windowsGitBashShell)
-	p.typedLine(path, line)
+	p.TypedLine(path, line)
 
 	missing := path + ": line 2: claude: command not found"
-	if err, _ := p.verdict(missing+"\n"+line, shellBack); err != nil {
+	if err, _ := p.Verdict(missing+"\n"+line, shellBack); err != nil {
 		t.Fatalf("used an error before the anchor: %v", err)
 	}
-	if err, _ := p.verdict(line+"\n"+missing, shellBack); runtimeextras.RPCCode(err) != proto.CodeClaudeMissing {
+	if err, _ := p.Verdict(line+"\n"+missing, shellBack); runtimeextras.RPCCode(err) != proto.CodeClaudeMissing {
 		t.Fatalf("missing launcher verdict: %v", err)
 	}
 	rejected := "bash: " + path + ": Permission denied"
-	if err, _ := p.verdict(line+"\n"+rejected, shellBack); err == nil || err.Error() != (&startLineRejected{line: rejected}).Error() {
+	if err, _ := p.Verdict(line+"\n"+rejected, shellBack); err == nil || err.Error() != claude.NewLineRejected(rejected).Error() {
 		t.Fatalf("start line rejection verdict: %v", err)
 	}
 }
 
 func TestStartProbeRecognizesLocalizedWindowsStartFileRejection(t *testing.T) {
 	const path = "C:/node's dir \u96ea/agent-start-123.sh"
-	p := &startProbe{anchor: probeID, program: "claude", launcher: "claude"}
+	p := testShellProbe(probeID, "claude", "claude", "", nil)
 	line := startfile.StartLine(path, probeID, windowsGitBashShell)
-	p.typedLine(path, line)
+	p.TypedLine(path, line)
 	for _, rejected := range []string{
 		"bash: " + path + ": \u6743\u9650\u4e0d\u591f",
 		"bash: " + path + ": \u6ca1\u6709\u90a3\u4e2a\u6587\u4ef6\u6216\u76ee\u5f55",
@@ -59,12 +60,12 @@ func TestStartProbeRecognizesLocalizedWindowsStartFileRejection(t *testing.T) {
 		"bash: " + path + ": Permission non accord\u00e9e",
 	} {
 		t.Run(rejected, func(t *testing.T) {
-			err, _ := p.verdict(line+"\n"+rejected, shellBack)
-			var refusal *startLineRejected
-			if !errors.As(err, &refusal) || refusal.line != rejected {
+			err, _ := p.Verdict(line+"\n"+rejected, shellBack)
+			var refusal *claude.LineRejected
+			if !errors.As(err, &refusal) || refusal.Line() != rejected {
 				t.Fatalf("start file rejection was not retryable: %v", err)
 			}
-			if err, _ := p.verdict(rejected+"\n"+line, shellBack); err != nil {
+			if err, _ := p.Verdict(rejected+"\n"+line, shellBack); err != nil {
 				t.Fatalf("used an error before the anchor: %v", err)
 			}
 		})
@@ -76,7 +77,7 @@ func TestStartProbeRecognizesLocalizedWindowsStartFileRejection(t *testing.T) {
 		"bash: " + path,
 		"bash: " + path + ": ",
 	} {
-		if err, _ := p.verdict(line+"\n"+unrelated, shellBack); err != nil {
+		if err, _ := p.Verdict(line+"\n"+unrelated, shellBack); err != nil {
 			t.Errorf("treated unrelated output as a rejection: %q: %v", unrelated, err)
 		}
 	}
@@ -86,7 +87,7 @@ func TestStartProbeRecognizesLocalizedWindowsStartFileRejection(t *testing.T) {
 // reprinting the command after its error), a missing claude once the shell is back after the last echo; never the
 // echo itself, older scrollback, rc noise before the command's last echo, or another command's line.
 func TestStartProbeVerdict(t *testing.T) {
-	p := &startProbe{anchor: probeID, program: "cc", launcher: "cc", paneShell: "bash"}
+	p := testShellProbe(probeID, "cc", "cc", "bash", nil)
 	for _, tc := range []struct {
 		name   string
 		screen string
@@ -124,7 +125,7 @@ func TestStartProbeVerdict(t *testing.T) {
 			"bash: __git_ps1: command not found"},
 		{"claude's own output quoting a shell", typed("$ ", "cc") + "\n  ⎿  bash: cc: command not found\n", shellBack, "", "", ""},
 	} {
-		refused, other := p.verdict(tc.screen, tc.back)
+		refused, other := p.Verdict(tc.screen, tc.back)
 		var re *rpc.Error
 		if tc.code == "" {
 			if refused != nil {
@@ -150,25 +151,25 @@ func TestStartProbeVerdict(t *testing.T) {
 // ksh and busybox say "not found" of a path, which is the path wording too); its claude missing is claude missing, as
 // personad prints it (log.Fatal: date and time first); the plain claude launcher missing is claude missing.
 func TestStartProbeOfManagedAndPlainClaude(t *testing.T) {
-	managed := &startProbe{anchor: probeID, program: "/opt/p/personad", launcher: "work", paneShell: "zsh"}
+	managed := testShellProbe(probeID, "/opt/p/personad", "work", "zsh", nil)
 	cmd := "/opt/p/personad launch work"
 	for _, line := range []string{"zsh: no such file or directory: /opt/p/personad", "dash: 1: /opt/p/personad: not found",
 		"sh: /opt/p/personad: not found"} {
-		refused, _ := managed.verdict(typed("% ", cmd)+"\n"+line+"\n% ", shellBack)
+		refused, _ := managed.Verdict(typed("% ", cmd)+"\n"+line+"\n% ", shellBack)
 		var re *rpc.Error
 		if !errors.As(refused, &re) || re.Code != proto.CodeLauncherMissing || !strings.Contains(re.Message, "cannot run /opt/p/personad") ||
 			!strings.Contains(string(re.Data), `"kind":"no_such_file"`) {
 			t.Errorf("managed, %q: %v %s", line, refused, refusalJSON(refused))
 		}
 	}
-	refused, _ := managed.verdict(typed("% ", cmd)+
+	refused, _ := managed.Verdict(typed("% ", cmd)+
 		"\n2026/11/09 02:13:19 personad launch: claude not found in PATH or the usual install locations\n% ", shellBack)
 	var re *rpc.Error
 	if !errors.As(refused, &re) || re.Code != proto.CodeClaudeMissing {
 		t.Errorf("managed without claude: %v", refused)
 	}
-	plain := &startProbe{anchor: probeID, program: "claude", launcher: "claude", paneShell: "bash"}
-	refused, _ = plain.verdict(typed("$ ", "claude")+"\nbash: claude: command not found\n$ ", shellAway)
+	plain := testShellProbe(probeID, "claude", "claude", "bash", nil)
+	refused, _ = plain.Verdict(typed("$ ", "claude")+"\nbash: claude: command not found\n$ ", shellAway)
 	if !errors.As(refused, &re) || re.Code != proto.CodeClaudeMissing {
 		t.Errorf("plain claude: %v", refused)
 	}
@@ -186,19 +187,19 @@ func refusalJSON(err error) string {
 // "where", so it is not worded or kept as the terminal's. Listed or not is asked only of a name the shell lacks.
 func TestStartProbeOfUnlistedLauncher(t *testing.T) {
 	asked := 0
-	p := &startProbe{anchor: probeID, program: "cc", launcher: "cc", paneShell: "bash", listed: func() bool { asked++; return false }}
-	refused, _ := p.verdict(typed("$ ", "cc")+"\nbash: cc: command not found\n$ ", shellBack)
+	p := testShellProbe(probeID, "cc", "cc", "bash", func() bool { asked++; return false })
+	refused, _ := p.Verdict(typed("$ ", "cc")+"\nbash: cc: command not found\n$ ", shellBack)
 	var re *rpc.Error
 	if !errors.As(refused, &re) || re.Code != proto.CodeLauncherMissing || strings.Contains(string(re.Data), `"where"`) ||
 		!strings.Contains(re.Message, "does not list that launcher") || asked != 1 {
 		t.Errorf("unlisted: %v %s (asked %d)", refused, refusalJSON(refused), asked)
 	}
-	refused, _ = p.verdict(typed("$ ", "cc")+"\ncc:2: command not found: claude\n$ ", shellBack)
+	refused, _ = p.Verdict(typed("$ ", "cc")+"\ncc:2: command not found: claude\n$ ", shellBack)
 	if !errors.As(refused, &re) || re.Code != proto.CodeClaudeMissing || !strings.Contains(string(re.Data), `"where":"terminal"`) || asked != 1 {
 		t.Errorf("claude missing asked the list: %v (asked %d)", refused, asked)
 	}
-	p.listed = func() bool { return true }
-	refused, _ = p.verdict(typed("$ ", "cc")+"\nbash: cc: command not found\n$ ", shellBack)
+	p = testShellProbe(probeID, "cc", "cc", "bash", nil)
+	refused, _ = p.Verdict(typed("$ ", "cc")+"\nbash: cc: command not found\n$ ", shellBack)
 	if !errors.As(refused, &re) || !strings.Contains(string(re.Data), `"where":"terminal"`) {
 		t.Errorf("listed: %v", refused)
 	}
@@ -207,14 +208,14 @@ func TestStartProbeOfUnlistedLauncher(t *testing.T) {
 // A tab whose shell is not known (herdr on Windows names none) and a line naming none: no shell is made up; the hub
 // says "the default shell" in the user's language (apierr.Sentence).
 func TestStartProbeOfUnknownShell(t *testing.T) {
-	if p := (&Node{}).probeFor(t.Context(), probeID, "cc", []string{"", "/bin/zsh"}); p.paneShell != "zsh" {
-		t.Errorf("paneShell %q", p.paneShell)
+	if p := (&Node{}).probeFor(t.Context(), probeID, "cc", []string{"", "/bin/zsh"}); p.PaneShell() != "zsh" {
+		t.Errorf("paneShell %q", p.PaneShell())
 	}
-	if p := (&Node{}).probeFor(t.Context(), probeID, "cc", []string{""}); p.paneShell != "" {
-		t.Errorf("paneShell %q of no shell", p.paneShell)
+	if p := (&Node{}).probeFor(t.Context(), probeID, "cc", []string{""}); p.PaneShell() != "" {
+		t.Errorf("paneShell %q of no shell", p.PaneShell())
 	}
-	p := &startProbe{anchor: probeID, program: "cc", launcher: "cc"}
-	refused, _ := p.verdict(typed("$ ", "cc")+"\ncc: command not found\n$ ", shellBack)
+	p := testShellProbe(probeID, "cc", "cc", "", nil)
+	refused, _ := p.Verdict(typed("$ ", "cc")+"\ncc: command not found\n$ ", shellBack)
 	var re *rpc.Error
 	if !errors.As(refused, &re) || strings.Contains(string(re.Data), "pane_shell") || strings.Contains(re.Message, "()") ||
 		strings.Contains(re.Message, "its shell") || !strings.HasPrefix(re.Message, "the new tab's shell has no command cc") {
@@ -225,8 +226,8 @@ func TestStartProbeOfUnknownShell(t *testing.T) {
 // The refusal says what the shell printed and where the launchers are listed, and names the tab's shell from the line
 // (else the shell the tab is thought to run).
 func TestStartProbeRefusalWords(t *testing.T) {
-	p := &startProbe{anchor: probeID, program: "cc", launcher: "cc", paneShell: "zsh"}
-	refused, _ := p.verdict(typed("$ ", "cc")+"\nbash: cc: command not found\n$ ", shellBack)
+	p := testShellProbe(probeID, "cc", "cc", "zsh", nil)
+	refused, _ := p.Verdict(typed("$ ", "cc")+"\nbash: cc: command not found\n$ ", shellBack)
 	var re *rpc.Error
 	if !errors.As(refused, &re) {
 		t.Fatalf("refused %v", refused)
@@ -237,7 +238,7 @@ func TestStartProbeRefusalWords(t *testing.T) {
 			t.Errorf("message %q lacks %q", re.Message, want)
 		}
 	}
-	refused, _ = p.verdict(typed("$ ", "cc")+"\ncc: command not found\n$ ", shellBack)
+	refused, _ = p.Verdict(typed("$ ", "cc")+"\ncc: command not found\n$ ", shellBack)
 	if !errors.As(refused, &re) || !strings.Contains(string(re.Data), `"pane_shell":"zsh"`) {
 		t.Errorf("a line naming no shell: %v %s", refused, re.Data)
 	}
@@ -247,7 +248,7 @@ func TestStartProbeRefusalWords(t *testing.T) {
 // ends the start as the English one does when it names the start's own command, and only then: another command's
 // line, a line before the command, Claude's output quoting one and a line naming no shell are not read (#6122).
 func TestStartProbeReadsLocalizedLines(t *testing.T) {
-	p := &startProbe{anchor: probeID, program: "cc", launcher: "cc", paneShell: "zsh"}
+	p := testShellProbe(probeID, "cc", "cc", "zsh", nil)
 	for _, tc := range []struct{ name, line, shell string }{
 		{"zh_CN", "bash: 行 1: cc: 未找到命令", "bash"},
 		{"zh_CN exec", "bash: 第 1 行：exec: cc: 未找到", "bash"},
@@ -259,7 +260,7 @@ func TestStartProbeReadsLocalizedLines(t *testing.T) {
 		{"the word last", "fish: 未知命令：cc", "fish"},
 		{"the word inside another part", "fish: 未知命令「cc」: x", ""},
 	} {
-		refused, other := p.verdict(typed("$ ", "cc")+"\n"+tc.line+"\n$ ", shellBack)
+		refused, other := p.Verdict(typed("$ ", "cc")+"\n"+tc.line+"\n$ ", shellBack)
 		var re *rpc.Error
 		if tc.shell == "" {
 			if refused != nil || other != "" {
@@ -275,27 +276,28 @@ func TestStartProbeReadsLocalizedLines(t *testing.T) {
 	}
 	// A managed launcher's personad that is not there (glibc's zh_CN error), claude missing in the launcher, and the
 	// start file itself refused, each in Chinese.
-	managed := &startProbe{anchor: probeID, program: "/opt/p/personad", launcher: "work", paneShell: "bash"}
-	refused, _ := managed.verdict(typed("$ ", "/opt/p/personad launch work")+"\nbash: /opt/p/personad: 没有那个文件或目录\n$ ", shellBack)
+	managed := testShellProbe(probeID, "/opt/p/personad", "work", "bash", nil)
+	refused, _ := managed.Verdict(typed("$ ", "/opt/p/personad launch work")+"\nbash: /opt/p/personad: 没有那个文件或目录\n$ ", shellBack)
 	if !strings.Contains(refusalJSON(refused), `"kind":"no_such_file"`) {
 		t.Errorf("managed: %v %s", refused, refusalJSON(refused))
 	}
-	refused, _ = p.verdict(typed("$ ", "cc")+"\nbash: claude: 未找到命令\n$ ", shellBack)
+	refused, _ = p.Verdict(typed("$ ", "cc")+"\nbash: claude: 未找到命令\n$ ", shellBack)
 	var re *rpc.Error
 	if !errors.As(refused, &re) || re.Code != proto.CodeClaudeMissing {
 		t.Errorf("claude missing: %v", refused)
 	}
-	if refused, _ = p.verdict(typed("$ ", "cc")+"\nbash: claude: 未找到命令\n", shellAway); refused != nil {
+	if refused, _ = p.Verdict(typed("$ ", "cc")+"\nbash: claude: 未找到命令\n", shellAway); refused != nil {
 		t.Errorf("claude missing while the launcher goes on: %v", refused)
 	}
 	const file = "/home/u/.persona/agent-start-1.sh"
-	start := &startProbe{anchor: probeID, program: "cc", launcher: "cc", startFile: file, firstWord: "."}
-	refused, _ = start.verdict("$ '"+file+"' && true '"+probeID+"'\nbash: "+file+": 权限不够\n$ ", shellBack)
-	var r *startLineRejected
+	start := testShellProbe(probeID, "cc", "cc", "", nil)
+	start.TypedLine(file, ".")
+	refused, _ = start.Verdict("$ '"+file+"' && true '"+probeID+"'\nbash: "+file+": 权限不够\n$ ", shellBack)
+	var r *claude.LineRejected
 	if !errors.As(refused, &r) {
 		t.Errorf("start file refused: %v", refused)
 	}
-	refused, _ = start.verdict("$ . '"+file+"' && true '"+probeID+"'\n"+file+": 行 3: cc: 未找到命令\n$ ", shellBack)
+	refused, _ = start.Verdict("$ . '"+file+"' && true '"+probeID+"'\n"+file+": 行 3: cc: 未找到命令\n$ ", shellBack)
 	if !errors.As(refused, &re) || re.Code != proto.CodeLauncherMissing {
 		t.Errorf("a line the start file prefixes: %v", refused)
 	}
@@ -307,7 +309,7 @@ func TestStartProbeReadsLocalizedLines(t *testing.T) {
 		{"no shell in front", typed("$ ", "cc") + "\nerror: cc: 未找到命令\n"},
 		{"the word alone", typed("$ ", "cc") + "\nbash: cc\n"},
 	} {
-		if refused, other := p.verdict(tc.screen, shellBack); refused != nil || other != "" {
+		if refused, other := p.Verdict(tc.screen, shellBack); refused != nil || other != "" {
 			t.Errorf("%s: refused %v, other %q", tc.name, refused, other)
 		}
 	}
@@ -319,7 +321,9 @@ func TestStartProbeReadsLocalizedLines(t *testing.T) {
 func TestStartProbeSeesARejectedLine(t *testing.T) {
 	const id, file = "0b7c1e52-3a4d-4f6e-8a9b-1c2d3e4f5a6b", "/home/me/.persona/agent-start-123.sh"
 	probe := func(firstWord string) *startProbe {
-		return &startProbe{anchor: id, program: "cc", launcher: "cc", startFile: file, firstWord: firstWord}
+		p := testShellProbe(id, "cc", "cc", "", nil)
+		p.TypedLine(file, firstWord)
+		return p
 	}
 	back := func() bool { return true }
 	for _, tc := range []struct {
@@ -336,15 +340,15 @@ func TestStartProbeSeesARejectedLine(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := probe(tc.firstWord)
-			refused, _ := p.verdict(tc.screen, back)
+			refused, _ := p.Verdict(tc.screen, back)
 			got := ""
-			var r *startLineRejected
+			var r *claude.LineRejected
 			if errors.As(refused, &r) {
-				got = r.line
+				got = r.Line()
 			} else if refused != nil {
 				t.Fatalf("refused otherwise: %v", refused)
 			} else {
-				got = p.rejectedLine(tc.screen)
+				got = p.RejectedLine(tc.screen)
 			}
 			if got != tc.rejected {
 				t.Errorf("rejected %q, want %q", got, tc.rejected)
@@ -354,8 +358,12 @@ func TestStartProbeSeesARejectedLine(t *testing.T) {
 }
 
 func TestStartVerdictReadsAMissingLocalProgram(t *testing.T) {
-	p, screen := &startProbe{anchor: probeID, launcher: "mycc"}, typed("$ ", "launch mycc")+"\n"+nodekit.LocalProgramLine("mycc", "gone", errors.New("not found"))+"\n$ "
-	if refused, _ := p.verdict(screen, shellBack); !mayHaveShellMiss(screen) || runtimeextras.RPCCode(refused) != proto.CodeLauncherMissing {
+	p, screen := testShellProbe(probeID, "", "mycc", "", nil), typed("$ ", "launch mycc")+"\n"+nodekit.LocalProgramLine("mycc", "gone", errors.New("not found"))+"\n$ "
+	if refused, _ := p.Verdict(screen, shellBack); !nodekit.MayHaveShellMiss(screen) || runtimeextras.RPCCode(refused) != proto.CodeLauncherMissing {
 		t.Fatalf("refused %v", refused)
 	}
+}
+
+func testShellProbe(anchor, program, launcher, shell string, listed func() bool) *startProbe {
+	return newStartProbe(anchor, program, launcher, []string{shell}, listed)
 }

@@ -35,10 +35,10 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	if failure := launchers.ValidateCheck(ctx, name, model, n.runtimeOf(name) != nil); failure.Error != "" {
 		return failure
 	}
-	if isDesktopLauncher(name) { // nothing of its own to run: the app's session runs on the app's settings
+	if desktopLauncher(name) { // nothing of its own to run: the app's session runs on the app's settings
 		return proto.LauncherCheck{Agent: "claude", Error: desktop.DesktopCheckMsg}
 	}
-	if isCodexAppLauncher(name) {
+	if codexAppLauncher(name) {
 		return proto.LauncherCheck{Agent: "codex", Error: codexAppCheckMsg}
 	}
 	plan, planErr := n.launcherResolver(name).Plan(ctx, proto.Launcher{Name: name}, launchers.Purpose(ctx))
@@ -204,7 +204,7 @@ func (n *Node) agyNativeNotLoggedIn(ctx context.Context) bool {
 	if _, managed := n.managed.Catalog(agyAgent); managed {
 		return false
 	}
-	n.ensureLaunchersLoaded(ctx)
+	n.EnsureLaunchersLoaded(ctx)
 	return n.launcherConfig().AgyNativeNotLoggedIn(agyRuntimeGOOS)
 }
 
@@ -235,7 +235,7 @@ func (n *Node) assistantCheckFor(ctx context.Context, launcher string, o launche
 	// Its personad mcp names the check's directory, no conversation of the assistant's: the node answers its tool
 	// list as an Agent's, which loads every Persona tool, while Claude Code still defers its own built-ins.
 	id := filepath.Base(dir)
-	flags, _ := n.claudeAssistantMCPFlags(id, dir, "", n.assistantOrigin(id) == originInbox, n.assistantState.mcpMounts.Get(dir), false)
+	flags, _ := n.claudeAssistantMCPFlags(id, dir, "", n.assistantOrigin(id) == originInbox, n.processes.MCPMounts(dir), false)
 	check, err := launchers.NewAssistantCheck(o.effort, configDir, configPath, flags)
 	if err != nil {
 		return launchers.AssistantCheck{}, err

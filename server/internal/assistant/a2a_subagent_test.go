@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -364,7 +366,7 @@ func TestSubagentCheckedWarmRefreshZeroQueriesAndPerMachinePrune(t *testing.T) {
 	s, _, st, _, _ := memA2AFixture(t)
 	// Seed one known A2A subagent on mac.
 	body, _ := json.Marshal(a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}})
-	if _, err := st.A2ACreate(ctx, db.A2ARow{
+	if _, err := st.A2ACreate(ctx, assistantwire.A2ARow{
 		ID: "task-warm-1", Owner: "mac/lead", Request: "req-warm-1", Context: "ctx-warm-1",
 		SourceMachine: "mac", SourceSession: "lead", TargetMachine: "mac", TargetSession: "sub-1",
 		State: a2ahop.Working, Body: body,
@@ -493,7 +495,7 @@ func TestLegacySpawnedSubagentLoadsWithoutInitializingTodos(t *testing.T) {
 	}
 
 	// 2. Next call recovers both cross-machine and same-machine task_spawn provenance directly
-	// without calling ListTodos or marking s.todos.loaded.
+	// without calling ListTodos or marking s.book().Loaded().
 	st.agentsMu.Lock()
 	st.agentsErr = nil
 	st.agentsMu.Unlock()
@@ -511,9 +513,7 @@ func TestLegacySpawnedSubagentLoadsWithoutInitializingTodos(t *testing.T) {
 		localRows[0].SubagentOrigin() != proto.SubagentOriginSpawned {
 		t.Fatalf("same-machine task_spawn provenance wrong: %+v %+v", localRows[0], localRows[0].Hierarchy)
 	}
-	s.todos.mu.RLock()
-	todosLoaded := s.todos.loaded
-	s.todos.mu.RUnlock()
+	todosLoaded := s.book().Loaded()
 	st.agentsMu.Lock()
 	listTodosHit := st.listTodosHit
 	st.agentsMu.Unlock()
@@ -530,12 +530,9 @@ func TestLegacySpawnedSubagentLoadsWithoutInitializingTodos(t *testing.T) {
 		},
 	}
 	s2 := New(Options{Hub: newFakeHub(), Store: func() Store { return st2 }, Logf: testLogf(t)})
-	s2.todos.mu.Lock()
-	s2.todos.loaded = true
-	s2.todos.todos = map[string]*Todo{
-		"t2": {ID: "t2", Agents: []TodoAgent{{MachineID: "box", SessionID: "mem-spawn", Source: sourceSpawned, Via: "mac/lead"}}},
-	}
-	s2.todos.mu.Unlock()
+	replaceTodoRowsForTest(s2, map[string]*todobook.Todo{
+		"t2": {ID: "t2", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "mem-spawn", Source: sourceSpawned, Via: "mac/lead"}}},
+	})
 	memRows := []proto.Session{{MachineID: "box", SessionID: "mem-spawn", Status: proto.StatusWorking}}
 	s2.decorateSubagents(ctx, "box", memRows)
 	if !memRows[0].IsSubagent || memRows[0].ParentSessionID != "lead" || memRows[0].ParentMachineID() != "mac" ||
@@ -576,14 +573,14 @@ func archivedSubagentCacheFixture(tb testing.TB, liveCount, listedArchCount, tai
 		MachineID: "mac", SessionID: "sub-1",
 		Agent: "claude", Cwd: "/code/app", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: at,
 	})
-	records := map[string]agentArchive{}
+	records := map[string]archiveread.Record{}
 	for i := range listedArchCount {
 		sess := proto.Session{
 			MachineID: "mac", SessionID: fmt.Sprintf("listed-arch-%03d", i),
 			Agent: "claude", Cwd: "/code/app", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: at,
 		}
 		rows = append(rows, sess)
-		records[runtimeListID("mac", sess.SessionID)] = agentArchive{
+		records[archiveread.RuntimeListID("mac", sess.SessionID)] = archiveread.Record{
 			Session: archiveread.KeepSession(archiveread.Snapshot(sess)), Archived: true, ChangedAt: at.Add(time.Hour),
 		}
 	}
@@ -592,7 +589,7 @@ func archivedSubagentCacheFixture(tb testing.TB, liveCount, listedArchCount, tai
 			MachineID: "mac", SessionID: fmt.Sprintf("tail-arch-%03d", i),
 			Agent: "codex", Cwd: "/code/app", Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: at.Add(-48 * time.Hour),
 		}
-		records[runtimeListID("mac", sess.SessionID)] = agentArchive{
+		records[archiveread.RuntimeListID("mac", sess.SessionID)] = archiveread.Record{
 			Session: archiveread.KeepSession(archiveread.Snapshot(sess)), Archived: true, ChangedAt: at.Add(-24 * time.Hour),
 		}
 	}
@@ -600,14 +597,14 @@ func archivedSubagentCacheFixture(tb testing.TB, liveCount, listedArchCount, tai
 		MachineID: "mac", SessionID: "tail-restored-1",
 		Agent: "codex", Cwd: "/code/app", Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: at.Add(-24 * time.Hour),
 	}
-	records[runtimeListID("mac", restoredSess.SessionID)] = agentArchive{
+	records[archiveread.RuntimeListID("mac", restoredSess.SessionID)] = archiveread.Record{
 		Session: archiveread.KeepSession(archiveread.Snapshot(restoredSess)), Archived: false, ChangedAt: at.Add(-12 * time.Hour),
 	}
-	if err := st.PutSetting(ctx, agentArchivesKey, records); err != nil {
+	if err := st.PutSetting(ctx, agentarchive.SettingKey, records); err != nil {
 		tb.Fatal(err)
 	}
 	body, _ := json.Marshal(a2ahop.Body{Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true}})
-	if _, err := st.A2ACreate(ctx, db.A2ARow{
+	if _, err := st.A2ACreate(ctx, assistantwire.A2ARow{
 		ID: "task-arch-cache-1", Owner: "mac/live-000", Request: "req-arch-cache-1", Context: "ctx-arch-cache-1",
 		SourceMachine: "mac", SourceSession: "live-000", TargetMachine: "mac", TargetSession: "sub-1",
 		State: a2ahop.Working, Body: body,
@@ -630,8 +627,8 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 
 	// Add a cross-machine archived row on mac referencing box so we verify decoratedApart
 	// retains it in cache without pulling it into crossParents or foldMeta.
-	var records map[string]agentArchive
-	if _, err := st.Setting(ctx, agentArchivesKey, &records); err != nil {
+	var records map[string]archiveread.Record
+	if _, err := st.Setting(ctx, agentarchive.SettingKey, &records); err != nil {
 		t.Fatal(err)
 	}
 	crossArch := proto.Session{
@@ -642,10 +639,10 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 	}
 	crossArch.SetSubagentProvenance("box", "task-cross-arch", proto.SubagentOriginA2A)
 	rows = append(rows, crossArch)
-	records[runtimeListID("mac", crossArch.SessionID)] = agentArchive{
+	records[archiveread.RuntimeListID("mac", crossArch.SessionID)] = archiveread.Record{
 		Session: archiveread.KeepSession(archiveread.Snapshot(crossArch)), Archived: true, ChangedAt: crossArch.UpdatedAt.Add(time.Hour),
 	}
-	if err := st.PutSetting(ctx, agentArchivesKey, records); err != nil {
+	if err := st.PutSetting(ctx, agentarchive.SettingKey, records); err != nil {
 		t.Fatal(err)
 	}
 	d.setSessions("mac", rows)
@@ -654,14 +651,14 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 	s.decorateSubagents(ctx, "box", []proto.Session{{MachineID: "box", SessionID: "box-live-1", Status: proto.StatusIdle}})
 
 	// Cold pass: publish (decoratedApart) then live refresh (decoratedInto).
-	shown, archived, _ := s.decoratedApart("mac", s.archiveMark())
+	shown, archived, _ := s.decoratedApart("mac", s.archives().Mark())
 	for _, row := range shown {
 		if row.Archived && !row.Assistant {
 			t.Fatalf("decoratedApart leaked archived row %s into shown", row.SessionID)
 		}
 	}
-	if len(archived.Rows) != 3 || len(archived.Keys) != 3 {
-		t.Fatalf("archived partition = %d rows / %d keys, want 3 / 3", len(archived.Rows), len(archived.Keys))
+	if len(archived.Rows()) != 3 || archived.TailLen() != 3 {
+		t.Fatalf("archived partition = %d rows / %d keys, want 3 / 3", len(archived.Rows()), archived.TailLen())
 	}
 	// Archived cross-machine row must NOT enter foldMeta or crossParents during decoratedApart.
 	hasCrossParent := len(s.fleet.foldBook.CrossParents("mac")) > 0
@@ -731,20 +728,22 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 	}
 
 	// Removing an archived record from storage prunes it on the next decoratedApart pass.
-	delete(records, runtimeListID("mac", "tail-arch-002"))
-	if err := st.PutSetting(ctx, agentArchivesKey, records); err != nil {
+	delete(records, archiveread.RuntimeListID("mac", "tail-arch-002"))
+	if err := st.PutSetting(ctx, agentarchive.SettingKey, records); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.agentArchives.lock(ctx); err != nil {
-		t.Fatal(err)
+	// Prime the checked cache on a fresh manager before its first archive read.
+	cold, dev, _, _ := archivedSubagentCacheFixture(t, 3, 2, 3)
+	cold.setStore(func() Store { return st })
+	dev.setSessions("mac", prunedRows)
+	cold.decorateSubagents(ctx, "mac", []proto.Session{{MachineID: "mac", SessionID: "tail-arch-002"}, {MachineID: "mac", SessionID: "tail-arch-000"}})
+	if !subagentChecked(cold, "mac", "tail-arch-002") || !subagentChecked(cold, "mac", "tail-arch-000") {
+		t.Fatal("archive tail cache not primed")
 	}
-	s.agentArchives.loaded = false
-	s.agentArchives.tails = nil
-	s.agentArchives.unlock()
-	s.publishList("mac")
+	cold.publishList("mac")
 
-	hasRemovedTailArch := subagentChecked(s, "mac", "tail-arch-002")
-	stillHasTailArch := subagentChecked(s, "mac", "tail-arch-000")
+	hasRemovedTailArch := subagentChecked(cold, "mac", "tail-arch-002")
+	stillHasTailArch := subagentChecked(cold, "mac", "tail-arch-000")
 	if hasRemovedTailArch || !stillHasTailArch {
 		t.Fatalf("removed archive tail entry prune mismatch: removed=%v kept=%v", hasRemovedTailArch, stillHasTailArch)
 	}
@@ -778,7 +777,7 @@ func TestInterruptConvergesWaitingA2ATask(t *testing.T) {
 	s, h, st, parent, peer := memA2AFixture(t)
 	ctx := t.Context()
 	task := &a2ahop.Task{
-		A2ARow:   db.A2ARow{ID: randomHex(16), Owner: parent.Owner, Request: "req-interrupt-converge", Context: randomHex(16), TargetMachine: peer.Machine, TargetSession: peer.Session, SourceMachine: parent.Ref.Machine, SourceSession: parent.Ref.Session},
+		A2ARow:   assistantwire.A2ARow{ID: randomHex(16), Owner: parent.Owner, Request: "req-interrupt-converge", Context: randomHex(16), TargetMachine: peer.Machine, TargetSession: peer.Session, SourceMachine: parent.Ref.Machine, SourceSession: parent.Ref.Session},
 		TaskBody: a2ahop.Body{Wake: true, Launch: &a2ahop.Launch{CWD: "/code/app", Subagent: true, Pending: false}},
 	}
 	task.Append(a2ahop.Event{ID: "m1", Kind: "message", Text: "do the work", State: "submitted", Delivery: relaypriority.A2ADelivered})

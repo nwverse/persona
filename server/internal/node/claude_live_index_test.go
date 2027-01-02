@@ -4,6 +4,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 
 	"context"
 	"os"
@@ -25,7 +26,7 @@ func TestSessionListIdleClaudeSharesListPass(t *testing.T) {
 	usageTempRootsAre(t, home)
 	n := &Node{
 		home: home, dir: t.TempDir(), panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), panePIDs: map[string]panePID{},
-		hooks: newHookTurns(), runtimes: newRuntimeDir(), state: newRecords(),
+		flow: hooks.NewState(hooks.NewTurns(canBypassHook)), runtimes: newRuntimeDir(), state: newRecords(),
 	}
 	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 	var roots []string
@@ -42,11 +43,11 @@ func TestSessionListIdleClaudeSharesListPass(t *testing.T) {
 	testSeedFound(n, roots)
 	testSeedByPID(n, byPID)
 
-	_ = n.sessionListIn(context.Background(), false, n.newPollRound()) // warm offline cache
+	_ = n.BuildRows(context.Background(), false, n.newPollRound()) // warm offline cache
 	var probes atomic.Int64
 	n.dirProbes.SetEval(func(d string) (string, bool) { probes.Add(1); return localpath.ProbeDirectory(d) })
 	n.projectGlobs.Store(0)
-	_ = n.sessionListIn(context.Background(), false, n.newPollRound())
+	_ = n.BuildRows(context.Background(), false, n.newPollRound())
 	if got := n.projectGlobs.Load(); got != 0 || probes.Load() > 16 {
 		t.Fatalf("warm sessionListIn projectGlobs=%d probes=%d, want 0 and <=16", got, probes.Load())
 	}

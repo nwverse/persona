@@ -399,8 +399,8 @@ func TestStartDefaultsPolicyOnlyWhereItsRuleMatches(t *testing.T) {
 	}
 	// The specialized manual-leader topology still matches. Its worker takes the leader conversation's class from the
 	// parent task's ledger, rather than from the new-plan default (#5732).
-	putTodo(s, Todo{ID: "todo_leader_defaults", Title: "L", Supervision: &Supervision{Supervisor: "lead1"},
-		Agents: []TodoAgent{{MachineID: "server", SessionID: "lead1", Source: sourceLeader, Agent: "claude"}}})
+	putTodo(s, todobook.Todo{ID: "todo_leader_defaults", Title: "L", Supervision: &todobook.Supervision{Supervisor: "lead1"},
+		Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "lead1", Source: sourceLeader, Agent: "claude"}}})
 	worker := PlanTask{Title: "W", Prompt: "fix it", Machine: "box", Cwd: "/code/app", Permission: "bypassPermissions",
 		DoneWhen: []string{"CI is green"}, ExpectMinutes: 30, Parent: "todo_leader_defaults"}
 	if _, _, err := s.startTaskAgent(ctx, &worker, false); err != nil {
@@ -704,16 +704,16 @@ func TestStartDefaultsRoleAndLeaderWorkerFacts(t *testing.T) {
 
 	// The leader's own task, supervised by the leader conversation, with its coding agent (the session a worker's
 	// parent lookup resolves) already running.
-	putTodo(s, Todo{ID: "todo_leader", Title: "L",
-		Supervision: &Supervision{Supervisor: "lead1"},
-		Agents:      []TodoAgent{{MachineID: "server", SessionID: "lead1", Source: sourceLeader, Agent: "claude"}}})
+	putTodo(s, todobook.Todo{ID: "todo_leader", Title: "L",
+		Supervision: &todobook.Supervision{Supervisor: "lead1"},
+		Agents:      []todobook.TodoAgent{{MachineID: "server", SessionID: "lead1", Source: sourceLeader, Agent: "claude"}}})
 
 	// A task leader the main conversation hands out: role leader, followed up by the leader conversation.
 	leader := PlanTask{Title: "L", Prompt: "lead the work", Machine: "box", Cwd: "/code/app", Role: roleLeader,
 		Permission: "bypassPermissions", DoneWhen: []string{"the worker finishes"}, ExpectMinutes: 30,
 		Supervisor: "lead1", TodoID: "todo_leader2"}
-	putTodo(s, Todo{ID: "todo_leader2", Title: "L", Supervision: &Supervision{Supervisor: "lead1"},
-		Agents: []TodoAgent{{MachineID: "server", SessionID: "lead1", Source: sourceLeader, Agent: "claude"}}})
+	putTodo(s, todobook.Todo{ID: "todo_leader2", Title: "L", Supervision: &todobook.Supervision{Supervisor: "lead1"},
+		Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "lead1", Source: sourceLeader, Agent: "claude"}}})
 	if _, _, err := s.startTaskAgent(ctx, &leader, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1159,7 +1159,7 @@ func TestCodexTerminalFallbackNotedOnTaskOnly(t *testing.T) {
 			task := defaultsTask()
 			task.Launcher, task.Effort, task.Permission, task.Readonly, task.TodoID = "cx", "high", tc.permission, tc.readonly, "todo_effort"
 			task.normalizeReadonlyPermission()
-			putTodo(s, Todo{ID: task.TodoID, Origin: "owner", Supervision: &Supervision{Supervisor: "supervisor"}})
+			putTodo(s, todobook.Todo{ID: task.TodoID, Origin: "owner", Supervision: &todobook.Supervision{Supervisor: "supervisor"}})
 			// The second start is a retry of the same task: it adds no second note.
 			for range 2 {
 				if _, _, err := s.startTaskAgent(t.Context(), &task, false); err != nil {
@@ -1201,7 +1201,7 @@ func TestCodexTerminalFallbackNoteFollowsStoredCard(t *testing.T) {
 			codexFallsBack(f, failure)
 			task := defaultsTask()
 			task.Launcher, task.Effort, task.Permission, task.TodoID, task.Why = "cx", "high", "default", "todo_card", "Least busy"
-			putTodo(s, Todo{ID: task.TodoID, Origin: "owner"})
+			putTodo(s, todobook.Todo{ID: task.TodoID, Origin: "owner"})
 			if err := s.savePlan(ctx, &TaskPlan{ID: "plan_card", Conversation: "owner", State: planStarted, Tasks: []PlanTask{task}}); err != nil {
 				t.Fatal(err)
 			}
@@ -1277,9 +1277,9 @@ func TestCodexFallbackKeepsAgentResult(t *testing.T) {
 	ctx := t.Context()
 	s, f := newTaskService(t)
 	at := time.Now().UTC().Add(-time.Minute)
-	todo := Todo{ID: "todo_effort", Origin: "task_owner", CreatedAt: at, UpdatedAt: at,
-		Agents:      []TodoAgent{{MachineID: "box", SessionID: "worker"}},
-		Supervision: &Supervision{Supervisor: "task_supervisor"}}
+	todo := todobook.Todo{ID: "todo_effort", Origin: "task_owner", CreatedAt: at, UpdatedAt: at,
+		Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "worker"}},
+		Supervision: &todobook.Supervision{Supervisor: "task_supervisor"}}
 	putTodo(s, todo)
 	params := map[string]any{"effort": "high"}
 	calls := 0
@@ -1295,7 +1295,7 @@ func TestCodexFallbackKeepsAgentResult(t *testing.T) {
 		t.Fatalf("starts=%d, asks=%d, err=%v", calls, asks, err)
 	}
 	assertNoFeedNotice(t, s, todo.Origin, todo.Supervision.Supervisor)
-	if got, _ := s.todoNow(todo.ID); got.Supervision.Progress != nil {
+	if got, _ := s.book().Now(todo.ID); got.Supervision.Progress != nil {
 		t.Errorf("startup notice became Agent progress: %+v", got.Supervision.Progress)
 	}
 
@@ -1319,18 +1319,18 @@ func TestCodexFallbackKeepsAgentResult(t *testing.T) {
 	// reaches the owner's verification, an older progress report yields to the final reply.
 	const progress = "Checking the export."
 	f.sessions["box"][0].State = proto.StateWorking
-	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: progress, At: at.Add(10 * time.Second)})
+	s.noteProgress(ctx, todo.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportProgress, Text: progress, At: at.Add(10 * time.Second)})
 	assertSnapshot(progress)
 	f.sessions["box"][0].State = proto.StateUnread
-	todo, _ = s.todoNow(todo.ID)
+	todo, _ = s.book().Now(todo.ID)
 	todo.Supervision.State = todobook.ReviewUserCheck
-	todo.Supervision.Reviews = []TaskReview{{At: replyAt, Verdict: todobook.ReviewAccepted, UserCheck: true}}
+	todo.Supervision.Reviews = []todobook.TaskReview{{At: replyAt, Verdict: todobook.ReviewAccepted, UserCheck: true}}
 	putTodo(s, todo)
 	assertSnapshot("")
 
 	// A real progress report that arrives after the session's last reply is not hidden by the stale text.
 	const laterProgress = "Rechecking the export checksums."
-	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: laterProgress, At: replyAt.Add(15 * time.Second)})
+	s.noteProgress(ctx, todo.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportProgress, Text: laterProgress, At: replyAt.Add(15 * time.Second)})
 	assertSnapshot(laterProgress)
 
 	// Once a newer session reply lands after that progress report, the reply wins again.
@@ -1338,7 +1338,7 @@ func TestCodexFallbackKeepsAgentResult(t *testing.T) {
 	assertSnapshot("")
 
 	const conclusion = "Verified the export against the source."
-	s.noteProgress(ctx, todo.ID, TaskProgress{Kind: supervisequeue.UpReportDone, Text: conclusion, At: replyAt.Add(40 * time.Second)})
+	s.noteProgress(ctx, todo.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportDone, Text: conclusion, At: replyAt.Add(40 * time.Second)})
 	assertSnapshot(conclusion)
 }
 
@@ -1349,12 +1349,12 @@ func TestLegacyCodexFallbackProgressIgnored(t *testing.T) {
 			s, f := newTaskService(t)
 			at := time.Now().UTC().Add(-time.Minute)
 			text := i18n.T(lang, "assistant-tasks.codex_effort_terminal")
-			legacy := Todo{
+			legacy := todobook.Todo{
 				ID: "todo_legacy_progress", Origin: "owner", CreatedAt: at, UpdatedAt: at,
-				Agents: []TodoAgent{{MachineID: "box", SessionID: "worker"}},
-				Supervision: &Supervision{
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "worker"}},
+				Supervision: &todobook.Supervision{
 					Supervisor: "owner",
-					Progress:   &TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, At: at.Add(30 * time.Second)},
+					Progress:   &todobook.TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, At: at.Add(30 * time.Second)},
 				},
 			}
 			// Even while working with empty LastText and a newer progress timestamp, the legacy startup notice
@@ -1364,17 +1364,17 @@ func TestLegacyCodexFallbackProgressIgnored(t *testing.T) {
 			}
 			putTodo(s, legacy)
 			f.sessions["box"] = []proto.Session{{MachineID: "box", SessionID: "worker", State: proto.StateWorking, UpdatedAt: at}}
-			if got, ok := s.todoNow(legacy.ID); !ok || got.Supervision == nil || got.Supervision.Progress != nil {
+			if got, ok := s.book().Now(legacy.ID); !ok || got.Supervision == nil || got.Supervision.Progress != nil {
 				t.Fatalf("todoNow kept legacy startup progress: ok=%v sup=%+v", ok, got.Supervision)
 			}
 			rows := s.snapshotTasks(ctx, "")
 			if len(rows) != 1 || rows[0].Reported != nil {
 				t.Fatalf("snapshotTasks surfaced legacy startup progress: %+v", rows)
 			}
-			if s.noteProgress(ctx, legacy.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, At: at.Add(40 * time.Second)}) {
+			if s.noteProgress(ctx, legacy.ID, todobook.TaskProgress{Kind: supervisequeue.UpReportProgress, Text: text, At: at.Add(40 * time.Second)}) {
 				t.Fatal("noteProgress accepted legacy startup notice")
 			}
-			if got, _ := s.todoNow(legacy.ID); got.Supervision.Progress != nil {
+			if got, _ := s.book().Now(legacy.ID); got.Supervision.Progress != nil {
 				t.Fatalf("noteProgress stored legacy startup notice: %+v", got.Supervision.Progress)
 			}
 		})
@@ -1386,7 +1386,7 @@ func TestStoredCodexFallbackRowsLeaveConversation(t *testing.T) {
 		t.Run(string(lang), func(t *testing.T) {
 			ctx := t.Context()
 			s, _ := newTaskService(t)
-			todo := Todo{ID: "todo_effort", Origin: "owner"}
+			todo := todobook.Todo{ID: "todo_effort", Origin: "owner"}
 			putTodo(s, todo)
 			text := i18n.T(lang, "assistant-tasks.codex_effort_terminal")
 			keepFeed(t, s, todo.Origin, feedReport, todo.ID, reportBody{Kind: supervisequeue.UpReportProgress, Text: text}, time.Now())
@@ -1481,16 +1481,16 @@ func TestStartDefaultsDirectionAndProjectMatching(t *testing.T) {
 		t.Fatalf("PUT directions/projects: %d %s", code, got)
 	}
 
-	todos := []Todo{
-		{ID: "t_arch", Title: "Core", Supervision: &Supervision{Supervisor: "lead-arch"}},
-		{ID: "t_docs", Title: "Docs", Supervision: &Supervision{Supervisor: "lead-docs"}},
-		{ID: "t_cjk", Title: "Post", Project: "社群运营", Supervision: &Supervision{Supervisor: "conv1"}},
-		{ID: "t_plain", Title: "lead-arch docs-site", Supervision: &Supervision{Supervisor: "conv1"}},
-		{ID: "t_xfer", Title: "Moved", DirectionID: "lead-arch", Origin: "lead-arch", Supervision: &Supervision{Supervisor: "conv1"}},
-		{ID: "t_ended", Title: "Ended", Supervision: &Supervision{Supervisor: "lead-ended"}},
-		{ID: "t_over", Title: "Override", Project: "docs-site", Supervision: &Supervision{Supervisor: "lead-arch"}},
-		{ID: "t_tl", Title: "TL", Supervision: &Supervision{Supervisor: "lead-docs"}, Agents: []TodoAgent{{MachineID: "box", SessionID: "tl-1", Source: sourceLeader}}},
-		{ID: "t_tlw", Title: "W", Supervision: &Supervision{Supervisor: leaderRef("box", "tl-1")}},
+	todos := []todobook.Todo{
+		{ID: "t_arch", Title: "Core", Supervision: &todobook.Supervision{Supervisor: "lead-arch"}},
+		{ID: "t_docs", Title: "Docs", Supervision: &todobook.Supervision{Supervisor: "lead-docs"}},
+		{ID: "t_cjk", Title: "Post", Project: "社群运营", Supervision: &todobook.Supervision{Supervisor: "conv1"}},
+		{ID: "t_plain", Title: "lead-arch docs-site", Supervision: &todobook.Supervision{Supervisor: "conv1"}},
+		{ID: "t_xfer", Title: "Moved", DirectionID: "lead-arch", Origin: "lead-arch", Supervision: &todobook.Supervision{Supervisor: "conv1"}},
+		{ID: "t_ended", Title: "Ended", Supervision: &todobook.Supervision{Supervisor: "lead-ended"}},
+		{ID: "t_over", Title: "Override", Project: "docs-site", Supervision: &todobook.Supervision{Supervisor: "lead-arch"}},
+		{ID: "t_tl", Title: "TL", Supervision: &todobook.Supervision{Supervisor: "lead-docs"}, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "tl-1", Source: sourceLeader}}},
+		{ID: "t_tlw", Title: "W", Supervision: &todobook.Supervision{Supervisor: leaderRef("box", "tl-1")}},
 	}
 	for _, td := range todos {
 		putTodo(s, td)

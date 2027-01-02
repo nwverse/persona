@@ -12,7 +12,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -40,7 +43,7 @@ func taskTerminalFixture(t *testing.T) (*Node, *fakeHerdr, devicewire.TaskTermin
 		t.Skip("the platform does not expose a process start identity")
 	}
 	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, Pane: target.PaneID})
-	n.bindPaneSeen(target.PaneID, sidA, time.Now)
+	n.BindPaneSeen(target.PaneID, sidA, time.Now)
 	f.reply("session.snapshot", taskTerminalSnapshot(target, cwd, "eligible"))
 	taskTerminalForeground(f, target.PID)
 	f.setScreen(target.PaneID, "Fixture finished.\n\n❯ \n")
@@ -101,7 +104,7 @@ func staysBound(t *testing.T, n *Node, pane string, grants ...string) {
 	if st, _ := recordtest.Get(n.state, sidA); boundTo(n, pane) != sidA || st.Pane != pane || st.ReclaimedHerdr {
 		t.Fatalf("%s is bound to %q, record in %q, reclaimed: %v", pane, boundTo(n, pane), st.Pane, st.ReclaimedHerdr)
 	}
-	if slices.ContainsFunc(grants, func(grant string) bool { return !n.readonlyReports.Make().Has(grant) }) {
+	if slices.ContainsFunc(grants, func(grant string) bool { return !n.reportGrants.Make().Has(grant) }) {
 		t.Fatalf("%s lost its grant with the close", pane)
 	}
 }
@@ -169,10 +172,10 @@ func TestTaskTerminalCloseRefusesUnsafeState(t *testing.T) {
 				f.setScreen(target.PaneID, "❯ Owner draft")
 			case "viewer":
 				n.mu.Lock()
-				n.terms.Set(panePrefix+target.PaneID, &termStream{})
+				n.terms.Set(scan.PanePrefix+target.PaneID, &termStream{})
 				n.mu.Unlock()
 			case "rebound":
-				n.bindPaneSeen(target.PaneID, sidB, time.Now)
+				n.BindPaneSeen(target.PaneID, sidB, time.Now)
 			case "input in flight":
 				defer n.execution().Writes().Take(sidA)()
 			case "resume under way":
@@ -180,7 +183,7 @@ func TestTaskTerminalCloseRefusesUnsafeState(t *testing.T) {
 			case "launcher switch under way":
 				defer n.books().Switches().Mark(sidA)()
 			case "hidden supervision":
-				n.transcriptMetaCache.Metas().Put(n.TranscriptPath(sidA), quickMeta{queueInternal: 1, readAt: time.Now().Add(time.Hour)})
+				n.transcriptMetaCache.Metas().Put(n.TranscriptPath(sidA), metadata.FromTail(transcripttail.QuickMeta{QueuedInternal: 1}).WithReadAt(time.Now().Add(time.Hour)))
 			case "split during check", "focus during check", "disconnect during check":
 				f.after(func(c herdrCall) {
 					if c.Method != "pane.process_info" {
@@ -223,11 +226,11 @@ func TestTaskTerminalReceiptRequiresSpecificNewPane(t *testing.T) {
 	n, _, target, _, _ := taskTerminalFixture(t)
 	s := &proto.Session{SessionID: sidA, PaneID: target.PaneID, TabID: target.TabID, WorkspaceID: target.WorkspaceID, Agent: "claude"}
 	for _, pane := range []string{"", "replacement"} {
-		if n.reclaimer().TaskReceipt(t.Context(), n, s, pane, target.Token) != nil {
+		if n.reclaimer().ForWork(n).TaskReceipt(t.Context(), s, pane, target.Token) != nil {
 			t.Fatal("issued a receipt for a pane this start did not create")
 		}
 	}
-	if got := n.reclaimer().TaskReceipt(t.Context(), n, s, target.PaneID, target.Token); got == nil || *got != target {
+	if got := n.reclaimer().ForWork(n).TaskReceipt(t.Context(), s, target.PaneID, target.Token); got == nil || *got != target {
 		t.Fatalf("new pane receipt = %+v, want %+v", got, target)
 	}
 }

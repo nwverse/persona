@@ -19,11 +19,14 @@ import (
 // want are the node-side modules this build's tags keep (each one's <id>_test.go adds it).
 var want []string
 
-// The bundled node-side iMessage fallback was retired in favor of the standalone
-// extensions/imessage leased node program (#51770).
-func TestIMessageBuiltinFallbackIsAbsent(t *testing.T) {
-	if imessageport.Serve(moduleswitch.Set{}) != nil {
-		t.Fatal("retired bundled imessage fallback must not be provided to the node")
+// Disabled and trimmed nodes must never expose the compatibility reader.
+func TestIMessageReaderFollowsTheBuildTags(t *testing.T) {
+	if imessageport.Serve(moduleswitch.Off("imessage")) != nil {
+		t.Fatal("Messages is still available after switch-off")
+	}
+	built := slices.Contains(want, "imessage")
+	if got := imessageport.Serve(moduleswitch.Set{}) != nil; got != built {
+		t.Fatalf("Messages reader available: %v, want %v for this build", got, built)
 	}
 }
 

@@ -135,7 +135,8 @@ The Chinese h1 and h2 are set in the subset serif too: `make_site_assets.py seri
 releases pages; English uses the system serif described above.
 
 - **Data**: the page reads `/extensions/catalog.json`, which `site/extensions.mjs` builds from the market's signed
-  index (`persona-extensions.json` on the market repository's `main`; `EXTENSIONS_CATALOG_URL` overrides it). It keeps
+  index (`persona-extensions.json` on `nwverse/persona`'s `catalog` branch, falling back to legacy
+  `nwverse/persona-extensions` `main` on 404 before `catalog` exists; `EXTENSIONS_CATALOG_URL` overrides it). It keeps
   only what the page shows, in the edge cache: fresh for 10 minutes, then fetched again, and when GitHub cannot be
   reached the old copy is served (marked `stale`, the page says so) for up to 30 days. With no copy at all it answers
   503 and the page offers a retry and the market on GitHub. The signatures are not checked: the page only displays,

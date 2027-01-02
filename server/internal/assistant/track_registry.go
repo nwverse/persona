@@ -7,9 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/infotagcap"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/spacestore"
+	"github.com/nwverse/persona/server/internal/assistant/trackapi"
 	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -30,12 +30,12 @@ import (
 // The information categories (docs/assistant/health.md), checked here rather than in the database so adding one is a
 // code change with its use rules: infoCategoriesVersion goes up with every change to the list.
 const (
-	categoryHealth        = "health"
-	categoryFinance       = "finance"
-	categoryRelationships = "relationships"
-	categoryEmotion       = "emotion"
-	categoryLegalID       = "legal_id"
-	infoCategoriesVersion = 1
+	categoryHealth        = trackapi.CategoryHealth
+	categoryFinance       = trackapi.CategoryFinance
+	categoryRelationships = trackapi.CategoryRelationships
+	categoryEmotion       = trackapi.CategoryEmotion
+	categoryLegalID       = trackapi.CategoryLegalID
+	infoCategoriesVersion = trackapi.InfoCategoriesVersion
 )
 
 var infoCategories = []string{categoryHealth, categoryFinance, categoryRelationships, categoryEmotion, categoryLegalID}
@@ -43,7 +43,7 @@ var infoCategories = []string{categoryHealth, categoryFinance, categoryRelations
 // normalCategories are cats as the manager keeps them: known ones only, each once, in order. ok is false when one was
 // not a known category (it is left out). The tagging normalizes the same way, on the list its Host hands over.
 func normalCategories(cats []string) (out []string, ok bool) {
-	return infotagcap.Normalize(cats, infoCategories)
+	return trackapi.NormalCategories(cats)
 }
 
 // validCategories: every one of cats is a known information category.
@@ -61,9 +61,9 @@ func validCategories(cats []string) bool {
 const (
 	trackKindSpace = "space"
 	// trackTemplateAssistant is kept for the main track's instructions.
-	trackTemplateAssistant = "assistant"
-	trackTemplateSpace     = "space"
-	trackTemplateHealth    = "health"
+	trackTemplateAssistant = trackapi.TemplateAssistant
+	trackTemplateSpace     = trackapi.TemplateSpace
+	trackTemplateHealth    = trackapi.TemplateHealth
 )
 
 var trackTemplates = []string{trackTemplateAssistant, trackTemplateSpace, trackTemplateHealth}
@@ -326,11 +326,6 @@ func (s *Service) trackPolicy(ctx context.Context, space string) sceneuse.TrackP
 	return e.policy()
 }
 
-// denyMainRead: space's track keeps its conversations' pages from the main conversation (TrackPolicy.DeniesMainRead).
-func (s *Service) denyMainRead(ctx context.Context, space string) bool {
-	return s.trackPolicy(ctx, space).DeniesMainRead()
-}
-
 // selfPolicy is the policy of the space conversation self runs in (the assistant's own, all off, for one that cannot
 // be told: as before, the tools that reach other conversations then reach the assistant's only).
 func (s *Service) selfPolicy(ctx context.Context, self string) sceneuse.TrackPolicy {
@@ -370,20 +365,19 @@ func (s *Service) redactedNotice(ctx context.Context, l i18n.Lang, space string)
 // sessionSpacePolicyBlocked reports whether session sid lives in an isolated/redacting track on
 // settings.MachineID, MainMachineID, hintMachine, or any known device.
 func (s *Service) sessionSpacePolicyBlocked(ctx context.Context, hintMachine, sid string, toMain ...bool) bool {
-	if sid == "" {
-		return false
-	}
-	if s.selfPolicy(ctx, sid).BlocksTaskTransfer(toMain...) {
-		return true
+	if sid == "" || s.selfPolicy(ctx, sid).BlocksTaskTransfer(toMain...) {
+		return sid != ""
 	}
 	seen := map[string]bool{}
 	checkMachine := func(mid string) bool {
-		mid = s.canonical(mid)
-		if mid == "" || seen[mid] {
+		if mid = s.canonical(mid); mid == "" || seen[mid] {
 			return false
 		}
 		seen[mid] = true
-		c, ok := s.session(ctx, mid, sid)
+		c, ok := s.nodeSession(mid, sid)
+		if !ok {
+			c, ok = s.session(ctx, mid, sid)
+		}
 		return ok && s.trackPolicy(ctx, runSpace(c)).BlocksTaskTransfer(toMain...)
 	}
 	cfg := s.settings(ctx)

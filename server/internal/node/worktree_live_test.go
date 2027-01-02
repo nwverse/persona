@@ -74,7 +74,7 @@ func TestLiveWorktree(t *testing.T) {
 		}
 	})
 
-	list, err := n.listPanes(ctx)
+	list, err := n.browser().ListPanes(ctx, n.defaultKind)
 	if err != nil || len(list.Hosts) != 1 || !list.Hosts[0].Worktree {
 		t.Fatalf("the host does not advertise worktrees: %+v %v", list.Hosts, err)
 	}

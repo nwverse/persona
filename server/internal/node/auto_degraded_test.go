@@ -95,10 +95,12 @@ func linkDaemon(t testFatal, b *runtimeowner.Directory, peer *rpc.Peer, daemon s
 	return linkRuntimeSpec(t, b, runtimeowner.NewOpenConn(peer).WithDaemon(daemon), hello)
 }
 
-func linkRuntimeSpec(t testFatal, b *runtimeowner.Directory, spec runtimeowner.OpenConn, hello runtimewire.Hello) *runtimeowner.Conn {
+func linkRuntimeSpec(t testFatal, b *runtimeowner.Directory, spec runtimeowner.OpenConn, hello runtimewire.Hello, builtin ...bool) *runtimeowner.Conn {
 	t.Helper()
 	h := b.Open(spec)
-	_, _, err := b.RegisterHello(h, hello, nil, nil)
+	var claim runtimeowner.HelloClaim
+	claim.AgyOrigin(len(builtin) > 0 && builtin[0], false)
+	_, _, err := b.RegisterHello(h, hello, nil, &claim)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,9 +115,11 @@ func linkAgy(t testing.TB, b *runtimeowner.Directory, pid int, instance, caps st
 	c := &hello.Caps
 	c.Assistant, c.AssistantEnvironment = true, strings.Contains(caps, "env")
 	c.GuestIsolation, c.InboxPolicy = strings.Contains(caps, "guest"), strings.Contains(caps, "inbox")
-	h := linkRuntime(t, b, nil, pid, hello)
-	h.MarkAgy(strings.Contains(caps, "builtin"), false)
-	return h
+	spec := runtimeowner.NewOpenConn(nil).WithPID(pid)
+	if pid > 0 {
+		spec = spec.WithProcID(osproc.Identify(pid))
+	}
+	return linkRuntimeSpec(t, b, spec, hello, strings.Contains(caps, "builtin"))
 }
 
 // attestWorker has process pid proven to work session id of h.

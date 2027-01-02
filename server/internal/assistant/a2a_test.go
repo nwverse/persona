@@ -18,17 +18,17 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func a2aFixture(t *testing.T) (*Service, *a2aTestHub, *db.DB, assistantwire.A2AConfig, a2ahop.Caller, a2ahop.Ref) {
+func a2aFixture(t *testing.T) (*Service, *a2aTestHub, *repositorystore.Store, assistantwire.A2AConfig, a2ahop.Caller, a2ahop.Ref) {
 	t.Helper()
-	database := managerDB(t)
+	database := repositorystore.New(managerDB(t))
 	f := newFakeHub()
 	h := &a2aTestHub{fakeHub: f}
 	cfg := assistantwire.A2AConfig{Machines: []string{"mac", "box"}, PublicURL: "https://persona.example.com"}
@@ -216,7 +216,7 @@ func TestA2AArchiveClosesTheTaskAndTellsTheSender(t *testing.T) {
 	a2aProcessOne(t, s, st, cfg, task.ID)
 	row := h.sessions[child.Machine][0]
 	row.MachineID = child.Machine
-	if err := s.noteAgentArchive(ctx, row, true); err != nil {
+	if err := s.archives().Record(ctx, row, true); err != nil {
 		t.Fatal(err)
 	}
 	setStatus(h.fakeHub, parent.Ref.Machine, parent.Ref.Session, proto.StatusIdle)
@@ -361,7 +361,7 @@ func TestA2AJSONRPCTaskOwnershipAndCancel(t *testing.T) {
 	}
 	row := h.sessions[child.Machine][0]
 	row.MachineID = child.Machine
-	if err := s.noteAgentArchive(t.Context(), row, true); err != nil {
+	if err := s.archives().Record(t.Context(), row, true); err != nil {
 		t.Fatal(err)
 	}
 	got := call("first", "GetTask", params)
@@ -1444,7 +1444,7 @@ func TestA2ASendFollowsAnIDTheConversationWentBy(t *testing.T) {
 	}
 }
 
-func resumeDelegatedTurn(t *testing.T, s *Service, h *a2aTestHub, st *db.DB, cfg assistantwire.A2AConfig, task *a2ahop.Task, kind string) []proto.Item {
+func resumeDelegatedTurn(t *testing.T, s *Service, h *a2aTestHub, st *repositorystore.Store, cfg assistantwire.A2AConfig, task *a2ahop.Task, kind string) []proto.Item {
 	t.Helper()
 	request := task.Events[len(task.Events)-2]
 	items := []proto.Item{{Role: "user", Kind: proto.KindText, Text: prompts.RelayMessageText(request.Text, nil, a2ahop.DeliveryID(task.ID, request.Seq))}, {Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "call"}}

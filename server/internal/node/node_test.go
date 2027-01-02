@@ -1,10 +1,6 @@
 package node
 
 import (
-	"encoding/json"
-	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,42 +11,6 @@ import (
 
 // Pure Claude startup screen and key classifier tests live next to the
 // classifiers in agentexec/claude (trust_test.go, readyscreen_test.go).
-
-func TestToolSummary(t *testing.T) {
-	cases := []struct {
-		name  string
-		input string
-		want  string
-	}{
-		{"Bash", `{"command":"ls -la","description":"list"}`, "ls -la"},
-		{"Read", `{"file_path":"/tmp/a.go"}`, "/tmp/a.go"},
-		{"Edit", `{"file_path":"/tmp/b.go","old_string":"x"}`, "/tmp/b.go"},
-		{"Write", `{"file_path":"/tmp/c.go","content":"..."}`, "/tmp/c.go"},
-		{"NotebookEdit", `{"notebook_path":"/tmp/n.ipynb"}`, "/tmp/n.ipynb"},
-		{"WebFetch", `{"url":"https://example.com","prompt":"hi"}`, "https://example.com"},
-		{"WebSearch", `{"query":"golang io.Pipe"}`, "golang io.Pipe"},
-		{"mcp__persona__mail_send", `{"description":"send mail"}`, "send mail"},
-		{"SomeTool", `{"description":"","path":"/p"}`, "/p"},
-		{"SomeTool", `{"other":"value"}`, "other: value"},
-		{"Bash", ``, ""},
-	}
-	for _, c := range cases {
-		if got := toolSummary(c.name, json.RawMessage([]byte(c.input))); got != c.want {
-			t.Fatalf("%s %s: got %q, want %q", c.name, c.input, got, c.want)
-		}
-	}
-}
-
-func TestToolSummaryTruncatesLongInput(t *testing.T) {
-	long := strings.Repeat("x", 1000)
-	got := toolSummary("SomeTool", json.RawMessage(`{"payload":"`+long+`"}`))
-	if len([]rune(got)) > 201 {
-		t.Fatalf("summary too long: %d runes", len([]rune(got)))
-	}
-	if !strings.HasSuffix(got, "…") {
-		t.Fatalf("expected an ellipsis, got %q", got[len(got)-10:])
-	}
-}
 
 func TestValidID(t *testing.T) {
 	for _, id := range []string{"0f5b2c1e-9a44-4b8f-9c31-2f4f1f4b8e11", "abcdef12", "ABCDEF0123"} {
@@ -75,17 +35,6 @@ func TestNewUUIDShape(t *testing.T) {
 	}
 	if newUUID() == id {
 		t.Fatal("uuids must not repeat")
-	}
-}
-
-func TestSnippetCollapsesWhitespaceAndTruncates(t *testing.T) {
-	if got := snippet("a\n\n  b\tc"); got != "a b c" {
-		t.Fatalf("got %q", got)
-	}
-	long := strings.Repeat("汉", 250)
-	got := snippet(long)
-	if len([]rune(got)) != 201 || !strings.HasSuffix(got, "…") {
-		t.Fatalf("unexpected snippet length %d", len([]rune(got)))
 	}
 }
 
@@ -129,159 +78,6 @@ func TestParseClaudeVersion(t *testing.T) {
 	} {
 		if got := nodekit.ParseClaudeVersion(out); got != want {
 			t.Errorf("%q: %q, want %q", out, got, want)
-		}
-	}
-}
-
-// An agent that said a line and then only ran tools, whose results pushed that line out of the tail: the list still
-// has its words (they were gone, and the task card said "No activity yet" for 7 minutes, #1583), and its step.
-func TestQuickMetaKeepsWordsOutOfTheTail(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "s.jsonl")
-	lines := []string{
-		`{"type":"user","timestamp":"2026-11-04T11:44:55Z","message":{"role":"user","content":"hub 重启无感"}}`,
-		`{"type":"assistant","timestamp":"2026-11-04T11:48:02Z","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"已建 issue 并认领"}]}}`,
-	}
-	step := func(i int) {
-		lines = append(lines,
-			fmt.Sprintf(`{"type":"assistant","timestamp":"2026-11-04T11:%02d:00Z","message":{"id":"t%d","role":"assistant","content":[{"type":"tool_use","id":"u%d","name":"Read","input":{"file_path":"/a/f%d.go"}}]}}`, 49+i/10, i, i, i),
-			fmt.Sprintf(`{"type":"user","timestamp":"2026-11-04T11:%02d:01Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"u%d","content":"%s"}]}}`, 49+i/10, i, strings.Repeat("x", 60<<10)))
-	}
-	for i := range 10 { // 600 KB of tool results
-		step(i)
-	}
-	write := func() os.FileInfo {
-		t.Helper()
-		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		st, _ := os.Stat(path)
-		return st
-	}
-	st := write()
-	if st.Size() < quickTail+200<<10 {
-		t.Fatalf("the words have to be out of the tail: %d bytes", st.Size())
-	}
-	m := readQuickMeta(path, st) // the first read: looks further back
-	if m.lastText != "已建 issue 并认领" || m.doing != "在读 f9.go" {
-		t.Fatalf("first read: last text %q, doing %q", m.lastText, m.doing)
-	}
-	step(10)
-	if m = readQuickMetaSince(path, write(), m); m.lastText != "已建 issue 并认领" || m.doing != "在读 f10.go" {
-		t.Fatalf("grown: last text %q, doing %q", m.lastText, m.doing)
-	}
-	// Kept from the last read, not looked for again: a read that knew no words keeps none.
-	if k := readQuickMetaSince(path, st, quickMeta{size: st.Size() - 10, lastText: "上一次读到的"}); k.lastText != "上一次读到的" {
-		t.Fatalf("kept %q", k.lastText)
-	}
-	// A last read from before the tail could have missed words since: looked for again.
-	if k := readQuickMetaSince(path, st, quickMeta{size: 100, lastText: "很久以前"}); k.lastText != "已建 issue 并认领" {
-		t.Fatalf("stale last read: %q", k.lastText)
-	}
-	lines = append(lines, `{"type":"assistant","timestamp":"2026-11-04T12:10:00Z","message":{"id":"m9","role":"assistant","content":[{"type":"text","text":"服务端改完了"}]}}`)
-	if m = readQuickMetaSince(path, write(), m); m.lastText != "服务端改完了" || m.doing != "" {
-		t.Fatalf("new words: %q, doing %q", m.lastText, m.doing)
-	}
-}
-
-// An agent with background subagents: their transcripts are files of their own, so the main agent's words and step
-// are its own, however much its subagents say.
-func TestQuickMetaWithSubagentsIsTheMainAgents(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "s.jsonl")
-	lines := []string{
-		`{"type":"user","timestamp":"2026-11-04T11:44:55Z","message":{"role":"user","content":"调查重连"}}`,
-		`{"type":"assistant","timestamp":"2026-11-04T11:46:00Z","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"两个子任务在调查"}]}}`,
-		`{"type":"assistant","timestamp":"2026-11-04T11:47:00Z","message":{"id":"m2","role":"assistant","content":[{"type":"tool_use","id":"a1","name":"Agent","input":{"description":"Client reconnect survey","prompt":"…","run_in_background":true}}]}}`,
-		`{"type":"user","timestamp":"2026-11-04T11:47:01Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a1","content":"Async agent launched"}]}}`,
-		`{"type":"assistant","timestamp":"2026-11-04T11:48:00Z","message":{"id":"m3","role":"assistant","content":[{"type":"tool_use","id":"g1","name":"Grep","input":{"pattern":"Shutdown"}}]}}`,
-	}
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	sub := filepath.Join(dir, "s", "subagents")
-	if err := os.MkdirAll(sub, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	subLine := `{"type":"assistant","isSidechain":true,"timestamp":"2026-11-04T11:49:00Z","message":{"id":"x1","role":"assistant","content":[{"type":"text","text":"子任务的话"}]}}` + "\n"
-	if err := os.WriteFile(filepath.Join(sub, "agent-a1.jsonl"), []byte(subLine), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st, _ := os.Stat(path)
-	if m := readQuickMeta(path, st); m.lastText != "两个子任务在调查" || m.doing != "在搜 Shutdown" {
-		t.Fatalf("last text %q, doing %q", m.lastText, m.doing)
-	}
-}
-
-// The list's activity is the latest tool call no text came after, read off the transcript's tail.
-func TestQuickMetaActivityWhileOnlyToolsRun(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "s.jsonl")
-	lines := []string{
-		`{"type":"user","timestamp":"2026-11-04T01:19:57Z","message":{"role":"user","content":"修一下登录"}}`,
-		`{"type":"assistant","timestamp":"2026-11-04T01:20:00Z","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"先看代码"}]}}`,
-		`{"type":"assistant","timestamp":"2026-11-04T01:20:01Z","message":{"id":"m2","role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/a/tasks.go"}}]}}`,
-		`{"type":"user","timestamp":"2026-11-04T01:20:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"` + strings.Repeat("x", 20<<10) + `"}]}}`,
-		`{"type":"assistant","timestamp":"2026-11-04T01:20:13Z","message":{"id":"m3","role":"assistant","content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"go test ./..."}}]}}`,
-	}
-	write := func() os.FileInfo {
-		t.Helper()
-		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		st, _ := os.Stat(path)
-		return st
-	}
-	m := readQuickMeta(path, write())
-	if m.lastText != "先看代码" || m.doing != "在跑测试" || !m.doingAt.Equal(time.Date(2026, 11, 4, 1, 20, 13, 0, time.UTC)) {
-		t.Fatalf("doing %q at %v, last text %q", m.doing, m.doingAt, m.lastText)
-	}
-	var s proto.Session
-	if m.putActivity(&s); s.Activity != "在跑测试" || s.ActivityAt == nil || !s.ActivityAt.Equal(m.doingAt) || s.Hierarchy != nil {
-		t.Fatalf("putActivity %q %v %+v", s.Activity, s.ActivityAt, s.Hierarchy)
-	}
-	lines = append(lines, `{"type":"assistant","timestamp":"2026-11-04T01:24:05Z","message":{"id":"m4","role":"assistant","content":[{"type":"text","text":"测试过了"}]}}`)
-	m = readQuickMeta(path, write())
-	if m.putActivity(&s); s.Activity != "" || s.ActivityAt != nil || m.lastText != "测试过了" {
-		t.Fatalf("words come first again: %q %v %q", s.Activity, s.ActivityAt, m.lastText)
-	}
-	// A command the Agent described past the line's 40 characters: the row carries its words whole for the opened
-	// part (#24758), and words written after it take them off again.
-	desc := "Send the LSRBench group message with this week's summary and the three regressions"
-	lines = append(lines, `{"type":"assistant","timestamp":"2026-11-04T01:25:00Z","message":{"id":"m5","role":"assistant","content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"./notify.sh","description":"`+desc+`"}}]}}`)
-	m = readQuickMeta(path, write())
-	if m.putActivity(&s); !strings.HasSuffix(s.Activity, "…") || s.ActivityOriginal() != desc {
-		t.Fatalf("a long description: activity %q, original %q", s.Activity, s.ActivityOriginal())
-	}
-	lines = append(lines, `{"type":"assistant","timestamp":"2026-11-04T01:26:00Z","message":{"id":"m6","role":"assistant","content":[{"type":"text","text":"发好了"}]}}`)
-	m = readQuickMeta(path, write())
-	if m.putActivity(&s); s.Activity != "" || s.Hierarchy != nil {
-		t.Fatalf("words after it: activity %q, hierarchy %+v", s.Activity, s.Hierarchy)
-	}
-}
-
-// The summary is a push's body, shown on the lock screen: an argument named like a credential never shows in it,
-// however deep it sits (#4734).
-func TestToolSummaryHidesCredentials(t *testing.T) {
-	cases := []struct {
-		input string
-		want  string
-	}{
-		{`{"api_key":"fake-key-123","repo":"demo"}`, "repo: demo"},
-		{`{"password":"fake-pass","user":"bob"}`, "user: bob"},
-		{`{"API_KEY":"fake-key-123","Repo":"demo"}`, "Repo: demo"},
-		{`{"zeta":"z","alpha":"a"}`, "zeta: z"},
-		{`{"token":"fake-token","count":3}`, `{"count":3,"token":"***"}`},
-		{`{"config":{"Authorization":"Bearer fake","region":"cn"},"n":1}`, `{"config":{"Authorization":"***","region":"cn"},"n":1}`},
-		{`{"items":[{"secret":"fake"},{"name":1}],"n":1}`, `{"items":[{"secret":"***"},{"name":1}],"n":1}`},
-		{`{"cookie":"fake-cookie"}`, `{"cookie":"***"}`},
-		{`{}`, "mcp__x__call"},
-	}
-	for _, c := range cases {
-		got := toolSummary("mcp__x__call", json.RawMessage(c.input))
-		if got != c.want {
-			t.Errorf("%s: got %q, want %q", c.input, got, c.want)
-		}
-		if strings.Contains(got, "fake") {
-			t.Errorf("%s: a credential shows: %q", c.input, got)
 		}
 	}
 }

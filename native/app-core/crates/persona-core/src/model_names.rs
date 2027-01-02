@@ -69,19 +69,22 @@ pub fn display(id: &str) -> Display {
 fn name(model: &str) -> String {
     let lower = model.to_lowercase();
     if let Some((tier, version)) = claude(&lower) {
-        let mut name = title(tier);
+        let mut name = String::with_capacity(tier.len() + 1 + version.len());
+        push_title(&mut name, tier);
         if !version.is_empty() {
             name.push(' ');
-            name.push_str(&version.replace('-', "."));
+            name.extend(version.chars().map(|c| if c == '-' { '.' } else { c }));
         }
         return name;
     }
     if let Some(rest) = gpt(&lower) {
         let mut parts = rest.split('-');
-        let mut name = format!("GPT-{}", parts.next().unwrap_or_default());
+        let mut name = String::with_capacity(lower.len());
+        name.push_str("GPT-");
+        name.push_str(parts.next().unwrap_or_default());
         for part in parts {
             name.push(' ');
-            name.push_str(&title(part));
+            push_title(&mut name, part);
         }
         return name;
     }
@@ -91,62 +94,78 @@ fn name(model: &str) -> String {
     if model != lower {
         return model.to_owned();
     }
-    model
-        .split(['-', '_', ':'])
-        .filter(|w| !w.is_empty())
-        .map(word)
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut name = String::with_capacity(model.len());
+    for part in model.split(['-', '_', ':']).filter(|w| !w.is_empty()) {
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        push_word(&mut name, part);
+    }
+    name
 }
 
-fn title(text: &str) -> String {
+fn push_title(out: &mut String, text: &str) {
     let mut chars = text.chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-    let mut result = first.to_uppercase().to_string();
-    result.push_str(chars.as_str());
-    result
+    if let Some(first) = chars.next() {
+        out.extend(first.to_uppercase());
+        out.push_str(chars.as_str());
+    }
 }
 
 fn letters(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
-fn word(w: &str) -> String {
+fn push_word(out: &mut String, w: &str) {
     use parse::digits;
     match w {
-        "deepseek" => "DeepSeek".into(),
-        "minimax" => "MiniMax".into(),
-        "openai" => "OpenAI".into(),
-        _ if w.strip_prefix('o').is_some_and(digits) => w.into(),
-        _ if w.len() <= 4 && letters(w) && !w.contains(['a', 'e', 'i', 'o', 'u', 'y']) => w.to_ascii_uppercase(),
-        _ if w.strip_suffix(['b', 'k', 'm']).is_some_and(digits) => w.to_ascii_uppercase(),
-        _ => title(w),
+        "deepseek" => out.push_str("DeepSeek"),
+        "minimax" => out.push_str("MiniMax"),
+        "openai" => out.push_str("OpenAI"),
+        _ if w.strip_prefix('o').is_some_and(digits) => out.push_str(w),
+        _ if (w.len() <= 4 && letters(w) && !w.contains(['a', 'e', 'i', 'o', 'u', 'y']))
+            || w.strip_suffix(['b', 'k', 'm']).is_some_and(digits) =>
+        {
+            let start = out.len();
+            out.push_str(w);
+            out[start..].make_ascii_uppercase();
+        }
+        _ => push_title(out, w),
     }
 }
 
 fn title_words(s: &str) -> String {
-    s.split_whitespace()
-        .map(|w| {
-            if w.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.')
-            {
-                word(w)
-            } else {
-                w.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(s.len());
+    for w in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if w.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.')
+        {
+            push_word(&mut out, w);
+        } else {
+            out.push_str(w);
+        }
+    }
+    out
 }
 
 fn joined(s: &str, hyphens: bool) -> String {
-    s.to_lowercase()
-        .split(|c: char| c.is_whitespace() || c == '_' || hyphens && c == '-')
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
+    // Lowercase the whole string before splitting for contextual Unicode casing.
+    let lower = s.to_lowercase();
+    let separator = |c: char| c.is_whitespace() || c == '_' || hyphens && c == '-';
+    if !lower.contains(separator) {
+        return lower;
+    }
+    let mut out = String::with_capacity(lower.len());
+    for part in lower.split(separator).filter(|w| !w.is_empty()) {
+        if !out.is_empty() {
+            out.push('-');
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 fn alias_or_route(short: &str, long: &str) -> bool {

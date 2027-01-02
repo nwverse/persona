@@ -14,9 +14,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -74,7 +78,7 @@ func TestClaudeStatusTranscriptWorkingOverBlocked(t *testing.T) {
 		{"stale text", time.Time{}, now.Add(-time.Minute), true, false, now.Add(-2 * time.Minute), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := quickMeta{turnOpen: tc.open, turnClosed: tc.closed, turnActivityAt: tc.activity, lastTextAt: tc.text}
+			m := metadata.FromTail(transcripttail.QuickMeta{TurnOpen: tc.open, TurnClosed: tc.closed, TurnActivityAt: tc.activity, LastTextAt: tc.text})
 			if got := new(Node).claudeTranscriptWorkingOverBlocked(context.Background(), sidA, host.Agent{}, "", m, tc.since, now); got != tc.want {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
@@ -84,17 +88,17 @@ func TestClaudeStatusTranscriptWorkingOverBlocked(t *testing.T) {
 
 func TestClaudeStatusBlockedRequestsPreventRecovery(t *testing.T) {
 	now := time.Now()
-	m := quickMeta{turnOpen: true, lastTextAt: now.Add(-time.Second)}
+	m := metadata.FromTail(transcripttail.QuickMeta{TurnOpen: true, LastTextAt: now.Add(-time.Second)})
 	for name, setup := range map[string]func(*Node){
 		"active question": func(n *Node) {
-			_, leave := n.activeAsks.Enter(t.Context(), proto.Interaction{SessionID: sidA, Kind: proto.IxQuestion})
+			_, leave := n.flow.Asks().Enter(t.Context(), proto.Interaction{SessionID: sidA, Kind: proto.IxQuestion})
 			t.Cleanup(func() { leave() })
 		},
 		"plugin permission": func(n *Node) {
 			n.approvalLedger().SeedForTest(resident.NewPermForTest(resident.NewPermRequest(sidA, 0, "seed", "", "Bash", "", ""), time.Now()))
 		},
-		"allow dialog":  func(n *Node) { n.allowed.m = map[string]*allowWatch{sidA: {head: "Permission required"}} },
-		"cached dialog": func(n *Node) { n.dialogs.m = map[string]*paneDialog{"w1:p1": {at: now, head: "Choose an option"}} },
+		"allow dialog":  func(n *Node) { n.ObserveDialog(sidA, n.BeginDialog(sidA, "w1:p1"), "Permission required", false) },
+		"cached dialog": func(n *Node) { seedDialog(n, "", "w1:p1", "Choose an option", now) },
 		"visible dialog": func(n *Node) {
 			n.hosts = host.NewRegistry(&screenHost{bareHost: bareHost{kind: host.Herdr}, screen: screenFixture(t, "claude-2.1.309-auto-mode-notice-120.txt")})
 		},
@@ -187,7 +191,7 @@ func liveNode(t *testing.T, agent map[string]any, screen string) (*Node, *fakeHe
 // (endLive) and waits until it has.
 func startLive(t *testing.T, n *Node) (stop func()) {
 	ctx, cancel := context.WithCancel(context.Background())
-	w := &watch{cancel: cancel, ctx: ctx, id: sidA}
+	w := stream.NewWatch[watchCLI](nil, ctx, cancel, sidA)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -196,10 +200,10 @@ func startLive(t *testing.T, n *Node) (stop func()) {
 		for {
 			select {
 			case <-ctx.Done():
-				n.endLive(w)
+				n.EndLive(w)
 				return
 			case <-tk.C:
-				n.pumpLive(w)
+				n.PumpLive(w)
 			}
 		}
 	}()
@@ -415,7 +419,7 @@ func TestWatchLiveReadFailureKeepsLast(t *testing.T) {
 func TestWatchStartsAndEndsLive(t *testing.T) {
 	n, _, pushes := liveNode(t, workingClaude(), boxed("✻ Frosting… (3s)"))
 	writeTranscript(t, n.home, "/tmp/s", sidA, time.Now(), `{"type":"ai-title","aiTitle":"t"}`)
-	if err := n.watch(sidA, 0); err != nil {
+	if err := n.WatchFor(context.Background(), sidA, 0); err != nil {
 		t.Fatal(err)
 	}
 	if l := nextLive(t, pushes); l == nil || l.Verb != "Frosting" {
@@ -484,7 +488,7 @@ func TestAgentStatusOfAForegroundTurn(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.body+"\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			n := &Node{hooks: newHookTurns(),
+			n := &Node{flow: hooks.NewState(hooks.NewTurns(canBypassHook)),
 				panes: panes.SeededForTest(nil, map[string]host.Agent{id: {Agent: "claude", AgentStatus: tc.status, RawTitle: tc.title}}, nil)}
 			n.localTranscripts.Paths().Replace(map[string]string{id: path}, nil)
 			if tc.hookOpen {
@@ -493,9 +497,9 @@ func TestAgentStatusOfAForegroundTurn(t *testing.T) {
 				if err := os.Chtimes(path, old, old); err != nil {
 					t.Fatal(err)
 				}
-				n.hooks.Prompt(id, old)
-				n.hooks.Stop(id, old)
-				n.hooks.Prompt(id, now.Add(-time.Second))
+				n.flow.Turns().Prompt(id, old)
+				n.flow.Turns().Stop(id, old)
+				n.flow.Turns().Prompt(id, now.Add(-time.Second))
 			}
 			if got := busyAgent(n, id); got != tc.want {
 				t.Fatalf("busy = %v, want %v", got, tc.want)
@@ -534,7 +538,7 @@ func TestAgentStatusIgnoresBackgroundWork(t *testing.T) {
 			if !ended {
 				running := false
 				m := n.metaOf(id)
-				for _, w := range subagentlife.Workflows(subagentlife.Directory(n.TranscriptPath(id)), id, m.wf, m.wfScript) {
+				for _, w := range subagentlife.Workflows(subagentlife.Directory(n.TranscriptPath(id)), id, m.Workflows(), m.Scripts()) {
 					running = running || w.Running
 				}
 				if !running {
@@ -550,8 +554,8 @@ func TestAgentStatusIgnoresBackgroundWork(t *testing.T) {
 
 func TestAgentStatusIgnoresBackgroundScan(t *testing.T) {
 	n, id, _ := workflowSession(t)
-	n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{})
-	n.transcriptMetaCache.Scans().Replace(map[string]*bgScan{n.localTranscripts.Paths().Path(id): {pending: true}})
+	n.transcriptMetaCache.Metas().Replace(map[string]metadata.Meta{})
+	n.transcriptMetaCache.Scans().Replace(map[string]*metadata.Scan{n.localTranscripts.Paths().Path(id): metadata.PendingScan()})
 	seedLiveAgents(n, map[string]host.Agent{id: {Agent: "claude", AgentStatus: proto.StatusIdle}})
 	if busyAgent(n, id) {
 		t.Fatal("a background read not done yet held the switch back")

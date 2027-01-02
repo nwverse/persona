@@ -256,7 +256,7 @@ func TestInboxReplyPolicyAgentConfirmationGate(t *testing.T) {
 			it := disabledTwinItem(h, "policy-agent", record.HandlingDone, record.AgentSkipped, "parent-session")
 			it.Source = "lark"
 			legacyUnionSetClassification(it, "ordinary_coordination", record.ReplyRouteOwnerDraft)
-			g := &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the synthetic request", At: time.Now(), MachineID: "server"}
+			g := &record.InboxSuggestion{Version: 1, Kind: record.SuggestAgent, Text: "Inspect the synthetic request", At: time.Now(), MachineID: "server"}
 			if !tc.legacy {
 				record.SnapshotReplyPolicy(g, it, replyPolicyTestConfig())
 			}
@@ -294,7 +294,7 @@ func TestInboxReplyPolicyAgentConfirmationGate(t *testing.T) {
 		it := disabledTwinItem(h, "policy-handed-agent", record.HandlingDone, record.AgentSkipped, "parent-session")
 		it.Source = "lark"
 		legacyUnionSetClassification(it, "ordinary_coordination", record.ReplyRouteOwnerDraft)
-		g := &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the synthetic request", At: time.Now(), MachineID: "server"}
+		g := &record.InboxSuggestion{Version: 1, Kind: record.SuggestAgent, Text: "Inspect the synthetic request", At: time.Now(), MachineID: "server"}
 		record.SnapshotReplyPolicy(g, it, replyPolicyTestConfig())
 		replyPolicyTestSetCategory(it, "approval_permission")
 		replyPolicyTestSetRoute(it, record.ReplyRouteOwnerOnly)
@@ -503,7 +503,7 @@ func TestInboxReplyPolicyLegacyMirroredDraftGate(t *testing.T) {
 }
 
 func TestInboxReplyPolicyConfigFailureDoesNotBlockOtherSuggestions(t *testing.T) {
-	for _, kind := range []string{SuggestConclusion, SuggestTodo} {
+	for _, kind := range []string{record.SuggestConclusion, record.SuggestTodo} {
 		t.Run(kind, func(t *testing.T) {
 			h, _, it := handledHub(t)
 			it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: kind, Text: "Synthetic non-reply action", At: time.Now()}

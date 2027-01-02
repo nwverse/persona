@@ -8,7 +8,9 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -36,8 +38,8 @@ func (c claudeSend) EscStops(ctx context.Context, pane string, a host.Agent, liv
 		if err != nil {
 			return false, err
 		}
-		m := n.meta(p, st)
-		return m.claudeTurn && !m.turnClosed, nil
+		m := n.metadata().Read(p, st)
+		return m.Tail().ClaudeTurn && !m.Tail().TurnClosed, nil
 	})
 }
 
@@ -76,7 +78,7 @@ func (c codexCLI) status(id string, a host.Agent, _ time.Time, _ *listRound) str
 const codexBlockedStaleGrace = 10 * time.Second
 
 // codexFreshWorking: how recently a Codex rollout must have had turn activity to override a stale host blocked status.
-const codexFreshWorking = 45 * time.Second
+const codexFreshWorking = codexhooks.FreshWorking
 
 // noteBlockedAt records when session id entered StatusBlocked (or clears it once it leaves), returning the entry time.
 func (n *Node) noteBlockedAt(id string, blocked bool, now time.Time) time.Time {
@@ -101,18 +103,18 @@ func (n *Node) noteBlockedAt(id string, blocked bool, now time.Time) time.Time {
 // a turn in its rollout: an open turn in the current tail with fresh turn-scoped activity advancing well after
 // blocked began, neither its app-server thread, screen approval, nor an open blocking rollout ask is waiting, and a
 // fresh screen read confirms no approval or terminal dialog is visible.
-func (n *Node) codexRolloutWorkingOverBlocked(ctx context.Context, id, pane, path string, m quickMeta, blockedSince, now time.Time) bool {
-	if blockedSince.IsZero() || !m.turnOpen || m.turnClosed {
+func (n *Node) codexRolloutWorkingOverBlocked(ctx context.Context, id, pane, path string, m metadata.Meta, blockedSince, now time.Time) bool {
+	if blockedSince.IsZero() || !m.Tail().TurnOpen || m.Tail().TurnClosed {
 		return false
 	}
-	latest := m.turnActivityAt
+	latest := m.Tail().TurnActivityAt
 	if latest.IsZero() || !latest.After(blockedSince.Add(codexBlockedStaleGrace)) || now.Sub(latest) >= codexFreshWorking {
 		return false
 	}
 	if _, t, err := n.codexPool.Owner(id); err == nil && t.Status() == proto.StatusBlocked {
 		return false
 	}
-	if n.cx.hasApproval(id) || n.cx.hasBlockingAsk(id, path) {
+	if n.questionBook.HasApproval(id) || n.questionBook.HasBlockingAsk(id, path) {
 		return false
 	}
 	if pane == "" || n.hosts == nil {
@@ -120,13 +122,13 @@ func (n *Node) codexRolloutWorkingOverBlocked(ctx context.Context, id, pane, pat
 	}
 	rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	text, err := n.dialogScreen(rctx, pane)
+	text, err := n.DialogScreen(rctx, pane)
 	if err != nil {
 		return false
 	}
 	if d := screen.ReadCodex(text); d.Approval != nil || d.Question != nil || d.View == screen.CodexTranscript {
 		if d.Approval != nil {
-			n.cx.setApproval(id, true)
+			n.questionBook.SetApproval(id, true)
 		}
 		return false
 	}
@@ -134,17 +136,17 @@ func (n *Node) codexRolloutWorkingOverBlocked(ctx context.Context, id, pane, pat
 }
 
 // claudeTranscriptWorkingOverBlocked heals a stale host status only while the transcript advances without a request.
-func (n *Node) claudeTranscriptWorkingOverBlocked(ctx context.Context, id string, a host.Agent, path string, m quickMeta, blockedSince, now time.Time) bool {
-	if !claude.AdvancedPastBlock(m.turnOpen, m.turnClosed, m.turnActivityAt, m.lastTextAt, blockedSince, now) {
+func (n *Node) claudeTranscriptWorkingOverBlocked(ctx context.Context, id string, a host.Agent, path string, m metadata.Meta, blockedSince, now time.Time) bool {
+	if !claude.AdvancedPastBlock(m.Tail().TurnOpen, m.Tail().TurnClosed, m.Tail().TurnActivityAt, m.Tail().LastTextAt, blockedSince, now) {
 		return false
 	}
-	if n.activeAskTable().Active(id) || n.approvalLedger().HasActive(id) || n.AllowDialog(id) != "" {
+	if n.flow.Asks().Active(id) || n.approvalLedger().HasActive(id) || n.AllowDialog(id) != "" {
 		return false
 	}
 	if a.PaneID != "" && n.hosts != nil {
 		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		text, err := n.dialogScreen(rctx, a.PaneID)
+		text, err := n.DialogScreen(rctx, a.PaneID)
 		if err != nil || screen.ParseDialog(text) != nil || screen.Choosing(text) || n.claudeDialogOn(id, a, true) != "" {
 			return false
 		}
@@ -179,12 +181,12 @@ func (c claudeCLI) status(id string, a host.Agent, now time.Time, pass *listRoun
 	if a.AgentStatus != proto.StatusDone && a.AgentStatus != proto.StatusIdle && a.AgentStatus != proto.StatusUnknown {
 		return a.AgentStatus
 	}
-	var m quickMeta
+	var m metadata.Meta
 	var mod time.Time
 	hasFile := false
 	if p := n.transcriptPathIn(id, pass); p != "" {
-		if st, err := pass.files().stat(p); err == nil {
-			m, mod, hasFile = n.meta(p, st), st.ModTime(), true
+		if st, err := pass.files().Stat(p); err == nil {
+			m, mod, hasFile = n.metadata().Read(p, st), st.ModTime(), true
 		}
 	}
 	if a.AgentStatus == proto.StatusUnknown {
@@ -196,20 +198,20 @@ func (c claudeCLI) status(id string, a host.Agent, now time.Time, pass *listRoun
 	}
 	// When the transcript last said something: its newest timed line, not its mtime (#5967); the mtime when the tail has
 	// no time at all.
-	if !m.contentAt.IsZero() {
-		mod = m.contentAt
+	if !m.Tail().ContentAt.IsZero() {
+		mod = m.Tail().ContentAt
 	}
 	fresh := hasFile && now.Sub(mod) < hooks.ClaudeFresh
 	spinner := claude.SpinnerTitle(a.RawTitle)
 	// An open turn whose message Claude took back is over; one that may be is looked at in the terminal (withdrawn.go).
-	if hasFile && m.claudeTurn && !m.turnClosed && n.atRestOpen(id, a, m) {
+	if hasFile && m.Tail().ClaudeTurn && !m.Tail().TurnClosed && n.atRestOpen(id, a, m) {
 		return a.AgentStatus
 	}
-	if t, ok := n.hooks.Get(id); ok {
+	if t, ok := n.flow.Turns().Get(id); ok {
 		if t.Gone(processAlive) {
-			n.hooks.Forget(id) // a dead process' turn is over, and a reused pid is not it
+			n.flow.Turns().Forget(id) // a dead process' turn is over, and a reused pid is not it
 		} else {
-			switch t.Judge(spinner, claude.WaitingTitle(a.RawTitle), hasFile, mod, m.claudeTurn, m.turnClosed, now) {
+			switch t.Judge(spinner, claude.WaitingTitle(a.RawTitle), hasFile, mod, m.Tail().ClaudeTurn, m.Tail().TurnClosed, now) {
 			case hooks.Working:
 				return proto.StatusWorking
 			case hooks.Resting:
@@ -218,9 +220,9 @@ func (c claudeCLI) status(id string, a host.Agent, now time.Time, pass *listRoun
 		}
 	}
 	switch {
-	case m.turnClosed:
+	case m.Tail().TurnClosed:
 		return a.AgentStatus
-	case spinner, m.claudeTurn && fresh:
+	case spinner, m.Tail().ClaudeTurn && fresh:
 		return proto.StatusWorking
 	}
 	return a.AgentStatus

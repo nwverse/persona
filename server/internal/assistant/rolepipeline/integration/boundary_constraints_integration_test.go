@@ -29,6 +29,7 @@ type roleBoundaryStore struct {
 	mu        sync.Mutex
 	plans     map[string]db.TaskPlanRow
 	planSaved func() // called once a new plan is saved, so before anything of it starts
+	startsErr error  // what reading the started plans of a to-do fails with
 }
 
 func newRoleBoundaryStore(mem *platformtest.MemStore) *roleBoundaryStore {
@@ -127,7 +128,7 @@ func (s *roleBoundaryStore) StartedTaskPlansForTodo(_ context.Context, todoID st
 			out = append(out, p)
 		}
 	}
-	return out, nil
+	return out, s.startsErr
 }
 
 func (s *roleBoundaryStore) StartedTaskPlansForTodos(ctx context.Context, ids []string) ([]db.TaskPlanRow, error) {
@@ -222,6 +223,16 @@ func (h *roleBoundaryHub) DeviceCall(ctx context.Context, p assistant.DeviceCall
 			launchers = append(launchers, proto.Launcher{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: h.landlock})
 		}
 		return json.Marshal(map[string]any{"launchers": append(launchers, h.otherLaunchers...)})
+	case "fs.stat":
+		var in struct {
+			Paths []string `json:"paths"`
+		}
+		_ = json.Unmarshal(p.Params, &in)
+		stats := make([]map[string]any, 0, len(in.Paths))
+		for _, path := range in.Paths {
+			stats = append(stats, map[string]any{"path": path, "kind": "dir"})
+		}
+		return json.Marshal(map[string]any{"stats": stats})
 	case "workspace.resolve":
 		return json.Marshal(proto.Workspace{ID: "/code/app", Cwd: "/code/app", Available: true})
 	case "worktree.status":

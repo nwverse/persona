@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -445,13 +446,13 @@ func TestReadonlyTaskExitPlanModeAfterRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			plan := readonlyFeedPlan(t, s, conversation)
-			var todo Todo
+			var todo todobook.Todo
 			waitFor(t, "read-only agent", func() bool {
 				saved, err := s.loadPlan(ctx, plan.ID)
 				if err != nil || saved.Tasks[0].TodoID == "" {
 					return false
 				}
-				todo, _ = s.todoNow(saved.Tasks[0].TodoID)
+				todo, _ = s.book().Now(saved.Tasks[0].TodoID)
 				return len(todo.Agents) == 1
 			})
 			if reuse && (todo.ID != task.ReuseTodo || todo.PlanID != "") {
@@ -510,11 +511,11 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 				}
 				oldPlan := readonlyFeedPlan(t, s, "reuse-chat")
 				waitFor(t, "readonly task dispatch", func() bool {
-					cur, _ := s.todoNow(todo.ID)
+					cur, _ := s.book().Now(todo.ID)
 					held, busy := s.tasks.starts.TakeoverStatus(todo.ID)
 					return len(cur.Agents) == 1 && !held && !busy
 				})
-				cur, _ := s.todoNow(todo.ID)
+				cur, _ := s.book().Now(todo.ID)
 				oldAgent := cur.Agents[0]
 				if retired == "dismissed" {
 					e.must("DELETE", "/api/v1/todos/"+todo.ID+"/agents/"+oldAgent.MachineID+"/"+oldAgent.SessionID, "")
@@ -531,9 +532,9 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 				if _, err := s.startPlan(ownerStart(ctx), planIDRe.FindString(result), nil, false); err != nil {
 					t.Fatal(err)
 				}
-				var agent TodoAgent
+				var agent todobook.TodoAgent
 				waitFor(t, "writable task dispatch", func() bool {
-					cur, _ := s.todoNow(todo.ID)
+					cur, _ := s.book().Now(todo.ID)
 					for _, a := range cur.Agents {
 						if a.Active() && a.SessionID != oldAgent.SessionID {
 							agent = a
@@ -542,7 +543,7 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 					}
 					return false
 				})
-				cur, _ = s.todoNow(todo.ID)
+				cur, _ = s.book().Now(todo.ID)
 				if cur.PlanID != "" {
 					t.Fatalf("expected a reused topic to-do without PlanID, got %+v", cur)
 				}
@@ -599,7 +600,7 @@ func testReusedWritableTaskKeepsApproval(t *testing.T, report bool) {
 				}
 				writableSession := agent.SessionID
 				waitFor(t, "new readonly task dispatch", func() bool {
-					cur, _ := s.todoNow(todo.ID)
+					cur, _ := s.book().Now(todo.ID)
 					for _, a := range cur.Agents {
 						if a.Active() && a.SessionID != writableSession {
 							agent = a
@@ -939,7 +940,7 @@ func TestManualRetryReadOnlyAdoptionMode(t *testing.T) {
 
 			before := startCount(f)
 			_, err := s.retryTask(t.Context(), id)
-			cur, _ := s.todoNow(id)
+			cur, _ := s.book().Now(id)
 			if err != nil || len(cur.Agents) != 1 || cur.Agents[0].SessionID != "s1" || startCount(f)-before != 0 {
 				t.Fatalf("want s1 adopted with no start: err=%v agents=%+v", err, cur.Agents)
 			}

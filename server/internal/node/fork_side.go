@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -57,7 +58,7 @@ func (n *Node) side(ctx context.Context, parentID, text, lang, clientMsgID strin
 	if n.sessionFlags().Visitor(parent.SessionID) {
 		return sideResult{}, sessionexec.Refusal("side_unsupported", "A visitor session cannot have a side chat", nil)
 	}
-	if reason := nodekit.SideRefusal(parent, n.isAssistantSession(parent.SessionID), subagentSep); reason != "" {
+	if reason := nodekit.SideRefusal(parent, n.isAssistantSession(parent.SessionID), stream.SubagentSep); reason != "" {
 		return sideResult{}, sessionexec.Refusal("side_unsupported", reason, nil)
 	}
 	note := prompts.SideChat{Language: lang, Parent: strings.TrimSpace(parent.Title), Message: text}
@@ -88,7 +89,7 @@ func (n *Node) side(ctx context.Context, parentID, text, lang, clientMsgID strin
 
 // sideParent is the listed row of session id (by its id, or by one its row names in aliases).
 func (n *Node) sideParent(ctx context.Context, id string) (proto.Session, bool) {
-	list := n.sessionList(ctx, false)
+	list := n.listing().List(ctx, false)
 	for i := range list {
 		if list[i].SessionID == id {
 			return list[i], true
@@ -111,10 +112,10 @@ func (n *Node) markSide(id, parent, source string) {
 	if _, ok := n.state.Get(id); !ok {
 		cwd = n.sessionCwd(id)
 	}
-	ro, bc := n.isDispatchReadonly(parent), n.sessionBoundaryConstraints(parent)
+	ro, bc := n.isDispatchReadonly(parent), n.SessionBoundaryConstraints(parent)
 	if source != "" && source != parent && source != id {
 		ro = ro || n.isDispatchReadonly(source)
-		bc = proto.MergeBoundaryConstraints(bc, n.sessionBoundaryConstraints(source))
+		bc = proto.MergeBoundaryConstraints(bc, n.SessionBoundaryConstraints(source))
 	}
 	n.state.LinkSide(id, parent, cwd, ro, bc, time.Now().UTC())
 	n.notifySessions()

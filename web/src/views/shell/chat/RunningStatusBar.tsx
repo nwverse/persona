@@ -17,17 +17,16 @@
 // the command's description or one-line command and "N more", timed only from that command's own start, with no time
 // when it has none and never the turn's tokens or speed. With the hub out of reach the bar says so in front of the last
 // state it knew, its clock stands still (nothing new can have arrived) and it shows no speed.
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useSessionLive } from "../../../lib/live";
 import type { RunStep } from "../../../lib/run-step";
 import { useStore } from "../../../lib/store";
 import { formatTokens } from "../../../lib/tokens";
 import { isMeaningfulTime, timeOrNaN } from "../../../lib/times";
-import type { Item, Session, SessionLive } from "../../../lib/types";
+import type { Item, SessionLive } from "../../../lib/types";
 import { TICKING_DURATION, workDuration } from "../../../lib/work-groups";
-import { hasBlockingBackgroundCommand, workflowCounts, type BackgroundLine, type WaitLine } from "../../../lib/workflow-reads";
+import { workflowCounts, type BackgroundLine, type WaitLine } from "../../../lib/workflow-reads";
 import { stalledText } from "../../../lib/background-work";
-import { resolveSessionWaitSummary } from "../../../lib/background-wait-detail";
 import { stateName } from "../../../lib/state-labels";
 import { cx, ShimmerBand, useNow } from "../../../ui/atoms";
 import { Icon, type IconName } from "../../../ui/icons";
@@ -93,21 +92,11 @@ export interface RunningStatusProps {
   onShown?: (shown: boolean) => void;
 }
 
-export function RunningStatusBar({ mid, sid, session, manager, wait, ...props }: RunningStatusProps & { mid: string; sid: string; session?: Session; manager?: string; wait?: WaitLine | null }) {
+export function RunningStatusBar({ mid, sid, wait, ...props }: RunningStatusProps & { mid: string; sid: string; wait?: WaitLine | null }) {
   const live = useSessionLive(mid, sid);
   const offline = useStore((s) => s.conn !== "online");
-  const needTodos = Boolean(wait && props.working && !wait.what && !hasBlockingBackgroundCommand(session));
-  const todos = useStore((s) => (needTodos ? s.todos : undefined));
-  const waitLine = useMemo(() => {
-    if (!wait || !props.working || !needTodos) return wait ?? null;
-    const target = session ?? ({ machine_id: mid, session_id: sid, status: "working", state: "working", background_waiting: true, ...(manager ? { manager } : {}) } as Session);
-    const summary = resolveSessionWaitSummary(target, todos ?? [], Date.now(), wait, manager);
-    return summary
-      ? { what: summary.what, more: summary.more, ...(summary.since ? { since: summary.since } : {}) }
-      : wait;
-  }, [wait, props.working, needTodos, session, mid, sid, manager, todos]);
   const speedKey = `${mid}/${sid}`;
-  if (wait && props.working) return <WaitingRow onShown={props.onShown}><WaitingView wait={waitLine ?? wait} offline={offline} /></WaitingRow>;
+  if (wait && props.working) return <WaitingRow onShown={props.onShown}><WaitingView wait={wait} offline={offline} /></WaitingRow>;
   return <RunningStatusView key={speedKey} {...props} live={live} offline={offline} speedKey={speedKey} />;
 }
 

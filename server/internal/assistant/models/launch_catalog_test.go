@@ -24,10 +24,6 @@ import (
 
 type readonlyPreflightHost struct{ *applyBindingHost }
 
-func (h readonlyPreflightHost) MachineByName(ctx context.Context, name string) (assistantwire.Device, bool) {
-	return h.Device(ctx, name)
-}
-
 func TestReadonlyCodexUnplacedPreflight(t *testing.T) {
 	h := readonlyPreflightHost{newApplyBindingHost(t)}
 	h.SetDevices(assistantwire.Device{ID: "box", Online: true})
@@ -1919,3 +1915,80 @@ func TestCompatibleReadonlyTiersHostSnapshots(t *testing.T) {
 // per-row source rule as compatibleReadonlyTiers: engine-owned entries run under the engine contract, and an appended
 // external runtime launcher must claim enforcement itself. The same-runtime external launcher without the claim is
 // refused, while the claiming external launcher and the engine-owned providers pass.
+
+type previewLaunchHost struct{ *roleLaunchTestHost }
+
+func (previewLaunchHost) MachinePending(_ context.Context, machine string) bool {
+	return machine == "pending"
+}
+
+func TestPlanLaunchHintsPinnedCatalog(t *testing.T) {
+	c, h := newRoleLaunchComponent(t)
+	c.host = previewLaunchHost{h}
+	h.HandleCalls(func(_ context.Context, _, method string, _ any) (any, error) {
+		t.Errorf("preview contacted a node: %s", method)
+		return nil, assistantwire.ErrNoDevice
+	})
+	h.SetDevices(assistantwire.Device{ID: "box", Online: true}, assistantwire.Device{ID: "other", Online: true}, assistantwire.Device{ID: "pending", Online: true})
+	c.models.Zshrc["other"] = []proto.Launcher{{Name: "private-launcher", Agent: "codex"}}
+	now := time.Now()
+	health := []LauncherHealth{{Machine: "box", Launcher: "codex", Channel: "native:codex", ChannelKind: proto.ChannelNative,
+		State: HealthNotLoggedIn, CheckedAt: now, SignedOutAt: now}}
+	c.health.cachedRecs.Store(&health)
+	rows := []struct{ machine, runtime, channel, launcher, want string }{
+		{"box", "", "", "", ""},
+		{"", "", "native:codex", "", ""},
+		{"box", "claude", "native:claude", "", ""},
+		{"box", " Claude ", "native:claude", "", ""},
+		{"box", "Claude", "native:Claude", "", "No matching channel"},
+		{"box", "", "", "claude", ""},
+		{"box", "codex", "native:claude", "", "No matching channel"},
+		{"box", "", "native:codex", "", "No matching channel"},
+		{"box", "", "", "codex", "No matching launcher"},
+		{"box", "", "", "private-launcher", "Availability unknown"},
+		{"missing", "", "native:claude", "", "availability unknown"},
+		{"pending", "", "native:claude", "", "availability unknown"},
+	}
+	selection := func(i int) (string, string, string, string) {
+		r := rows[i]
+		return r.machine, r.runtime, r.channel, r.launcher
+	}
+	reads := 0
+	hint := c.PlanLaunchHints(t.Context(), func() bool { reads++; return true }, selection)
+	hidden := c.PlanLaunchHints(t.Context(), func() bool { return false }, selection)
+	for i, r := range rows {
+		got := hint(i)
+		if (got == "") != (r.want == "") || !strings.Contains(got, r.want) || strings.Contains(got, "private-launcher") ||
+			(got != "" && r.machine == "box" && !strings.Contains(got, `machines_list(detail="launch", machine_id="box")`)) {
+			t.Errorf("row %d: %q, want %q", i, got, r.want)
+		}
+		if hidden(i) != "" || (i < 2 && reads != 0) {
+			t.Fatalf("row %d: restricted or implicit selection exposed catalog data", i)
+		}
+	}
+	if hint(len(rows)-1) != hint(len(rows)-2) {
+		t.Error("pending machine was distinguishable from a missing machine")
+	}
+	if reads != 1 {
+		t.Fatalf("visibility checks = %d", reads)
+	}
+}
+
+func TestPlanLaunchHintsIncompleteSnapshot(t *testing.T) {
+	c, h := newRoleLaunchComponent(t, proto.Launcher{Name: "custom", Agent: "claude", Source: "zshrc"})
+	c.host = previewLaunchHost{h}
+	c.discoveredAllowAll = false
+	for _, partial := range []bool{true, false} {
+		c.models.zshrcPartial = map[string]bool{"box": partial}
+		hint := c.PlanLaunchHints(t.Context(), func() bool { return true }, func(int) (string, string, string, string) {
+			return "box", "", "", "custom"
+		})
+		if got := hint(0); !strings.Contains(got, "availability unknown") {
+			t.Fatalf("partial=%t: %q", partial, got)
+		}
+	}
+	var cfg discoveredOptInStore
+	if found, err := h.MemStore().Setting(t.Context(), discoveredOptInKey, &cfg); err != nil || found {
+		t.Fatalf("preview initialized discovery: found=%t, err=%v", found, err)
+	}
+}

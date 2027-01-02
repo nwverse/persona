@@ -4,16 +4,24 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/telemetry"
@@ -60,6 +68,319 @@ func RuntimeInputText(agent, text string, images int, first, restricted bool) (s
 		}
 	}
 	return text, !first && nodekit.RuntimeCommandOnly(text, images)
+}
+
+// RuntimeHost is what the runtime a message goes to says about itself.
+type RuntimeHost interface {
+	Agent() string
+	RemoteAgent() bool
+	RouterIsolation() bool
+	SupervisionPolicy() bool
+	SupervisionPolicyRotates() bool
+	OpeningRecord() bool
+	CanPreparePiVisitor(launcher string) bool
+}
+
+// RuntimeMessage is one message for a runtime. Without an id it opens its conversation, and without input it only
+// prepares it.
+type RuntimeMessage struct {
+	id, launcher, origin string
+	hasInput             bool
+}
+
+func NewRuntimeMessage(id, launcher, origin string, hasInput bool) RuntimeMessage {
+	return RuntimeMessage{id: id, launcher: launcher, origin: origin, hasInput: hasInput}
+}
+
+// RuntimeRoute is where a message goes: the runtime of its launcher, if one is connected, and whether its conversation
+// is on a runtime.
+type RuntimeRoute struct {
+	id, launcher         string
+	connected, agy, runs bool
+}
+
+// NewRuntimeRoute: connected and agy say of the launcher's runtime that there is one and that it runs Antigravity, runs
+// of conversation id that a runtime runs it.
+func NewRuntimeRoute(id, launcher string, connected, agy, runs bool) RuntimeRoute {
+	return RuntimeRoute{id: id, launcher: launcher, connected: connected, agy: agy, runs: runs}
+}
+
+// ErrRouteAway: the message needs its runtime connected, and it is not.
+var ErrRouteAway = errors.New("the runtime is not connected")
+
+// Admit refuses what no runtime, or not this one, gives a message: a service tier, a configuration directory of the
+// owner's, orchestrator settings, and a conversation another kind of agent runs.
+func (r RuntimeRoute) Admit(ctx context.Context, e modelswitch.Execution, tier string, guest bool) error {
+	if tier != "" {
+		return ServiceTierRefusal(ctx, "assistant_service_tier_unsupported")
+	}
+	if e.ConfigDir != "" && !guest {
+		return errors.New(assistantwire.ConfigDirClaudeOnly)
+	}
+	if !e.Orchestrator.Empty() {
+		if !r.connected {
+			return ErrRouteAway
+		}
+		if !r.agy {
+			return sessionexec.Refusal("unsupported", "orchestrator settings require an Antigravity runtime", nil)
+		}
+	}
+	if r.id != "" && (!r.connected || !r.runs) && !(r.runs && r.launcher == "") {
+		return AgentSwitchNewConversationRefusal(ctx)
+	}
+	return nil
+}
+
+// RuntimeInboxMode is the permission mode an Inbox message has on a runtime, for one asked for in mode. attests: the
+// runtime attests the origin. External runtimes and older companions do not, before they load tools and MCP servers:
+// they are refused rather than left an unguarded startup window.
+func RuntimeInboxMode(ctx context.Context, mode string, attests bool) (string, error) {
+	if !attests {
+		return "", sessionexec.Refusal(proto.CodeLauncherIncompatible, i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
+			map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"})
+	}
+	if mode == "auto" || mode == proto.ModePlan {
+		mode = proto.ModeDefault
+	}
+	return mode, nil
+}
+
+// RuntimeSender is whom a runtime's conversation speaks with: the owner, a guest held to its tools, or a visitor.
+type RuntimeSender struct {
+	guest, room, visitor bool
+	isolated             bool // a visitor the runtime keeps apart, as it does a guest
+	kind                 string
+	tools                []string
+}
+
+// NewRuntimeSender reads the sender from the start ctx carries and from what the records and cwd say of conversation id.
+// visitor: the records have it as a visitor's.
+func NewRuntimeSender(ctx context.Context, sessions assistantguest.Sessions, paths assistantguest.Paths, id, cwd string, visitor bool) RuntimeSender {
+	given := nodekit.GuestToolsFrom(ctx)
+	s := RuntimeSender{tools: runtimereg.CanonicalTools(given), kind: strings.TrimSpace(nodekit.GuestKindFrom(ctx))}
+	guest, room, kind, tools, _ := sessions.Resolve(id, cwd)
+	s.room = room || s.kind == "" && paths.Room(cwd)
+	if len(s.tools) == 0 && len(tools) > 0 {
+		s.tools = tools
+	}
+	if s.kind == "" {
+		if kind != "" {
+			s.kind = kind
+		} else if s.room {
+			s.kind = sessionassistant.GuestMeeting
+		}
+	}
+	// An empty list of tools is a guest's too: one that has none.
+	s.guest = given != nil || len(s.tools) > 0 || s.kind != "" || s.room || guest
+	s.visitor = !s.guest && (visitor || nodekit.VisitorFrom(ctx))
+	return s
+}
+
+func (s RuntimeSender) Guest() bool     { return s.guest }
+func (s RuntimeSender) Visitor() bool   { return s.visitor }
+func (s RuntimeSender) Isolated() bool  { return s.isolated }
+func (s RuntimeSender) Kind() string    { return s.kind }
+func (s RuntimeSender) Tools() []string { return s.tools }
+
+// Foreign: the conversation is not the owner's, and gets none of the owner's data.
+func (s RuntimeSender) Foreign() bool { return s.guest || s.visitor }
+
+// Scoped: the runtime holds the conversation to the sender's tools.
+func (s RuntimeSender) Scoped() bool { return s.guest || s.isolated }
+
+// AdmitVisitor refuses a visitor h cannot take. apart: h keeps a guest's and a visitor's conversations apart; recorded:
+// the node has records to keep a prepared conversation in.
+func (s *RuntimeSender) AdmitVisitor(ctx context.Context, h RuntimeHost, m RuntimeMessage, apart, recorded bool) error {
+	pi := m.launcher == "pi-web" || h.Agent() == light.AgentPi
+	if s.visitor && m.id == "" && pi &&
+		(!h.CanPreparePiVisitor(m.launcher) || m.hasInput || !recorded || sessionassistant.NewIDFrom(ctx) == "") {
+		return nodekit.ErrVisitorMismatch
+	}
+	s.isolated = s.visitor && apart
+	return nodekit.VisitorRefused(ctx, s.visitor, s.isolated, h.Agent() == agentprompt.Antigravity, m.id != "" || pi)
+}
+
+// OpensWorkspace: m may open a split workspace's conversation, or carry on one: the owner's, outside the Inbox.
+func (s RuntimeSender) OpensWorkspace(m RuntimeMessage) bool {
+	return !s.Foreign() && m.origin != modelswitch.OriginInbox && (m.id == "") != m.hasInput
+}
+
+// AdmitGuest checks a guest's tools for a conversation in cwd. apart is AdmitVisitor's.
+func (s *RuntimeSender) AdmitGuest(paths assistantguest.Paths, cwd string, apart bool) error {
+	if !s.guest {
+		return nil
+	}
+	if !apart {
+		return assistantguest.ErrAgent
+	}
+	if err := paths.ValidateRuntimePolicy(s.room, s.kind, s.tools, cwd); err != nil {
+		return err
+	}
+	s.kind = sessionassistant.GuestRuntimeKind(s.kind)
+	return nil
+}
+
+// HoldVisitor holds an isolated visitor to tools.
+func (s *RuntimeSender) HoldVisitor(tools []string) {
+	s.kind, s.tools = sessionassistant.GuestVisitor, tools
+}
+
+// RuntimeTerms is what a runtime runs a message under: its sender and origin, the permission mode, and the
+// supervision its opening starts from (RuntimeOpeningPlan).
+type RuntimeTerms struct {
+	message       RuntimeMessage
+	sender        RuntimeSender
+	agy           bool
+	supervised    bool // the runtime takes the policy as a field of its own
+	router, main  bool
+	mode          string
+	policy, style string
+	prompt        string
+	role          assistantwire.SupervisionRole
+	roleKnown     bool
+}
+
+func NewRuntimeTerms(h RuntimeHost, m RuntimeMessage, s RuntimeSender, mode, policy, style string) RuntimeTerms {
+	t := RuntimeTerms{message: m, sender: s, agy: h.Agent() == agentprompt.Antigravity, supervised: h.SupervisionPolicy(),
+		mode: mode, policy: policy, style: style}
+	if s.Foreign() {
+		t.mode, t.policy, t.style = proto.ModeDefault, "", ""
+	}
+	return t
+}
+
+func (t RuntimeTerms) Mode() string { return t.mode }
+func (t RuntimeTerms) Router() bool { return t.router }
+func (t RuntimeTerms) Main() bool   { return t.main }
+
+// Inbox: the message is the Inbox's. A guest's or a visitor's never is.
+func (t RuntimeTerms) Inbox() bool {
+	return t.message.origin == modelswitch.OriginInbox && !t.sender.Foreign()
+}
+
+// AdmitInbox gives an Inbox message its mode. attests is RuntimeInboxMode's.
+func (t *RuntimeTerms) AdmitInbox(ctx context.Context, attests bool) (err error) {
+	if t.Inbox() {
+		t.mode, err = RuntimeInboxMode(ctx, t.mode, attests)
+	}
+	return err
+}
+
+// LosePolicy takes the policy out for a runtime that has no field for it. lost: there was more to it than the code mode
+// guidance, which the node says, or refuses the message for.
+func (t *RuntimeTerms) LosePolicy() (lost bool) {
+	if t.supervised || t.policy == "" {
+		return false
+	}
+	base, _ := prompts.SplitCodeModeGuidance(t.policy)
+	t.policy = ""
+	return base != ""
+}
+
+// Settle settles the mode, the system prompt and whether this is the main or a router's conversation, by its record st
+// and e, what the manager asked for. explicit: the sender chose the mode; readonly: the conversation must not write.
+func (t *RuntimeTerms) Settle(ctx context.Context, h RuntimeHost, st record.View, e modelswitch.Execution, explicit, readonly bool) error {
+	t.router = !t.sender.Foreign() && (e.IsRouter() || st.SessionProfile() == string(assistantwire.SessionProfileRouter))
+	if t.router {
+		if !h.RouterIsolation() {
+			return sessionexec.Refusal(assistantwire.CodeRouterRuntimeUnsupported, "this runtime does not support isolated router sessions", nil)
+		}
+		mode, err := modelswitch.ResolveRouterMode(true, t.mode, explicit)
+		if err != nil {
+			return sessionexec.Refusal(assistantwire.CodeRouterPermissionUnsupported, err.Error(), nil)
+		}
+		t.mode = mode
+	}
+	if readonly {
+		t.mode = proto.ModeDefault
+	}
+	var unsupported bool
+	if t.prompt, unsupported = modelswitch.ResolveRuntimeSystemPrompt(t.supervised, t.sender.Foreign(), e.SystemPrompt, st.SystemPrompt()); unsupported {
+		return sessionexec.Refusal(assistantwire.CodeSystemPromptRuntime, "this runtime does not support custom router system_prompt", nil)
+	}
+	main, known := ctx.Value(RuntimeMainConversationKey{}).(bool)
+	if !known {
+		main = st.IsMain()
+	}
+	t.main = main && !t.sender.Foreign() && t.message.origin != modelswitch.OriginInbox
+	if !t.supervised {
+		t.style = ""
+	}
+	return nil
+}
+
+// Supervise gives the conversation its task follow-up role, known when the manager said one, and the main conversation
+// on Antigravity the policy prepared for its directory.
+func (t *RuntimeTerms) Supervise(role assistantwire.SupervisionRole, known bool, prepared string) {
+	t.role, t.roleKnown = role, known
+	t.policy = runtimeextras.RuntimeMainPolicy(t.main && t.agy && t.supervised, prepared, role, t.policy)
+}
+
+// ChangesOrigin: the message takes its conversation to or from the Inbox's tools. known: st is its record.
+func (t RuntimeTerms) ChangesOrigin(st record.View, known bool) bool {
+	if t.sender.Foreign() || t.message.id == "" {
+		return false
+	}
+	if !known {
+		return t.message.origin == modelswitch.OriginInbox
+	}
+	return modelswitch.AssistantOriginToolPolicy(st.Origin()) != modelswitch.AssistantOriginToolPolicy(t.message.origin)
+}
+
+// AdmitOriginChange refuses a change of origin while the worker, which starts again for it, has status, and without input
+// to start it with.
+func (t RuntimeTerms) AdmitOriginChange(status string) error {
+	if status == proto.StatusWorking || status == proto.StatusBlocked {
+		return ErrOriginBusy
+	}
+	if !t.message.hasInput {
+		return errors.New("changing runtime assistant origin requires input to restart the worker")
+	}
+	return nil
+}
+
+// Request is the send the message starts from.
+func (t RuntimeTerms) Request() agentexec.SendRequest {
+	req := agentexec.SendRequest{Assistant: true}
+	if t.router {
+		req.Profile, req.BuiltinTools = string(assistantwire.SessionProfileRouter), []string{}
+	}
+	return req
+}
+
+// DropsAuto: the conversation may go on without the automatic mode.
+func (t RuntimeTerms) DropsAuto() bool {
+	return t.message.origin != modelswitch.OriginInbox && !t.sender.Foreign() && !t.router
+}
+
+// CheckAnswer judges what the runtime said to a message sent in mode asked. An error means that it broke out of what the
+// conversation is held to; bypassed, that it runs the turn without the automatic mode.
+func (t RuntimeTerms) CheckAnswer(said agentexec.SendAnswer, asked string) (bypassed bool, err error) {
+	switch {
+	case t.router:
+		return false, nodekit.CheckRouterSendResponse(said.PermissionMode, said.RouterIsolated)
+	case t.sender.Scoped():
+		if said.PermissionMode != "" && said.PermissionMode != proto.ModeDefault {
+			return false, errors.New("guest runtime session escalated permission mode")
+		}
+		return false, nil
+	}
+	return t.DropsAuto() && t.agy && asked == "auto" && said.PermissionMode == proto.ModeBypass, nil
+}
+
+// InterjectedContext is context with the note that the message joins the turn that runs.
+func InterjectedContext(context string) string {
+	note := "<persona-context>\n" + strings.TrimSpace(prompts.RenderInterject(prompts.Interject{Background: false})) + "\n</persona-context>"
+	if context != "" {
+		note = strings.TrimSpace(context + "\n\n" + note)
+	}
+	return note
+}
+
+// RuntimeStartsWork: the runtime works on the message now. Not on one that it queued, nor on a compaction. first: the
+// conversation had none before; listed: the runtime lists it.
+func RuntimeStartsWork(said agentexec.SendAnswer, compaction, first, listed bool) bool {
+	return !compaction && !said.Queued() && (first || listed)
 }
 
 // Route is the way to a runtime as its connection has it now, and how long one message may take on it.

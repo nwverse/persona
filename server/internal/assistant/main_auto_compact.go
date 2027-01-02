@@ -2,16 +2,18 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autocompact"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,7 +26,14 @@ import (
 // autoCompact is automatic compaction over the Service's book. The component holds no state of its own, so it is made
 // at each call.
 func (s *Service) autoCompact() *autocompact.Component {
-	return autocompact.New(&autoCompactHost{s}, &s.mainAutoCompact)
+	return autocompact.New(&autoCompactHost{s}, &s.mainAutoCompact, autocompact.WithCollaborators(
+		func() *relay.Ledger { return s.relays },
+		func() *meetingbook.Hooks { h := s.meetingHooks(); return &h },
+		s.pendingQuestions,
+		func() ports.Devices { return s.devs },
+		s.pendingInteractions,
+		s.schedulePendingSupervision,
+	))
 }
 
 // autoCompactHost is autocompact's Host, the Service in a field.
@@ -37,12 +46,12 @@ func (h *autoCompactHost) Call(ctx context.Context, device, method string, param
 }
 func (h *autoCompactHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
 
-// Settings reads the settings once: the policy, and compactRole on them for a conversation.
+// Settings reads the settings once: the policy, settle delay, and compactRole on them for a conversation.
 func (h *autoCompactHost) Settings(ctx context.Context) autocompact.View {
 	cfg := h.s.settings(ctx)
 	return autocompact.NewView(mainAutoCompactPolicyOf(cfg), func(machine, sid string) string {
 		return h.s.compactRole(ctx, cfg, machine, sid)
-	}).WithWindow(func(machine, sid string) (int, bool) {
+	}).WithSettleDelay(h.s.settleDelay(ctx)).WithWindow(func(machine, sid string) (int, bool) {
 		return h.s.models().ResolvedCompactWindow(ctx, machine, sid)
 	})
 }
@@ -50,23 +59,6 @@ func (h *autoCompactHost) Settings(ctx context.Context) autocompact.View {
 func (h *autoCompactHost) ReadSession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	return h.s.readMainSession(ctx, machine, sid)
 }
-func (h *autoCompactHost) BackgroundRunning(sess proto.Session) bool {
-	return todoruntime.BackgroundRunning(sess)
-}
-func (h *autoCompactHost) HasNonPreemptibleQueuedRelay(id string) bool {
-	return h.s.relays.BlocksPreemption(id)
-}
-func (h *autoCompactHost) QueuedFor(id string) int { return h.s.relays.QueueCount(id) }
-func (h *autoCompactHost) MeetingTurnNow(machine, session string) bool {
-	return h.s.meetingHooks().TurnNow(machine, session)
-}
-func (h *autoCompactHost) PendingQuestions() []proto.Interaction    { return h.s.pendingQuestions() }
-func (h *autoCompactHost) FleetOn() bool                            { return h.s.fleetOn() }
-func (h *autoCompactHost) PendingInteractions() []proto.Interaction { return h.s.pendingInteractions() }
-func (h *autoCompactHost) SettleDelay(ctx context.Context) time.Duration {
-	return h.s.settleDelay(ctx)
-}
-func (h *autoCompactHost) SchedulePendingSupervision() { h.s.schedulePendingSupervision() }
 
 // The names service.go, start.go and the root's tests call (the component's NoteInput, NoteTurnEnded, Schedule and
 // TurnSettled).
@@ -154,7 +146,7 @@ func (h *autoCompactHost) AuditWaits(ctx context.Context, machine, sid, summary 
 	if !autoSupervisionOf(cfg) || (role != "main" && role != "leader") || s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
-	todos, hidden := s.recoveryTodos(ctx, sid, cfg.Main == sid, Todo{}, false)
+	todos, hidden := s.recoveryTodos(ctx, sid, cfg.Main == sid, todobook.Todo{}, false)
 	if hidden == nil {
 		return
 	}

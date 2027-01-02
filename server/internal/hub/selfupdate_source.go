@@ -112,10 +112,15 @@ func (a hubActivity) Busy() []busyItem { return a.h.updateBusy() }
 func (a hubActivity) RefusalBusy(refusal error, shown []busyItem) []busyItem {
 	return a.h.idleRefusalBusy(refusal, shown)
 }
-func (a hubActivity) CheckIdle(reserve bool) error { return a.h.verifyIdleRoster(reserve) }
-func (a hubActivity) CheckAssistantIdle() error {
+func (a hubActivity) CheckIdle(reserve bool, until time.Time) error {
+	return a.h.verifyIdleOf(reserve, until, func(owner string) bool { return owner != busAssistant || !a.h.assistantProc.Asked() })
+}
+func (a hubActivity) CheckRefreshIdle(reserve bool) error {
+	return updateprogram.VerifyRefreshIdle(a.h.idleFleet(false), reserve)
+}
+func (a hubActivity) CheckAssistantIdle(until time.Time) error {
 	return a.h.assistantProc.Ask(func() error {
-		return a.h.verifyIdleOf(true, func(owner string) bool { return owner == busAssistant })
+		return a.h.verifyIdleOf(true, until, func(owner string) bool { return owner == busAssistant })
 	})
 }
 

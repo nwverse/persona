@@ -22,6 +22,9 @@ struct ShellSideRail<Buttons: View, Switcher: View>: View {
     @ViewBuilder var switcher: Switcher
     /// The pages under it keep their own buttons in the column clear of the tab bar (#9837): its top goes there.
     @Environment(\.sideColumn) private var sideColumn
+    @Environment(\.sideBarTopClearance) private var sideBarTopClearance
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var id = UUID()
 
     var body: some View {
@@ -30,21 +33,39 @@ struct ShellSideRail<Buttons: View, Switcher: View>: View {
         GeometryReader { inside in
             GeometryReader { whole in
                 let column = max(0, whole.size.width - inside.size.width)
-                VStack(spacing: Theme.Shell.sideRailSpacing) {
-                    switcher
-                        // From the column's top (the safe area's), where the system's own items are measured from.
-                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.column)).minY } action: { top in
-                            sideColumn?.report(id, top: top, windowWidth: whole.size.width)
-                        }
-                        .onDisappear { sideColumn?.report(id, top: nil, windowWidth: whole.size.width) }
-                        .padding(.bottom, Theme.Shell.sideTabBarGap)
-                    if Buttons.self == EmptyView.self { ShellRailButtonRoom() } else { buttons }
+                let topMin = TabSwitchLayout.systemBarTop(
+                    windowWidth: whole.size.width,
+                    edge: edge,
+                    clearance: sideBarTopClearance,
+                    occlusionFrames: whole.duoOcclusionFrames(),
+                    pageHeight: whole.size.height,
+                    sideSafeInset: column,
+                    rightToLeft: layoutDirection == .rightToLeft
+                )
+                VStack(spacing: Theme.Space.flush) {
+                    Spacer(minLength: 0)
+                    VStack(spacing: Theme.Shell.sideRailSpacing) {
+                        switcher
+                            // From the column's top (the safe area's), where the system's own items are measured from.
+                            .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.column)).minY } action: { top in
+                                sideColumn?.report(id, top: top, windowWidth: whole.size.width, topClearance: topMin)
+                            }
+                            .onChange(of: topMin) { _, next in
+                                sideColumn?.updateTopClearance(next, for: id, windowWidth: whole.size.width)
+                            }
+                            .onDisappear { sideColumn?.report(id, top: nil, windowWidth: whole.size.width) }
+                            .padding(.bottom, Theme.Shell.sideTabBarGap)
+                        if Buttons.self == EmptyView.self { ShellRailButtonRoom() } else { buttons }
+                    }
                 }
                 .frame(width: TabSwitchLayout.sideColumn(inset: column))
+                .frame(maxHeight: .infinity, alignment: .top)
+                .padding(.top, topMin)
+                .padding(.bottom, Theme.Shell.sideRailFoot)
                 // Off the strip at the screen's edge, as the status bar is.
                 .padding(edge == .trailing ? .trailing : .leading, max(0, column - TabSwitchLayout.sideColumn(inset: column)))
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: edge == .trailing ? .bottomTrailing : .bottomLeading)
-                .padding(.bottom, Theme.Shell.sideRailFoot)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: edge == .trailing ? .topTrailing : .topLeading)
+                .animation(reduceMotion ? nil : Theme.Motion.layout, value: topMin)
                 #if os(iOS)
                 .modifier(ShellRailDrawerFade())
                 #endif

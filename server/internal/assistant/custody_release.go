@@ -6,17 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"net/http"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	agentarchive "github.com/nwverse/persona/server/internal/assistant/agent/archive"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -40,7 +41,7 @@ type custodyReleaseRequest struct {
 type custodyReleaseResult struct {
 	DeclinedText, RetirementToken          string
 	Active, BlockedRejected, Over, Settled bool
-	CloseResult                            agentArchiveCloseResult
+	CloseResult                            agentarchive.CloseResult
 	ArchiveChangedAt, ArchiveExpectGen     time.Time
 	ArchiveVetoed                          bool
 }
@@ -114,34 +115,6 @@ func (s *Service) custodyReleaseStop(ctx context.Context, req custodyReleaseRequ
 	return res, nil
 }
 
-func (s *Service) persistRetiredArchive(ctx context.Context, machineID string, c proto.Session, label string, changedAt time.Time) (time.Time, error) {
-	c.MachineID = machineID
-	if changedAt.IsZero() {
-		var aerr error
-		changedAt, aerr = s.noteAgentArchiveAt(ctx, c, true)
-		if aerr != nil {
-			s.logf("%s %s/%s: archive: %v", label, machineID, short(c.SessionID), aerr)
-			return time.Time{}, aerr
-		}
-	}
-	c.ArchiveChangedAt = archiveread.ChangedAt(changedAt)
-	pm, cerr := s.noteAgentArchiveClosed(ctx, c, time.Now().UTC(), false)
-	if cerr != nil {
-		s.logf("%s %s/%s: archive close reason: %v", label, machineID, short(c.SessionID), cerr)
-		s.publishList(machineID)
-		return changedAt, cerr
-	}
-	if pm != 0 {
-		s.publishListAtArchiveMark(machineID, pm)
-	}
-	return changedAt, nil
-}
-
-func (s *Service) persistSystemAutoArchive(ctx context.Context, machineID string, c proto.Session, tool string, changedAt time.Time) (time.Time, error) {
-	actx := withArchiveSource(ctx, &proto.ArchiveSource{Kind: proto.ArchiveSourceAutoClosed, Action: proto.ArchiveActionAutoClosed, Tool: firstNonEmpty(tool, "auto_close")})
-	return s.persistRetiredArchive(actx, machineID, c, "auto-closed agent", changedAt)
-}
-
 // custodyReleaseClose archives and closes an idle agent on its computer. Callers on the target's custody chain (or
 // system auto-close) proceed without a card; so does a trustedInternalCaller outside it, for an agent in no Space
 // on a confirmed computer, after an undoable history record. Any other caller confirms on the phone ("not yours").
@@ -149,28 +122,28 @@ func (s *Service) custodyReleaseClose(ctx context.Context, req custodyReleaseReq
 	am, c := req.Target, req.Session
 	who := fmt.Sprintf("%s on %s (session %s)", agentLabel(c), am.Name, c.SessionID)
 	if archiveread.CloseBusy(c) {
-		return custodyReleaseResult{}, archiveToolError(who, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives."+archiveread.BusyRefusalKey(c, true))))
+		return custodyReleaseResult{}, agentarchive.ToolError(who, agentarchive.Refuse(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives."+archiveread.BusyRefusalKey(c, true))))
 	}
 	if req.SystemAuto {
 		refused := req.Refused
 		if refused == nil {
 			refused = taskCloseRefused{}
 		}
-		expectGen, gerr := s.agentArchiveChangedAt(ctx, am.ID, archiveread.SessionIDOf(c))
+		expectGen, gerr := s.archives().ChangedAt(ctx, am.ID, archiveread.SessionIDOf(c))
 		if gerr != nil {
-			return custodyReleaseResult{CloseResult: agentArchiveCloseResult{Outcome: archiveCloseRefused}}, nil
+			return custodyReleaseResult{CloseResult: agentarchive.Refused()}, nil
 		}
 		var retireToken string
 		rctx, rcancel := s.retirementContext(ctx, am.ID, idleclose.SessionIDs(c)...)
 		if (runtimeCanClose(c) && !idleclose.RuntimeCanAutoRetire(c)) || !s.retireAgent(rctx, refused, firstNonEmpty(req.Who, "custody"), am.ID, c, time.Now(), &retireToken) {
 			rcancel()
-			return custodyReleaseResult{CloseResult: agentArchiveCloseResult{Outcome: archiveCloseRefused}}, nil
+			return custodyReleaseResult{CloseResult: agentarchive.Refused()}, nil
 		}
 		postCtx, postCancel := s.retirementContext(ctx, am.ID, idleclose.SessionIDs(c)...)
 		rctxErr := rctx.Err()
 		rcancel()
 		defer postCancel()
-		res := custodyReleaseResult{CloseResult: agentArchiveCloseResult{Closed: true, Outcome: archiveCloseClosed, Session: archiveread.SessionIDOf(c)}, ArchiveExpectGen: expectGen, RetirementToken: retireToken}
+		res := custodyReleaseResult{CloseResult: agentarchive.Closed(archiveread.SessionIDOf(c)), ArchiveExpectGen: expectGen, RetirementToken: retireToken}
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
@@ -193,7 +166,7 @@ func (s *Service) custodyReleaseClose(ctx context.Context, req custodyReleaseReq
 			res.ArchiveVetoed = true
 			return res, nil
 		}
-		changedAt, aerr := s.persistSystemAutoArchive(idleclose.WithAutoArchiveGuard(postCtx, expectGen, retireToken), am.ID, c, firstNonEmpty(req.Tool, "auto_close"), time.Time{})
+		changedAt, aerr := s.archives().PersistAutomatic(idleclose.WithAutoArchiveGuard(postCtx, expectGen, retireToken), am.ID, c, firstNonEmpty(req.Tool, "auto_close"), time.Time{})
 		res.ArchiveChangedAt, res.ArchiveVetoed = changedAt, idleclose.ArchiveWriteVetoed(aerr, ctx.Err(), postCtx.Err(), changedAt)
 		if res.ArchiveVetoed {
 			return res, nil
@@ -213,9 +186,9 @@ func (s *Service) custodyReleaseClose(ctx context.Context, req custodyReleaseReq
 		}
 	}
 	src := &proto.ArchiveSource{Kind: proto.ArchiveSourceAssistant, Action: proto.ArchiveActionArchiveClose, Tool: firstNonEmpty(req.Tool, "agent_archive"), SessionID: proto.ArchiveSessionID(req.CallerSession)}
-	cctx := withArchiveSource(ctx, src)
+	cctx := idleclose.WithArchiveSource(ctx, src)
 	var (
-		closeRes agentArchiveCloseResult
+		closeRes agentarchive.CloseResult
 		err      error
 	)
 	if fleetAuto {
@@ -227,19 +200,19 @@ func (s *Service) custodyReleaseClose(ctx context.Context, req custodyReleaseReq
 			"agent_unarchive", reversibleSettingJSON(map[string]any{"machine": am.ID, "session_id": c.SessionID}),
 			proto.DecisionDirection, func(saveCtx context.Context) error {
 				var closeErr error
-				closeRes, closeErr = s.archiveAndCloseAgentSession(withArchiveSource(saveCtx, src), am.ID, c.SessionID)
+				closeRes, closeErr = s.archives().ArchiveAndClose(idleclose.WithArchiveSource(saveCtx, src), am.ID, c.SessionID)
 				return closeErr
 			})
 	} else {
-		closeRes, err = s.archiveAndCloseAgentSession(cctx, am.ID, c.SessionID)
+		closeRes, err = s.archives().ArchiveAndClose(cctx, am.ID, c.SessionID)
 	}
 	if err != nil {
-		return custodyReleaseResult{}, archiveToolError(who, err)
+		return custodyReleaseResult{}, agentarchive.ToolError(who, err)
 	}
 	if req.CallerSession != "" {
 		s.dismissAgentSendReplyTarget(req.CallerSession, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
 	}
-	s.logf("custody release close %s on %s (from %s, tool=%s): %s", short(c.SessionID), am.ID, short(req.CallerSession), req.Tool, closeRes.Outcome)
+	s.logf("custody release close %s on %s (from %s, tool=%s): %s", short(c.SessionID), am.ID, short(req.CallerSession), req.Tool, closeRes.Outcome())
 	return custodyReleaseResult{CloseResult: closeRes}, nil
 }
 
@@ -249,7 +222,7 @@ func (s *Service) custodyReleaseClose(ctx context.Context, req custodyReleaseReq
 func (s *Service) custodyReleaseForceClose(ctx context.Context, req custodyReleaseRequest, authorized bool) (custodyReleaseResult, error) {
 	am, c := req.Target, req.Session
 	// Precheck busy / ordinary-question refusals before asking any confirmation card.
-	if _, _, err := s.forceArchivePrecheck(ctx, am.ID, c.SessionID); err != nil {
+	if _, _, err := s.archives().CheckForce(ctx, am.ID, c.SessionID); err != nil {
 		return custodyReleaseResult{}, err
 	}
 	if !authorized {
@@ -258,13 +231,13 @@ func (s *Service) custodyReleaseForceClose(ctx context.Context, req custodyRelea
 			return custodyReleaseResult{DeclinedText: declined}, err
 		}
 	}
-	fctx := withArchiveSource(ctx, &proto.ArchiveSource{
+	fctx := idleclose.WithArchiveSource(ctx, &proto.ArchiveSource{
 		Kind:      proto.ArchiveSourceAssistant,
 		Action:    proto.ArchiveActionForceArchive,
 		Tool:      firstNonEmpty(req.Tool, "agent_archive"),
 		SessionID: proto.ArchiveSessionID(req.CallerSession),
 	})
-	if err := s.forceArchiveConfirmation(fctx, am.ID, c.SessionID); err != nil {
+	if err := s.archives().ForceClose(fctx, am.ID, c.SessionID); err != nil {
 		return custodyReleaseResult{}, err
 	}
 	if req.CallerSession != "" {
@@ -284,7 +257,7 @@ func (s *Service) confirmNonChainClose(ctx context.Context, req custodyReleaseRe
 		firstNonEmpty(req.Tool, "agent_archive"), i18n.T(s.lang(ctx), summaryKey, i18n.Args{"agent": agentLabel(c), "machine": am.Name}),
 		req.Args, cwd, time.Now().UTC())
 	r, err := s.Ask(ctx, ix)
-	if errors.Is(err, errUserSpoke) {
+	if errors.Is(err, cardanswer.ErrUserSpoke) {
 		return "The user wrote in the conversation instead of confirming: nothing changed (not archived, not closed).", nil
 	}
 	if err != nil {
@@ -377,7 +350,7 @@ func (s *Service) closeDoneA2ASubagents(ctx context.Context, refused taskCloseRe
 				}
 				actx = idleclose.WithAutoArchiveGuard(rctx, prev.archiveExpectGen, prev.archiveRetireToken)
 			}
-			changedAt, aerr := s.persistSystemAutoArchive(actx, cand.machine, prev.archiveRow, "auto_close", prev.archiveChangedAt)
+			changedAt, aerr := s.archives().PersistAutomatic(actx, cand.machine, prev.archiveRow, "auto_close", prev.archiveChangedAt)
 			actxErr := actx.Err()
 			if rcancel != nil {
 				rcancel()
@@ -423,7 +396,7 @@ func (s *Service) closeDoneA2ASubagents(ctx context.Context, refused taskCloseRe
 			Target: dev, Session: c, Mode: custody.ReleaseClose(), Tool: "auto_close", SystemAuto: true, Who: "a2a " + cand.taskID, A2ATaskID: cand.taskID, Refused: refused,
 		})
 		if err != nil {
-			if relRes.CloseResult.Closed {
+			if relRes.CloseResult.Closed() {
 				w.stopped, w.running, w.lastStop = true, time.Time{}, now
 				if !relRes.ArchiveVetoed {
 					w.archivePending, w.archiveChangedAt, w.archiveExpectGen, w.archiveRetireToken, w.archiveRow = true, relRes.ArchiveChangedAt, relRes.ArchiveExpectGen, relRes.RetirementToken, c
@@ -434,7 +407,7 @@ func (s *Service) closeDoneA2ASubagents(ctx context.Context, refused taskCloseRe
 			}
 			continue
 		}
-		if !relRes.CloseResult.Closed && relRes.CloseResult.Outcome != archiveCloseNotRunning {
+		if !relRes.CloseResult.Closed() && relRes.CloseResult.Outcome() != agentarchive.CloseNotRunning {
 			if _, ok := refused[refKey]; !ok {
 				refused[refKey] = taskCloseRefusal{updated: c.UpdatedAt, at: now, why: "custody_deferred"}
 			}

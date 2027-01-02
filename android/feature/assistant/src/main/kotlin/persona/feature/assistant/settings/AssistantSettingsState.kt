@@ -386,7 +386,7 @@ internal class AssistantSettingsState(
     /** A default for future conversations; never writes the current conversation's mode. */
     suspend fun setDefaultPermission(mode: String) {
         val config = state.value.config ?: return
-        if (config.supportsPermissionTier) return
+        if (config.supportsPermissionTier || config.permissionPolicy != null) return
         val owner = config.manager?.takeIf(String::isNotBlank) ?: return
         if (!state.value.permissionSupported ||
             (config.defaultPermissionMode ?: "default") == mode) return
@@ -565,7 +565,7 @@ internal class AssistantSettingsState(
     /** Task orchestration policy (#18766): confirmed by hub echo. Autonomous always requires explicit confirmation. */
     suspend fun setOrchestrationPolicy(policy: OrchestrationPolicy, confirmAutonomous: Boolean = false) {
         val config = state.value.config ?: return
-        if (config.supportsPermissionTier) return
+        if (config.supportsPermissionTier || config.permissionPolicy != null) return
         val current = config.effectiveOrchestrationPolicy ?: return
         if (state.value.busy || current == policy || policy !in OrchestrationPolicy.OPTIONS) return
         if (policy == OrchestrationPolicy.Autonomous && !confirmAutonomous) return
@@ -587,7 +587,7 @@ internal class AssistantSettingsState(
      */
     suspend fun chooseOrchestrationPolicy(policy: OrchestrationPolicy) {
         val config = state.value.config ?: return
-        if (config.supportsPermissionTier) return
+        if (config.supportsPermissionTier || config.permissionPolicy != null) return
         val current = config.effectiveOrchestrationPolicy ?: return
         if (state.value.busy || current == policy || policy !in OrchestrationPolicy.OPTIONS) return
         if (policy == OrchestrationPolicy.Autonomous) {

@@ -13,7 +13,7 @@ import (
 )
 
 // A turn whose end the node never saw (#14351). A conversation's row says working while its process works
-// (assistantSessionsIn: busy, or a round's process that has not settled), and everything that waits for the
+// (AssistantSessionsIn: busy, or a round's process that has not settled), and everything that waits for the
 // conversation reads that row: the manager holds the messages other conversations send it until the row stops saying
 // working (assistant/conversations.go drainRelays), and a deployment waits for the main conversation to be idle. The
 // stream's lines are what clear it (AssistantLine: the turn's result; commandLifecycle), and a line that never comes or
@@ -64,7 +64,7 @@ func (c codexCLI) reconcileQuiet(p *nodeassistant.Process, timing nodeassistant.
 func (c claudeCLI) reconcileQuiet(p *nodeassistant.Process, timing nodeassistant.StaleTurnTiming, claudeTurn func(*Node, *nodeassistant.Process) (string, time.Time, bool)) bool {
 	n := c.n
 	n.mu.Lock()
-	recovering := n.recoveries().Of(p.ID()) != nil
+	recovering := n.processes.Recoveries().Of(p.ID()) != nil
 	n.mu.Unlock()
 	now := time.Now()
 	reason, quiet, out := p.LookStale(recovering, now, timing)
@@ -101,7 +101,7 @@ func (n *Node) maybeProbeStaleCodexTurn(p *nodeassistant.Process, timing nodeass
 
 // codexTurnOwned: p is its conversation's process and no recovery has its turn (n.mu held).
 func (n *Node) codexTurnOwned(p *nodeassistant.Process) bool {
-	return n.processes.Session(p.ID()) == p && n.recoveries().Of(p.ID()) == nil
+	return n.processes.Session(p.ID()) == p && n.processes.Recoveries().Of(p.ID()) == nil
 }
 
 func (n *Node) probeStaleCodexTurn(p *nodeassistant.Process, turn agentexec.QuietTurn) {
@@ -172,7 +172,7 @@ func (n *Node) recycleQuietCodexTurnWith(p *nodeassistant.Process, turn agentexe
 		return
 	}
 	p.Stop()
-	n.rememberAssistantExitError(p.ID(), timeoutText, proto.TurnErrorTransient, nil)
+	n.rememberAssistantExitError(p.ID(), timeoutText, proto.TurnErrorTransient, p, true)
 	n.clearTasks(p.ID())
 	n.logf("assistant codex %s: thread/read timed out after %s of inactivity; recycled process with empty background inventory",
 		short(p.ID()), p.Quiet().Round(time.Second))

@@ -72,7 +72,7 @@ def scrub(text):
         key, sep, val = stripped.partition('=')
         if sep and key.strip() == 'Environment':
             for _, new_k in env_pairs:
-                if re.search(r'(?:^|[\s"\'])' + re.escape(new_k) + r'=', val):
+                if re.search(r'(?:^|[\s\x22\x27])' + re.escape(new_k) + r'=', val):
                     present_canonical.add(new_k)
     out = []
     section = ''
@@ -90,7 +90,7 @@ def scrub(text):
             if kname == 'Environment' and env_pairs:
                 drop_line = False
                 for old_k, new_k in env_pairs:
-                    if re.search(r'(?:^|[\s"\'])' + re.escape(old_k) + r'=', vpart):
+                    if re.search(r'(?:^|[\s\x22\x27])' + re.escape(old_k) + r'=', vpart):
                         try:
                             entries = shlex.split(vpart)
                         except ValueError:
@@ -98,14 +98,14 @@ def scrub(text):
                         if len(entries) == 1 and entries[0].startswith(old_k + '=') and new_k in present_canonical:
                             drop_line = True
                             break
-                        vpart = re.sub(r'(^|[\s"\'])' + re.escape(old_k) + r'(?==)', lambda m, nk=new_k: m.group(1) + nk, vpart)
+                        vpart = re.sub(r'(^|[\s\x22\x27])' + re.escape(old_k) + r'(?==)', lambda m, nk=new_k: m.group(1) + nk, vpart)
                         present_canonical.add(new_k)
                 if drop_line:
                     continue
                 raw = kpart + '=' + vpart + nl
             elif kname == 'ExecStart' and bin_pairs:
                 for old_b, new_b in bin_pairs:
-                    vpart = re.sub(r'(/bin/)' + re.escape(old_b) + r'(?=[\s"\']|$)', r'\1' + new_b, vpart)
+                    vpart = re.sub(r'(/bin/)' + re.escape(old_b) + r'(?=[\s\x22\x27]|$)', r'\1' + new_b, vpart)
                 raw = kpart + '=' + vpart + nl
         out.append(raw)
     return ''.join(out)

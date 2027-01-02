@@ -5,6 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -24,10 +29,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
-	"io"
-	"net/http"
-	"strings"
-	"time"
 )
 
 // Closing a finished task (docs/assistant/todos.md "Automatic completion", #1092). When a task's agents have all stopped and its receipt
@@ -76,7 +77,7 @@ func doneSignals(replies []taskDoneReply) turns.TaskDoneSignals {
 	return turns.TaskDoneSignals{MergedPR: m, Build: b}
 }
 
-func supervisionTimes(v *Supervision) (progKind string, progAt, lastRev time.Time) {
+func supervisionTimes(v *todobook.Supervision) (progKind string, progAt, lastRev time.Time) {
 	if v != nil && v.Progress != nil {
 		progKind, progAt = v.Progress.Kind, v.Progress.At
 	}
@@ -85,7 +86,7 @@ func supervisionTimes(v *Supervision) (progKind string, progAt, lastRev time.Tim
 	}
 	return
 }
-func effectiveWorkFor(t Todo, work time.Time, worked bool) (time.Time, bool) {
+func effectiveWorkFor(t todobook.Todo, work time.Time, worked bool) (time.Time, bool) {
 	if t.Supervision != nil {
 		k, at, _ := supervisionTimes(t.Supervision)
 		return roundbind.EffectiveReopenedWork(t.ReopenedAt, work, worked, t.Supervision.ResumedAt, k, at)
@@ -95,7 +96,7 @@ func effectiveWorkFor(t Todo, work time.Time, worked bool) (time.Time, bool) {
 
 // autoDoneSkip says why the hub would not judge t now: "" when it would. work is when one of its agents last started
 // a turn (worked false: not known, a hub restarted since).
-func autoDoneSkip(t Todo, work time.Time, worked bool, oldTurns ...turns.TaskTurn) string {
+func autoDoneSkip(t todobook.Todo, work time.Time, worked bool, oldTurns ...turns.TaskTurn) string {
 	work, worked = effectiveWorkFor(t, work, worked)
 	state := t.Supervision.StateOf(t)
 	if len(oldTurns) > 0 && oldTurns[0].State == turns.Done && oldTurns[0].Work.Equal(work) && t.AutomaticReviewFollowsTurn(oldTurns[0].RecoveredEndAt, oldTurns[0].Work) {
@@ -104,7 +105,7 @@ func autoDoneSkip(t Todo, work time.Time, worked bool, oldTurns ...turns.TaskTur
 	return taskapp.AutoDoneSkip(t.Origin, t.Cancelled(), t.DoneAt != nil, state, t.ReopenedAt, work, worked)
 }
 
-func (s *Service) autoDoneSkipForWork(ctx context.Context, t Todo, work time.Time, worked bool) string {
+func (s *Service) autoDoneSkipForWork(ctx context.Context, t todobook.Todo, work time.Time, worked bool) string {
 	if skip := autoDoneSkip(t, work, worked); skip != "held" {
 		return skip
 	}
@@ -114,7 +115,7 @@ func (s *Service) autoDoneSkipForWork(ctx context.Context, t Todo, work time.Tim
 
 // taskReplies are the last replies of t's active agents: the whole last answer read from the agent's transcript, or
 // the session list's clipped last_text when that cannot be read.
-func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply, sideTurnBlocked bool, unlinked []supervisequeue.UnlinkedPane) {
+func (s *Service) taskReplies(ctx context.Context, t todobook.Todo) (out []taskDoneReply, sideTurnBlocked bool, unlinked []supervisequeue.UnlinkedPane) {
 	multiAgent := taskapp.DistinctActiveAgentCount(len(t.Agents), func(i int) (string, string, bool) {
 		if a := t.Agents[i]; a.ReleasedAt == nil && a.DismissedAt == nil {
 			if m, ok := s.device(ctx, a.MachineID); ok {
@@ -146,7 +147,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 		text = s.taskAnswer(ctx, m.ID, a.SessionID, items, text)
 		from, source := taskTurnSource(t, items)
 		if source != "" {
-			current, ok := s.todoNow(t.ID)
+			current, ok := s.book().Now(t.ID)
 			s.tasks.mu.Lock()
 			since := s.tasks.working[t.ID]
 			s.tasks.mu.Unlock()
@@ -227,8 +228,8 @@ const userStoppedNotice = turnread.UserStoppedNotice
 func clipMiddle(s string, n int) string { return textfmt.ClipMiddle(s, n) }
 
 // judgeTaskDone asks the judge model whether t's work is finished. An error: no model, or no answer to go by.
-func (s *Service) judgeTaskDone(ctx context.Context, t Todo) (turns.TaskDoneCheck, error) {
-	if current, ok := s.todoNow(t.ID); ok {
+func (s *Service) judgeTaskDone(ctx context.Context, t todobook.Todo) (turns.TaskDoneCheck, error) {
+	if current, ok := s.book().Now(t.ID); ok {
 		t = current
 	}
 	brief, hasBrief := s.tbriefs.CommittedOfTodo(s, t.ID)
@@ -451,11 +452,11 @@ func judgeTaskDoneWith(ctx context.Context, m jsonModel, in taskDoneInput) (turn
 
 // autoFinishTask: t's receipt went out (its agents all stopped). work is when one of them last started a turn. The
 // judge records delivery and waiting state when it finds the work finished; it never closes the todo.
-func (s *Service) autoFinishTask(t Todo, work time.Time, worked bool) {
+func (s *Service) autoFinishTask(t todobook.Todo, work time.Time, worked bool) {
 	s.autoFinishTaskMode(context.Background(), t, work, worked, true, nil)
 }
 
-func (s *Service) autoFinishTaskMode(parent context.Context, t Todo, work time.Time, worked bool, immediateRetry bool, recovery *turns.TaskTurn) {
+func (s *Service) autoFinishTaskMode(parent context.Context, t todobook.Todo, work time.Time, worked bool, immediateRetry bool, recovery *turns.TaskTurn) {
 	// The sweep leaves a turn alone while it is judged (resumeTurn). A service stopped for good judges nothing (the next
 	// one judges the turn), and stopped meanwhile, its writes and model calls fail with base (stopTasks).
 	base, leave, ok := s.tasks.judging.Track(context.Background(), t.ID)
@@ -470,7 +471,7 @@ func (s *Service) autoFinishTaskMode(parent context.Context, t Todo, work time.T
 			s.logf("task %s: reopened by the user and no new turn since: not judged", t.ID)
 		}
 		sup := false
-		if cur, ok := s.todoNow(t.ID); ok {
+		if cur, ok := s.book().Now(t.ID); ok {
 			sup = cur.Supervision != nil
 		}
 		s.tasks.turns.RecordJudgment(ctx, t.ID, sup, turns.TaskDoneCheck{}, nil, skip) // nothing to judge: the sweep does not ask again (task_turns.go)
@@ -532,7 +533,7 @@ func (s *Service) autoFinishTaskMode(parent context.Context, t Todo, work time.T
 		defer cancelState()
 	}
 	if !s.taskCompletionCurrent(stateCtx, t, work) {
-		if cur, ok := s.todoNow(t.ID); !ok || cur.DoneAt != nil {
+		if cur, ok := s.book().Now(t.ID); !ok || cur.DoneAt != nil {
 			s.logf("task %s: closed while judged: judgment dropped", t.ID) // accepted, cancelled or closed by hand (#7539)
 		} else {
 			s.logf("task %s: work changed while judged: left open", t.ID)
@@ -568,10 +569,10 @@ func (s *Service) autoFinishTaskMode(parent context.Context, t Todo, work time.T
 // autoFinishTask and Re-check with apply (doneCheckRoute) end here. A task closed since that stretch began
 // (accepted, cancelled, closed by hand, or a review that has written its acceptance and not closed the to-do yet)
 // gets none of it: the judgment is of work that is over (#7539).
-func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, worked bool, c turns.TaskDoneCheck, err error) (unstored bool) {
+func (s *Service) applyTaskDone(ctx context.Context, t todobook.Todo, work time.Time, worked bool, c turns.TaskDoneCheck, err error) (unstored bool) {
 	var closed, stored = time.Time{}, false // the round the judgment closes, once the ledger stores it: marked past the lock
 	defer markClosed(ctx, s, t.ID, &closed)
-	if cur, ok := s.todoNow(t.ID); ok && cur.HasTaskRuntime() && !sameTaskRuntime(t, cur) {
+	if cur, ok := s.book().Now(t.ID); ok && cur.HasTaskRuntime() && !todobook.SameTaskRuntime(t, cur) {
 		s.tasks.turns.DiscardJudgment(ctx, t.ID, work, false)
 		return
 	}
@@ -582,7 +583,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 	if s.closedSince(t.ID, since) {
 		s.logf("task %s: closed since the work judged began: judged %s, dropped", t.ID, cmp.Or(c.Verdict, "with an error"))
 		sup := false
-		if cur, ok := s.todoNow(t.ID); ok {
+		if cur, ok := s.book().Now(t.ID); ok {
 			sup = cur.Supervision != nil
 		}
 		s.tasks.turns.RecordJudgment(ctx, t.ID, sup, turns.TaskDoneCheck{}, nil, "done") // nothing to judge: the sweep does not ask again
@@ -608,7 +609,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 			// judgeTaskDoneWith suppresses WouldClose for universal review; this legacy route alone restores main's verdict.
 			c.WouldClose = c.Verdict == verdictDone
 			sup := false
-			if cur, ok := s.todoNow(t.ID); ok {
+			if cur, ok := s.book().Now(t.ID); ok {
 				sup = cur.Supervision != nil
 			}
 			if closed, stored = s.tasks.turns.RecordJudgment(ctx, t.ID, sup, c, err, ""); !stored { // no close where it closes the task
@@ -667,7 +668,7 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 			// store recovers. Marking it now would strand an open task without anybody allowed to review it (#5732).
 			return
 		}
-		if current, ok := s.todoNow(t.ID); ok {
+		if current, ok := s.book().Now(t.ID); ok {
 			t = current
 		}
 	}
@@ -707,12 +708,12 @@ func (s *Service) applyTaskDone(ctx context.Context, t Todo, work time.Time, wor
 	if c.DeliveryVerification != nil {
 		keepTaskCheckLocked(ctx, s, t, checkWork, c)
 	}
-	if cur, ok := s.todoNow(t.ID); ok && t.Supervision != nil && cur.Supervision != nil && (cur.Supervision.Round != t.Supervision.Round || !roundbind.SameReviewTimes(cur.Supervision.Reviews, t.Supervision.Reviews, func(r TaskReview) time.Time { return r.At })) {
+	if cur, ok := s.book().Now(t.ID); ok && t.Supervision != nil && cur.Supervision != nil && (cur.Supervision.Round != t.Supervision.Round || !roundbind.SameReviewTimes(cur.Supervision.Reviews, t.Supervision.Reviews, func(r todobook.TaskReview) time.Time { return r.At })) {
 		return true // a review came since the task was read for this judgment (a rework, a park): its round is over
 	}
 	c.Work = work
 	sup := false
-	if cur, ok := s.todoNow(t.ID); ok {
+	if cur, ok := s.book().Now(t.ID); ok {
 		sup = cur.Supervision != nil
 	}
 	if closed, stored = s.tasks.turns.RecordJudgment(ctx, t.ID, sup, c, err, ""); stored { // on its ledger before its signal: judged once, told once
@@ -771,7 +772,7 @@ func (s *Service) doneCheckRoute() {
 		apply := in.Apply && autoDoneSkip(t, work, worked) == "" && s.taskRuntimeSettled(ctx, t)
 		if apply {
 			s.advanceFromLastReplies(ctx, t)
-			if cur, ok := s.todoNow(id); ok {
+			if cur, ok := s.book().Now(id); ok {
 				t = cur
 			}
 		}
@@ -823,7 +824,7 @@ func (s *Service) doneCheckRoute() {
 			Applied bool   `json:"applied"`
 			Stage   string `json:"stage,omitempty"`
 		}{TaskDoneCheck: c, Applied: applied}
-		if cur, ok := s.todoNow(id); ok {
+		if cur, ok := s.book().Now(id); ok {
 			out.Stage = cur.DisplayStage(currentDelivery(cur))
 		}
 		apierr.WriteJSON(w, out)
@@ -834,7 +835,7 @@ func (s *Service) doneCheckRoute() {
 // does (advanceTaskReply: a PR link, merged, deployed and verified words, any "deployed" checked against the running
 // hub), and asks for the deployed work to be verified as that does. For Re-check with apply: a turn whose end the hub
 // did not see (a restart in the middle of it) moved nothing, and the session list's last words are clipped.
-func (s *Service) advanceFromLastReplies(ctx context.Context, t Todo) {
+func (s *Service) advanceFromLastReplies(ctx context.Context, t todobook.Todo) {
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil || a.DismissedAt != nil {
 			continue
@@ -865,7 +866,7 @@ func (s *Service) advanceFromLastReplies(ctx context.Context, t Todo) {
 		if text == "" {
 			continue
 		}
-		if cur, ok := s.todoNow(t.ID); ok {
+		if cur, ok := s.book().Now(t.ID); ok {
 			t = cur
 		}
 		if s.advanceTaskReplyAt(ctx, t, m.ID, a.SessionID, text, replyAt) {

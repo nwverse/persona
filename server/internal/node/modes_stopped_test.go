@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -122,7 +124,7 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 	t.Run("recovers live process via --resume cmdline and rejects -p print process", func(t *testing.T) {
 		useSignedInClaudeProbe(t)
 		n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const (
 			printPID = 5101
@@ -169,7 +171,7 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 
 	t.Run("recovers live process via open transcript fd and ignores cleared session", func(t *testing.T) {
 		n, _, home, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 		transcriptPath := writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Minute),
 			`{"type":"user","timestamp":"2026-01-01T00:00:00Z","permissionMode":"default","message":{"role":"user","content":"hi"}}`)
 
@@ -222,7 +224,7 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 
 	t.Run("recovers live process from descendant below pane wrapper", func(t *testing.T) {
 		n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-		n.hooks = newHookTurns()
+		n.flow = hooks.NewState(hooks.NewTurns(canBypassHook))
 
 		const (
 			wrapperPID = 5301
@@ -317,13 +319,6 @@ func TestLiveClaudeRecoveryBySessionIDAndOpenFD(t *testing.T) {
 			t.Fatalf("matching-pane match = %+v, want pid=%d pane=w1:p1", got, matchPID)
 		}
 	})
-
-	t.Run("fallback modes_process_unknown copy never tells user to wait for agent reply", func(t *testing.T) {
-		if strings.Contains(strings.ToLower(errRestartProcessUnknown.Error()), "answered") ||
-			strings.Contains(strings.ToLower(errRestartProcessUnknown.Error()), "wait for") {
-			t.Fatalf("errRestartProcessUnknown still tells user to wait: %q", errRestartProcessUnknown.Error())
-		}
-	})
 }
 
 // Covers stopped-session persistence for permission_mode, model, and effort across offline sessions,
@@ -383,7 +378,7 @@ func TestStoppedClaudePersistsModeModelEffortAndAppliesOnNextStart(t *testing.T)
 		n.mu.Lock()
 		resetSettingsBook(n)
 		n.mu.Unlock()
-		forgetOfflineScan()
+		sessionlist.ForgetOfflineScan()
 
 		r := n.fillResume(sidA, resumed{})
 		if r.mode != proto.ModeBypass || r.effort != "high" || r.execution.Model != "claude-opus-4-6" {

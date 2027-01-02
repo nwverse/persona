@@ -59,6 +59,11 @@ func TestNodeRPCDecodesParamsIntoTheMethodsType(t *testing.T) {
 	}
 }
 
+func joinTestResident(n *Node, share *residentShare) *Node {
+	n.processes.JoinResident(share.kept)
+	return n
+}
+
 // A method that takes json.RawMessage is handed the params themselves, the same bytes: secret.run and model.run clear
 // them after reading, and a copy would leave the original uncleared.
 func TestNodeRPCHandsRawParamsOverAsTheyCame(t *testing.T) {
@@ -155,9 +160,9 @@ func TestMethodsMovedToTheTableAnswerAsBefore(t *testing.T) {
 		want   string // the error both answer ("": none)
 	}{
 		{"sessions.history", `{"since":"2026-01-01T00:00:00Z","source":"runtime","limit":1}`, plain,
-			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.sessionsHistory(ctx, p) }, ""},
+			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.history().Page(ctx, p) }, ""},
 		{"sessions.history", `{"since":`, plain,
-			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.sessionsHistory(ctx, p) }, "sessions.history: malformed params"},
+			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.history().Page(ctx, p) }, "sessions.history: malformed params"},
 		{"workspace.naming.resolve", `{`, plain, localRPC((*localws.Service).ResolveWorkspaceNaming), "unexpected end of JSON input"},
 		{"node.doctor", `{"fix":"yes"}`, plain,
 			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.doctor(ctx, p, false) }, "bad node.doctor params"},
@@ -169,7 +174,7 @@ func TestMethodsMovedToTheTableAnswerAsBefore(t *testing.T) {
 			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return secrets.Run(ctx, n.home, p) }, "secret.run: bad params"},
 		{proto.MethodSecretStage, `{"env":`, plain,
 			func(n *Node, _ context.Context, p json.RawMessage) (any, error) {
-				return secrets.Process().Answer(p, n.handsOn != nil)
+				return secrets.Process().Answer(p, n.processes.Resident() != nil)
 			}, "unexpected end of JSON input"},
 		{proto.MethodModelHTTP, `{"url":1}`, plain, func(_ *Node, ctx context.Context, p json.RawMessage) (any, error) { return modelhttp.Send(ctx, p) }, ""},
 		{proto.MethodModelRun, `{"launcher":`, plain, (*Node).modelRun, "model.run: bad params"},
@@ -311,15 +316,12 @@ func TestBindDrainsAfterReplyWrite(t *testing.T) {
 	waitFor(t, "reply to release admission", func() bool { return n.reload.admitted() == 0 })
 }
 
-// InstallHelper lets fakeLinkMedia (screenlink_test.go) answer screen.helper_install, driven from this file.
-func (m *fakeLinkMedia) InstallHelper(context.Context, json.RawMessage) (any, error) {
-	return "installed", nil
-}
-
 func TestScreenHelperInstallReachesTheInstaller(t *testing.T) {
 	needsScreenLinkModule(t)
-	if out, err := (&Node{media: &fakeLinkMedia{}}).handle(t.Context(), "screen.helper_install", json.RawMessage(`{}`)); err != nil || out != "installed" {
-		t.Fatalf("answered %v, %v, want installed", out, err)
+	if out, err := (&Node{media: &fakeLinkMedia{}}).handle(t.Context(), "screen.helper_install", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("answered %v, %v", out, err)
+	} else if raw, merr := json.Marshal(out); merr != nil || string(raw) != `{"version":"1.0.0","sha256":"installed"}` {
+		t.Fatalf("marshaled %s (%v), want version/sha256", raw, merr)
 	}
 }
 

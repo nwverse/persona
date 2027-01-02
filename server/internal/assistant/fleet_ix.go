@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
@@ -102,12 +103,14 @@ func (s *Service) cardBurstScope(ctx context.Context, ix proto.Interaction) stri
 func (s *Service) noteCardBurstCoalesced(ix proto.Interaction, v cardburst.Verdict, surface string) {
 	s.workEvent(ix.MachineID, ix.SessionID, "card_burst_coalesced", map[string]any{"id": ix.ID, "kind": ix.Kind, "surface": surface, "count": v.Count(), "suppressed": v.Suppressed(), "pattern": v.Label(), "sample": v.Sample()})
 }
+
+// NoteCardBurstTripped records the supervisor notice for a burst verdict (the durable prepared-flow seam).
 func (s *Service) NoteCardBurstTripped(ix proto.Interaction, v cardburst.Verdict) {
-	if !v.JustTripped() {
+	if !v.JustNoticed() {
 		return
 	}
-	s.logf("card burst circuit breaker tripped (%s): %d similar requests (%s)", v.Scope(), v.Count(), v.Label())
-	s.workEvent(ix.MachineID, ix.SessionID, "card_burst_tripped", map[string]any{"id": ix.ID, "kind": ix.Kind, "count": v.Count(), "suppressed": v.Suppressed(), "pattern": v.Label(), "sample": v.Sample(), "cooldown_sec": int(v.CooldownRemaining().Seconds())})
+	s.logf("card burst threshold reached (%s): %d similar requests (%s); merged and routed to the supervisor", v.Scope(), v.Count(), v.Label())
+	s.workEvent(ix.MachineID, ix.SessionID, "card_burst_supervisor_notice", map[string]any{"id": ix.ID, "kind": ix.Kind, "count": v.Count(), "suppressed": v.Suppressed(), "pattern": v.Label(), "sample": v.Sample()})
 }
 
 // holdUnroutedInternalAgentCard keeps a non-six-class Agent card on the apps when no supervisor route can hold it.
@@ -564,16 +567,9 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		return proto.Resolution{Dismiss: true}, nil
 	}
 	if !again && restoredHandoff == nil {
-		if burst := s.cardBurstTracker().Observe(s.cardBurstScope(ctx, ix), ix); burst.Tripped() {
-			if res, ok := burst.FailClosedResolution(ix); ok {
-				s.NoteCardBurstTripped(ix, burst)
-				if prepared != nil {
-					prepared.Refused(res)
-				}
-				releaseAdmission()
-				return res, nil
-			}
-		} else if note := burst.CoalesceNote(); note != "" {
+		burst := s.cardBurstTracker().Observe(s.cardBurstScope(ctx, ix), ix)
+		s.NoteCardBurstTripped(ix, burst)
+		if note := burst.CoalesceNote(); note != "" {
 			ix.Reason = strings.TrimSpace(ix.Reason + " " + note)
 		}
 	}
@@ -1328,7 +1324,7 @@ func (s *Service) pendingIx(id string) (proto.Interaction, bool) {
 func (s *Service) expireLoop(ctx context.Context) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
-	_, _ = s.archivedListed(ctx, "", nil, 0) // reads the archive ledger: a stored card of an archived session then ends at the first look
+	_, _ = s.archives().Listed(ctx, "", nil, 0) // reads the archive ledger: a stored card of an archived session then ends at the first look
 	for {
 		select {
 		case <-ctx.Done():
@@ -1341,9 +1337,9 @@ func (s *Service) expireLoop(ctx context.Context) {
 			s.syncPlanInteractions(m) // also converge after a lost rev/status event
 		}
 		s.expireLocalInteractions(time.Now())
-		_, _ = s.archivedListed(ctx, "", nil, 0) // reads the archive ledger when the start could not
-		s.endDepartedCodexQuestions("")          // also after a restart, and after an end that could not be saved
-		s.questionTimeoutTick(time.Now())        // Agents' questions nobody answered in time go on (ask_timeout.go)
+		_, _ = s.archives().Listed(ctx, "", nil, 0) // reads the archive ledger when the start could not
+		s.endDepartedCodexQuestions("")             // also after a restart, and after an end that could not be saved
+		s.questionTimeoutTick(time.Now())           // Agents' questions nobody answered in time go on (ask_timeout.go)
 	}
 }
 

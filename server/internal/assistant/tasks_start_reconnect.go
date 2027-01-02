@@ -113,8 +113,8 @@ func (s *Service) reconnectStartError(ctx context.Context, t PlanTask, err error
 
 func (t PlanTask) reconnectQueued() bool { return t.Queue != nil && t.Queue.Key == reconnectStartQueue }
 
-func reconnectStartPending(todo Todo, task *PlanTask) bool {
-	return task != nil && task.reconnectQueued() && !task.Queue.Claimed && todoWaitsForStart(todo, task.Queue.QueuedAt)
+func reconnectStartPending(todo todobook.Todo, task *PlanTask) bool {
+	return task != nil && task.reconnectQueued() && !task.Queue.Claimed && todobook.TodoWaitsForStart(todo, task.Queue.QueuedAt)
 }
 
 func unconfirmedStartFailure(err error) bool {
@@ -130,8 +130,8 @@ func (s *Service) parkReconnectStart(ctx context.Context, t PlanTask, retry bool
 	if t.startAttempt != nil {
 		t.startSince, key = t.startAttempt.Since, t.startAttempt.Key
 	}
-	todo, ok := s.todoNow(t.TodoID)
-	return startfailure.ParkReconnect(ok && todoWaitsForStart(todo, t.startSince), t.startAttempt != nil, key, time.Now().UTC(),
+	todo, ok := s.book().Now(t.TodoID)
+	return startfailure.ParkReconnect(ok && todobook.TodoWaitsForStart(todo, t.startSince), t.startAttempt != nil, key, time.Now().UTC(),
 		func(expires time.Time) bool {
 			q := &TaskQueue{Key: reconnectStartQueue, QueuedAt: t.startSince, NextAt: expires, Retry: retry,
 				Reason: i18n.T(s.lang(ctx), "assistant-tasks.waiting_for_computer"), ReconnectMachine: t.Machine}
@@ -143,13 +143,9 @@ func (s *Service) parkReconnectStart(ctx context.Context, t PlanTask, retry bool
 		func() { s.todosChanged(ctx) })
 }
 
-func todoWaitsForStart(todo Todo, since time.Time) bool {
-	return startfailure.TodoWaitsForStart(todo.Origin, todo.StartError, todo.DoneAt != nil, todo.Cancelled(), db.TodoPutOff(todo.SomedayUntil), todobook.TodoHasActiveAgent(todo), todo.ReopenedAt, since)
-}
-
 func (s *Service) checkReconnectTodo(ctx context.Context, t PlanTask) error {
-	todo, ok := s.todoNow(t.TodoID)
-	return startfailure.CheckReconnectTodo(ok && todoWaitsForStart(todo, t.Queue.QueuedAt),
+	todo, ok := s.book().Now(t.TodoID)
+	return startfailure.CheckReconnectTodo(ok && todobook.TodoWaitsForStart(todo, t.Queue.QueuedAt),
 		func() error { _, err := taskapp.StartTodoRun(ctx, s.store(), t.TodoID, t.run, false); return err },
 		db.ErrTodoNotFound, db.ErrTodoRunChanged, db.ErrTodoStateConflict, db.ErrTodoCompleted)
 }
@@ -205,7 +201,7 @@ func (s *Service) dispatchReconnectStart(ctx context.Context, p *TaskPlan, i int
 	t.planID, t.planIndex = p.ID, i
 	q := *t.Queue
 	q.Claimed = true
-	if todo, ok := s.todoNow(t.TodoID); !ok || !todoWaitsForStart(todo, t.Queue.QueuedAt) || !s.replaceTaskQueue(ctx, t, &q, queueDispatch) {
+	if todo, ok := s.book().Now(t.TodoID); !ok || !todobook.TodoWaitsForStart(todo, t.Queue.QueuedAt) || !s.replaceTaskQueue(ctx, t, &q, queueDispatch) {
 		s.tasks.starts.Finish(st, proto.Session{}, false)
 		return false
 	}
@@ -226,7 +222,7 @@ func (s *Service) dispatchReconnectStart(ctx context.Context, p *TaskPlan, i int
 
 func (s *Service) releaseReconnectClaim(ctx context.Context, t PlanTask) {
 	var next *TaskQueue
-	if todo, ok := s.todoNow(t.TodoID); ok && todoWaitsForStart(todo, t.Queue.QueuedAt) {
+	if todo, ok := s.book().Now(t.TodoID); ok && todobook.TodoWaitsForStart(todo, t.Queue.QueuedAt) {
 		q := *t.Queue
 		q.Claimed, next = false, &q
 	}
@@ -237,8 +233,8 @@ func (s *Service) releaseReconnectClaim(ctx context.Context, t PlanTask) {
 
 func (s *Service) sweepReconnectStart(ctx context.Context, p *TaskPlan, i int, t PlanTask, now time.Time) {
 	t.planID, t.planIndex = p.ID, i
-	todo, ok := s.todoNow(t.TodoID)
-	switch startfailure.ReconnectSweepAction(t.Queue.Claimed, ok && todoWaitsForStart(todo, t.Queue.QueuedAt), !now.Before(t.Queue.NextAt), func() bool {
+	todo, ok := s.book().Now(t.TodoID)
+	switch startfailure.ReconnectSweepAction(t.Queue.Claimed, ok && todobook.TodoWaitsForStart(todo, t.Queue.QueuedAt), !now.Before(t.Queue.NextAt), func() bool {
 		m, hasM := s.reconnectStartMachine(ctx, t)
 		return hasM && m.Reachable
 	}) {
@@ -302,5 +298,7 @@ func (s *Service) expiredStartSession(ctx context.Context, t PlanTask, m Device)
 func (s *Service) startedSession(ctx context.Context, machine, sid string) (row proto.Session, stopped bool) {
 	list, err := s.sessions(ctx, machine)
 	return taskapp.StartedRow(list, err == nil && s.currentConnectionListed(machine), sid, stoppedAgent,
-		func() bool { return s.todoAgentConfirmedMissing(ctx, TodoAgent{MachineID: machine, SessionID: sid}) })
+		func() bool {
+			return s.todoAgentConfirmedMissing(ctx, todobook.TodoAgent{MachineID: machine, SessionID: sid})
+		})
 }

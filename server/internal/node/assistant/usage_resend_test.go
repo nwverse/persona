@@ -132,7 +132,6 @@ func TestCheckTurnUsageRetriesARefusedMessageOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	var owner Owner
-	var retries UsageRetries
 	warm := NewWarmPool()
 	recoveries := NewRecoveries()
 	var resends int
@@ -143,7 +142,7 @@ func TestCheckTurnUsageRetriesARefusedMessageOnce(t *testing.T) {
 			if owner.Session(sid) != p || p.Turning() {
 				return false
 			}
-			owner.Take(sid)
+			standaloneSeat(&owner).Take(sid)
 			return true
 		},
 		func(_ context.Context, _ *Process, text string, again *Again) error {
@@ -160,7 +159,7 @@ func TestCheckTurnUsageRetriesARefusedMessageOnce(t *testing.T) {
 	warm.Put(id, proxy, "gw", modelswitch.Execution{}, "fp")
 	p1 := newEndedUsageProc(id, nil, false)
 	owner.Register(id, "", p1)
-	CheckTurnUsage(p1, path, recoveries.SendsAgain(id), &retries, warm, actions, logf)
+	owner.CheckTurnUsage(p1, path, recoveries.SendsAgain(id), warm, actions, logf)
 	if resends != 1 || proxy.forgets.Load() != 1 || owner.Has(id) {
 		t.Fatalf("resends=%d forgets=%d has=%v logs=%s", resends, proxy.forgets.Load(), owner.Has(id), logs.String())
 	}
@@ -174,7 +173,7 @@ func TestCheckTurnUsageRetriesARefusedMessageOnce(t *testing.T) {
 	_ = f.Close()
 	p2 := newEndedUsageProc(id, nil, false)
 	owner.Register(id, "", p2)
-	CheckTurnUsage(p2, path, recoveries.SendsAgain(id), &retries, warm, actions, logf)
+	owner.CheckTurnUsage(p2, path, recoveries.SendsAgain(id), warm, actions, logf)
 	if resends != 1 || proxy.forgets.Load() != 2 {
 		t.Fatalf("resent within cooldown: resends=%d forgets=%d", resends, proxy.forgets.Load())
 	}
@@ -183,10 +182,10 @@ func TestCheckTurnUsageRetriesARefusedMessageOnce(t *testing.T) {
 	}
 
 	// No impossible usage left: neither stopped nor resent even with fresh cooldown.
-	retries = UsageRetries{}
+	owner.usageRetries = UsageRetries{}
 	p3 := newEndedUsageProc(id, nil, false)
 	owner.Register(id, "", p3)
-	CheckTurnUsage(p3, path, recoveries.SendsAgain(id), &retries, warm, actions, logf)
+	owner.CheckTurnUsage(p3, path, recoveries.SendsAgain(id), warm, actions, logf)
 	if resends != 1 || !owner.Has(id) {
 		t.Fatalf("stopped or resent without repair: resends=%d has=%v", resends, owner.Has(id))
 	}
@@ -196,7 +195,6 @@ func TestCheckTurnUsageAfterAFinishedTurnAndBusyProcess(t *testing.T) {
 	const id = "11111111-2222-3333-4444-000000000003"
 	path := filepath.Join(t.TempDir(), id+".jsonl")
 	var owner Owner
-	var retries UsageRetries
 	warm := NewWarmPool()
 	var resends int
 	actions := NewTurnUsageActions(
@@ -205,14 +203,14 @@ func TestCheckTurnUsageAfterAFinishedTurnAndBusyProcess(t *testing.T) {
 			if owner.Session(sid) != p || p.Working() || len(tasks) > 0 {
 				return false
 			}
-			owner.Take(sid)
+			standaloneSeat(&owner).Take(sid)
 			return true
 		},
 		func(sid string, p *Process) bool {
 			if owner.Session(sid) != p || p.Turning() {
 				return false
 			}
-			owner.Take(sid)
+			standaloneSeat(&owner).Take(sid)
 			return true
 		},
 		func(context.Context, *Process, string, *Again) error { resends++; return nil },
@@ -226,7 +224,7 @@ func TestCheckTurnUsageAfterAFinishedTurnAndBusyProcess(t *testing.T) {
 		warm.Put(id, proxy, "gw", modelswitch.Execution{}, "fp")
 		p := newEndedUsageProc(id, tasks, false)
 		owner.Register(id, "", p)
-		CheckTurnUsage(p, path, nil, &retries, warm, actions, nil)
+		owner.CheckTurnUsage(p, path, nil, warm, actions, nil)
 		if b, _ := os.ReadFile(path); bytes.Contains(b, []byte("1176124")) {
 			t.Errorf("tasks %v: not repaired", tasks)
 		}
@@ -245,7 +243,7 @@ func TestCheckTurnUsageAfterAFinishedTurnAndBusyProcess(t *testing.T) {
 	}
 	busy := newEndedUsageProc(id, nil, true)
 	owner.Register(id, "", busy)
-	CheckTurnUsage(busy, path, NewRecoveries().SendsAgain(id), &retries, warm, actions, nil)
+	owner.CheckTurnUsage(busy, path, NewRecoveries().SendsAgain(id), warm, actions, nil)
 	if !owner.Has(id) || resends != 0 {
 		t.Fatalf("busy process stopped or resent: has=%v resends=%d", owner.Has(id), resends)
 	}
@@ -262,7 +260,6 @@ func TestCheckTurnUsageGivesWayAndWaitsForInFlightMessage(t *testing.T) {
 	}
 	var owner Owner
 	var writeMu sync.Mutex
-	var retries UsageRetries
 	recoveries := NewRecoveries()
 	again := recoveries.SendsAgain(id)
 	p := newEndedUsageProc(id, nil, false)
@@ -280,7 +277,7 @@ func TestCheckTurnUsageGivesWayAndWaitsForInFlightMessage(t *testing.T) {
 			if owner.Session(sid) != proc || proc.Turning() {
 				return false
 			}
-			owner.Take(sid)
+			standaloneSeat(&owner).Take(sid)
 			return true
 		},
 		func(context.Context, *Process, string, *Again) error {
@@ -295,13 +292,13 @@ func TestCheckTurnUsageGivesWayAndWaitsForInFlightMessage(t *testing.T) {
 	// Hold the write lock while a newer message supersedes the process.
 	writeMu.Lock()
 	done := make(chan struct{})
-	go func() { defer close(done); CheckTurnUsage(p, path, again, &retries, nil, actions, nil) }()
+	go func() { defer close(done); owner.CheckTurnUsage(p, path, again, nil, actions, nil) }()
 	<-entered
 	if p.Stopped() {
 		t.Fatal("process stopped while write lock was held")
 	}
 	recoveries.Cancel(id, nil)
-	owner.Take(id)
+	standaloneSeat(&owner).Take(id)
 	close(release)
 	writeMu.Unlock()
 	<-done

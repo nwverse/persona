@@ -152,7 +152,7 @@ func acceptedNote(l i18n.Lang, a *acceptance.Ask) string {
 // for decisions (acceptance.OutcomeDecide), a dedicated decision header/tag, concise first-screen headline and compact
 // options (strictly bounded so primary buttons stay in the mobile first screen), and a collapsed detail panel
 // holding evidence_detail, verification metrics, raw URLs, and full source/request context.
-func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptance.Ask) *botcard.Card {
+func (s *Service) conclusionCard(ctx context.Context, t todobook.Todo, a acceptance.Ask) *botcard.Card {
 	if a.IsDecision() {
 		return s.decisionConclusionCard(ctx, t, a)
 	}
@@ -170,7 +170,7 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptance.Ask) 
 		live = liveText(l, s.taskStage(ctx, t.ID))
 	}
 	if r := triageLatestReview(t.Supervision); r != nil && r.FollowUpMode == taskapp.FollowUpModeDecide && r.FollowUpTodoID != "" {
-		if f, ok := s.todoNow(r.FollowUpTodoID); ok && f.DoneAt == nil {
+		if f, ok := s.book().Now(r.FollowUpTodoID); ok && f.DoneAt == nil {
 			repairTitle, repairURL = f.Title, todoLink(s.webBase(ctx), f.ID)
 		}
 	}
@@ -181,7 +181,7 @@ func (s *Service) conclusionCard(ctx context.Context, t Todo, a acceptance.Ask) 
 
 // decisionConclusionCard budgets headline, options and meta separately; pending story context follows the buttons so it cannot displace them.
 // Full evidence, option details and historical context stay in the bordered collapsible panel.
-func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptance.Ask) *botcard.Card {
+func (s *Service) decisionConclusionCard(ctx context.Context, t todobook.Todo, a acceptance.Ask) *botcard.Card {
 	l := s.botLang(ctx)
 	loc := s.location(ctx)
 	title := s.feishuDirection(ctx, t, s.feishuDirections(ctx)) + i18n.T(l, "assistant-reports.decision_title", i18n.Args{"task": clipWordSafe(oneLine(t.Title), 28)})
@@ -439,11 +439,11 @@ type conclusionInput struct {
 	Reason         string                     // one sentence of why (the review's note when it gave none; legacy decision question)
 	EvidenceDetail string                     // optional longer rationale / verification numbers (collapsed on Feishu cards)
 	VisualEvidence *acceptance.VisualEvidence // optional structured screenshots, before/after metrics, and preview links
-	Links          []visualLink               // individually actionable deliverables, separate from folded evidence
+	Links          []todobook.VisualLink      // individually actionable deliverables, separate from folded evidence
 	Link           string                     // the link it gave ("" or not a web address: one is found, see conclusionLink)
 	Recommend      string                     // a decision's recommended option
 	Note           string
-	Checks         []ReviewCheck
+	Checks         []todobook.ReviewCheck
 	// Deadline and Reversible: a decision's deadline and whether it can be undone (#3127, decision_deadline.go).
 	Deadline   time.Time
 	Reversible bool
@@ -463,10 +463,10 @@ type conclusionInput struct {
 }
 
 // ownerResultNotice uses the ordinary conversation feed, which keeps notices outside supervision folds.
-func (s *Service) ownerResultNotice(ctx context.Context, t Todo, result string) *assistantwire.FeedItem {
+func (s *Service) ownerResultNotice(ctx context.Context, t todobook.Todo, result string) *assistantwire.FeedItem {
 	title := i18n.T(s.lang(ctx), "assistant-reports.verdict_title", i18n.Args{"task": clip(oneLine(t.Title), 80)})
 	body, _ := json.Marshal(noticeBody{Text: title + "\n" + clip(result, 2000)})
-	return new(feedwindow.Anchored(ctx, assistantwire.FeedItem{ID: "feed_" + randomHex(8), Conversation: cmp.Or(t.Origin, supervisorOf(t)), Kind: feedNotice, Ref: t.ID, Body: body}))
+	return new(feedwindow.Anchored(ctx, assistantwire.FeedItem{ID: "feed_" + randomHex(8), Conversation: cmp.Or(t.Origin, todobook.SupervisorOf(t)), Kind: feedNotice, Ref: t.ID, Body: body}))
 }
 
 // askConclusion keeps supervised task t's conclusion as its ask and posts its card when the bot can; true when the card
@@ -474,7 +474,7 @@ func (s *Service) ownerResultNotice(ctx context.Context, t Todo, result string) 
 // A later conclusion takes the place of the one before, whose cards are dead from then on (Earlier). A task whose deployed
 // work asks to be verified this round gets no second card for a done one: that "Please verify" card says the verdict on
 // top (a decision still asks, as its own card).
-func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput) bool {
+func (s *Service) askConclusion(ctx context.Context, t todobook.Todo, in conclusionInput) bool {
 	earlier, askedAt, ok := s.accept.ClaimConclusion(ctx, t.ID, taskFacts(t), in.Outcome == acceptance.OutcomeDecide, in.AskedAt)
 	if !ok {
 		return false
@@ -522,15 +522,15 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 	if in.Outcome == acceptance.OutcomeDecide && a.Recommend != "" {
 		a.Deadline, a.Reversible = in.Deadline, in.Reversible
 	}
-	if ag := lastAgent(t); ag.SessionID != "" {
+	if ag := todobook.LastAgent(t); ag.SessionID != "" {
 		a.MachineID, a.SessionID = ag.MachineID, ag.SessionID
 	}
 	if in.Outcome == acceptance.OutcomeDecide {
 		if in.Check == "" && in.Reviewer != "" {
-			a.ResumeTerminal = s.todos.takeResumeTerminal(t.ID, in.Reviewer, a.AskedAt)
+			a.ResumeTerminal = s.book().TakeResumeTerminal(t.ID, in.Reviewer, a.AskedAt)
 		}
 		a.WhyOwner, a.Options, a.OptionLeadsFull = in.Decision.WhyOwner, in.Decision.Options, in.Decision.OptionLeadsFull
-		if in.Check == "" && slices.ContainsFunc(a.Options, func(option DecisionOption) bool { return option.GrantsExecute }) {
+		if in.Check == "" && slices.ContainsFunc(a.Options, func(option todobook.DecisionOption) bool { return option.GrantsExecute }) {
 			a.Options = slices.Clone(a.Options)
 			offer := s.executionOffer(ctx, t)
 			for index, option := range a.Options {
@@ -563,26 +563,6 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		a.AcceptedAt, a.BySupervisor = a.AskedAt, true
 	}
 	return s.postAsk(ctx, t, a)
-}
-
-// lastAgent is the primary agent that worked on t last, falling back to the
-// last spawned subagent only when no primary agent is attached (none: zero).
-func lastAgent(t Todo) TodoAgent {
-	if len(t.Agents) == 0 {
-		return TodoAgent{}
-	}
-	for i := len(t.Agents) - 1; i >= 0; i-- {
-		a := t.Agents[i]
-		if a.Source != sourceSpawned && a.ReleasedAt == nil && a.DismissedAt == nil {
-			return a
-		}
-	}
-	for i := len(t.Agents) - 1; i >= 0; i-- {
-		if t.Agents[i].Source != sourceSpawned {
-			return t.Agents[i]
-		}
-	}
-	return t.Agents[len(t.Agents)-1]
 }
 
 func validWebURL(raw string) string { return textfmt.ValidWebURL(raw) }
@@ -621,7 +601,7 @@ func (s *Service) todoRepositoryDeliveryPR(ctx context.Context, id string) strin
 // conclusionLink is the one link of a conclusion: the one the review gave, when it is a web address; else the task's
 // stage PR (or PRURL); else a canonical saved repository delivery PR/MR link; else the first web address in the
 // review's note and evidence; else the agent's conversation; else the task's page.
-func (s *Service) conclusionLink(ctx context.Context, t Todo, in conclusionInput) string {
+func (s *Service) conclusionLink(ctx context.Context, t todobook.Todo, in conclusionInput) string {
 	if u := validWebURL(in.Link); u != "" {
 		return u
 	}
@@ -639,7 +619,7 @@ func (s *Service) conclusionLink(ctx context.Context, t Todo, in conclusionInput
 		return u
 	}
 	web := s.webBase(ctx)
-	if ag := lastAgent(t); web != "" && ag.SessionID != "" {
+	if ag := todobook.LastAgent(t); web != "" && ag.SessionID != "" {
 		return sessionLink(web, ag.MachineID, ag.SessionID, false)
 	}
 	return todoLink(web, t.ID)
@@ -671,7 +651,7 @@ func (s *Service) supersedeDecision(ctx context.Context, id, reason string) {
 // (a.Check) is about the supervisor's approach, not the Agent's work: it is recorded and goes to the supervisor with
 // what the option leads to, and the Agent hears only what the supervisor then tells it (checkDecided, #11587).
 func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptance.Ask) (acceptResult, string, error) {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok {
 		return acceptResult{}, "", db.ErrTodoNotFound
 	}
@@ -694,7 +674,7 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptanc
 			}
 		}
 		sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
-		if _, err := s.relayToTask(sendCtx, cmp.Or(t.Origin, supervisorOf(t)), id, msg, a.Recommend, func(cur Todo) bool {
+		if _, err := s.relayToTask(sendCtx, cmp.Or(t.Origin, todobook.SupervisorOf(t)), id, msg, a.Recommend, func(cur todobook.Todo) bool {
 			return cur.DoneAt == nil && !a.Stale(taskFacts(cur))
 		}); err != nil {
 			s.logf("task %s: conclusion to agent: %v", id, err)
@@ -708,8 +688,8 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptanc
 	if st := s.todoDB(); st != nil {
 		at := decisionNow()
 		row.ID, row.TodoID, row.CreatedAt = "dec_"+randomHex(8), id, at
-		var selected DecisionOption
-		if index := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == a.Recommend }); index >= 0 {
+		var selected todobook.DecisionOption
+		if index := slices.IndexFunc(a.Options, func(o todobook.DecisionOption) bool { return o.Label == a.Recommend }); index >= 0 {
 			selected = a.Options[index]
 		}
 		if ok, err := s.insertDecision(ctx, st, ownerDecisionProvenance(ctx, t, a, selected, row)); err != nil {
@@ -748,19 +728,11 @@ func (s *Service) takeRecommendation(ctx context.Context, id string, a acceptanc
 // delivery. The task no longer waits for them, so its agent's next stop comes back to the supervisor as any stop does
 // (superviseJudged), whether it finished or not, and the supervision messages are about it again.
 func (s *Service) userDecided(ctx context.Context, id string, askedAt time.Time) error {
-	_, _, err := s.updateSupervisionGuarded(ctx, id, nil, func(v *Supervision) bool {
-		if v.State != todobook.ReviewNeedsUser {
-			return false
-		}
-		if n := len(v.Reviews); n > 0 && v.Reviews[n-1].DecisionKey != "" {
-			v.Reviews[n-1].OwnerResponseAt = time.Now().UTC()
-		}
-		v.State = ""
-		if v.Round > 0 {
-			v.State = todobook.ReviewRework
-		}
-		return true
-	}, db.TodoSupervisionGuard{AnswerAskID: projection.DecisionAskID(askedAt)})
+	out, _, err := s.book().UserDecided(ctx, id, askedAt, s.supervisionDB(), s.todoDB() != nil)
+	if err == nil {
+		s.ledgerCommitEffects(ctx, id, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
 	if errors.Is(err, db.ErrTodoStateConflict) {
 		return acceptance.ErrRoundOver
 	}

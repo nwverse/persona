@@ -4,6 +4,10 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"path"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
@@ -16,9 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
-	"path"
-	"strings"
-	"time"
 )
 
 const cardWakeTitleQuestionRunes = 120

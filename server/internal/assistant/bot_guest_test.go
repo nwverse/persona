@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -255,7 +256,7 @@ func TestGuestTurnsExcludeOwnerContext(t *testing.T) {
 	setSettings(t, s, func(cfg *Settings) { cfg.Main = "owner" })
 	const task = "private-owner-errand"
 	now := time.Now()
-	putTodo(s, Todo{ID: "todo_private", Title: task, CreatedAt: now, UpdatedAt: now})
+	putTodo(s, todobook.Todo{ID: "todo_private", Title: task, CreatedAt: now, UpdatedAt: now})
 	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatch{Tagged: true, Entries: qaSourceEntries(extQAMain)}}
 
 	contextFor := func(session, query string) any {

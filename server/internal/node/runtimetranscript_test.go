@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -46,7 +47,7 @@ func TestRuntimeSessionInATranscript(t *testing.T) {
 		"session_id": "paseo-a1", "transcript": sdkSession, "agent": "claude", "title": "Fix the build", "cwd": "/w/app",
 		"status": "working", "permission_mode": "acceptEdits", "effort": "high", "space_id": "wks_1", "space_name": "app"}}})
 	waitFor(t, "listed", func() bool { _, ok := listed(t, n)["paseo-a1"]; return ok })
-	freshOffline()
+	sessionlist.ClearOfflineRows()
 	got := listed(t, n)
 	s := got["paseo-a1"]
 	st, _ := os.Stat(path)
@@ -205,7 +206,10 @@ func TestRuntimeSessionUnderItsTranscriptID(t *testing.T) {
 	host := dialRuntime(t, n, paseoHello())
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{
 		"session_id": sdkSession, "transcript": sdkSession, "agent": "claude", "status": "idle", "cwd": "/w/app"}}})
-	waitFor(t, "listed by the runtime", func() bool { freshOffline(); return listed(t, n)[sdkSession].SourceKind == proto.SourceRuntime })
+	waitFor(t, "listed by the runtime", func() bool {
+		sessionlist.ClearOfflineRows()
+		return listed(t, n)[sdkSession].SourceKind == proto.SourceRuntime
+	})
 	if s := listed(t, n)[sdkSession]; s.Status != proto.StatusIdle || s.LastText != "done" {
 		t.Fatalf("listed as %+v", s)
 	}
@@ -312,7 +316,7 @@ func TestRuntimeTranscriptSubagent(t *testing.T) {
 // session as their parent, and the list gives them its root (#4494).
 func TestRuntimeTranscriptKeepsTheRuntimesBackground(t *testing.T) {
 	n, _ := runtimeNode(t)
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	now := time.Now().UTC().Format(time.RFC3339)
 	writeTranscript(t, n.home, "/w/app", sdkSession, time.Now(),
 		`{"type":"user","uuid":"u1","timestamp":"`+now+`","cwd":"/w/app","message":{"role":"user","content":"fix the build"}}`,
@@ -354,7 +358,7 @@ func TestRuntimeTranscriptKeepsTheRuntimesBackground(t *testing.T) {
 // 200k: the transcript records the model without the suffix (#4496).
 func TestRuntimeTranscriptWindowIsTheRunAsModels(t *testing.T) {
 	n, _ := runtimeNode(t)
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	writeTranscript(t, n.home, "/w/app", sdkSession, time.Now().Add(-time.Minute),
 		`{"type":"user","uuid":"u1","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/w/app","message":{"role":"user","content":"fix the build"}}`,
 		ctxReply("msg_1", 2, 80_000, 1_000), strings.Repeat(" ", 4096))
@@ -528,7 +532,7 @@ func pageTags(t *testing.T, n *Node, id string) map[string]string {
 // the app's bubbles stayed pending or the messages showed twice.
 func TestRuntimeTranscriptEchoAcrossTheMove(t *testing.T) {
 	n, hub := runtimeNode(t)
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	host := dialRuntime(t, n, paseoHello())
 	row := map[string]any{"session_id": "paseo-a7", "agent": "claude", "cwd": "/w/app", "status": "working"}
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{row}})
@@ -564,7 +568,7 @@ func TestRuntimeTranscriptEchoAcrossTheMove(t *testing.T) {
 // (#5421 set Session.plan on the pane and background rows only).
 func TestRuntimeTranscriptShowsThePlan(t *testing.T) {
 	n, _ := runtimeNode(t)
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	list := `{"todos":[{"content":"a","status":"completed","activeForm":"Doing a"},{"content":"b","status":"in_progress","activeForm":"Reproducing the crash"},{"content":"c","status":"pending","activeForm":"Doing c"}]}`
 	writeTranscript(t, n.home, "/w/app", sdkSession, time.Now().Add(-time.Minute),
 		`{"type":"user","uuid":"u1","timestamp":"2026-11-06T10:00:00Z","cwd":"/w/app","message":{"role":"user","content":"fix the crash"}}`,
@@ -575,7 +579,7 @@ func TestRuntimeTranscriptShowsThePlan(t *testing.T) {
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{
 		"session_id": "paseo-a1", "transcript": sdkSession, "agent": "claude", "title": "Fix the crash", "cwd": "/w/app", "status": "working"}}})
 	waitFor(t, "listed with its plan", func() bool {
-		freshOffline()
+		sessionlist.ClearOfflineRows()
 		s, ok := listed(t, n)["paseo-a1"]
 		return ok && s.Plan != nil && s.Plan.Done == 1 && s.Plan.Total == 3 && s.Plan.Current == "Reproducing the crash"
 	})

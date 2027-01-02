@@ -210,23 +210,23 @@ func TestTodosV2FoldedMetadataIncludesClosedHistoryOutsideTheWindow(t *testing.T
 	const closedParent = "todo_bench000000"
 	s := manyTodos(closed + 1)
 	at := time.Date(2026, 10, 1, 8, 0, 0, 0, time.UTC)
-	s.todos.mu.Lock()
-	for id, child := range s.todos.todos {
-		if id != closedParent {
-			child.PartOf = "todo_goal"
+	editInventoryForTest(s, func(rows map[string]*todobook.Todo, _ map[[2]string]string) {
+		for id, child := range rows {
+			if id != closedParent {
+				child.PartOf = "todo_goal"
+			}
 		}
-	}
-	s.todos.todos[closedParent].Title = "Earlier goal"
-	for _, row := range []Todo{
+	})
+	bookEditRow(s, closedParent, func(t *todobook.Todo) { t.Title = "Earlier goal" })
+	for _, row := range []todobook.Todo{
 		{ID: "todo_goal", Title: "Current goal"},
 		{ID: "todo_child", Title: "Open child", PartOf: "todo_goal"},
 		{ID: "todo_followup", Title: "Follow-up", PartOf: closedParent},
 		{ID: "todo_missing_parent", Title: "Unlinked follow-up", PartOf: "todo_missing"},
 	} {
 		row.CreatedAt, row.UpdatedAt = at, at
-		s.todos.todos[row.ID] = &row
+		putTodoAt(s, row.ID, row)
 	}
-	s.todos.mu.Unlock()
 
 	read := func() todosList {
 		t.Helper()
@@ -287,21 +287,19 @@ func TestTodosClosedLimitBoundsClosedButKeepsOpenAndWholeListNumbers(t *testing.
 	s := manyTodos(closedLimit + 3)
 	old := time.Date(2026, 9, 1, 9, 0, 0, 0, time.UTC)
 
-	s.todos.mu.Lock()
-	s.todos.todos["todo_open_old"] = &Todo{ID: "todo_open_old", Title: "An old open item",
-		CreatedAt: old, UpdatedAt: old}
+	putTodoAt(s, "todo_open_old", todobook.Todo{ID: "todo_open_old", Title: "An old open item",
+		CreatedAt: old, UpdatedAt: old})
 	failedAt := old.Add(time.Minute)
-	s.todos.todos["todo_failed_old"] = &Todo{ID: "todo_failed_old", Title: "An old failed start",
-		CreatedAt: old, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "the launcher was offline"}
+	putTodoAt(s, "todo_failed_old", todobook.Todo{ID: "todo_failed_old", Title: "An old failed start",
+		CreatedAt: old, UpdatedAt: failedAt, DoneAt: &failedAt, StartError: "the launcher was offline"})
 	for i, id := range []string{"todo_shared_a", "todo_shared_b"} {
 		at := old.Add(time.Duration(i+2) * time.Minute)
-		s.todos.todos[id] = &Todo{ID: id, Title: "Waiting on vendor " + id, CreatedAt: at, UpdatedAt: at,
-			Supervision: &Supervision{State: todobook.ReviewParked, UpdatedAt: at, Reviews: []TaskReview{{
+		putTodoAt(s, id, todobook.Todo{ID: id, Title: "Waiting on vendor " + id, CreatedAt: at, UpdatedAt: at,
+			Supervision: &todobook.Supervision{State: todobook.ReviewParked, UpdatedAt: at, Reviews: []todobook.TaskReview{{
 				At: at, Verdict: todobook.ReviewParked, Reason: "waiting on the vendor", Until: at.Add(time.Hour),
-				WaitingOn: todobook.ParkSomeoneElse, Evidence: &ParkEvidence{Kind: "person_reply", Target: "Vendor Ops"},
-			}}}}
+				WaitingOn: todobook.ParkSomeoneElse, Evidence: &todobook.ParkEvidence{Kind: "person_reply", Target: "Vendor Ops"},
+			}}}})
 	}
-	s.todos.mu.Unlock()
 
 	bounded, boundedBody := todoPageGet(t, s, fmt.Sprintf("?closed_limit=%d", closedLimit))
 	whole, wholeBody := todoPageGet(t, s, "")
@@ -429,10 +427,8 @@ func TestTodosClosedLimitBoundsClosedButKeepsOpenAndWholeListNumbers(t *testing.
 func TestTodosClosedLimitCarriesCancelledRowsAndTheirCursor(t *testing.T) {
 	s := manyTodos(1)
 	at := time.Date(2026, 10, 2, 9, 0, 0, 0, time.UTC)
-	s.todos.mu.Lock()
-	s.todos.todos["todo_cancelled"] = &Todo{ID: "todo_cancelled", Title: "Cancelled", CreatedAt: at, UpdatedAt: at,
-		DoneAt: &at, CancelledAt: &at, DoneBy: db.DoneByCancelled}
-	s.todos.mu.Unlock()
+	putTodoAt(s, "todo_cancelled", todobook.Todo{ID: "todo_cancelled", Title: "Cancelled", CreatedAt: at, UpdatedAt: at,
+		DoneAt: &at, CancelledAt: &at, DoneBy: db.DoneByCancelled})
 
 	bounded, body := todoPageGet(t, s, "?closed_limit=1")
 	if len(bounded.Todos) != 1 || bounded.Todos[0].ID != "todo_cancelled" || bounded.Todos[0].CancelledAt == nil {
@@ -515,11 +511,11 @@ func TestTodosPaginationRefusesBadLimitAndCursor(t *testing.T) {
 func TestTodosPaginationKeepsPagesUnderFourMiB(t *testing.T) {
 	s := manyTodos(30)
 	big := strings.Repeat("x", 300<<10)
-	s.todos.mu.Lock()
-	for _, row := range s.todos.todos {
-		row.Notes = big
-	}
-	s.todos.mu.Unlock()
+	editInventoryForTest(s, func(rows map[string]*todobook.Todo, _ map[[2]string]string) {
+		for _, row := range rows {
+			row.Notes = big
+		}
+	})
 	fullBody := todosListBody(t, s)
 	if len(fullBody) <= 4<<20 {
 		t.Fatalf("the fixture's complete answer is %d bytes, not over 4 MiB", len(fullBody))
@@ -555,9 +551,7 @@ func TestTodosPaginationKeepsPagesUnderFourMiB(t *testing.T) {
 func TestTodosPaginationFlagsOneOversizedRowWithoutTruncatingIt(t *testing.T) {
 	s := manyTodos(3)
 	big := strings.Repeat("y", 9<<19) // 4.5 MiB
-	s.todos.mu.Lock()
-	s.todos.todos["todo_bench000001"].Notes = big
-	s.todos.mu.Unlock()
+	bookEditRow(s, "todo_bench000001", func(t *todobook.Todo) { t.Notes = big })
 
 	first, _ := todoPageGet(t, s, "?limit=1")
 	if len(first.Todos) != 1 || first.Todos[0].ID != "todo_bench000002" || !first.HasMore || first.Oversized {

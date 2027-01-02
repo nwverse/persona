@@ -402,22 +402,19 @@ func TestOrcaShellWaitingStartRetriesInItsTab(t *testing.T) {
 		})
 	}
 	screen("Would you like to update? [Y/n] ")
-	if _, err := request(t, n, "session.start", map[string]any{"session_id": startID, "cwd": root}); runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
+	_, err := request(t, n, "session.start", map[string]any{"session_id": startID, "cwd": root})
+	if runtimeextras.RPCCode(err) != proto.CodeShellWaiting {
 		t.Fatalf("first start: %v", err)
 	}
-	n.mu.Lock()
-	var pane string
-	for p := range n.keptStarts {
-		pane = p
-	}
-	n.mu.Unlock()
+	_, args := refusalOf(t, err)
+	pane, _ := args["pane"].(string)
 	if pane == "" {
 		t.Fatal("the question kept no tab")
 	}
 	screen("Would you like to update? [Y/n] n", "bash-5.2$ ")
 	n.shellQuiet = 100 * time.Millisecond
 	withStartWaits(n, 100*time.Millisecond, 100*time.Millisecond)
-	_, err := request(t, n, "session.start", map[string]any{"session_id": startID, "cwd": root, "in_pane": pane})
+	_, err = request(t, n, "session.start", map[string]any{"session_id": startID, "cwd": root, "in_pane": pane})
 	if o.Count("terminal.create") != 1 || err != nil && strings.Contains(err.Error(), "only allowed once") {
 		t.Fatalf("the answered tab was not started in: creates %d, %v", o.Count("terminal.create"), err)
 	}
@@ -430,11 +427,11 @@ func TestOrcaRekeyedKeptTab(t *testing.T) {
 			if key := o.Orphan(keptOrcaHandle); key == "" || key == c.Pane.ID {
 				t.Fatal("not re-keyed")
 			}
-			claim, err := n.claimKeptTab(c.Pane.String())
+			claim, err := n.sessionLaunch.Tabs(&n.mu, &n.panes).Claim(c.Pane.String())
 			if err != nil || claim == nil {
 				t.Fatalf("claim: %v", err)
 			}
-			got, err := n.newTab(context.WithValue(context.Background(), keptClaimKey{}, claim), h, root, "wt-proj", "retry", startID)
+			got, err := n.newTab(claim.Context(context.Background()), h, root, "wt-proj", "retry", startID)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -566,7 +563,7 @@ func TestOrcaRetryLeavesATabWhoseAgentCameUp(t *testing.T) {
 	n, _, o, c, root := keptOrcaStart(t, true)
 	var bound atomic.Bool
 	o.Handle("worktree.ps", func(map[string]any) any {
-		n.bindPaneSeen(c.Pane.String(), sidA, time.Now)
+		n.BindPaneSeen(c.Pane.String(), sidA, time.Now)
 		bound.Store(true)
 		return map[string]any{"worktrees": []any{orcarttest.Worktree("wt-proj", root, "refs/heads/main")}, "totalCount": 1, "truncated": false}
 	})
@@ -583,9 +580,9 @@ func TestOrcaRetryLeavesATabWhoseAgentCameUp(t *testing.T) {
 		t.Errorf("the start line went to %q, want a new tab", got)
 	}
 	n.mu.Lock()
-	k, ok := n.keptStarts[c.Pane.String()]
+	k, taken, _, ok := n.sessionLaunch.Reservation(c.Pane.String())
 	n.mu.Unlock()
-	if !ok || k.taken {
+	if !ok || taken {
 		t.Errorf("the tab is not left kept (its expiry leaves a bound tab open): %v %+v", ok, k)
 	}
 }

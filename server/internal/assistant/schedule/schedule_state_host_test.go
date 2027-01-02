@@ -288,7 +288,7 @@ func TestWatcherSavesStateOnlyWhenTheRunsPromptIsTheLatestScheduledOne(t *testin
 					node.page = chat.page
 					s := newStorelessL4(t, node)
 					s.SetTurnPoll(time.Second)
-					node.runRetry = time.Minute
+					s.SchedState().RunRetry = time.Minute
 					endWatchers(t)
 					task := Task{ID: "patrol", Title: "Patrol", Prompt: "Report only new issues", Repeat: RepeatInterval, EveryMinutes: 30,
 						Enabled: true, MachineID: "server", LastSessionID: "s1"}

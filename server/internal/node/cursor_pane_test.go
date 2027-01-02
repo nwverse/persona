@@ -13,12 +13,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -130,7 +134,7 @@ func TestCursorPaneReadsTheHookedConversation(t *testing.T) {
 	}
 
 	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, &cursorHookExtra{})
-	native, got, ok := n.cursorPaneLink(id, a)
+	native, got, ok := n.cursor.PaneLink(n.home, id, a, n.cursorRecord)
 	if !ok || native != cursorPaneConv || got != path {
 		t.Fatalf("link = %q %q %v, want the transcript found by its id", native, got, ok)
 	}
@@ -144,7 +148,7 @@ func TestCursorPaneReadsTheHookedConversation(t *testing.T) {
 	n.setCursorHistory(true)
 	seedLiveAgent(n, id, a)
 	var s proto.Session
-	for _, r := range n.sessionListIn(t.Context(), false, newListRound()) {
+	for _, r := range n.BuildRows(t.Context(), false, newListRound()) {
 		switch r.SessionID {
 		case id:
 			s = r
@@ -156,7 +160,7 @@ func TestCursorPaneReadsTheHookedConversation(t *testing.T) {
 		t.Fatalf("row %+v", s)
 	}
 	q, _ := historywire.Parse(time.Now().Add(-24*time.Hour).Format(time.RFC3339Nano), "", "", 0, time.Now())
-	for _, it := range n.cursorHistory(q, false, nil) {
+	for _, it := range (cursorCLI{plainCLI{n}}).CursorHistory(q, false, nil) {
 		if it.V.Session.SessionID == cursor.IDPrefix+cursorPaneConv {
 			t.Fatal("the pane's conversation is in the history twice")
 		}
@@ -171,12 +175,12 @@ func TestCursorPaneReadsTheHookedConversation(t *testing.T) {
 	// /new in the pane: the next sessionStart moves the link.
 	writeCursorPaneChat(t, root, cursorPaneCwd, cursorPaneOther, "Another", time.Now(), cursorLine("user", "<user_query>\nnext\n</user_query>"))
 	cursorHook(t, n, cursorPane, "sessionStart", cursorPaneOther, nil)
-	if native, _, _ := n.cursorPaneLink(id, a); native != cursorPaneOther {
+	if native, _, _ := n.cursor.PaneLink(n.home, id, a, n.cursorRecord); native != cursorPaneOther {
 		t.Fatalf("after /new: %q", native)
 	}
 	// A subagent's tool events do not move it.
 	cursorHook(t, n, cursorPane, "beforeShellExecution", cursorPaneConv, &cursorHookExtra{Command: "ls"})
-	if native, _, _ := n.cursorPaneLink(id, a); native != cursorPaneOther {
+	if native, _, _ := n.cursor.PaneLink(n.home, id, a, n.cursorRecord); native != cursorPaneOther {
 		t.Fatalf("a tool event of another conversation moved the link: %q", native)
 	}
 }
@@ -219,7 +223,7 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	if n.panes.View().Agent(want).PaneID == "" || n.panes.View().Agent(fallback).PaneID != "" {
 		t.Fatalf("linked pane listed as %v, want %q alone and not %q", n.panes.View().AgentsSnapshot(), want, fallback)
 	}
-	if got := n.resolveAlias(fallback); got != want {
+	if got := n.ResolveAlias(fallback); got != want {
 		t.Fatalf("resolveAlias(%q) = %q, want %q", fallback, got, want)
 	}
 	if st, ok := recordtest.Get(n.state, want); !ok || st.Pane != cursorPane {
@@ -230,7 +234,7 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	}
 
 	// sessionList contains only the single live row (no duplicate offline row, no fallback row).
-	cursorRows := slices.DeleteFunc(n.sessionList(context.Background(), false), func(r proto.Session) bool { return r.Agent != cursorAgent })
+	cursorRows := slices.DeleteFunc(n.listing().List(context.Background(), false), func(r proto.Session) bool { return r.Agent != cursorAgent })
 	if len(cursorRows) != 1 || cursorRows[0].SessionID != want || cursorRows[0].PaneID != cursorPane ||
 		cursorRows[0].Capabilities == nil || !cursorRows[0].Capabilities.Send {
 		t.Fatalf("expected single live cursor row %q, got %+v", want, cursorRows)
@@ -304,7 +308,7 @@ func TestCursorPaneSingleIDRestoresFromPersistedBinding(t *testing.T) {
 		cursorLine("user", "<user_query>\nhi\n</user_query>"), cursorTurnEnded)
 
 	want := cursor.IDPrefix + cursorPaneConv
-	n.bindPaneSeen(cursorPane, want, time.Now)
+	n.BindPaneSeen(cursorPane, want, time.Now)
 
 	fallback, a := cursorPaneAgent(proto.StatusIdle, "Restored")
 	n.setAgents([]host.Agent{a})
@@ -313,7 +317,7 @@ func TestCursorPaneSingleIDRestoresFromPersistedBinding(t *testing.T) {
 	}
 
 	// A fresh Persona launch in the same pane must not reuse the stale binding.
-	n.noteCursorLaunch(cursorPane, cursorPaneCwd, time.Now())
+	n.cursor.NoteLaunch(cursorPane, cursorPaneCwd, time.Now())
 	n.setAgents([]host.Agent{a})
 	if _, ok := n.agent(fallback); !ok {
 		t.Fatalf("fresh launch reused stale persisted binding instead of fallback %q", fallback)
@@ -329,22 +333,22 @@ func TestCursorScanYieldsToALaterBind(t *testing.T) {
 	_, a := cursorPaneAgent(proto.StatusIdle, "cursor-agent")
 	found, bound := cursor.IDPrefix+cursorPaneConv, cursor.IDPrefix+sidB
 	recordtest.Put(n.state, bound, recordtest.Row{Cwd: home, StartedAt: time.Now().Add(-time.Hour)})
-	n.bindPaneSeen(cursorPane, bound, time.Now)
+	n.BindPaneSeen(cursorPane, bound, time.Now)
 	for _, tc := range [][2]string{{cursorPane, bound}, {cursorPane, sidC}, {"w9:p9", bound}} { // bound again, another's, or gone
 		relabelPane(n, cursorPane, found) // the scan's
-		n.bindPaneSeen(tc[0], tc[1], time.Now)
-		n.state.RecordPaneMove(found, cursorPane, time.Now, n.observePlacement, bound)
+		n.BindPaneSeen(tc[0], tc[1], time.Now)
+		n.state.RecordPaneMove(found, cursorPane, time.Now, n.bindings().Observe, bound)
 		if _, wrote := recordtest.Get(n.state, found); recordtest.Of(n.state, bound).Pane != tc[0] || wrote != (tc[0] != cursorPane) {
 			t.Fatalf("%s bound: %s recorded in %q, and what the scan found written: %v", tc, bound, recordtest.Of(n.state, bound).Pane, wrote)
 		}
 	}
 	recordtest.OnSave(n.state, func(string, recordtest.Row) { runtime.Gosched() })
 	for range 1000 {
-		n.bindPaneSeen(cursorPane, bound, time.Now)
+		n.BindPaneSeen(cursorPane, bound, time.Now)
 		cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
 		var both sync.WaitGroup
 		both.Go(func() { n.setAgents([]host.Agent{a}) })
-		both.Go(func() { n.bindPaneSeen(cursorPane, bound, time.Now) })
+		both.Go(func() { n.BindPaneSeen(cursorPane, bound, time.Now) })
 		both.Wait()
 		now := n.panes.View().Session(cursorPane)
 		if st, _ := recordtest.Get(n.state, now); st.Pane != cursorPane || n.state.Panes()[cursorPane] != now {
@@ -378,7 +382,7 @@ func TestCursorScanHandsTheStartRecordOver(t *testing.T) {
 			go func() { n.setAgents([]host.Agent{a}); close(scanned) }()
 			waitFor(t, "the scan's binding", func() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.panes.View().Session(cursorPane) == found })
 			n.mu.Lock()
-			n.panes.Bind(n.paneGrants(), tc.pane, tc.session)
+			n.panes.Bind(readonlyreport.NewPaneGrants(&n.reportGrants), tc.pane, tc.session)
 			n.mu.Unlock()
 			release()
 			<-scanned
@@ -435,7 +439,7 @@ func TestStartFollowsTheSessionAScanFinds(t *testing.T) {
 					})
 				})
 				ctx := lookedUp{t.Context(), func(key any) { // the start asks for this one with the id read and its record not written
-					if key == (sessionClearKey{}) && when == "before the record" && listed(fallback) {
+					if key == (startflow.ClearKey{}) && when == "before the record" && listed(fallback) {
 						once.Do(func() { name(); mustNoErr(t, n.refreshHosts(context.Background())) })
 					}
 				}}
@@ -453,7 +457,7 @@ func TestStartFollowsTheSessionAScanFinds(t *testing.T) {
 				if old, _ := recordtest.Get(n.state, fallback); old.Pane != "" || old.StartOpID+old.CreationID+old.TodoCreationID+old.ParentSessionID != "" {
 					t.Errorf("%s still has %+v", fallback, old)
 				}
-				if st.Launcher != kind || st.Pane != a.PaneID || !n.sessionFlags().Visitor(real) || !n.sessionBoundaryConstraints(real).Equal(limits) || !n.hasSessionContentTaint(real) ||
+				if st.Launcher != kind || st.Pane != a.PaneID || !n.sessionFlags().Visitor(real) || !n.SessionBoundaryConstraints(real).Equal(limits) || !n.hasSessionContentTaint(real) ||
 					st.StartOpID != "op" || st.CreationID != "creation" || st.TodoCreationID != "todo_1" || st.ParentSessionID != sidB {
 					t.Errorf("%s: limits %+v, taint %+v, record %+v", real, st.BoundaryConstraints, st.ContentTaint, st)
 				}
@@ -505,11 +509,11 @@ func TestCursorPaneManualHookPersistsAcrossRestart(t *testing.T) {
 	n1.setAgents([]host.Agent{a})
 
 	want := cursor.IDPrefix + cursorPaneConv
-	if st, ok := saved[want]; !ok || st.Pane != cursorPane || st.Launcher != "" || n1.startedByPersona(&proto.Session{SessionID: want}) {
+	if st, ok := saved[want]; !ok || st.Pane != cursorPane || st.Launcher != "" || n1.publisher().StartedByPersona(&proto.Session{SessionID: want}) {
 		t.Fatalf("manual hook link did not persist pane-only state for %q, not started by Persona: %+v %v", want, st, ok)
 	}
 
-	// Simulate a node restart: brand-new Node with empty cursorPanes.reports and no open-file probe (ForegroundPID 0),
+	// Simulate a node restart: brand-new Node with empty pane reports and no open-file probe (ForegroundPID 0),
 	// restoring n.state and n.panes the same way fetchState does.
 	n2, _ := testNode(t)
 	n2.home = home
@@ -518,11 +522,11 @@ func TestCursorPaneManualHookPersistsAcrossRestart(t *testing.T) {
 	n2.setCursorHistory(true)
 	n2.setAgents([]host.Agent{a})
 
-	cursorRows := slices.DeleteFunc(n2.sessionList(context.Background(), false), func(r proto.Session) bool { return r.Agent != cursorAgent })
+	cursorRows := slices.DeleteFunc(n2.listing().List(context.Background(), false), func(r proto.Session) bool { return r.Agent != cursorAgent })
 	if len(cursorRows) != 1 || cursorRows[0].SessionID != want || cursorRows[0].PaneID != cursorPane {
 		t.Fatalf("after restart, want single live row %q, got %+v", want, cursorRows)
 	}
-	if n2.startedByPersona(&cursorRows[0]) {
+	if n2.publisher().StartedByPersona(&cursorRows[0]) {
 		t.Fatalf("after restart, manual cursor session %q was wrongly marked StartedByPersona", want)
 	}
 }
@@ -584,7 +588,7 @@ func TestCursorPanePersonaStartSurvivesRestartLink(t *testing.T) {
 	saved := map[string]recordtest.Row{}
 	recordtest.OnSave(n1.state, func(id string, v recordtest.Row) { saved[id] = v })
 	recordtest.Put(n1.state, fallback, recordtest.Row{Launcher: "cursor", Pane: cursorPane, Cwd: cursorPaneCwd})
-	if !n1.startedByPersona(&proto.Session{SessionID: fallback}) {
+	if !n1.publisher().StartedByPersona(&proto.Session{SessionID: fallback}) {
 		t.Fatalf("setup: %q should be Persona's", fallback)
 	}
 
@@ -603,7 +607,7 @@ func TestCursorPanePersonaStartSurvivesRestartLink(t *testing.T) {
 	if _, ok := n2.agent(want); !ok {
 		t.Fatalf("pane not listed as %q after restart", want)
 	}
-	if st := saved[want]; st.Launcher != "cursor" || st.Pane != cursorPane || !n2.startedByPersona(&proto.Session{SessionID: want}) {
+	if st := saved[want]; st.Launcher != "cursor" || st.Pane != cursorPane || !n2.publisher().StartedByPersona(&proto.Session{SessionID: want}) {
 		t.Fatalf("start record did not move to %q, still started by Persona: %+v", want, st)
 	}
 }
@@ -639,31 +643,7 @@ func TestCursorHistoryOffKeepsLinkedPaneWatch(t *testing.T) {
 		t.Fatalf("watch stored: %v", err)
 	}
 
-	n.cursor.wmu.Lock()
-	pw, pok := n.cursor.watches[paneID]
-	sw, sok := n.cursor.watches[storedID]
-	paneStored := pok && pw.stored
-	storedFlag := sok && sw.stored
-	n.cursor.wmu.Unlock()
-	if !pok || paneStored {
-		t.Fatalf("pane watch = (%v, stored=%v), want (true, stored=false)", pok, paneStored)
-	}
-	if !sok || !storedFlag {
-		t.Fatalf("stored watch = (%v, stored=%v), want (true, stored=true)", sok, storedFlag)
-	}
-
 	n.setCursorHistory(false)
-
-	n.cursor.wmu.Lock()
-	_, paneStillWatched := n.cursor.watches[paneID]
-	_, storedStillWatched := n.cursor.watches[storedID]
-	n.cursor.wmu.Unlock()
-	if !paneStillWatched {
-		t.Fatalf("setCursorHistory(false) cancelled linked pane watch %q", paneID)
-	}
-	if storedStillWatched {
-		t.Fatalf("setCursorHistory(false) kept stored history watch %q", storedID)
-	}
 
 	appendLine := func(path, text string) {
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
@@ -772,7 +752,7 @@ func TestCursorHoldResumeUpdatesOnLinkAndSwitch(t *testing.T) {
 		t.Fatalf("n.launches[%q].ID = %q, want %q", pane, launchAfterLink.ID, linkedID)
 	}
 	second := parseCursorResumeReport(t, f.trace("pane.report_agent_session")[1])
-	wantCmd1 := classic.WithHerdrAgent(resumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneConv)
+	wantCmd1 := classic.WithHerdrAgent(scan.ResumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneConv)
 	wantArgv1 := inAgentEnv(n.dir, wantCmd1, dquote)
 	if second.PaneID != pane || second.Agent != cursorAgent || second.AgentSessionID != linkedID ||
 		len(second.ResumeArgv) != 2 || second.ResumeArgv[0] != "eval" || second.ResumeArgv[1] != wantArgv1 {
@@ -789,7 +769,7 @@ func TestCursorHoldResumeUpdatesOnLinkAndSwitch(t *testing.T) {
 		t.Fatalf("n.launches[%q].ID after switch = %q, want %q", pane, launchAfterSwitch.ID, switchedID)
 	}
 	third := parseCursorResumeReport(t, f.trace("pane.report_agent_session")[2])
-	wantCmd2 := classic.WithHerdrAgent(resumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneOther)
+	wantCmd2 := classic.WithHerdrAgent(scan.ResumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneOther)
 	wantArgv2 := inAgentEnv(n.dir, wantCmd2, dquote)
 	if third.AgentSessionID != switchedID || len(third.ResumeArgv) != 2 || third.ResumeArgv[1] != wantArgv2 {
 		t.Fatalf("switched resume report:\ngot:  %+v\nwant: %s", third, wantArgv2)
@@ -850,7 +830,7 @@ func TestCursorBackfillResumeAfterRestart(t *testing.T) {
 		t.Fatalf("backfill reports = %v, want 1 (Persona-started only)", got)
 	}
 	rep := parseCursorResumeReport(t, got[0])
-	wantCmd := classic.WithHerdrAgent(resumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneConv)
+	wantCmd := classic.WithHerdrAgent(scan.ResumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneConv)
 	wantArgv := inAgentEnv(n.dir, wantCmd, dquote)
 	if rep.PaneID != personaPane || rep.Source != termherdr.ResumeSource || rep.Agent != cursorAgent || rep.AgentSessionID != personaID ||
 		len(rep.ResumeArgv) != 2 || rep.ResumeArgv[0] != "eval" || rep.ResumeArgv[1] != wantArgv {
@@ -882,7 +862,7 @@ func cursorJudgeCommit(t *testing.T, n *Node, agents map[string]host.Agent) []fu
 	defer n.mu.Unlock()
 	v := n.panes.View()
 	plan, moves, after := n.judgeScanLocked(v, v.Epoch(), 0, agents, nil, nil, nil)
-	if got := n.panes.CommitScan(seedGrants{n.paneGrants()}, plan); got != panes.ScanCommitted {
+	if got := n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, plan); got != panes.ScanCommitted {
 		t.Fatalf("scan outcome = %v, want committed", got)
 	}
 	n.followScanLocked(slices.Collect(maps.Values(agents)), moves)
@@ -902,7 +882,7 @@ func TestCursorScanKeepsRestrictionsAfterForget(t *testing.T) {
 		t.Fatalf("book bound to %q, want %q", got, found)
 	}
 
-	n.forgetPane(cursorPane)
+	n.bindings().Forget(cursorPane)
 	if st, ok := recordtest.Get(n.state, fallback); !ok || st.Pane != "" {
 		t.Fatalf("forget did not clear the placeholder pane: %+v ok=%v", st, ok)
 	}
@@ -944,7 +924,7 @@ func TestCursorScanFindsLateStart(t *testing.T) {
 	var once sync.Once
 	go func() {
 		n.state.StartClaude(fallback, func(id string) string {
-			resolved := n.resolveAlias(id)
+			resolved := n.ResolveAlias(id)
 			once.Do(func() { close(entered) })
 			<-release
 			return resolved
@@ -1062,7 +1042,7 @@ func TestPiScanRejectedStartReleasesPane(t *testing.T) {
 			}
 			seedLiveAgents(n, map[string]host.Agent{fallback: a})
 			if tc.claimed {
-				n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, map[string]host.Agent{fallback: a}, map[string]bool{}).
+				n.panes.CommitScan(seedGrants{readonlyreport.NewPaneGrants(&n.reportGrants)}, seedPlan(n, map[string]host.Agent{fallback: a}, map[string]bool{}).
 					WithAlias(fallback, panes.NewAlias(sidC, pane)))
 			}
 			relabelPane(n, pane, sidA)
@@ -1100,7 +1080,7 @@ func TestScanMoveCannotInheritTask(t *testing.T) {
 	}
 
 	// The live window is gone: the book drops the binding and its placeholder alias, and the records release the pane.
-	n.panes.EvictPane(n.paneGrants(), cursorPane)
+	n.panes.EvictPane(readonlyreport.NewPaneGrants(&n.reportGrants), cursorPane)
 	n.state.ForgetTab(cursorPane)
 	// The same pane comes back reported as the placeholder.
 	seedLiveAgents(n, map[string]host.Agent{fallback: a})

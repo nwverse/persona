@@ -135,7 +135,7 @@ func (s *Service) recallOwnership(ctx context.Context, machine, session string, 
 		WithRole(f.MemoryRole).
 		WithVisitor(s.visitor(ctx, machine, session) != "").
 		WithBackground(s.isBackgroundSession(ctx, session) || s.isInboxSession(ctx, session)).
-		WithScheduled(s.runsScheduledTask(ctx, session) || s.schedule().CleanRoundSession(session)).
+		WithScheduled(s.runsScheduledTask(ctx, session)).
 		WithOutward(isOutwardReader(ctx) || s.outwardReader(memoryapp.WithTrustedStartContext(ctx), machine, session))
 }
 

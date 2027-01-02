@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
@@ -39,9 +41,10 @@ func TestOrcaKeptCloseRechecksAfterLookup(t *testing.T) {
 				o.Handle("terminal.list", func(map[string]any) any {
 					o.Handle("terminal.list", nil)
 					n.mu.Lock()
-					held.Store(n.keptStarts[c.Pane.String()].taken)
+					_, taken, _, _ := n.sessionLaunch.Reservation(c.Pane.String())
+					held.Store(taken)
 					n.mu.Unlock()
-					n.bindPaneSeen(c.Pane.String(), sidA, time.Now)
+					n.BindPaneSeen(c.Pane.String(), sidA, time.Now)
 					looked.Store(true)
 					return map[string]any{"terminals": []any{term}, "totalCount": 1, "truncated": false}
 				})
@@ -84,7 +87,7 @@ func TestOrcaKeptCloseRechecksAfterLookup(t *testing.T) {
 				}
 				// Exercise the existing expiry callback: a released, bound pane remains open at expiry as well.
 				beforeExpiry := len(o.Trace("terminal.close"))
-				n.expireKeptStart(c.Pane.String(), until)
+				n.sessionLaunch.Tabs(&n.mu, &n.panes).Expire(c.Pane.String(), until)
 				if got := len(o.Trace("terminal.close")); got != beforeExpiry {
 					t.Errorf("expiry closed the recovered pane: %v", o.Trace("terminal.close"))
 				}
@@ -99,21 +102,21 @@ func TestOrcaKeptCloseRechecksCachedTerminal(t *testing.T) {
 	for _, inventory := range []bool{false, true} {
 		t.Run(fmt.Sprintf("inventory=%v", inventory), func(t *testing.T) {
 			n, h, o, created, _ := keptOrcaStart(t, true)
-			claim, err := n.claimKeptTab(created.Pane.String())
+			claim, err := n.sessionLaunch.Tabs(&n.mu, &n.panes).Claim(created.Pane.String())
 			if err != nil || claim == nil {
 				t.Fatalf("claim: %v", err)
 			}
-			defer claim.release()
+			defer claim.Release()
 			if _, err := h.Terminal(t.Context(), created.Pane.ID, true); err != nil {
 				t.Fatal(err)
 			}
 			if inventory {
 				seedLiveAgent(n, sidA, host.Agent{Agent: "claude", PaneID: created.Pane.String()})
 			} else {
-				n.bindPaneSeen(created.Pane.String(), sidA, time.Now)
+				n.BindPaneSeen(created.Pane.String(), sidA, time.Now)
 			}
 			listed := o.Count("terminal.list")
-			if err := claim.closeStalledTab(context.Background()); err == nil {
+			if err := claim.CloseStalledTab(context.Background()); err == nil {
 				t.Error("closing an occupied cached terminal was not refused")
 			}
 			if got := o.Trace("terminal.close"); len(got) != 0 {
@@ -138,13 +141,13 @@ func TestOrcaKeptCloseFailureReleasesClaim(t *testing.T) {
 	if _, err := h.Terminal(t.Context(), created.Pane.ID, true); err != nil {
 		t.Fatal(err)
 	}
-	claim, err := n.claimKeptTab(created.Pane.String())
+	claim, err := n.sessionLaunch.Tabs(&n.mu, &n.panes).Claim(created.Pane.String())
 	if err != nil || claim == nil {
 		t.Fatalf("claim: %v", err)
 	}
-	defer claim.release()
+	defer claim.Release()
 	o.Stop()
-	if got, err := claim.tab(context.Background()); got != nil || err == nil || errors.Is(err, errKeptTabUnavailable) {
+	if got, err := claim.Tab(context.Background()); got != nil || err == nil || errors.Is(err, startflow.ErrKeptTabUnavailable) {
 		t.Fatalf("failed close: tab %v, err %v", got, err)
 	}
 	if after, kept := isKept(n, created.Pane.String()); !kept || !after.Equal(until) {
@@ -160,16 +163,16 @@ func TestOrcaKeptCloseFailureReleasesClaim(t *testing.T) {
 	if err := o.Start(); err != nil {
 		t.Fatal(err)
 	}
-	next, err := n.claimKeptTab(created.Pane.String())
+	next, err := n.sessionLaunch.Tabs(&n.mu, &n.panes).Claim(created.Pane.String())
 	if err != nil || next == nil {
 		t.Fatalf("claim after failed close: %v", err)
 	}
-	defer next.release()
-	if got, err := next.tab(context.Background()); got != nil || err != nil {
+	defer next.Release()
+	if got, err := next.Tab(context.Background()); got != nil || err != nil {
 		t.Fatalf("later close: tab %v, err %v", got, err)
 	}
 	n.mu.Lock()
-	_, kept := n.keptStarts[created.Pane.String()]
+	kept := n.sessionLaunch.Kept(created.Pane.String())
 	n.mu.Unlock()
 	_, tracked = h.Created(created.Pane.ID)
 	if kept || tracked || o.Count("terminal.close") != 1 {

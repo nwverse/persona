@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -74,16 +75,16 @@ func TestFinishedTerminalSessionMovedPanes(t *testing.T) {
 func TestBindPaneDropsStaleBinding(t *testing.T) {
 	n, _, _ := herdrNode(t)
 	first, second := bindReadonlyReport(t, n, "w1:p1", sidA), bindReadonlyReport(t, n, "w1:p2", sidB)
-	n.bindPaneSeen("w1:p1", sidA, time.Now)
-	n.bindPaneSeen("w1:p2", sidB, time.Now)
-	if reg := n.readonlyReports.Make(); !reg.Has(first) || !reg.Has(second) {
+	n.BindPaneSeen("w1:p1", sidA, time.Now)
+	n.BindPaneSeen("w1:p2", sidB, time.Now)
+	if reg := n.reportGrants.Make(); !reg.Has(first) || !reg.Has(second) {
 		t.Fatal("a repeated hook ended the grant of an unchanged binding")
 	}
-	n.bindPaneSeen("w1:p3", sidA, time.Now)
-	if n.panes.View().Session("w1:p1") != "" || n.panes.View().Session("w1:p3") != sidA || n.panes.View().Session("w1:p2") != sidB || n.readonlyReports.Make().Has(first) || !n.readonlyReports.Make().Has(second) {
+	n.BindPaneSeen("w1:p3", sidA, time.Now)
+	if n.panes.View().Session("w1:p1") != "" || n.panes.View().Session("w1:p3") != sidA || n.panes.View().Session("w1:p2") != sidB || n.reportGrants.Make().Has(first) || !n.reportGrants.Make().Has(second) {
 		t.Fatalf("panes = %v", maps.Collect(n.panes.View().All()))
 	}
-	if n.bindPaneSeen("w1:p2", sidC, time.Now); n.readonlyReports.Make().Has(second) {
+	if n.BindPaneSeen("w1:p2", sidC, time.Now); n.reportGrants.Make().Has(second) {
 		t.Fatal("the pane's next session left the previous one's grant")
 	}
 }
@@ -209,12 +210,12 @@ func TestStartRecordsPersonaTabOwnership(t *testing.T) {
 	if !ok {
 		t.Fatal("herdr is no launcher")
 	}
-	n.state.StartOtherAgent(sidB, n.resolveAlias, startPlaceOf(t.Context(), launch, "w1:p7", sidB), "claude", cwd, "", "", false)
+	n.state.StartOtherAgent(sidB, n.ResolveAlias, startPlaceOf(t.Context(), launch, "w1:p7", sidB), "claude", cwd, "", "", false)
 	if st, _ := recordtest.Get(n.state, sidB); !st.PersonaTab {
 		t.Fatal("a pane Persona opened is not recorded as Persona's")
 	}
 	adopted := withAdoptedPane(t.Context(), &host.Created{}, nil)
-	n.state.StartOtherAgent(sidC, n.resolveAlias, startPlaceOf(adopted, launch, "w1:p8", sidC), "claude", cwd, "", "", false)
+	n.state.StartOtherAgent(sidC, n.ResolveAlias, startPlaceOf(adopted, launch, "w1:p8", sidC), "claude", cwd, "", "", false)
 	if st, _ := recordtest.Get(n.state, sidC); st.PersonaTab {
 		t.Fatal("an adopted pane is recorded as Persona's")
 	}
@@ -227,10 +228,10 @@ func TestAStartKeepsThePlaceOfTheSessionItRuns(t *testing.T) {
 	const pane, fallback = "w1:p8", "omp-w1-p8"
 	recordtest.Put(n.state, sidC, recordtest.Row{Launcher: "omp", Cwd: cwd, Pane: pane, PersonaTab: true, TaskID: "task", WorkspaceID: "w1", WorkspaceLabel: "Task"})
 	seedAlias(n, fallback, sidC, pane)
-	ctx, space := withTaskSpace(withAdoptedPane(t.Context(), &host.Created{}, nil), "task", "", "Other")
-	space.adopted = true
+	ctx, space := startflow.WithSpace(withAdoptedPane(t.Context(), &host.Created{}, nil), "task", "", "Other")
+	space.Adopt()
 	place := startPlaceOf(ctx, n.hosts.Get(host.Herdr).(host.Launcher), pane, fallback)
-	id := n.state.StartOtherAgent(fallback, n.resolveAlias, place, "omp", cwd, "", "", false)
+	id := n.state.StartOtherAgent(fallback, n.ResolveAlias, place, "omp", cwd, "", "", false)
 	if st, _ := recordtest.Get(n.state, sidC); id != sidC || !st.PersonaTab || st.WorkspaceID != "w1" || st.WorkspaceLabel != "Task" {
 		t.Fatalf("%s: tab marked %v, workspace %q %q", id, st.PersonaTab, st.WorkspaceID, st.WorkspaceLabel)
 	}

@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import random
 import shutil
 import signal
 from pathlib import Path
@@ -179,13 +180,15 @@ class DevelopmentFixtures(unittest.TestCase):
             "server/build-tags.txt": "public", "web/package.json": "{}", "config.example.json": "{}",
             "server/internal/upgrade/hub-preflight.json": "not a compiled declaration",
             "scripts/privacy_check.py": (ROOT / "scripts/privacy_check.py").read_text(),
-            "sdk/go/go.mod": "module example.com/fixture", "browser-extension/runtime-files.json": "[]",
+            "sdk/go/go.mod": "module example.com/fixture", "extensions/imessage/go.mod": "module example.com/imessage",
+            "browser-extension/runtime-files.json": "[]",
             "spec/desktop-bridge.d.ts": "export {}", "spec/fixtures/example.json": "{}",
             "schema/configuration/example.json": "{}", "schema/extension/view.schema.json": "{}",
             "integrations/runtime-sdk/index.js": "export {}", "integrations/claude-code-plugin/plugin.json": "{}",
         }
         self.omitted = {f"{name}/unused": name for name in ("apple", "android", "harmony", "native", "docs")}
         self.omitted["sdk/examples/sample/go.mod"] = "module example.com/sample"
+        self.omitted["extensions/other/go.mod"] = "module example.com/other"
         for relative, content in (self.inputs | self.omitted).items():
             file = self.repo / relative
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -210,14 +213,40 @@ if program == 'npm' and args == ['run', 'build:development'] and pathlib.Path.cw
     pathlib.Path('dist').mkdir(); pathlib.Path('dist/index.html').write_text('fixture web')
 if program == 'node':
     if any(arg.endswith('typecheck.mjs') for arg in args):
+        role = 'typecheck'
+    elif any(arg.endswith('heap.mjs') for arg in args) and 'vite' in args:
+        role = 'vite'
+    else:
+        role = None
+    overlap_dir = os.environ.get('FIXTURE_OVERLAP_DIR')
+    directory = pathlib.Path(overlap_dir) if role and overlap_dir else None
+    started = time.monotonic() if directory is not None else None
+    if directory is not None:
+        # Rendezvous at entry: the peer only needs its marker, which is written before any work, so a serial run
+        # deadlocks here and fails instead of relying on wall-clock thresholds (#52574).
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / (role + '.ready')).write_text(str(os.getpid()), encoding='utf-8')
+        peer = 'vite' if role == 'typecheck' else 'typecheck'
+        deadline = time.monotonic() + 20
+        peer_ready = directory / (peer + '.ready')
+        while time.monotonic() < deadline and not peer_ready.exists():
+            time.sleep(0.01)
+        if not peer_ready.exists():
+            raise SystemExit(role + ' never observed ' + peer + ' running')
+    if role == 'typecheck':
         subprocess.check_call([sys.executable, '../scripts/privacy_check.py'])
         if os.environ.get('FIXTURE_TYPECHECK_SLEEP'):
             time.sleep(float(os.environ['FIXTURE_TYPECHECK_SLEEP']))
-    if any(arg.endswith('heap.mjs') for arg in args) and 'vite' in args:
+    if role == 'vite':
         pathlib.Path('dist').mkdir(exist_ok=True)
-        pathlib.Path('dist/index.html').write_text('fixture web')
+        pathlib.Path('dist/index.html').write_text('fixture web', encoding='utf-8')
         if os.environ.get('FIXTURE_VITE_SLEEP'):
             time.sleep(float(os.environ['FIXTURE_VITE_SLEEP']))
+    if directory is not None:
+        with open(directory / 'timings.jsonl', 'a', encoding='utf-8') as log:
+            log.write(json.dumps({'role': role, 'started': started,
+                                  'rendezvous': time.monotonic(),
+                                  'finished': time.monotonic()}) + '\\n')
     if os.environ.get('FIXTURE_NODE_SLEEP'):
         time.sleep(float(os.environ['FIXTURE_NODE_SLEEP']))
 if program == 'go' and args[0] == 'build':
@@ -503,11 +532,10 @@ if args == ['tool', 'dist', 'list']:
                 self.error = error
                 self.failed.set()
 
-        started = time.monotonic()
         with patch.object(webdev, "run_timed", side_effect=fake_run):
             webdev.run_web_build(self.root / "web", {}, webdev.ProcessRegistry(), FakePool(), parallel=True)
+        # The lock-protected peak concurrency is the deterministic overlap proof; no wall-clock bound.
         self.assertGreaterEqual(max_active, 2)
-        self.assertLess(time.monotonic() - started, 0.5)
 
     def test_early_go_waits_for_web_on_low_memory(self):
         root = self.root / "pool-low-memory"
@@ -623,15 +651,29 @@ if args == ['tool', 'dist', 'list']:
         work = self.root / "web-parallel"
         work.mkdir()
         commit = self.git("rev-parse", "HEAD")
-        started = time.monotonic()
+        overlap_dir = self.root / "overlap"
         with patch.object(webdev, "physical_memory_bytes", return_value=32 * 1024 ** 3), \
                 patch.dict(os.environ, {
-                    "FIXTURE_TYPECHECK_SLEEP": "1", "FIXTURE_VITE_SLEEP": "1"}):
+                    "FIXTURE_TYPECHECK_SLEEP": "1", "FIXTURE_VITE_SLEEP": "1",
+                    "FIXTURE_OVERLAP_DIR": str(overlap_dir)}):
             webdev.build({
                 "platforms": [], "work": str(work), "candidate": {"commit": commit},
                 "version": "web-dev-fixture", "build": 202611130001, "platform": "linux-amd64",
             }, webdev.Progress("building"))
-        self.assertLess(time.monotonic() - started, 1.8)
+        # The fixture processes rendezvous through their ready markers and record monotonic intervals.
+        # Both markers and the overlapping intervals prove real concurrency without a wall-clock total.
+        records = {}
+        for line in (overlap_dir / "timings.jsonl").read_text(encoding="utf-8").splitlines():
+            record = json.loads(line)
+            records[record["role"]] = record
+        self.assertEqual(set(records), {"typecheck", "vite"})
+        typecheck = records["typecheck"]
+        vite = records["vite"]
+        self.assertLess(max(typecheck["started"], vite["started"]),
+                        min(typecheck["finished"], vite["finished"]),
+                        "typecheck and vite ran sequentially, not concurrently")
+        self.assertTrue((overlap_dir / "typecheck.ready").is_file())
+        self.assertTrue((overlap_dir / "vite.ready").is_file())
 
     def test_process_registry_terminates_child_group(self):
         process = subprocess.Popen(
@@ -710,12 +752,28 @@ if args == ['tool', 'dist', 'list']:
         self.env_db = patch.dict(os.environ, {"FIXTURE_DB":str(database)})
         self.env_db.start()
         self.addCleanup(self.env_db.stop)
-        self.tool("pg_dump", "import os,pathlib,sys\np=pathlib.Path(sys.argv[sys.argv.index('--file')+1]);p.write_bytes(b'PGDMP'+pathlib.Path(os.environ['FIXTURE_DB']).read_bytes())\n")
+        # The exported point is a copy made while writers are paused. Only the dump reads it.
+        self.tool("psql", f"""import os,pathlib,shutil,sys,tempfile
+point = tempfile.mkstemp(dir={str(self.root)!r})[1]
+shutil.copyfile(os.environ['FIXTURE_DB'], point)
+print(point, flush=True)
+sys.stdin.read()
+""")
+        self.tool("pg_dump", """import pathlib,sys
+p = pathlib.Path(sys.argv[sys.argv.index('--file') + 1])
+if '--schema-only' not in sys.argv:
+    point = next(a for a in sys.argv if a.startswith('--snapshot=')).split('=', 1)[1]
+    p.write_bytes(b'PGDMP' + pathlib.Path(point).read_bytes())
+""")
         self.tool("pg_restore", "import pathlib,sys\nassert pathlib.Path(sys.argv[-1]).read_bytes().startswith(b'PGDMP')\nprint('fixture archive list')\n")
         events = self.root / "events"
         hook = self.tool("writer-hook", "import pathlib,sys\np=pathlib.Path(sys.argv[1]);p.write_text((p.read_text() if p.exists() else '')+sys.argv[2]+'\\n')\n")
         return {"runtime": str(runtime), "hub_database":"effective-fixture-database", "executables":{"personad":str(binary)}, "candidate":{"commit":"a"*40}, "config":{"backup":{
             "quiesce":[hook,str(events),"pause"], "resume":[hook,str(events),"resume"]}}}
+
+    def pack(self, scope, excluded, output, progress):
+        staged = webdev.StagedHistory(Path(tempfile.mkdtemp(dir=self.root)) / "files")
+        webdev.archive_history(staged.freeze(scope, excluded), staged, output, progress, threading.Event())
 
     def test_missing_program_is_named_without_its_path_or_arguments(self):
         with self.assertRaises(FileNotFoundError) as caught:
@@ -748,7 +806,7 @@ if args == ['tool', 'dist', 'list']:
             progress.step("archive_files")
             archive = self.root / "files.tar.gz"
             with gzip.open(archive, "wb") as output:
-                webdev.archive_history(webdev.HistoryScope((root,)), {root / "skip"}, output, progress, threading.Event())
+                self.pack(webdev.HistoryScope((root,)), {root / "skip"}, output, progress)
         first = next(event for event in events if "bytes_total" in event)
         self.assertEqual((first["bytes_done"], first["bytes_total"], first["item_total"]), (0, 2 * 1024 * 1024, 2))
         self.assertTrue(any(0 < event.get("percent", 0) < 100 and event["bytes_per_second"] > 0 for event in events))
@@ -786,7 +844,7 @@ if args == ['tool', 'dist', 'list']:
         old_size = 1000
         new_size = 3000
 
-        def old_dump(target, env, progress, before, compression, check_archive):
+        def old_dump(target, env, point, progress, before, compression, check_archive):
             target.write_bytes(b"x" * old_size)
             return old_size
 
@@ -818,7 +876,7 @@ if args == ['tool', 'dist', 'list']:
 
         events = []
 
-        def growing_dump(target, env, progress, before, compression, check_archive):
+        def growing_dump(target, env, point, progress, before, compression, check_archive):
             progress.update(force=True, bytes_done=before + old_size // 2)
             progress.update(force=True, bytes_done=before + new_size)
             target.write_bytes(b"x" * new_size)
@@ -846,7 +904,7 @@ if args == ['tool', 'dist', 'list']:
         events = []
         sizes = iter((100, 200))
 
-        def dump(target, env, progress, before, compression, check_archive):
+        def dump(target, env, point, progress, before, compression, check_archive):
             size = next(sizes)
             progress.update(force=True, bytes_done=before + size)
             target.write_bytes(b"x" * size)
@@ -972,6 +1030,8 @@ pathlib.Path({str(resumed)!r}).touch()
                     request["config"]["backup"].update(quiesce=[pause], resume=[resume])
                     if phase == "quiesce":
                         request["config"]["backup"]["quiesce"] = [self.tool("pause-block", f"import pathlib,os\npathlib.Path({str(paused)!r}).touch()\nos.execv({blocker!r},[{blocker!r}])\n")]
+                    elif phase == "failed-resume":
+                        self.tool("psql", Path(blocker).read_text().split("\n", 1)[1])  # Blocks inside the pause.
                     elif phase != "resume":
                         self.tool("pg_dump", "import sys\nif '--schema-only' in sys.argv: sys.exit(0)\n" +
                                   Path(blocker).read_text().split("\n", 1)[1])
@@ -1013,7 +1073,7 @@ pathlib.Path({str(resumed)!r}).touch()
                         self.assertFalse(paused.exists())
                         self.assertFalse((store/"coordination-pending.json").exists())
                     if phase != "resume":
-                        if phase != "stubborn-dump":
+                        if phase not in ("stubborn-dump", "failed-resume"):
                             self.assertTrue(interrupted.exists(), "child did not get graceful SIGINT")
                         with self.assertRaises(ProcessLookupError):
                             os.killpg(int(entered.read_text()), 0)
@@ -1084,7 +1144,7 @@ pathlib.Path({str(resumed)!r}).touch()
 
     def test_parallel_capture_failure_model(self):
         # Each real child waits for its peer. Serial capture hits the deadline.
-        # Both groups must be gone before the resume hook can touch live data.
+        # Writers resume before either starts. Both groups must be gone at exit.
         request = self.history_fixture()
         # The compressor reads one byte, leaving the tar writer blocked on a full pipe.
         (Path(request["runtime"]) / "data/block").write_bytes(bytes(2 * 1024 * 1024))
@@ -1116,12 +1176,9 @@ while time.monotonic() < deadline:
     time.sleep(.01)
 sys.exit(42)
 """)
-                request["config"]["backup"]["resume"] = [self.tool("resume", f"""import os,pathlib
+                request["config"]["backup"]["resume"] = [self.tool("resume", f"""import pathlib
 root = pathlib.Path({str(work)!r})
-for name in ('pg_dump', 'zstd'):
-    try: os.killpg(int((root / name).read_text()), 0)
-    except ProcessLookupError: continue
-    raise SystemExit(41)
+if any((root / name).exists() for name in ('pg_dump', 'zstd')): raise SystemExit(41)
 (root / 'resumed').touch()
 """)]
                 with (work / "events").open("w+") as events:
@@ -1134,6 +1191,9 @@ for name in ('pg_dump', 'zstd'):
                 expected = {"reason": "command", "exit_code": code} if code else {"reason": "interrupted"}
                 self.assertEqual(json.loads((work / "failure.json").read_text()), expected)
                 self.assertTrue((work / "resumed").exists())
+                for name in ("pg_dump", "zstd"):
+                    with self.assertRaises(ProcessLookupError):
+                        os.killpg(int((work / name).read_text()), 0)
                 self.assertEqual([p.name for p in store.iterdir()], [".lock"])
 
     def test_unsupported_compression_uses_gzip_once(self):
@@ -1334,6 +1394,8 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
             "future-feature/large-file", "unknown.json", "docker/unrelated/state",
             "controlled-upgrade/attempt.json", "managers/assistant/controlled-upgrade/attempt.json",
             "assistant-m-added-feature/unrelated", "tracks-m-abcdex/unrelated",
+            "assistant/tmp/clone/.git/objects/pack/tmp_pack_fixture",
+            "assistant-m-a1b2c3/tmp/clone/file",
             "extensions/cache/packages/cached", "extensions/run/worker/state",
             "extensions/demo/checkpoints/stage1-snapshot.json.gz",
             "managers/assistant/plugins/demo/checkpoints/stage1-snapshot.json.gz",
@@ -1360,6 +1422,9 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
         (runtime / "extensions/demo/checkpoints/state.json").write_text("rollback")
         (runtime / "managers/assistant/plugins/demo/checkpoints/stage1-snapshot.json.gz.old").touch()
         (runtime / "uploads/image").write_text("stored upload")
+        # Only the tmp subtrees leave the two Assistant workspaces; their state stays archived.
+        (runtime / "assistant/workspace-state.json").write_text("assistant state")
+        (runtime / "assistant-m-a1b2c3/workspace-state.json").write_text("manager state")
         # External host-tool symlinks inside extensions/machine-tools/ (and legacy/manager variants)
         # must be pruned without failing archive symlink containment validation, while downloaded
         # tools under extensions/tools/ (including names starting with "machine-") remain archived.
@@ -1397,6 +1462,11 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
         self.assertEqual(manifest["backup_policy_version"], webdev.BACKUP_POLICY_VERSION)
         self.assertIn("web/", manifest["backup_scope"]["runtime_paths"])
         self.assertIn("task-workspaces/", manifest["backup_scope"]["runtime_exclusions"])
+        self.assertIn("assistant/tmp/", manifest["backup_scope"]["runtime_exclusions"])
+        self.assertIn(
+            "assistant-m-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/tmp/",
+            manifest["backup_scope"]["runtime_exclusions"],
+        )
         self.assertIn("finished-terminal-tails/", manifest["backup_scope"]["runtime_exclusions"])
         self.assertIn(".search/", manifest["backup_scope"]["knowledge_exclusions"])
         self.assertIn("outbound_compose.jsonl*", manifest["backup_scope"]["knowledge_exclusions"])
@@ -1407,6 +1477,8 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
             self.assertEqual(archive.extractfile("root-0/extensions/demo/checkpoints/state.json").read(), b"rollback")
             self.assertIn("root-0/managers/assistant/plugins/demo/checkpoints/stage1-snapshot.json.gz.old", names)
             self.assertEqual(archive.extractfile("root-0/uploads/image").read(), b"stored upload")
+            self.assertEqual(archive.extractfile("root-0/assistant/workspace-state.json").read(), b"assistant state")
+            self.assertEqual(archive.extractfile("root-0/assistant-m-a1b2c3/workspace-state.json").read(), b"manager state")
             self.assertEqual(
                 archive.extractfile("root-0/extensions/tools/demo/machine-vision-0123456789ab/pkg/bin/machine-vision").read(),
                 b"downloaded tool",
@@ -1432,7 +1504,9 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
                  "docker/unrelated/state", "data/.search/index", "uploads/terminal/paste",
                  "data/outbound_compose.jsonl", "data/outbound_compose.jsonl.1",
                  "data/outbound_doc_writes.jsonl", "data/outbound_doc_writes.jsonl.1",
-                 "data/recordings/meeting/attachments/audio/segment", "tls/hub.key")
+                 "data/recordings/meeting/attachments/audio/segment", "tls/hub.key",
+                 "assistant/workspace-state.json", "assistant/tmp/repo/HEAD",
+                 "assistant-m-a1b2c3/workspace-state.json", "assistant-m-a1b2c3/tmp/repo/HEAD")
         for name in files:
             file = runtime / name
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -1468,7 +1542,7 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
             self.assertEqual(root["hub.json"]["purpose_key"], "hub_config")
             self.assertTrue(root["Hub database"]["included"])
             self.assertTrue(any(e["kind"] == "program" for e in root.values()))
-            for name in ("data", "extensions", "uploads", "docker"):
+            for name in ("data", "extensions", "uploads", "docker", "assistant"):
                 self.assertTrue(root[name]["included"])
                 self.assertTrue(root[name]["has_nested_exclusions"])
                 self.assertNotIn("size", root[name])
@@ -1476,6 +1550,16 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
             self.assertEqual(root["task-workspaces"]["purpose_key"], "task_workspaces")
             self.assertEqual(root["new-workspace"]["purpose_key"], "undeclared")
             self.assertIn("excluded", root["new-workspace"]["purpose"])
+
+            assistant = browse("assistant")[1]
+            self.assertTrue(assistant["workspace-state.json"]["included"])
+            self.assertFalse(assistant["tmp"]["included"])
+            self.assertEqual(assistant["tmp"]["purpose_key"], "assistant_tmp")
+            self.assertTrue(assistant["tmp"]["has_children"])
+            manager_assistant = browse("assistant-m-a1b2c3")[1]
+            self.assertTrue(manager_assistant["workspace-state.json"]["included"])
+            self.assertFalse(manager_assistant["tmp"]["included"])
+            self.assertEqual(manager_assistant["tmp"]["purpose_key"], "manager_assistant_tmp")
 
             _, extensions = browse("extensions")
             self.assertEqual(set(extensions), {"cache", "installed", "machine-tools"})
@@ -1644,24 +1728,268 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
                     "Yes" if entry.hub_version_coupled else "No", "Yes" if entry.backup else "No",
                 ))
 
-    def test_archive_programs_after_external_resume(self):
+    def test_only_the_final_copy_and_the_pin_run_while_writers_are_paused(self):
         request = self.history_fixture()
-        events = self.root / "events"
-        steps = []
+        hooks = self.root / "events"
+        steps, niced = [], {}
         def observe(event):
             step = event["step"]
             if steps and steps[-1] == step:
                 return
             steps.append(step)
-            if step in ("database_dump", "archive_files", "resume_writers"):
-                self.assertEqual(events.read_text().splitlines(), ["pause"])
-                self.nice.assert_not_called()
-            if step in ("archive_programs", "verify_snapshot"):
-                self.assertEqual(events.read_text().splitlines(), ["pause", "resume"])
-                self.nice.assert_called_once_with(10)
+            niced[step] = self.nice.call_count
+            expected = {"preflight": None, "archive_files": None, "quiesce": None, "resume_writers": ["pause"]}
+            lines = hooks.read_text().splitlines() if hooks.exists() else None
+            self.assertEqual(lines, expected.get(step, ["pause", "resume"]), step)
         webdev.snapshot(request, webdev.Progress("backing_up", observe))
-        self.assertEqual(steps, ["preflight", "quiesce", "database_dump", "archive_files", "resume_writers",
+        self.assertEqual(steps, ["preflight", "archive_files", "quiesce", "resume_writers", "database_dump",
                                  "archive_programs", "verify_snapshot"])
+        # Copy workers may run at a lower priority, the pause never does.
+        self.assertEqual(niced["quiesce"], niced["resume_writers"])
+        self.assertEqual(niced["database_dump"], niced["resume_writers"] + 1)
+
+    def test_pause_copies_exactly_what_changed(self):
+        root = self.root / "history"
+        root.mkdir()
+        for name in ("same", "appended", "rewritten", "replaced", "deleted", "renamed"):
+            (root / name).write_bytes(b"old content")
+        os.link(root / "appended", root / "appended-link")
+        os.utime(root / "rewritten", (1_700_000_000, 1_700_000_000))
+        scope = webdev.HistoryScope((root,))
+        progress = webdev.Progress("backing_up")
+        progress.step("archive_files")
+        staged = webdev.StagedHistory(self.root / "staged")
+        # Nothing has settled yet, so the early pass must not trust any copy.
+        staged.copy_ahead(scope, set(), 0, progress)
+        self.assertEqual(staged.copies, {})
+        with patch.object(webdev, "SETTLED_NS", 0):
+            time.sleep(.05)
+            staged.copy_ahead(scope, set(), 0, progress)
+        self.assertEqual(len(staged.copies), 6)
+
+        with (root / "appended").open("ab") as stream:
+            stream.write(b" and more")
+        # The size and modification time match again. Only the change time differs.
+        (root / "rewritten").write_bytes(b"new content")
+        os.utime(root / "rewritten", (1_700_000_000, 1_700_000_000))
+        (root / "next").write_bytes(b"new content")
+        os.replace(root / "next", root / "replaced")
+        (root / "deleted").unlink()
+        (root / "renamed").rename(root / "moved")
+        (root / "added").write_bytes(b"added")
+        before = staged.created
+        history = staged.freeze(scope, set())
+        self.assertEqual(staged.created - before, 5)  # appended, rewritten, replaced, moved, added
+
+        # Writers are running again: none of this may reach the archive.
+        for path in list(root.iterdir()):
+            path.unlink()
+        (root / "late").write_bytes(b"late")
+        output = io.BytesIO()
+        webdev.archive_history(history, staged, output, progress, threading.Event())
+        output.seek(0)
+        with tarfile.open(fileobj=output) as archive:
+            saved = {m.name: archive.extractfile(m).read() for m in archive if not m.isdir()}
+        self.assertEqual(saved, {"root-0/" + name: content for name, content in {
+            "added": b"added", "appended": b"old content and more", "appended-link": b"old content and more",
+            "moved": b"old content", "replaced": b"new content", "rewritten": b"new content", "same": b"old content"}.items()})
+        # Each copy is gone once it is packed, so staging and archive share one allowance.
+        self.assertFalse(any(copy.exists() for _, copy in staged.copies.values()))
+
+    def test_random_changes_freeze_the_tree_at_the_pause(self):
+        # Compare the archive with a plain read of the tree, over seeded edits in
+        # every window: before, between and after the copies, and after the pause.
+        def edit(rng, root):
+            files = [p for p in root.rglob("*") if p.is_file() and not p.is_symlink()]
+            path = rng.choice(files) if files else root / "first"
+            kind = rng.choice(("append", "same-size", "replace", "delete", "rename", "add", "link"))
+            if kind == "append" or not files:
+                with path.open("ab") as stream:
+                    stream.write(rng.randbytes(rng.randint(1, 50)))
+            elif kind == "same-size":
+                before = path.stat()
+                path.write_bytes(rng.randbytes(before.st_size))
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            elif kind == "delete":
+                path.unlink()
+            else:
+                other = root / rng.choice(("a", "b")) / f"n{rng.randint(0, 9)}"
+                other.parent.mkdir(exist_ok=True)
+                if kind == "replace":
+                    (root / "next").write_bytes(rng.randbytes(path.stat().st_size))
+                    os.replace(root / "next", path)
+                elif kind == "rename":
+                    path.rename(other)
+                elif kind == "add":
+                    other.write_bytes(rng.randbytes(rng.randint(0, 50)))
+                elif not other.exists():
+                    os.link(path, other)
+
+        for seed in range(60):
+            with self.subTest(seed=seed), tempfile.TemporaryDirectory(dir=self.root) as folder:
+                rng, root = random.Random(seed), Path(folder) / "tree"
+                root.mkdir()
+                for i in range(6):
+                    (root / f"f{i}").write_bytes(rng.randbytes(20))
+                edits = lambda most: [edit(rng, root) for _ in range(rng.randint(0, most))]
+                staged, scope = webdev.StagedHistory(Path(folder) / "staged"), webdev.HistoryScope((root,))
+                # A short settling time keeps the run fast and both outcomes common.
+                with patch.object(webdev, "SETTLED_NS", 20_000_000):
+                    for _ in range(2):
+                        time.sleep(rng.choice((0, .03)))
+                        staged.refresh(list(webdev.history_entries(scope, set(), live=True)), True)
+                        edits(4)
+                expected = {"root-0/" + p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+                history = staged.freeze(scope, set())
+                self.assertEqual(len(staged.copies), len({p.stat().st_ino for p in root.rglob("*") if p.is_file()}))
+                edits(8)
+                if not expected:
+                    continue
+                output = io.BytesIO()
+                progress = webdev.Progress("backing_up")
+                progress.step("archive_files")
+                webdev.archive_history(history, staged, output, progress, threading.Event())
+                output.seek(0)
+                with tarfile.open(fileobj=output) as archive:
+                    self.assertEqual({m.name: archive.extractfile(m).read() for m in archive if not m.isdir()}, expected)
+
+    def test_replaced_files_never_need_room_for_both_copies(self):
+        root = self.root / "history"
+        root.mkdir()
+        (root / "large").write_bytes(bytes(3000))
+        scope, staged = webdev.HistoryScope((root,)), webdev.StagedHistory(self.root / "staged")
+        progress = webdev.Progress("backing_up")
+        progress.step("archive_files")
+        peak, copy = [], webdev.StagedHistory.copy
+        def measured(*args):
+            result = copy(*args)
+            peak.append(sum(p.stat().st_size for p in staged.folder.rglob("*") if p.is_file()))
+            return result
+        with patch.object(webdev, "SETTLED_NS", 0), patch.object(webdev.StagedHistory, "copy", measured):
+            time.sleep(.05)
+            staged.copy_ahead(scope, set(), 0, progress)
+            (root / "next").write_bytes(bytes(3000))
+            os.replace(root / "next", root / "large")
+            staged.freeze(scope, set())
+        self.assertEqual(peak, [3000, 3000])
+        # Growth during the first pass is refused by the second check, still before the pause.
+        refresh, free = webdev.StagedHistory.refresh, shutil.disk_usage(self.root)._replace(free=4000)
+        def growing(*args, **kwargs):
+            result = refresh(*args, **kwargs)
+            (root / "added").write_bytes(bytes(5000))
+            return result
+        again = webdev.StagedHistory(self.root / "again")
+        with patch.object(webdev.shutil, "disk_usage", return_value=free), \
+                patch.object(webdev.StagedHistory, "refresh", growing), self.assertRaises(webdev.BackupSpaceError):
+            again.copy_ahead(scope, set(), 0, progress)
+
+    def test_walk_and_copy_tolerate_files_that_vanish_while_writers_run(self):
+        root = self.root / "history"
+        (root / "folder").mkdir(parents=True)
+        for name in ("folder/gone", "swapped", "kept"):
+            (root / name).write_bytes(b"content")
+        scope = webdev.HistoryScope((root,))
+        staged = webdev.StagedHistory(self.root / "staged")
+        entries = list(webdev.history_entries(scope, set(), live=True))
+        shutil.rmtree(root / "folder")
+        (root / "swapped").unlink()
+        os.mkfifo(root / "swapped")  # Opening it must not wait for a writer.
+        with patch.object(webdev, "SETTLED_NS", 0):
+            time.sleep(.05)
+            staged.refresh(entries, True)
+        self.assertEqual(len(staged.copies), 1)
+        self.assertEqual([name for name, _ in staged.freeze(scope, set()).entries], ["root-0", "root-0/kept"])
+
+    def test_copy_falls_back_when_the_file_system_cannot_share_blocks(self):
+        source = self.root / "source"
+        source.write_bytes(b"content")
+        staged = webdev.StagedHistory(self.root / "staged")
+        staged.clone = True
+        for error, again in ((webdev.errno.EXDEV, True), (webdev.errno.EOPNOTSUPP, False)):
+            with self.subTest(error=error), patch.object(webdev.fcntl, "ioctl", side_effect=OSError(error, "")):
+                target = self.root / f"copy-{error}"
+                staged.copy(source, target, False)
+                self.assertEqual(target.read_bytes(), b"content")
+                self.assertEqual(staged.clone, again)
+        staged.clone = True
+        with patch.object(webdev.fcntl, "ioctl", side_effect=OSError(webdev.errno.ENOSPC, "")), self.assertRaises(OSError):
+            staged.copy(source, self.root / "copy-full", False)
+
+    def test_any_failed_stage_leaves_writers_running_and_no_snapshot(self):
+        request = self.history_fixture()
+        store = Path(request["runtime"]) / "update/development-backups"
+        hooks = self.root / "events"
+        first = webdev.snapshot(request)["id"]
+        before_pause, paused = [], ["pause", "resume"]
+        for target, name, hook_calls in (
+                (webdev.StagedHistory, "copy_ahead", before_pause), (webdev.StagedHistory, "freeze", paused),
+                (webdev, "pinned_database", paused), (webdev, "recovery_program_paths", paused),
+                (webdev, "dump_database", paused), (webdev, "archive_history", paused),
+                (webdev, "archive_programs", paused), (webdev, "digest", paused), (webdev, "verify", paused),
+                (webdev.os, "rename", paused)):
+            for error in (OSError(28, "fixture"), webdev.Cancelled()):
+                with self.subTest(stage=name, error=type(error).__name__):
+                    hooks.unlink(missing_ok=True)
+                    with patch.object(target, name, side_effect=error), self.assertRaises(type(error)):
+                        webdev.snapshot(request)
+                    self.assertEqual(hooks.read_text().splitlines() if hooks.exists() else [], hook_calls)
+                    self.assertEqual(sorted(p.name for p in store.iterdir()), [".lock", first])
+        self.assertEqual(webdev.snapshot(request)["retained"], 2)
+
+    def test_low_space_is_refused_before_the_pause_with_both_sizes(self):
+        request = self.history_fixture()
+        request.update(operation="backup", result=str(self.root / "result.json"))
+        usage = shutil.disk_usage(self.root)._replace(free=7)
+        handlers = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+        self.addCleanup(lambda: [signal.signal(s, h) for s, h in handlers.items()])
+        self.addCleanup(os.umask, os.umask(0o077))
+        with patch.object(webdev.shutil, "disk_usage", return_value=usage), patch.object(sys, "argv", ["webdev.py"]), \
+                patch.object(sys, "stdin", io.StringIO(json.dumps(request))), \
+                self.assertRaisesRegex(ValueError, r"needs \d+ bytes free and has 7"):
+            webdev.main()
+        failure = json.loads((self.root / "failure.json").read_text())
+        self.assertEqual((failure["reason"], failure["free_bytes"]), ("space", 7))
+        size = sum(p.stat().st_size for p in Path(request["runtime"]).rglob("*") if p.is_file() and "update" not in p.parts)
+        self.assertEqual(failure["need_bytes"], size)
+        self.assertFalse((self.root / "events").exists())
+
+    def test_hub_answers_pause_and_resume_around_the_final_copy(self):
+        for refused in (False, True):
+            with self.subTest(refused=refused):
+                self.root = Path(tempfile.mkdtemp(dir=self.root))
+                request = self.history_fixture()
+                request["config"]["backup"] = {"builtin": True}
+                requests, writers = os.pipe()
+                acks, answers = os.pipe()
+                seen = []
+                def hub():
+                    while message := os.read(requests, 1):
+                        seen.append(message)
+                        if refused:
+                            os.close(answers)
+                            return
+                        if message == b"Q":
+                            (Path(request["runtime"]) / "data/history.txt").write_text("written before the pause")
+                        else:
+                            (Path(request["runtime"]) / "data/history.txt").write_text("written after the pause")
+                        os.write(answers, message)
+                thread = threading.Thread(target=hub)
+                thread.start()
+                request.update(writers_fd=writers, writers_ack_fd=acks)
+                store = Path(request["runtime"]) / "update/development-backups"
+                if refused:
+                    with self.assertRaisesRegex(ValueError, "did not pause"):
+                        webdev.snapshot(request)
+                    self.assertEqual([p.name for p in store.iterdir()], [".lock"])
+                else:
+                    path = store / webdev.snapshot(request)["id"]
+                    with tarfile.open(path / "files.tar.gz") as archive:
+                        self.assertEqual(archive.extractfile("root-0/data/history.txt").read(), b"written before the pause")
+                os.close(writers)
+                thread.join()
+                self.assertEqual(seen, [b"Q"] if refused else [b"Q", b"R"])
+                for fd in (requests, acks) if refused else (requests, acks, answers):
+                    os.close(fd)
 
     def test_packaging_interrupt_releases_lock_and_keeps_last_recovery_point(self):
         request = self.history_fixture()
@@ -1918,6 +2246,51 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
         with self.assertRaisesRegex(ValueError, "checksum"):
             webdev.prepare_backup(dict(request, work=str(work), backup_id=snapshot.name))
 
+    def test_assistant_tmp_is_excluded_and_restore_keeps_live_tmp(self):
+        request = self.history_fixture()
+        request.update(from_version="web-dev-old", from_commit="b"*40, from_build=202611120001,
+                       from_updated_at="2026-11-12T10:00:00Z", platform="linux-amd64")
+        runtime = Path(request["runtime"])
+        kept = {
+            "assistant/AGENTS.md": b"assistant instructions",
+            "assistant-m-a1b2c3/AGENTS.md": b"manager instructions",
+        }
+        live_tmp = {
+            "assistant/tmp/clone/repo/.git/HEAD": b"temporary clone",
+            "assistant-m-a1b2c3/tmp/clone/file": b"manager temporary clone",
+        }
+        for name, content in {**kept, **live_tmp}.items():
+            path = runtime / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        receipt = webdev.snapshot(request)
+        snapshot = runtime / "update/development-backups" / receipt["id"]
+        webdev.verify(snapshot)
+        with tarfile.open(snapshot / "files.tar.gz") as archive:
+            names = set(archive.getnames())
+            for name, content in kept.items():
+                self.assertEqual(archive.extractfile("root-0/" + name).read(), content)
+            for name in live_tmp:
+                self.assertNotIn("root-0/" + name, names)
+        # Archiving never removes live temporary files.
+        for name, content in live_tmp.items():
+            self.assertEqual((runtime / name).read_bytes(), content)
+        # Preparing the update restore stages programs only and leaves runtime state untouched.
+        work = self.root / "prepare"
+        work.mkdir()
+        staged = webdev.prepare_backup(dict(request, work=str(work), backup_id=receipt["id"], candidate=None))
+        self.assertEqual(staged["backup_policy_version"], webdev.BACKUP_POLICY_VERSION)
+        for name, content in live_tmp.items():
+            self.assertEqual((runtime / name).read_bytes(), content)
+        # Offline history extraction writes only archived members and never creates the tmp trees.
+        destination = self.root / "restored"
+        webdev.extract_history(snapshot, destination)
+        restored = destination / "root-0"
+        for name, content in kept.items():
+            self.assertEqual((restored / name).read_bytes(), content)
+        for name in live_tmp:
+            self.assertFalse((restored / name).exists())
+
     def test_stale_staging_is_removed_only_under_lock_without_recovery_marker(self):
         request = self.history_fixture()
         store = Path(request["runtime"]) / "update/development-backups"
@@ -1970,7 +2343,7 @@ pathlib.Path(sys.argv[-1]).write_bytes(b'PGDMP fixture')
 
     def test_backup_and_resume_failures_both_reach_private_log(self):
         request = self.history_fixture()
-        self.tool("pg_dump", "raise SystemExit(7)\n")
+        self.tool("psql", "raise SystemExit(7)\n")
         request["config"]["backup"]["resume"] = [self.tool("resume-fails", "raise SystemExit(2)\n")]
         log = io.StringIO()
         with contextlib.redirect_stderr(log), self.assertRaises(subprocess.CalledProcessError) as caught:

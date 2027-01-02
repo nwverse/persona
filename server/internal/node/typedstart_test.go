@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -143,7 +144,7 @@ func TestStartFileInRealShells(t *testing.T) {
 			n.dir = dir
 			for _, l := range []string{"claude", "ccf", "ccv"} {
 				_ = os.Remove(filepath.Join(home, "claude-env"))
-				cmd := n.agentCommand(n.claudeCommandLine(claudeLaunch{Launcher: l}, "--session-id "+startID, shellQuote), shellQuote, bin)
+				cmd := n.agentCommand(n.claudeCommandLine(termherdr.Launch{Launcher: l}, "--session-id "+startID, shellQuote), shellQuote, bin)
 				file, err := startfile.WriteStartScript(dir, cmd, "")
 				if err != nil {
 					t.Fatal(err)
@@ -166,7 +167,7 @@ func TestStartFileInRealShells(t *testing.T) {
 			// A launcher the shell does not have: its not-found line, prefixed with the file's path or the shell's name and
 			// worded in the language the shell picks (bash follows the system language on a Mac without LANG), ends the
 			// start (startProbe, shellmiss.go).
-			cmd := n.agentCommand(n.claudeCommandLine(claudeLaunch{Launcher: "nosuch"}, "--session-id "+startID, shellQuote), shellQuote, bin)
+			cmd := n.agentCommand(n.claudeCommandLine(termherdr.Launch{Launcher: "nosuch"}, "--session-id "+startID, shellQuote), shellQuote, bin)
 			file, err := startfile.WriteStartScript(dir, cmd, "")
 			if err != nil {
 				t.Fatal(err)
@@ -174,8 +175,9 @@ func TestStartFileInRealShells(t *testing.T) {
 			c := exec.Command(bin, "-ic", startfile.StartLine(file, startID, bin))
 			c.Env = []string{"HOME=" + home, "ZDOTDIR=" + home, "PATH=" + path + ":/usr/bin:/bin"}
 			out, _ := c.CombinedOutput()
-			probe := &startProbe{anchor: startID, program: "nosuch", launcher: "nosuch", startFile: file, firstWord: "."}
-			refused, _ := probe.verdict(startfile.StartLine(file, startID, bin)+"\n"+string(out), func() bool { return true })
+			probe := testShellProbe(startID, "nosuch", "nosuch", "", nil)
+			probe.TypedLine(file, ".")
+			refused, _ := probe.Verdict(startfile.StartLine(file, startID, bin)+"\n"+string(out), func() bool { return true })
 			var re *rpc.Error
 			if !errors.As(refused, &re) || re.Code != proto.CodeLauncherMissing || !strings.Contains(string(re.Data), `"missing":"nosuch"`) {
 				t.Errorf("%s: start refused %v for %q", sh.name, refused, out)

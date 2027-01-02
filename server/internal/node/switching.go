@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
@@ -44,7 +46,7 @@ func (n *Node) switchingFor(opts inputwire.SendOptions) switchflow.Flow {
 	b := n.books()
 	flow := switchflow.New(b.Switches(), b.Picks(), n.state, &n.panes, n.execution(), switchSessions{n}, switchTerminals{n, opts},
 		switchConnection{n}, stopWait, n.logf)
-	return flow.WithEdits(modelpool.NewTerminalEdits(terminalEditPort{n}, flow, b.Picks(), switchflow.MaxAge))
+	return flow.WithEdits(n.terminalEditsWith(flow))
 }
 
 // switchConnection is what this connection's list shows of a switch.
@@ -74,11 +76,11 @@ type switchTerminals struct {
 func (t switchTerminals) Refresh(ctx context.Context) { _ = t.n.refreshHosts(ctx) }
 
 func (t switchTerminals) Dir(ctx context.Context, pane string) string {
-	p, err := t.n.listedPane(ctx, pane)
+	p, err := t.n.browser().ListedPane(ctx, pane)
 	if err != nil {
 		return ""
 	}
-	return paneDir(p)
+	return scan.PaneDir(p)
 }
 
 func (t switchTerminals) Quit(ctx context.Context, id, pane string, before func() error) (bool, error) {
@@ -105,7 +107,7 @@ func (t switchTerminals) Front(ctx context.Context, id string) (string, error) {
 
 func (t switchTerminals) StartAt(ctx context.Context, site switchflow.Site, shells []string) context.Context {
 	a := site.Agent()
-	return withAdoptedPane(withStartHost(ctx, site.Host().Kind()), &host.Created{SlotID: a.TabID, SpaceID: a.WorkspaceID, Pane: site.Ref()}, shells)
+	return withAdoptedPane(startflow.WithHost(ctx, site.Host().Kind()), &host.Created{SlotID: a.TabID, SpaceID: a.WorkspaceID, Pane: site.Ref()}, shells)
 }
 
 func (t switchTerminals) MoveTab(ctx context.Context, site switchflow.Site, from, to string) {
@@ -149,13 +151,8 @@ func (s switchSessions) StartMode(to, mode string, readonly bool) string {
 }
 
 func (s switchSessions) Starting(id string) bool {
-	r := s.n.starts.get(id)
-	return r != nil && r.ended.IsZero()
+	return s.n.sessionLaunch.Starting(id)
 }
-
-// engineOf is the CLI a live agent is switched from ("claude", "codex", "agy"), "" for an agent no switch leaves; an empty
-// agent field is Claude Code, as the apps take it.
-func (n *Node) engineOf(a host.Agent) string { return switchSessions{n}.CLI(a.Agent).Name() }
 
 // plainCLI has the answers two of the CLIs a switch leaves or moves to share.
 
@@ -329,7 +326,7 @@ func (s switchSessions) Held(id string) switchflow.Held {
 		switchflow.HeldByGuest:     guest,
 		switchflow.HeldByVisitor:   n.sessionFlags().Visitor(id),
 		switchflow.HeldByAppServer: n.externalCodex(id),
-		switchflow.HeldAsCodex:     n.codexPath(id) != "",
+		switchflow.HeldAsCodex:     n.identityReader().Path(id) != "",
 		switchflow.HeldAsTraex:     n.traexPath(id) != "",
 		switchflow.HeldByRuntime:   h != nil || known,
 		switchflow.HeldUnread:      unread,
@@ -354,7 +351,7 @@ func (s switchSessions) Site(ctx context.Context, id string) (switchflow.Site, e
 		if hostErr != nil || h.Kind() == host.Tmux {
 			return none, n.noPaneForModes(id) // a claude in a terminal Persona does not drive
 		}
-		p, paneErr := n.listedPane(ctx, pane)
+		p, paneErr := n.browser().ListedPane(ctx, pane)
 		if paneErr != nil {
 			return none, n.noPaneForModes(id)
 		}
@@ -369,7 +366,7 @@ func (s switchSessions) Site(ctx context.Context, id string) (switchflow.Site, e
 			PaneID:      pane,
 			TabID:       p.TabID,
 			WorkspaceID: p.WorkspaceID,
-			Cwd:         paneDir(p),
+			Cwd:         scan.PaneDir(p),
 			Agent:       "claude",
 			AgentStatus: proto.StatusIdle,
 		}
@@ -407,7 +404,7 @@ func (n *Node) switchIdle(ctx context.Context, id, launcher, from, model string)
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return err
 	}
-	unlock, err := n.execution().InputTurn(ctx, id, &n.starts, n.books().Switches())
+	unlock, err := n.execution().InputTurn(ctx, id, &n.sessionLaunch, n.books().Switches())
 	if err != nil {
 		return err
 	}
@@ -420,5 +417,7 @@ func (n *Node) resumeTurn(ctx context.Context, id string) (done func()) {
 	if !validID(id) {
 		return func() {} // nothing waits for or switches it: the start refuses it
 	}
-	return n.switching().Resume(ctx, id, n.starts.Wait)
+	return n.switching().Resume(ctx, id, n.sessionLaunch.Wait)
 }
+
+func (c switchConnection) Project(s *proto.Session) { c.n.decorateIn(s, nil) }

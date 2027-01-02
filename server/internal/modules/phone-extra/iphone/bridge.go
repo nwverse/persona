@@ -316,17 +316,8 @@ func (b Bridge) Serve(ctx context.Context, rec Record, recordPath string, ep End
 	cmd := exec.Command(b.Path, args...)
 	cmd.SysProcAttr = osproc.GroupAttr()
 	cmd.WaitDelay = bridgeWaitDelay
-	stdin, err := cmd.StdinPipe()
+	l, stdout, err := startBridgeLink(cmd)
 	if err != nil {
-		return nil, nil, err
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, nil, err
-	}
-	l := &procLink{cmd: cmd, stdin: stdin, lines: make(chan []byte, 16), done: make(chan struct{})}
-	cmd.Stderr = &l.stderr
-	if err := cmd.Start(); err != nil {
 		return nil, nil, err
 	}
 	l.pid = cmd.Process.Pid
@@ -362,6 +353,29 @@ func (b Bridge) Serve(ctx context.Context, rec Record, recordPath string, ep End
 		fail()
 		return nil, nil, ctx.Err()
 	}
+}
+
+func startBridgeLink(cmd *exec.Cmd) (*procLink, io.ReadCloser, error) {
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		if c, ok := cmd.Stdin.(io.Closer); ok {
+			_ = c.Close()
+		}
+		return nil, nil, err
+	}
+	l := &procLink{cmd: cmd, stdin: stdin, lines: make(chan []byte, 16), done: make(chan struct{})}
+	cmd.Stderr = &l.stderr
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, nil, err
+	}
+	return l, stdout, nil
 }
 
 // maxLine bounds one line from the bridge (screenshots come as base64).

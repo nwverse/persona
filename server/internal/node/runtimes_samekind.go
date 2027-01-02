@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -38,7 +40,7 @@ func (n *Node) exclusiveRuntime(ctx context.Context) *runtimeowner.Conn {
 	return h
 }
 
-// runtimeOfIn resolves an explicitly selected AGY companion or an exclusive engine runtime before the default lookup.
+// RuntimeOfIn resolves an explicitly selected AGY companion or an exclusive engine runtime before the default lookup.
 func (n *Node) runtimeOfIn(ctx context.Context, name string) *runtimeowner.Conn {
 	if strings.HasPrefix(name, agyProfilePrefix) {
 		return n.runtimeOf(name)
@@ -60,7 +62,7 @@ func (n *Node) runtimeOfIn(ctx context.Context, name string) *runtimeowner.Conn 
 // companionAgent: the node runs agent beside its terminal CLI, in a companion whose runtime id and start host are the
 // agent's name. Only a built-in agent has one: what a runtime says of itself does not count.
 
-// agyRuntimeConnected: a start naming host agy has a companion to go to (runtimeOfIn's), a connected agy runtime.
+// agyRuntimeConnected: a start naming host agy has a companion to go to (RuntimeOfIn's), a connected agy runtime.
 func (n *Node) agyRuntimeConnected() bool {
 	return n.runtimes.Runtime(agyAgent) != nil
 }
@@ -74,10 +76,7 @@ func (n *Node) agyBridgeLastError() string {
 	if n == nil || n.runtimeHost == nil {
 		return ""
 	}
-	if n.runtimeHost.agyConnected() {
-		return ""
-	}
-	return n.runtimeHost.agy().lastError()
+	return n.runtimeHost.companions.AgyFailure()
 }
 
 // startRuntimeIn is startRuntime for a start in ctx: the start host's exclusive engine runtime for a name it offers,
@@ -113,7 +112,7 @@ func (n *Node) usesAgyPane(ctx context.Context, name, agentType string) bool {
 	if launchers.AssistantPurpose(ctx) || (kind != proto.EngineHerdr && kind != proto.EngineHerdrCore) || !runtimeowner.CompanionAgent(agent) {
 		return false
 	}
-	if host, _ := ctx.Value(startHostKey{}).(string); host != "" {
+	if host := startflow.HostFrom(ctx); host != "" {
 		return true
 	}
 	list, err := n.launchers(ctx)
@@ -131,7 +130,7 @@ func (n *Node) usesAgyPane(ctx context.Context, name, agentType string) bool {
 	})
 }
 
-// runtimeLauncherModelsIn is runtimeLauncherModels for a start in ctx (runtimeOfIn): the advertisement of the runtime
+// runtimeLauncherModelsIn is runtimeLauncherModels for a start in ctx (RuntimeOfIn): the advertisement of the runtime
 // that runs the launcher there; false when none does.
 func (n *Node) runtimeLauncherModelsIn(ctx context.Context, name string) (proto.LauncherModels, bool) {
 	return launcherModelsOf(n.runtimeOfIn(ctx, name), name)
@@ -156,13 +155,4 @@ func (n *Node) engineHostLaunchers(h *runtimeowner.Conn) []proto.Launcher {
 		}
 	}
 	return out
-}
-
-// withInstead adds to session.start's answer what the runtime did not start as asked (instead), for the hub and the
-// manager to say where the start was asked for.
-func withInstead(res any, err error, instead *proto.StartInstead) (any, error) {
-	if m, ok := res.(map[string]any); ok && err == nil && instead != nil {
-		m["instead"] = instead
-	}
-	return res, err
 }

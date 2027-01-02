@@ -107,12 +107,10 @@ func newProactiveTestEnv(t *testing.T) (*Component, *proactiveTestHost) {
 		ringer:   &fakeRinger{devices: 1},
 		presence: assistantwire.UrgentCallPresence{InboxReady: true},
 	}
-	return New(h), h
+	return New(h, WithRinger(func() CallRinger { return h.ringer })), h
 }
 
 func (h *proactiveTestHost) Store() platform.Store { return h.store }
-
-func (h *proactiveTestHost) Ringer() CallRinger { return h.ringer }
 
 func (h *proactiveTestHost) Presence(context.Context, time.Time, string) assistantwire.UrgentCallPresence {
 	return h.presence

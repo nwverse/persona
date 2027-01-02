@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/clientapps"
@@ -44,7 +45,7 @@ func (s *Service) ackViewErrors(ctx context.Context, p ContextParams) {
 
 func (s *Service) compactionProfile(ctx context.Context, p ContextParams) compaction.CompactionProfile {
 	_ = s.ensureTodosLoaded(ctx)
-	_, worker := s.todos.activeTodo([2]string{p.MachineID, p.SessionID})
+	_, worker := s.book().ActiveTodo([2]string{p.MachineID, p.SessionID})
 	seat, ok := s.activeSupervisor(ctx, p.SessionID)
 	return compaction.Select(worker || (ok && seat.IsSpace()) || s.settings(ctx).Lists.Has(p.SessionID) || s.isMain(ctx, p.SessionID) || s.isLeader(ctx, p.SessionID) || s.isBackgroundSession(ctx, p.SessionID) || s.ordinarySideEligible(ctx, p.SessionID))
 }
@@ -85,11 +86,13 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	snapshot := ""
 	var revision int64
 	var injectedMemories []proto.TurnMemoryInjection
-	cleanRound := s.schedule().CleanRoundSession(p.SessionID)
 	dedup := memrecall.NewTurnDedup()
+	// A fingerprint-verified owner schedule's own run conversation omits the live snapshot (chat, inbox and other
+	// agents' content), which the transcript scan cannot see. Persisted task/run state makes this restart-consistent.
+	cleanRound := s.schedule().OwnerRunOmitsSnapshot(ctx, p.MachineID, p.SessionID)
 	if firstAfterClear {
 		snapshot = s.directionClearSnapshotWith(ctx, p.MachineID, p.SessionID, dedup)
-	} else if !cleanRound { // a granted schedule's round reads nothing from outside (schedule_grant.go)
+	} else if !cleanRound {
 		track, suppressMain, mainKnown := s.contextSpace(ctx, p, background)
 		ctx = memoryapp.WithTurnKnown(ctx, track, track != "" || mainKnown, p.Query)
 		if track != "" || suppressMain {
@@ -318,8 +321,8 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	contextbudget.Step(ctx, "plans and notifications")
 	rev := s.live.rev.ReadLive(ctx, func() {
 		s.schedule().FillSnapshotForContext(ctx, "", self, main && !background, mainKnown || s.isLeader(ctx, self) || s.ordinarySideEligible(ctx, self), func(id string) (string, string, string) {
-			t, _ := s.todos.resident(id)
-			return t.Origin, supervisorOf(t), t.DirectionID
+			t, _ := s.book().Resident(id)
+			return t.Origin, todobook.SupervisorOf(t), t.DirectionID
 		}, &out)
 		if mainKnown {
 			var ok bool
@@ -490,9 +493,9 @@ func (s *Service) snapshotMatterHealth(ctx context.Context, now time.Time, web s
 	if s.autoSupervisionOn(ctx) {
 		health = append(health, livesnapshot.ScheduleHealth(ctx, s.schedule(), now.In(s.location(ctx)), web, s.scheduleFailureTarget,
 			func(id string) livesnapshot.TodoFacts {
-				t, _ := s.todoNow(id)
+				t, _ := s.book().Now(id)
 				facts := livesnapshot.TodoFacts{ID: assistantwire.RadarTodoID(t.ID), Title: t.Title, Origin: t.Origin,
-					Done: !scheduleTodoOpen(t), Supervisor: supervisorOf(t)}
+					Done: !scheduleTodoOpen(t), Supervisor: todobook.SupervisorOf(t)}
 				if v := t.Supervision; v != nil {
 					facts.FollowedUpAt, facts.ResumedAt = assistantwire.OptionalTimeFromPtr(v.FollowedUpAt), assistantwire.OptionalTimeFromPtr(v.ResumedAt)
 					if v.Progress != nil {
@@ -605,7 +608,7 @@ func followingViews(items []record.InboxItem) []inboxread.FollowView {
 			since = &t
 		}
 		views = append(views, inboxread.NewFollowView(it.ID, it.Title, it.Where, it.Now, it.Open(),
-			it.Now == NowFollowUpAsk, it.Now == NowCheckDue, it.Follow, since))
+			it.Now == record.NowFollowUpAsk, it.Now == record.NowCheckDue, it.Follow, since))
 	}
 	return views
 }
@@ -653,7 +656,7 @@ func (s *Service) planViewOf(p *TaskPlan, withLive bool) livesnapshot.PlanView {
 		var inFlight, failedStart, done, hasAgent bool
 		if withLive && !t.Skipped && t.TodoID != "" {
 			inFlight = s.taskStartInFlight(t.TodoID)
-			if todo, ok := s.todoNow(t.TodoID); ok {
+			if todo, ok := s.book().Now(t.TodoID); ok {
 				failedStart, done, hasAgent = todo.FailedStart(), todo.DoneAt != nil, todobook.HasStartedAgent(todo)
 			}
 		}

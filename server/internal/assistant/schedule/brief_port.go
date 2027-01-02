@@ -166,7 +166,7 @@ func (c *Component) ClaimFallbackReceipt(ctx context.Context, key string) bool {
 			for range maxSettingCASAttempts {
 				newRev, saved, err := cas.CompareSettingRevision(wctx, BriefFallbacksKey, sc.FallbacksRev, cur)
 				if err != nil {
-					c.host.ObserveStoreWriteErr(err)
+					c.observeStoreWriteErr(err)
 					c.host.Logf("briefing key=%q receipt=unknown action=withheld: %v", key, err)
 					return false
 				}
@@ -197,7 +197,7 @@ func (c *Component) ClaimFallbackReceipt(ctx context.Context, key string) bool {
 			return false
 		}
 		if err := store.PutSetting(wctx, BriefFallbacksKey, next); err != nil {
-			c.host.ObserveStoreWriteErr(err)
+			c.observeStoreWriteErr(err)
 			c.host.Logf("briefing key=%q receipt=unknown action=withheld: %v", key, err)
 			return false
 		}

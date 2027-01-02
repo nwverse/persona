@@ -3,6 +3,7 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -103,7 +104,7 @@ func TestAssistantDeltaReplayAcrossWatches(t *testing.T) {
 	defer pw.Close()
 	watch := func() {
 		t.Helper()
-		if err := n.watch(id, 0); err != nil {
+		if err := n.WatchFor(context.Background(), id, 0); err != nil {
 			t.Fatal(err)
 		}
 		n.unwatch(id)

@@ -18,7 +18,7 @@ func (h skillImportHost) PrepareSkillDir(dir string) (string, error) {
 }
 
 func (h skillImportHost) SkillImporter() *assistantskills.Importer {
-	return &h.n.assistantState.skillImports
+	return h.n.processes.SkillImporter()
 }
 
 func init() {

@@ -10,6 +10,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,47 +53,18 @@ func (r *restoreMarks) set(id string, mark restoreMark) {
 }
 
 // setModelRestore puts a pending restore on s while the transcript at path (read as m) has no newer model evidence.
-func (n *Node) setModelRestore(s *proto.Session, path string, m quickMeta) {
+func (n *Node) setModelRestore(s *proto.Session, path string, m metadata.Meta) {
 	n.restores.mu.Lock()
 	defer n.restores.mu.Unlock()
 	mark := n.restores.m[s.SessionID]
 	if mark == nil {
 		return
 	}
-	if m.modelFallback == nil || m.modelFallback.Raw != mark.raw || modelswitch.ReplyAfter(path, mark.size, &mark.scanned) {
+	if m.Tail().ModelFallback == nil || m.Tail().ModelFallback.Raw != mark.raw || modelswitch.ReplyAfter(path, mark.size, &mark.scanned) {
 		delete(n.restores.m, s.SessionID)
 		return
 	}
 	s.ModelRestore = &proto.ModelRestore{State: proto.ModelRestoreNextStart, To: mark.to, At: mark.at.UTC()}
-}
-
-// hookFlights counts each session's hook calls in progress (handleHook): a permission, question or plan card, or any
-// other hook Claude Code waits on, means its process is not idle, whatever its turn state says.
-type hookFlights struct {
-	mu sync.Mutex
-	n  map[string]int
-}
-
-func (h *hookFlights) enter(id string) func() {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.n == nil {
-		h.n = map[string]int{}
-	}
-	h.n[id]++
-	return func() {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if h.n[id]--; h.n[id] <= 0 {
-			delete(h.n, id)
-		}
-	}
-}
-
-func (h *hookFlights) active(id string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.n[id] > 0
 }
 
 // stopIdleAssistant closes id's process only if it is still p and idle (no turn, background task, compaction,
@@ -104,18 +76,20 @@ func (n *Node) stopIdleAssistant(id string, p *nodeassistant.Process) bool {
 		return false
 	}
 	n.mu.Lock()
-	if n.processes.Session(id) != p || n.recoveries().Of(id) != nil {
+	if n.processes.Session(id) != p || n.processes.Recoveries().Of(id) != nil {
 		n.mu.Unlock()
 		return false
 	}
 	idle := !p.Occupied()
-	if !idle || n.hookFlights.active(id) {
+	if !idle || n.flow.InFlight(id) {
 		n.mu.Unlock()
 		return false
 	}
-	n.takeAssistantLocked(id)
-	n.seat().Forget(p, false)
+	taken, _ := n.seat().TakeUnlessTurning(id, p)
 	n.mu.Unlock()
+	if taken == nil {
+		return false
+	}
 	p.Stop()
 	return true
 }
@@ -126,7 +100,7 @@ func (n *Node) restoreModel(ctx context.Context, id string) (map[string]any, err
 	if id == "" || !validID(id) {
 		return nil, sessionexec.Refusal(modelswitch.RestoreGone, "找不到这个会话的记录", nil)
 	}
-	if n.runtimeAssistant(id) || n.externalCodex(id) || n.codexPath(id) != "" || n.traexPath(id) != "" {
+	if n.runtimeAssistant(id) || n.externalCodex(id) || n.identityReader().Path(id) != "" || n.traexPath(id) != "" {
 		return nil, sessionexec.Refusal(modelswitch.RestoreUnsupported, "只有 Persona 里的 Claude Code 对话能这样回到配置的模型", nil)
 	}
 	path := n.TranscriptPath(id)
@@ -137,13 +111,13 @@ func (n *Node) restoreModel(ctx context.Context, id string) (map[string]any, err
 	if err != nil {
 		return nil, sessionexec.Refusal(modelswitch.RestoreGone, "找不到这个会话的记录", nil)
 	}
-	m := n.meta(path, st)
+	m := n.metadata().Read(path, st)
 	// The runtime's own fallback, or the node's bounded-recovery marker projected onto the same shape (#7824). Either
 	// one means the conversation answers on a model that is not its configured one and a "back to configured" is valid.
-	if err := modelswitch.FallbackError(m.modelFallback, m.bgWait); err != nil {
+	if err := modelswitch.FallbackError(m.Tail().ModelFallback, m.Pending()); err != nil {
 		if r := n.modelRecovery(id); assistantrecovery.Switched(r) {
 			// A node-driven switch has no transcript fallback: synthesize what restore needs from the marker.
-			m.modelFallback = &proto.ModelRefusal{Subtype: "model_refusal_fallback", OriginalModel: r.From, FallbackModel: r.To, Raw: ""}
+			m = m.WithModelFallback(&proto.ModelRefusal{Subtype: "model_refusal_fallback", OriginalModel: r.From, FallbackModel: r.To, Raw: ""})
 		} else {
 			return nil, err
 		}
@@ -151,8 +125,8 @@ func (n *Node) restoreModel(ctx context.Context, id string) (map[string]any, err
 	if !n.isAssistantSession(id) {
 		// A typed /model may also become the default for new sessions (model_switch.go): not done behind the user's back.
 		hint := "/model"
-		if m.modelFallback.OriginalModel != "" {
-			hint += " " + m.modelFallback.OriginalModel
+		if m.Tail().ModelFallback.OriginalModel != "" {
+			hint += " " + m.Tail().ModelFallback.OriginalModel
 		}
 		return nil, sessionexec.Refusal(modelswitch.RestoreUnsupported, "终端会话不支持一键恢复：可以在 Claude Code 里自己输入 "+hint+"。注意 Claude Code 可能把它同时存成新会话的默认模型",
 			map[string]any{"hint": hint})
@@ -172,10 +146,10 @@ func (n *Node) restoreModel(ctx context.Context, id string) (map[string]any, err
 		return nil, sessionexec.Refusal(modelswitch.RestoreGone, "找不到这个会话的记录", nil)
 	}
 	n.forgetMeta(path) // past metaMinInterval: read what was written since
-	m = n.meta(path, st)
-	if err := modelswitch.FallbackError(m.modelFallback, m.bgWait); err != nil {
+	m = n.metadata().Read(path, st)
+	if err := modelswitch.FallbackError(m.Tail().ModelFallback, m.Pending()); err != nil {
 		if r := n.modelRecovery(id); assistantrecovery.Switched(r) {
-			m.modelFallback = &proto.ModelRefusal{Subtype: "model_refusal_fallback", OriginalModel: r.From, FallbackModel: r.To, Raw: ""}
+			m = m.WithModelFallback(&proto.ModelRefusal{Subtype: "model_refusal_fallback", OriginalModel: r.From, FallbackModel: r.To, Raw: ""})
 		} else {
 			return nil, err
 		}
@@ -191,15 +165,15 @@ func (n *Node) restoreModel(ctx context.Context, id string) (map[string]any, err
 	}
 	n.mu.Lock()
 	p := n.processes.Session(id)
-	recovering := n.recoveries().Of(id) != nil
+	recovering := n.processes.Recoveries().Of(id) != nil
 	n.mu.Unlock()
-	if recovering || n.hookFlights.active(id) {
+	if recovering || n.flow.InFlight(id) {
 		return nil, modelswitch.ErrRestoreBusy()
 	}
 	if p != nil && !n.stopIdleAssistant(id, p) {
 		return nil, modelswitch.ErrRestoreBusy()
 	}
-	n.restores.set(id, restoreMark{to: exec.Model, at: time.Now(), raw: m.modelFallback.Raw, size: st.Size()})
+	n.restores.set(id, restoreMark{to: exec.Model, at: time.Now(), raw: m.Tail().ModelFallback.Raw, size: st.Size()})
 	// A node-driven switch is released here too, so the conversation actually leaves its fallback and the marker and
 	// 30-minute hold do not pin it to the cheaper model (#7824).
 	if r := n.modelRecovery(id); assistantrecovery.Switched(r) {

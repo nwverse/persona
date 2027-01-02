@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -145,7 +146,7 @@ func (s *Service) quietInternalAcceptedReview(ctx context.Context, todoID string
 	if userCheck {
 		return false
 	}
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok || t.Supervision == nil {
 		return false
 	}
@@ -161,7 +162,7 @@ func (s *Service) quietInternalAcceptedReview(ctx context.Context, todoID string
 		return true
 	}
 	review := t.Supervision.AutoReview
-	return review != nil && review.Round == t.Supervision.Round && (review.State == autoClean || review.State == autoBlocking)
+	return review != nil && review.Round == t.Supervision.Round && (review.State == autoClean || review.State == todobook.AutoBlocking)
 }
 
 // toolSupervisionFinish records the caller's disposition in its persisted MCP result.
@@ -197,9 +198,7 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 		}
 	}
 	endedUncertain := b.endedUncertainHolds[key]
-	// Only a single unreleased active lease with no pending holds may skip live transcript
-	// verification. Whenever any lease is PushReleased, multiple active leases coexist, or
-	// any pending hold exists, verify the live turn's relay ID and fail closed on uncertainty.
+	// Only a single unreleased active lease with no pending holds skips live transcript verification.
 	needCheck := anyPushReleased || hasPending || activeCount > 1
 	var matchedRelayID string
 	readOK := false
@@ -270,5 +269,8 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 		return "", err
 	}
 	b.retirements.Unlock(&b.mu)
+	if visibility == "silent" {
+		s.conversationAttention().TrackBackground(ctx, hold.Machine, self)
+	}
 	return supervisepure.FinishReceipt(visibility, summary, level)
 }

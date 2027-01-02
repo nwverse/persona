@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -43,7 +44,7 @@ func TestTaskPlanTodoIDReleasesConfirmedMissingAgentOnly(t *testing.T) {
 				}
 				return tc.infoRes, tc.infoErr
 			})
-			putTodo(e.s, Todo{ID: "todo_missing", Title: "Follow up", Origin: "m1", Agents: []TodoAgent{{MachineID: "box", SessionID: missingID}}})
+			putTodo(e.s, todobook.Todo{ID: "todo_missing", Title: "Follow up", Origin: "m1", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: missingID}}})
 			_, err := e.s.toolTaskPlan(t.Context(), "m1", reuseArgs(true, "todo_missing"))
 			if !tc.release {
 				if err == nil || !strings.Contains(err.Error(), "an agent is already working on it") || !todoNow(e.s, "todo_missing").Agents[0].Active() || len(e.f.starts) != 0 {
@@ -79,11 +80,11 @@ func TestTaskPlanTodoIDReleasesConfirmedMissingAgentOnly(t *testing.T) {
 			infoCalls.Add(1)
 			return nil, &rpc.Error{Code: codeSessionNotFound, Data: json.RawMessage(`{"confirmed_missing":true}`)}
 		})
-		putTodo(e.s, Todo{
+		putTodo(e.s, todobook.Todo{
 			ID:     "todo_alias",
 			Title:  "Follow up",
 			Origin: "m1",
-			Agents: []TodoAgent{{MachineID: "box", SessionID: missingID}},
+			Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: missingID}},
 		})
 
 		_, err := e.s.toolTaskPlan(context.Background(), "m1", reuseArgs(true, "todo_alias"))
@@ -123,7 +124,7 @@ func TestStopContinuedTaskAgentsReleasesConfirmedMissingAndNotFound(t *testing.T
 				})
 			}
 			armStopAnswer(e, tc.stopErr)
-			todo := Todo{ID: "todo_cont", Agents: []TodoAgent{{MachineID: "server", SessionID: missingID}}}
+			todo := todobook.Todo{ID: "todo_cont", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: missingID}}}
 			stopped, err := e.s.stopContinuedTaskAgents(t.Context(), todo)
 			if len(stopped) != tc.released || (err == nil) != (tc.released == 1) || (len(stopCallIDs(e)) == 0) != tc.confirmed {
 				t.Fatalf("stopped=%d calls=%v err=%v", len(stopped), stopCallIDs(e), err)

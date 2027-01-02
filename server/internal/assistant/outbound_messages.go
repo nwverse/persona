@@ -5,18 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/ai"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/replyflow"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext/history"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
@@ -80,16 +82,21 @@ func (h outboundComposeHost) Knowledge() (*kb.Engine, string) {
 	return h.s.knowledge.Current(), h.s.knowledge.Dir()
 }
 func (h outboundComposeHost) ActiveTodoContext(ctx context.Context, machine, session, explicitTodoID string) (outboundcomposeadapt.TodoContext, bool) {
-	t, ok := h.s.todos.activeTodo([2]string{machine, session})
+	t, ok := h.s.book().ActiveTodo([2]string{machine, session})
 	if !ok && explicitTodoID != "" {
-		t, ok, _ = h.s.todo(ctx, explicitTodoID)
+		t, ok, _ = func() (todobook.Todo, bool, error) {
+			if err := h.s.ensureTodosLoaded(ctx); err != nil {
+				return todobook.Todo{}, false, err
+			}
+			return h.s.book().Detail(ctx, explicitTodoID)
+		}()
 	}
 	if !ok {
 		return outboundcomposeadapt.TodoContext{}, false
 	}
 	return outboundcomposeadapt.NewTodoContext(t.ID, t.Title, t.Notes, t.Project, h.s.todoRestrictedForOutbound(ctx, machine, t)), true
 }
-func (s *Service) todoRestrictedForOutbound(ctx context.Context, machine string, t Todo) bool {
+func (s *Service) todoRestrictedForOutbound(ctx context.Context, machine string, t todobook.Todo) bool {
 	if s.inboxAccess().TodoBlocked(ctx, t) || s.todoPolicyBlocked(ctx, machine, t) || s.todoPolicy(ctx, t).Strictness() > 0 || (t.Origin != "" && s.selfPolicy(ctx, t.Origin).Strictness() > 0) {
 		return true
 	}
@@ -133,7 +140,7 @@ func (s *Service) outboundSessionRestricted(ctx context.Context, machine, sessio
 	if c, ok := s.session(ctx, machine, session); ok && s.trackPolicy(ctx, runSpace(c)).Strictness() > 0 {
 		return true
 	}
-	t, open := s.todos.activeTodo([2]string{machine, session})
+	t, open := s.book().ActiveTodo([2]string{machine, session})
 	return open && s.todoRestrictedForOutbound(ctx, machine, t)
 }
 func (s *Service) recordNodeDocWrite(ctx context.Context, machine string, params json.RawMessage) {
@@ -224,7 +231,7 @@ type sentDraftKey struct{} // the model's draft a reply with the default sender 
 // row (#28305): a confirmed suggestion, else the card's or handed draft the request named (sentDraft); nil for any
 // other reply and for an automatic send, audited before it goes out.
 func inboxDraftSent(ctx context.Context) *assistantwire.InboxDraftSent {
-	confirmation, _ := ctx.Value(suggestionReplyOnly{}).(*ledger.Confirmation)
+	confirmation, _ := replyflow.ConfirmationFrom(ctx)
 	var a *record.InboxSuggestionAttempt
 	if confirmation != nil {
 		a = confirmation.Attempt()
@@ -418,7 +425,7 @@ func (s *Service) OutboundSendBlocked(ctx context.Context, machine, session stri
 	if s.selfPolicy(ctx, session).ConfirmsOutbound() || s.meetingHooks().JustMeNow(machine, session) {
 		return true
 	}
-	if t, open := s.todos.activeTodo([2]string{machine, session}); open && s.todoPolicyBlocked(ctx, machine, t) {
+	if t, open := s.book().ActiveTodo([2]string{machine, session}); open && s.todoPolicyBlocked(ctx, machine, t) {
 		return true
 	}
 	return false

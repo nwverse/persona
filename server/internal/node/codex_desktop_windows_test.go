@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
@@ -116,7 +117,7 @@ func TestScanOpenRolloutsReadsTheHandleTable(t *testing.T) {
 // for a resume (a second `codex resume` would write the same thread), and its state comes from the rollout.
 func TestCodexHeldByARunningCLIIsNotResumable(t *testing.T) {
 	n, _, _ := codexHistoryNode(t)
-	path := rolloutPath(n.codexHome(), startThread)
+	path := codexhistory.RolloutPath(n.codexHome(), startThread)
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -131,14 +132,14 @@ func TestCodexHeldByARunningCLIIsNotResumable(t *testing.T) {
 	if s.Capabilities == nil || s.Capabilities.Send || s.Status != proto.StatusWorking || !strings.HasPrefix(s.ReadOnlyReason, codexHolderCLI) {
 		t.Fatalf("running CLI's thread: status %q reason %q caps %+v", s.Status, s.ReadOnlyReason, s.Capabilities)
 	}
-	if n.codexResumableIn(t.Context(), startThread, nil) {
+	if n.handoff().Resumable(t.Context(), startThread, n.inspectList(nil)) {
 		t.Fatal("resumable while a Codex holds its rollout")
 	}
 	// The list's scan may be up to 30 seconds old: a resume looks again.
 
 	fixtureHolder(n, "", "")
 
-	if !n.codexHeldNow(path) {
+	if !n.handoff().HeldNow(path) {
 		t.Fatal("a resume does not see the CLI holding the rollout")
 	}
 }

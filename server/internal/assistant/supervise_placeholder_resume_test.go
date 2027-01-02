@@ -360,8 +360,8 @@ func TestPlaceholderStoppedTargetGuardedResumeAndRefusalConvergence(t *testing.T
 }
 
 func TestPlaceholderTurnRecognition(t *testing.T) {
-	open := func(mut func(*Todo)) Todo {
-		td := Todo{ID: "t1", Supervision: &Supervision{DoneWhen: []string{"tests pass"},
+	open := func(mut func(*todobook.Todo)) todobook.Todo {
+		td := todobook.Todo{ID: "t1", Supervision: &todobook.Supervision{DoneWhen: []string{"tests pass"},
 			Criteria: []db.TodoCriterion{{Criterion: "tests pass", State: "pending"}}}}
 		if mut != nil {
 			mut(&td)
@@ -373,7 +373,7 @@ func TestPlaceholderTurnRecognition(t *testing.T) {
 	now := time.Now()
 	cases := []struct {
 		name  string
-		todo  Todo
+		todo  todobook.Todo
 		row   proto.Session
 		items []proto.Item
 		text  string
@@ -382,9 +382,9 @@ func TestPlaceholderTurnRecognition(t *testing.T) {
 		{"open task", open(nil), baseRow, placeholder, "No response requested.", true},
 		{"bracket placeholder", open(nil), baseRow, turnPage("p", "[no content]", true), "[no content]", true},
 		{"paren placeholder", open(nil), baseRow, turnPage("p", "(no content)", true), "(no content)", true},
-		{"in rework", open(func(td *Todo) { td.Supervision.State = todobook.ReviewRework }), baseRow, placeholder, "No response requested.", true},
-		{"agent progress", open(func(td *Todo) {
-			td.Supervision.Progress = &TaskProgress{Kind: supervisequeue.UpReportProgress, At: now}
+		{"in rework", open(func(td *todobook.Todo) { td.Supervision.State = todobook.ReviewRework }), baseRow, placeholder, "No response requested.", true},
+		{"agent progress", open(func(td *todobook.Todo) {
+			td.Supervision.Progress = &todobook.TaskProgress{Kind: supervisequeue.UpReportProgress, At: now}
 		}), baseRow, placeholder, "No response requested.", true},
 		{"real answer", open(nil), baseRow, turnPage("p", "Tests pass now.", true), "Tests pass now.", false},
 		{"prose mentioning placeholder", open(nil), baseRow, turnPage("p", "Fixed the bug; earlier the runtime emitted No response requested.", true), "Fixed the bug; earlier the runtime emitted No response requested.", false},
@@ -400,23 +400,27 @@ func TestPlaceholderTurnRecognition(t *testing.T) {
 			return r
 		}(), placeholder, "No response requested.", false},
 		{"cutoff text", open(nil), baseRow, placeholder, "API Error: 529 overloaded", false},
-		{"unsupervised", open(func(td *Todo) { td.Supervision = nil }), baseRow, placeholder, "No response requested.", false},
-		{"closed", open(func(td *Todo) { td.DoneAt = &now }), baseRow, placeholder, "No response requested.", false},
-		{"cancelled", open(func(td *Todo) { td.DoneAt = &now; td.DoneBy = db.DoneByCancelled }), baseRow, placeholder, "No response requested.", false},
-		{"waits for review", open(func(td *Todo) { td.Supervision.State = todobook.ReviewPending }), baseRow, placeholder, "No response requested.", false},
-		{"waits for owner", open(func(td *Todo) { td.Supervision.State = todobook.ReviewNeedsUser }), baseRow, placeholder, "No response requested.", false},
-		{"user check", open(func(td *Todo) { td.Supervision.State = todobook.ReviewUserCheck }), baseRow, placeholder, "No response requested.", false},
-		{"parked", open(func(td *Todo) {
+		{"unsupervised", open(func(td *todobook.Todo) { td.Supervision = nil }), baseRow, placeholder, "No response requested.", false},
+		{"closed", open(func(td *todobook.Todo) { td.DoneAt = &now }), baseRow, placeholder, "No response requested.", false},
+		{"cancelled", open(func(td *todobook.Todo) { td.DoneAt = &now; td.DoneBy = db.DoneByCancelled }), baseRow, placeholder, "No response requested.", false},
+		{"waits for review", open(func(td *todobook.Todo) { td.Supervision.State = todobook.ReviewPending }), baseRow, placeholder, "No response requested.", false},
+		{"waits for owner", open(func(td *todobook.Todo) { td.Supervision.State = todobook.ReviewNeedsUser }), baseRow, placeholder, "No response requested.", false},
+		{"user check", open(func(td *todobook.Todo) { td.Supervision.State = todobook.ReviewUserCheck }), baseRow, placeholder, "No response requested.", false},
+		{"parked", open(func(td *todobook.Todo) {
 			td.Supervision.State = todobook.ReviewParked
-			td.Supervision.Reviews = []TaskReview{{At: now, Until: now.Add(time.Hour), Verdict: todobook.ReviewParked}}
+			td.Supervision.Reviews = []todobook.TaskReview{{At: now, Until: now.Add(time.Hour), Verdict: todobook.ReviewParked}}
 		}), baseRow, placeholder, "No response requested.", false},
-		{"phase waiting", open(func(td *Todo) { td.Phase = assistantwire.TaskPhaseWaiting }), baseRow, placeholder, "No response requested.", false},
-		{"agent reported done", open(func(td *Todo) { td.Supervision.Progress = &TaskProgress{Kind: supervisequeue.UpReportDone, At: now} }), baseRow, placeholder, "No response requested.", false},
-		{"agent is blocked", open(func(td *Todo) { td.Supervision.Progress = &TaskProgress{Kind: supervisequeue.UpReportBlocked, At: now} }), baseRow, placeholder, "No response requested.", false},
-		{"agent asked question", open(func(td *Todo) {
-			td.Supervision.Progress = &TaskProgress{Kind: supervisequeue.UpReportQuestion, At: now}
+		{"phase waiting", open(func(td *todobook.Todo) { td.Phase = assistantwire.TaskPhaseWaiting }), baseRow, placeholder, "No response requested.", false},
+		{"agent reported done", open(func(td *todobook.Todo) {
+			td.Supervision.Progress = &todobook.TaskProgress{Kind: supervisequeue.UpReportDone, At: now}
 		}), baseRow, placeholder, "No response requested.", false},
-		{"every criterion met", open(func(td *Todo) { td.Supervision.Criteria[0].State = "met" }), baseRow, placeholder, "No response requested.", false},
+		{"agent is blocked", open(func(td *todobook.Todo) {
+			td.Supervision.Progress = &todobook.TaskProgress{Kind: supervisequeue.UpReportBlocked, At: now}
+		}), baseRow, placeholder, "No response requested.", false},
+		{"agent asked question", open(func(td *todobook.Todo) {
+			td.Supervision.Progress = &todobook.TaskProgress{Kind: supervisequeue.UpReportQuestion, At: now}
+		}), baseRow, placeholder, "No response requested.", false},
+		{"every criterion met", open(func(td *todobook.Todo) { td.Supervision.Criteria[0].State = "met" }), baseRow, placeholder, "No response requested.", false},
 		{"side conversation", open(nil), baseRow, func() []proto.Item {
 			items := turnPage("p", "No response requested.", true)
 			items[0].From = "other-peer"

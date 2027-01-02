@@ -70,34 +70,7 @@ type OwnerCancelRecoveryStore interface {
 // OwnPersonFullDevice reports whether r was relayed by the hub for one of the owner's own
 // signed-in full devices (matching the hub's PersonHeader contract: never a hub master token,
 // pairing code, extension, read-only/answer-only device, duplicated headers, or absent headers).
-func OwnPersonFullDevice(r *http.Request) bool {
-	if r == nil {
-		return false
-	}
-	role, present, valid := assistantwire.SingleRoleHeader(r)
-	if !present || !valid || role != "full" {
-		return false
-	}
-	personCount := 0
-	for k, vals := range r.Header {
-		switch {
-		case strings.EqualFold(k, assistantwire.ExtensionHeader):
-			for _, v := range vals {
-				if strings.TrimSpace(v) != "" {
-					return false
-				}
-			}
-		case strings.EqualFold(k, assistantwire.PersonHeader):
-			for _, v := range vals {
-				if strings.TrimSpace(v) != "1" {
-					return false
-				}
-				personCount++
-			}
-		}
-	}
-	return personCount == 1
-}
+func OwnPersonFullDevice(r *http.Request) bool { return requestrole.OwnPersonFullDevice(r) }
 
 // DecisionOrigin sets row's source and provenance from the caller's role and extension identity:
 // a device writes manual (default) or outcome; an extension writes outcome only with optional ref.
@@ -733,24 +706,6 @@ func MarshalOptionalJSON(v any, ok bool) (json.RawMessage, error) {
 	}
 	raw, err := json.Marshal(v)
 	return raw, err
-}
-
-// ArchiveDeletedFollowUpAbandonments deduplicates parent IDs and marks (mark=true) or clears
-// (mark=false) deleted owner abandonment entries across every source parent in order.
-func ArchiveDeletedFollowUpAbandonments(parents []string, apply func(parentID string, now time.Time) (bool, error)) ([]string, error) {
-	slices.Sort(parents)
-	parents = slices.Compact(parents)
-	now, done := time.Now().UTC(), []string(nil)
-	for _, pid := range parents {
-		changed, err := apply(pid, now)
-		if err != nil {
-			return done, err
-		}
-		if changed {
-			done = append(done, pid)
-		}
-	}
-	return done, nil
 }
 
 // ServePatch handles the HTTP request/error boundary for PATCH /api/v1/todos/{id} and PATCH /api/v1/tasks/{id}.

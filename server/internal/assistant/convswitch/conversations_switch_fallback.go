@@ -268,6 +268,9 @@ type ConversationSwitchAutoFresh struct {
 // A return must still own the successful forward choice, including when a
 // later selection has exactly the same execution and epoch.
 func (s SwitchSnapshot) ownsFallback(ctx context.Context, m SwitchModels, state *ConversationSwitchState, forwardID string) bool {
+	if m == nil {
+		return false
+	}
 	b := state.batch(forwardID)
 	if b == nil || b.Fallback == nil || len(b.Items) != 1 || b.Fallback.PickRevision == 0 {
 		return false

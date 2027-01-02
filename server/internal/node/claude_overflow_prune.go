@@ -2,6 +2,7 @@ package node
 
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 )
 
 // The pure transcript-pruning core lives in node/agentexec/claude; this file keeps
@@ -53,7 +54,7 @@ func (n *Node) healClaudeContextOverflowTranscript(id string) (pruned bool, hasC
 		n.localTranscripts.Paths().ForgetFresh(id)
 	}
 	n.mu.Unlock()
-	forgetOfflineScan()
+	sessionlist.ForgetOfflineScan()
 	n.logf("claude %s: pruned trailing context-overflow turn from transcript before compaction", short(id))
 	return true, hasCleanTurns
 }

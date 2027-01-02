@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../../i18n";
 import { setPairedToken } from "../../../lib/api";
 import type { ExtensionAuth } from "../../../lib/extension-auth";
@@ -11,7 +11,10 @@ import { integrationManagerID, integrationResourceID, type IntegrationCatalogIte
 import { MANAGER_HEADER, resetManagerChoice } from "../../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../../lib/managers";
 import { bindScopedAssistant, ownedAssistant } from "../../../lib/scoped-assistant-api";
-import { projectedCatalogItem } from "./projectedCatalog";
+import {
+  capabilityCatalogItem, isBuiltinExtensionLoadFailed, isExtensionProviderMissing, projectedCatalogItem,
+} from "./projectedCatalog";
+import { groupIntegrationItems } from "./catalog";
 import { capabilityDetailModel, projectedDetailModel } from "./projectedDetail";
 import { useDetailConnectors } from "./useDetailConnectors";
 import { useExtensionAuthSync } from "./useExtensionAuthSync";
@@ -381,4 +384,121 @@ it("recognizes only the server's explicit missing-provider flag", () => {
   // Older managers omit the discriminator and retain the original reason/action fallback.
   expect(model(detail({ reason_code: "missing_dependency", next_action: "install" })).extensionProviderMissing).toBe(true);
   expect(model(detail({ reason_code: "missing_dependency", next_action: "install" }, "builtin_extension", true)).extensionProviderMissing).toBe(true);
+});
+
+describe("retired extension provider-missing placeholders in the catalog list", () => {
+  const catalogRef = (kind: string, id: string) => ({
+    manager: capabilityManagerID(work.id), kind, id: capabilityResourceID(id),
+  });
+  const placeholder = (effective?: Record<string, unknown>) => ({
+    ref: catalogRef("extension", "health"),
+    name: "Health",
+    origin: "builtin_extension",
+    categories: [integrationCategoryID("apps")],
+    tier: "featured",
+    // An older Hub still stamps runtime_error next to the explicit provider_missing flag.
+    availability: { state: "unavailable", reason: "runtime_error" },
+    module_lifecycle: {
+      module_id: capabilityModuleID("health"), enabled: true, loaded: true, compiled: true,
+      restart_required: false, hot_reload: true,
+    },
+    effective: effective ?? {
+      usable: false, state: "unavailable", reason_code: "missing_dependency",
+      next_action: "install", provider_missing: true,
+    },
+  });
+  const realFailure = {
+    ref: catalogRef("extension", "broken"),
+    name: "Broken",
+    origin: "installed_extension",
+    categories: [integrationCategoryID("tools")],
+    tier: "featured",
+    availability: { state: "unavailable", reason: "runtime_error" },
+    effective: {
+      usable: false, state: "unavailable", reason_code: "runtime_error",
+      next_action: "inspect_error", provider_missing: false,
+    },
+  };
+
+  it("recognizes the explicit flag and the legacy reason/action fallback, but not explicit false or live providers", () => {
+    expect(isExtensionProviderMissing(placeholder())).toBe(true);
+    expect(isExtensionProviderMissing(placeholder({
+      reason_code: "missing_dependency", next_action: "install",
+    }))).toBe(true);
+    expect(isExtensionProviderMissing(placeholder({
+      reason_code: "missing_dependency", next_action: "install", provider_missing: false,
+    }))).toBe(false);
+    // A live builtin_extension whose child connector reports missing_dependency keeps availability "available"
+    // on an older Hub that omits provider_missing; the legacy fallback must not hide it.
+    const liveChildDependencyMissing = {
+      ...placeholder({ reason_code: "missing_dependency", next_action: "install" }),
+      availability: { state: "available" },
+    };
+    expect(isExtensionProviderMissing(liveChildDependencyMissing)).toBe(false);
+  });
+
+  it("keeps placeholders neutral and out of attention grouping while real failures stay", () => {
+    const raw = [
+      placeholder(),
+      placeholder({ reason_code: "missing_dependency", next_action: "install" }),
+      realFailure,
+    ];
+    const visible = raw.filter((item) => !isExtensionProviderMissing(item));
+    expect(visible.map((item) => item.ref.id)).toEqual(["broken"]);
+
+    const rows = visible.map((item) => capabilityCatalogItem(item as never));
+    const grouped = groupIntegrationItems(rows);
+    expect(grouped.attention.map((row) => row.id)).toEqual(["broken"]);
+
+    // The mapper itself stays neutral for detail surfaces and never raises an alert.
+    const row = capabilityCatalogItem(placeholder() as never);
+    expect(row.tone).toBe("idle");
+    expect(row.alertTone).toBeUndefined();
+    expect(row.statusText).toBe(t("settings-integrations.status_not_installed"));
+    expect(groupIntegrationItems([row]).attention).toHaveLength(0);
+  });
+
+  it("identifies rejected catalog-only builtin_extension load failures without hijacking live or installed extensions", () => {
+    const rejected = {
+      origin: "builtin_extension",
+      availability: { state: "unavailable", reason: "runtime_error" },
+      module_lifecycle: {
+        module_id: capabilityModuleID("recording"), enabled: true, loaded: false, compiled: true,
+        restart_required: false, hot_reload: false, reason: "Failed to load module.",
+      },
+      effective: {
+        usable: false, state: "unavailable", reason_code: "module_load_failed",
+        next_action: "inspect_error", provider_missing: false,
+      },
+    };
+    expect(isBuiltinExtensionLoadFailed(rejected)).toBe(true);
+    // Turning the rejected module off still keeps detail routing on BuiltinModuleDetail while unloaded.
+    expect(isBuiltinExtensionLoadFailed({
+      ...rejected,
+      module_lifecycle: { ...rejected.module_lifecycle, enabled: false },
+    })).toBe(true);
+    // Older Hubs stamped provider_missing: true alongside module_load_failed; it must still route to recovery.
+    expect(isExtensionProviderMissing({
+      ...rejected,
+      effective: { ...rejected.effective, provider_missing: true },
+    })).toBe(false);
+    expect(isBuiltinExtensionLoadFailed({
+      ...rejected,
+      effective: { ...rejected.effective, provider_missing: true },
+    })).toBe(true);
+    // Installed extensions, live builtin_extension hosts, and non-load-failure payloads do not match.
+    expect(isBuiltinExtensionLoadFailed({ ...rejected, origin: "installed_extension" })).toBe(false);
+    expect(isBuiltinExtensionLoadFailed({
+      ...rejected,
+      module_lifecycle: { ...rejected.module_lifecycle, loaded: true },
+    })).toBe(false);
+    expect(isBuiltinExtensionLoadFailed({
+      ...rejected,
+      effective: { ...rejected.effective, reason_code: "missing_dependency", provider_missing: true },
+    })).toBe(false);
+    expect(isBuiltinExtensionLoadFailed({
+      ...rejected,
+      effective: { ...rejected.effective, reason_code: "runtime_error" },
+    })).toBe(false);
+  });
 });

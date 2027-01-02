@@ -98,32 +98,30 @@ func TestDoneCloseOpenTodoGateRefusesUnsafeSessions(t *testing.T) {
 	for _, tc := range []struct {
 		name, state     string
 		second, missing bool
-		reviews         []TaskReview
+		reviews         []todobook.TaskReview
 	}{
 		{name: "active open todo"},
-		{name: "second active open todo", state: todobook.ReviewParked, second: true, reviews: []TaskReview{{Verdict: todobook.ReviewParked, Until: time.Now().Add(time.Hour), WaitingOn: todobook.ParkExternalEvent}}},
-		{name: "user acceptance", state: todobook.ReviewUserCheck, reviews: []TaskReview{{Verdict: todobook.ReviewUserCheck, UserCheck: true}}},
+		{name: "second active open todo", state: todobook.ReviewParked, second: true, reviews: []todobook.TaskReview{{Verdict: todobook.ReviewParked, Until: time.Now().Add(time.Hour), WaitingOn: todobook.ParkExternalEvent}}},
+		{name: "user acceptance", state: todobook.ReviewUserCheck, reviews: []todobook.TaskReview{{Verdict: todobook.ReviewUserCheck, UserCheck: true}}},
 		{name: "missing todo row", missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := newTaskService(t)
 			todo, now, key := startedTask(t, s, f), time.Now(), [2]string{"box", "s1"}
-			s.todos.mu.Lock()
-			td := s.todos.todos[todo.ID]
-			td.UpdatedAt, td.Supervision = now, nil
-			if tc.state != "" {
-				td.Supervision = &Supervision{State: tc.state, Reviews: tc.reviews}
-			}
 			if tc.missing {
-				delete(s.todos.todos, todo.ID)
-				s.todos.activeBySession[key] = "missing-todo"
+				bookDeleteRow(s, todo.ID)
+				bookSetActiveSession(s, "box", "s1", "missing-todo")
+			} else {
+				bookEditFull(s, todo.ID, func(td *todobook.Todo) {
+					td.UpdatedAt, td.Supervision = now, nil
+					if tc.state != "" {
+						td.Supervision = &todobook.Supervision{State: tc.state, Reviews: tc.reviews}
+					}
+				})
 			}
-			s.todos.mu.Unlock()
 			if tc.second {
-				putTodo(s, Todo{ID: "second-open", Origin: "conv1", UpdatedAt: now, Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
-				s.todos.mu.Lock()
-				s.todos.activeBySession[key] = todo.ID
-				s.todos.mu.Unlock()
+				putTodo(s, todobook.Todo{ID: "second-open", Origin: "conv1", UpdatedAt: now, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+				bookSetActiveSession(s, "box", "s1", todo.ID)
 			}
 			row := idleAgent(now.Add(-2 * time.Hour))
 			row.Status, row.State, row.Work = proto.StatusDone, proto.StateIdle, &proto.WorkState{Phase: proto.WorkDone}
@@ -144,15 +142,14 @@ func TestDoneCloseOnParkedTodoLeavesNoOrphan(t *testing.T) {
 	ctx, now := context.Background(), time.Now()
 	s, f := newTaskService(t)
 	todo, old, key := startedTask(t, s, f), now.Add(-13*time.Hour), [2]string{"box", "session-a"}
-	s.todos.mu.Lock()
-	td := s.todos.todos[todo.ID]
-	td.Agents[0].SessionID = "session-a"
-	delete(s.todos.activeBySession, [2]string{"box", "s1"})
-	s.todos.activeBySession[key] = todo.ID
-	td.Origin, td.Phase, td.DoneAt = "conv1", assistantwire.TaskPhaseDone, nil
-	td.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Until: now.Add(time.Hour)}
-	td.Supervision = &Supervision{State: todobook.ReviewParked, Reviews: []TaskReview{{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), WaitingOn: todobook.ParkExternalEvent}}}
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(td *todobook.Todo) {
+		td.Agents[0].SessionID = "session-a"
+		td.Origin, td.Phase, td.DoneAt = "conv1", assistantwire.TaskPhaseDone, nil
+		td.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Until: now.Add(time.Hour)}
+		td.Supervision = &todobook.Supervision{State: todobook.ReviewParked, Reviews: []todobook.TaskReview{{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), WaitingOn: todobook.ParkExternalEvent}}}
+	})
+	bookDeleteActiveSession(s, "box", "s1")
+	bookSetActiveSession(s, "box", "session-a", todo.ID)
 	if got := s.doneTaskAgents(); len(got) != 0 {
 		t.Fatalf("phase=done with done_at=null was treated as completed: %+v", got)
 	}
@@ -165,14 +162,14 @@ func TestDoneCloseOnParkedTodoLeavesNoOrphan(t *testing.T) {
 	f.setSessions("box", row)
 	s.closeIdleAgents(ctx, taskCloseRefused{}, nil, idleSeen{key: old, idlePrimed("box"): now})
 	assertFakeRetired(t, f, "session-a")
-	if cur, ok := s.todos.activeTodo([2]string{"box", "session-a"}); !ok || cur.ID != todo.ID {
+	if cur, ok := s.book().ActiveTodo([2]string{"box", "session-a"}); !ok || cur.ID != todo.ID {
 		t.Fatalf("retirement cut the resume link: todo=%q active=%v", todo.ID, ok)
 	}
 	row.Status, row.PaneID = proto.StatusOffline, ""
 	row.Capabilities = &proto.SessionCapabilities{Read: true, Terminal: true, StopCause: proto.StopIdle}
 	f.setSessions("box", row)
 	s.orphanWatch(ctx, now.Add(3*time.Minute))
-	cur, _ := s.todos.activeTodo([2]string{"box", "session-a"})
+	cur, _ := s.book().ActiveTodo([2]string{"box", "session-a"})
 	if o, ok := s.orphans.Snapshot(todo.ID); ok {
 		t.Fatalf("orphan watch recorded a false orphan: %+v", o)
 	}
@@ -215,10 +212,8 @@ func TestIdleCloseRetiresNonPaneRuntimesAndProtectsUnsafeSessions(t *testing.T) 
 		v.Lists.SetPins([]assistantwire.ConversationPin{{MachineID: "box", ConversationID: "desktop-agy-cpin"}})
 	})
 	s.agentPrefs().SetPins(assistantwire.Pins{Sessions: []string{"box/agy-alias-pin"}})
-	putTodo(s, Todo{ID: "todo-open", Origin: "conv1", UpdatedAt: now, Agents: []TodoAgent{{MachineID: "box", SessionID: "desktop-agy-todo"}}})
-	s.todos.mu.Lock()
-	s.todos.activeBySession[[2]string{"box", "desktop-agy-miss"}] = "missing-todo-id"
-	s.todos.mu.Unlock()
+	putTodo(s, todobook.Todo{ID: "todo-open", Origin: "conv1", UpdatedAt: now, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "desktop-agy-todo"}}})
+	bookSetActiveSession(s, "box", "desktop-agy-miss", "missing-todo-id")
 	var guardedIDs []string
 	f.answerNode(deviceSessionRetireGuarded, func(_ string, raw json.RawMessage) (any, error) {
 		var in map[string]any
@@ -247,11 +242,11 @@ func TestIdleCloseRetiresReleasedStageAgentUnderDoneGrace(t *testing.T) {
 	current.SessionID, current.PaneID = "active-worker", "w1:p4"
 	f.setSessions("box", superseded, heldByStage, current)
 
-	putTodo(s, Todo{
+	putTodo(s, todobook.Todo{
 		ID:        "todo-rp",
 		Origin:    "conv1",
 		UpdatedAt: now,
-		Agents: []TodoAgent{
+		Agents: []todobook.TodoAgent{
 			{MachineID: "box", SessionID: "stage-old", LinkedAt: releasedAt.Add(-time.Hour), ReleasedAt: &releasedAt, Source: "role_pipeline"},
 			{MachineID: "box", SessionID: "stage-cur", LinkedAt: releasedAt.Add(-time.Hour), ReleasedAt: &releasedAt, Source: "role_pipeline"},
 			{MachineID: "box", SessionID: "active-worker", LinkedAt: releasedAt, Source: "role_pipeline"},

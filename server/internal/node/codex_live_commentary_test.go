@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -74,7 +76,7 @@ func TestCodexRemoteCommentaryClearedOnToolStartAndAllowsIdenticalFollowUp(t *te
 		`{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"`+remoteRaw+`","cwd":"/work"}}`,
 		event("task_started"),
 	)
-	rollout := rolloutPath(home, remoteRaw)
+	rollout := codexhistory.RolloutPath(home, remoteRaw)
 	publicID := n.codexPool.Register(home, remoteRaw, rollout)
 	_, c := connectRemoteFixture(t, n, home, "live", remoteRaw)
 	send := func(method string, params map[string]any) {
@@ -139,7 +141,7 @@ func TestCodexRemoteCommentaryClearedOnToolStartAndAllowsIdenticalFollowUp(t *te
 	}
 
 	// A new subscriber watching the running session must not receive the stale commentary replay.
-	if err := n.watch(publicID, 0); err != nil {
+	if err := n.WatchFor(context.Background(), publicID, 0); err != nil {
 		t.Fatalf("watch: %v", err)
 	}
 	t.Cleanup(func() { n.unwatch(publicID) })

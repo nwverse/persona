@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,9 +26,11 @@ func newFixture(t *testing.T) *reviewFixture {
 }
 
 func (f *reviewFixture) host() Host {
-	return NewHost(func(_ context.Context, id string, guard func(book.Todo) bool, edit func(*book.Supervision) bool, _ ...db.TodoSupervisionGuard) (book.Supervision, bool, error) {
-		changed := id == f.parent.ID && guard(f.parent) && edit(f.parent.Supervision)
-		return *f.parent.Supervision.Clone(), changed, nil
+	return NewHost(func(_ context.Context, id string, w book.ReviewSlotWrite) (bool, error) {
+		if id != f.parent.ID {
+			return false, nil
+		}
+		return w.Apply(f.parent, f.parent.Supervision)
 	}, func(_ context.Context, id, mid, sid, cwd, agent, via string) error {
 		at := time.Now()
 		f.parent.Agents = append(f.parent.Agents, book.TodoAgent{MachineID: mid, SessionID: sid, Source: book.SourceReview, Via: via, ReleasedAt: &at})
@@ -141,15 +142,15 @@ func TestReviewCleansOnlyUnboundFreshSessions(t *testing.T) {
 			sid := "fresh"
 			switch failure {
 			case "bind":
-				update := h.update
+				write := h.write
 				count := 0
-				h.update = func(ctx context.Context, id string, guard func(book.Todo) bool, edit func(*book.Supervision) bool, g ...db.TodoSupervisionGuard) (book.Supervision, bool, error) {
+				h.write = func(ctx context.Context, id string, w book.ReviewSlotWrite) (bool, error) {
 					count++
 					if count == 2 {
 						cancel()
-						return book.Supervision{}, false, errors.New("write failed")
+						return false, errors.New("write failed")
 					}
-					return update(ctx, id, guard, edit, g...)
+					return write(ctx, id, w)
 				}
 			case "link":
 				f.failClose = true

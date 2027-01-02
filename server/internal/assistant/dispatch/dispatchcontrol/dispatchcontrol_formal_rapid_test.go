@@ -19,6 +19,9 @@ import (
 	"testing"
 
 	"fmt"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/dispatchcatalog"
@@ -27,8 +30,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
-	"strings"
-	"time"
 )
 
 type rapidTB interface {

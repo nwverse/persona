@@ -9,11 +9,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/eventstore"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -320,10 +321,17 @@ func (c *Component) forgetLocal(ctx context.Context, source string, archiveSourc
 	if err != nil {
 		return assistantwire.KBForgotten{}, err
 	}
-	if store, ok := c.host.Store().(interface {
+	type purgeRetainProgressStore interface {
 		DiscardKBPurgeRetainProgress(context.Context, string, []string) error
-	}); ok {
-		if err := store.DiscardKBPurgeRetainProgress(ctx, source, archiveSources); err != nil {
+	}
+	purgeStore, hasPurgeStore := c.host.Store().(purgeRetainProgressStore)
+	if !hasPurgeStore {
+		if es := eventstore.StoreOf(c.host.Store()); es != nil {
+			purgeStore, hasPurgeStore = es, true
+		}
+	}
+	if hasPurgeStore {
+		if err := purgeStore.DiscardKBPurgeRetainProgress(ctx, source, archiveSources); err != nil {
 			return assistantwire.KBForgotten{}, err
 		}
 	}

@@ -113,7 +113,7 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 
 		n.mu.Lock()
 		got := n.processes.Session(sid)
-		rec := n.recoveries().Of(sid)
+		rec := n.processes.Recoveries().Of(sid)
 		n.mu.Unlock()
 		if got != p || rec == nil {
 			t.Fatalf("process or recovery dropped during active recovery: proc=%v rec=%v", got != nil, rec != nil)
@@ -128,7 +128,7 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 		n.mu.Lock()
 		n.processes.Register(sid, "", p)
 		n.mu.Unlock()
-		leave := n.hookFlights.enter(sid)
+		leave := n.flow.EnterFlight(sid)
 		defer leave()
 
 		n.sweepAssistants()
@@ -165,7 +165,7 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 			return func() {}
 		}},
 		{name: "active hook flight", set: func(n *Node, p *nodeassistant.Process) func() {
-			return n.hookFlights.enter(p.ID())
+			return n.flow.EnterFlight(p.ID())
 		}},
 	} {
 		t.Run("compactIdle skips "+tc.name, func(t *testing.T) {
@@ -196,7 +196,7 @@ func TestStopLossSweepStopsTheCurrentOfTwoKeyedGenerations(t *testing.T) {
 		current := testProc(agentexec.ProcessStart{ID: id, Agent: "codex", Launcher: "codex-work"})
 		n.processes.Register(id, "proc-old", old)
 		n.processes.Register(id, "proc-new", current)
-		n.stopLoss.ApplySync(proto.StopLossSnapshot{Revision: 1, Directives: []proto.StopLossDirective{{
+		n.processes.StopLoss().ApplySync(proto.StopLossSnapshot{Revision: 1, Directives: []proto.StopLossDirective{{
 			ID: "sl-1", Scope: proto.StopLossScopeLauncher, Target: "codex-work",
 			Action: proto.StopLossActionCancel, State: proto.StopLossStateActive, Revision: 1,
 		}}})

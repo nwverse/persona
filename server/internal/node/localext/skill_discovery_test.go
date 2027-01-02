@@ -1,8 +1,11 @@
 package localext
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -166,6 +169,70 @@ func TestQueryCodexSkillsEmptyCwdSkipsRelativeExtraRoot(t *testing.T) {
 	if !strings.Contains(stdin2.String(), "skills/extraRoots/set") {
 		t.Fatalf("valid cwd did not register extraRoots: %s", stdin2.String())
 	}
+}
+
+type seqErrReader struct {
+	data []byte
+	err  error
+}
+
+func (r *seqErrReader) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestQueryCodexSkillsReaderErrors(t *testing.T) {
+	initReply := `{"jsonrpc":"2.0","id":1,"result":{}}` + "\n"
+
+	t.Run("io_error", func(t *testing.T) {
+		readErr := errors.New("boom read failure")
+		stdout := &seqErrReader{data: []byte(initReply), err: readErr}
+		var stdin bytes.Buffer
+		var out CodexSkillList
+		err := QueryCodexSkills(&stdin, stdout, "", map[string]any{"cwds": []string{}}, &out)
+		if !errors.Is(err, readErr) {
+			t.Fatalf("QueryCodexSkills error = %v, want wrapped %v", err, readErr)
+		}
+	})
+
+	t.Run("oversize_line", func(t *testing.T) {
+		stdout := io.MultiReader(
+			strings.NewReader(initReply),
+			bytes.NewReader(bytes.Repeat([]byte("a"), (4<<20)+1)),
+		)
+		var stdin bytes.Buffer
+		var out CodexSkillList
+		err := QueryCodexSkills(&stdin, stdout, "", map[string]any{"cwds": []string{}}, &out)
+		if !errors.Is(err, bufio.ErrTooLong) {
+			t.Fatalf("QueryCodexSkills error = %v, want wrapped %v", err, bufio.ErrTooLong)
+		}
+	})
+
+	t.Run("clean_eof", func(t *testing.T) {
+		stdout := strings.NewReader(initReply)
+		var stdin bytes.Buffer
+		var out CodexSkillList
+		err := QueryCodexSkills(&stdin, stdout, "", map[string]any{"cwds": []string{}}, &out)
+		if err == nil || err.Error() != "runtime skill catalog connection ended" {
+			t.Fatalf("QueryCodexSkills error = %v, want clean EOF error", err)
+		}
+	})
+
+	t.Run("partial_final_line", func(t *testing.T) {
+		stdout := strings.NewReader(initReply + `{"jsonrpc":"2.0","id":3,"result":{"data":[{"cwd":"/tmp/demo","skills":[]}]}}`)
+		var stdin bytes.Buffer
+		var out CodexSkillList
+		if err := QueryCodexSkills(&stdin, stdout, "", map[string]any{"cwds": []string{"/tmp/demo"}}, &out); err != nil {
+			t.Fatalf("QueryCodexSkills error = %v, want nil", err)
+		}
+		if len(out.Data) != 1 || out.Data[0].Cwd != "/tmp/demo" {
+			t.Fatalf("unexpected decoded out.Data: %+v", out.Data)
+		}
+	})
 }
 
 func TestSkillDiscoveryPathProperties(t *testing.T) {

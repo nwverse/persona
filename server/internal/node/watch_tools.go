@@ -9,11 +9,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexlivetools"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // One transient snapshot per watch. The rollout reader and SQLite stamp are used
@@ -28,17 +29,17 @@ type toolWatch struct {
 	sent    bool
 }
 
-func (n *Node) pumpTools(w *watch) {
+func (n *Node) PumpTools(w *stream.Watch[watchCLI]) {
 	path := ""
-	if w.f != nil {
-		path = w.f.Where()
+	if w.File() != nil {
+		path = w.File().Where()
 	}
 	rollout := strings.HasPrefix(filepath.Base(path), "rollout-") && filepath.Ext(path) == ".jsonl"
-	if (!rollout && !w.dbHistory) || !w.tools.reading.CompareAndSwap(false, true) {
+	if (!rollout && !w.Database()) || !w.Local().tools.reading.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
-		defer w.tools.reading.Store(false)
+		defer w.Local().tools.reading.Store(false)
 		var state proto.LiveToolState
 		var err error
 		var position codexdaemon.ActivityPosition
@@ -46,40 +47,40 @@ func (n *Node) pumpTools(w *watch) {
 		if !rollout && n.sessionScope == nil {
 			// History may come from the database while the active segment is still
 			// writing live call/output records. Prefer that segment when it exists.
-			if src, ok := n.codexPool.Source(w.id); ok && src.Path() != "" && fileExists(src.Path()) && !n.codexBlocked(w.id) && !n.ownedAssistantSource(w.id) {
+			if src, ok := n.codexPool.Source(w.ID()); ok && src.Path() != "" && fileExists(src.Path()) && !n.CodexBlocked(w.ID()) && !n.ownedAssistantSource(w.ID()) {
 				path, rollout = src.Path(), true
 			}
 		}
 		if rollout && n.scopedTranscriptAllows(path) {
-			w.tools.dbKey = ""
-			state, err = w.tools.reader.Read(path)
+			w.Local().tools.dbKey = ""
+			state, err = w.Local().tools.reader.Read(path)
 			if n.sessionScope == nil {
-				if src, ok := n.codexPool.Source(w.id); ok {
+				if src, ok := n.codexPool.Source(w.ID()); ok {
 					home = src.Home()
-					position = codexdaemon.ActivityPosition{Thread: src.Thread(), Turn: w.tools.reader.Turn(), After: w.tools.reader.LastModelActivity()}
+					position = codexdaemon.ActivityPosition{Thread: src.Thread(), Turn: w.Local().tools.reader.Turn(), After: w.Local().tools.reader.LastModelActivity()}
 				}
 			}
 		} else if n.sessionScope == nil {
-			if src, t, ok := n.codexAppHistoryChat(w.id); ok {
+			if src, t, ok := n.CodexAppHistoryChat(w.ID()); ok {
 				db := codexhistory.HistoryDBPath(src.Home(), codexNumberedDBGlob)
 				if db != "" {
 					key := db + "|" + t.ID + "|" + t.RolloutPath + "|" + fileStamp(db) + fileStamp(db+"-wal")
-					if key != w.tools.dbKey {
-						w.tools.dbState, err = storedLiveTools(w.ctx, db, t)
+					if key != w.Local().tools.dbKey {
+						w.Local().tools.dbState, err = storedLiveTools(w.Context(), db, t)
 						if err == nil {
-							w.tools.dbKey = key
+							w.Local().tools.dbKey = key
 						}
 					}
-					state = w.tools.dbState.LiveToolState
-					position = w.tools.dbState.position
+					state = w.Local().tools.dbState.LiveToolState
+					position = w.Local().tools.dbState.position
 					home = src.Home()
 				}
 			}
 		}
-		if err != nil || w.ctx.Err() != nil {
+		if err != nil || w.Context().Err() != nil {
 			return
 		}
-		w.tools.retry.Apply(w.ctx, codexdaemon.RetryPorts{
+		w.Local().tools.retry.Apply(w.Context(), codexdaemon.RetryPorts{
 			NumberedDB: func(home, prefix string) string {
 				return codexhistory.NumberedDB(home, prefix, codexNumberedDBGlob)
 			},
@@ -88,13 +89,13 @@ func (n *Node) pumpTools(w *watch) {
 			ValidID:   validID,
 		}, home, position, time.Now(), &state)
 		// An old read must not clear a replacement watch's snapshot.
-		mu := n.pushLock(w.id)
+		mu := n.output().Lock(w.ID())
 		mu.Lock()
 		defer mu.Unlock()
 		n.mu.Lock()
-		active := n.watchBook.ActiveMatchesOrWaiting(w.id, w)
+		active := n.watchBook.ActiveMatchesOrWaiting(w.ID(), w)
 		n.mu.Unlock()
-		if !active || w.ctx.Err() != nil || (w.tools.sent && (w.tools.last.Compacting == state.Compacting && w.tools.last.Active == state.Active && w.tools.last.Thinking == state.Thinking && w.tools.last.Summary == state.Summary && w.tools.last.RetryAttempt == state.RetryAttempt && w.tools.last.RetryMax == state.RetryMax && slices.Equal(w.tools.last.Tools, state.Tools))) {
+		if !active || w.Context().Err() != nil || (w.Local().tools.sent && (w.Local().tools.last.Compacting == state.Compacting && w.Local().tools.last.Active == state.Active && w.Local().tools.last.Thinking == state.Thinking && w.Local().tools.last.Summary == state.Summary && w.Local().tools.last.RetryAttempt == state.RetryAttempt && w.Local().tools.last.RetryMax == state.RetryMax && slices.Equal(w.Local().tools.last.Tools, state.Tools))) {
 			return
 		}
 		if state.Tools == nil {
@@ -104,14 +105,14 @@ func (n *Node) pumpTools(w *watch) {
 			if err := n.peer.Notify("session.live_tools", struct {
 				SessionID string `json:"session_id"`
 				proto.LiveToolState
-			}{w.id, state}); err != nil {
-				w.tools.dbKey = ""
+			}{w.ID(), state}); err != nil {
+				w.Local().tools.dbKey = ""
 				return
 			}
 		}
-		w.tools.sent = true
-		w.tools.last = state
-		w.tools.last.Tools = slices.Clone(state.Tools)
+		w.Local().tools.sent = true
+		w.Local().tools.last = state
+		w.Local().tools.last.Tools = slices.Clone(state.Tools)
 	}()
 }
 
@@ -129,7 +130,7 @@ func storedLiveTools(ctx context.Context, db string, thread appdb.Thread) (store
 	}
 	cte, err := codexhistory.TurnsSQL(filepath.Dir(db), codexhistory.Thread{
 		ID: thread.ID, Paginated: thread.Paginated, RolloutPath: thread.RolloutPath,
-	}, codexRolloutReader)
+	}, transcript.OpenRollout)
 	if err != nil {
 		return state, err
 	}
