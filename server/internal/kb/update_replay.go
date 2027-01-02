@@ -462,6 +462,14 @@ func (e *Engine) replayUserUpdate(kind, id string, update UserUpdate) (string, e
 				receipt.ProjectLinks = e.bindReplayProjectLinks(update)
 			}
 			if updateErr == nil {
+				target := id
+				if kind == KindProject {
+					target = receipt.ProjectTarget.Slug
+				}
+				// Before the receipt, so the same op_id still works once the edit is corrected or confirmed.
+				if err := e.Store.checkSummaryEdit(kind, target, update.Summary, update.ConfirmShrink); err != nil {
+					return "", err
+				}
 				if err := e.Store.saveInitialReplay(path, kind, id, update.Summary, &receipt); err != nil {
 					return "", fmt.Errorf("reserve op_id: %w", err)
 				}

@@ -242,6 +242,7 @@ cannot use this owner path.
 - Files and grep are natural for Claude Code: the assistant, AI twin and Agents in herdr need no new API; `rg keyword ~/.persona/data` searches directly.
 - People can read and edit directly too (an edited `summary.md` is treated as existing context on the next compression).
 - Every `summary.md` is capped at 14 KiB (14,336 UTF-8 bytes), because `kb_get` truncates the middle of larger files. An explicit `kb_update` that would exceed the cap is rejected with the current size and asks to keep only the current effective state, moving outdated or superseded history to `log.md` or a separate subdocument; automatic summaries are clipped at the boundary and marked instead of failing the background round. `log.md`, raw messages, minutes, transcripts and other files are not bounded by this cap.
+- An explicit `summary` replaces the whole `summary.md` and locks it against the automatic rewrite; progress belongs in `log` ("Replacing a summary" below).
 - Postgres holds only the index needed for sorting and filtering (`kb_entities`: type, name, importance, relevance, tags, path, updated time); it can be rebuilt from files if lost.
 - The full-text search index is files as well (`.search/` in the data directory, "Search index" below): worked out from the files, built again from them when it is lost, and gone when they go.
 - The manager keeps the decoded `meta.json` of chats and projects in memory (`kb/meta_cache.go`, #21982). An entry is
@@ -258,6 +259,7 @@ cannot use this owner path.
     messages/YYYY-MM-DD.md  # Full text, one file per day, appended to (imported history merged in); deleted after 365 days
     attachments/YYYY-MM-DD/ # Images, files; deleted after 30 days (per source: kb.attachment_days_by_source)
     summary.md              # Compressed context (AI-maintained, rolling updates)
+    .summary.prev.md        # The version the last explicit summary edit replaced ("Replacing a summary" below; not searched)
     .receipts.json          # Receipt baseline: live-ingestion source/chat message IDs and original times (not searched)
     .receipts.log           # Optional receipt deltas (not searched)
     retention.json          # Retention ledger baseline: rules for lines decided by a rule other than the chat's usual one (not searched)
@@ -269,6 +271,7 @@ cannot use this owner path.
   projects/<slug>/          # One directory per project
     meta.json               # Name, type (short requirement / long mission), status, members, related chats / docs / meetings / Agent directories
     summary.md              # Goal, current state, decisions with reasons/results/source times, next steps, risks, my role
+    .summary.prev.md        # The version the last explicit summary edit replaced ("Replacing a summary" below; not searched)
     log.md                  # Timeline: append an entry for each update (date · source · one line)
     memory.jsonl            # Typed worker outcomes, decisions with reasons, pitfalls, and lessons from accepted tasks (todos.md "Lessons from accepted tasks"); provenance/time/supersession (not searched)
     .topics.json            # How far the knowledge points curation read the timeline ("Topics"; bookkeeping, not searched; a chat has one too)
@@ -1600,7 +1603,7 @@ original update behavior.
 - People accept `status: active`, `ignored` (an account excluded from automatic person notes, summaries and new chat/project associations), or `self` (the owner, excluded from external participant rosters). Missing or empty metadata status retains normal active-contact behavior. In updates, omitted or empty status keeps the current value; use `active` to restore a contact. Other nonempty person statuses are rejected before changing fields or links.
 - Historical associations and summaries remain on disk; linked-entity rosters and project deduplication member counts omit ignored/self accounts without deleting those records. `kb.list` for people omits ignored accounts before ranking and pagination, so totals and offsets count only listed people; self accounts remain listed. Ignored accounts can still be explicitly read by ID with `kb.get` and corrected with `kb.update`. This does not synchronize `self` into the separate encrypted `kb.owner` record.
 - Manual writes lock fields touched by default, including person `note` and `status`, summaries, project descriptions and associations. Background writes reread current protected fields at write time so corrections made during a model call cannot be overwritten by stale objects.
-- `lock: false` adds no locks in this update, letting extensions choose continued background maintenance; it does not remove existing locks. Legacy `locked` tag protection remains effective.
+- `lock: false` adds no locks in this update, letting extensions choose continued background maintenance; it does not remove existing locks. Legacy `locked` tag protection remains effective. `summary_policy: "auto"` removes the lock on a summary ("Replacing a summary" below).
 - `remove_people`, `remove_chats`, `remove_projects`, `remove_aliases`, `remove_dirs` remove associations, project aliases or project code directories, not entities. A batch adds first then removes, so removal wins; existing reverse associations are removed too. `remove_aliases` and `remove_dirs` apply to projects. `dirs` entries are `<machine>:<path>` in the machine's own path syntax, stored cleaned (`kb/project_dirs.go`): an entry naming no directory is left out, and `remove_dirs` takes one off however it is written (a trailing slash, `C:/` for `C:\`, Windows case), on the machine it names only. Without a machine, `C:\code`, `c:\code` and `C:/code` are Windows paths, while `c:/code` is `/code` on a machine named `c`. The user's removals also keep that one link out of automatic writes ("Removed links" below).
 - Automatic deduplication skips manually protected projects and associations. Explicit merging retains existing merge precedence, updates locked reverse associations and concatenates both pinned values; the source remains a merged record with its original protected metadata readable.
 
@@ -1611,6 +1614,30 @@ For example, remove a project member while recording a confirmed fact:
 ```
 
 This is not a cross-file transaction and adds neither `If-Match` nor a revision log. Write failures return errors; do not automatically retry a failure as a new user confirmation.
+
+### Replacing a summary
+
+An explicit `summary` on a project or chat replaces the whole `summary.md` and locks it, so the automatic rewrite
+leaves it alone. A turn's progress belongs in `log`, which appends to the project's timeline
+(`kb/summary_replace.go`, #52592).
+
+- **Shrink check**: on the user's paths (`kb_update`, HTTP `PUT`), a summary that would drop most of a page of 1 KiB or
+  more is refused: under a quarter of its size, or under half of it with none of its `## ` sections left. The error
+  gives both sizes and, for a project, points to `log`. Send the same update with `confirm_shrink: true` to replace
+  the page anyway. An extension's `kb.update` cannot confirm, so this check does not apply to it.
+- **Refused for every writer**: text over the 14 KiB cap, and a write over a `summary.md` that is a link or not a
+  regular file. These checks and the shrink check run before anything is written, so a refused update leaves no lock,
+  log line or link, and its `op_id` can be used again.
+- **Previous version**: an explicit write, an extension's included, first saves the text it replaces as
+  `.summary.prev.md` beside `summary.md`. One version is kept, and each replacement overwrites it. Saving the same
+  text again and automatic rewrites leave it alone. Search, `kb_list`, `kb_get` and the apps never read it. It is sealed
+  like `summary.md` when a blob codec is configured, moves to the trash with its project, and is deleted when a source
+  the project used is forgotten.
+- **Restoring**: `kb_update` answers with the file's path. Send its text as `summary`, or copy the file over
+  `summary.md` on the hub machine (this also works when it is sealed).
+- **Back to automatic**: `summary_policy: "auto"` from the owner removes `summary` from `locked_fields`, whoever held it,
+  and marks a project for its next rewrite; add `refresh: true` to skip the cooldown. A chat's summary follows at its
+  next compression. With `summary` in the same call, the text is saved and left unlocked.
 
 ### Removed links (#10333)
 
@@ -1683,8 +1710,9 @@ To maintain the summary yourself, set `summary_policy` to `"off"` through the ow
 `needs_review: false` (`review_reason: "summary_off"`) without collecting uncovered evidence or cutoffs; switching
 back to `"auto"` restores coverage tracking. Project matching, links, milestones, worker memory and
 `retire_memory` keep working. You can still edit the summary directly. The project detail and `kb_get` show
-the override. Send `"auto"` or `""` to restore the default for future refreshes. Omitting the field leaves
-the setting unchanged. Existing field locks still apply.
+the override. Send `"auto"` or `""` to restore the default for future refreshes, which also unlocks a summary an
+explicit edit locked ("Replacing a summary" above). Omitting the field leaves the setting unchanged. Other field
+locks still apply.
 
 When the authoritative knowledge lives elsewhere, set `project_mode: "reference-only"` through the owner's HTTP PUT
 or `kb_update`. Add external HTTP(S) pointers with `source_urls`, alongside a name, aliases or routing fields.
@@ -1730,8 +1758,8 @@ Every write path (`kb.update`, HTTP `PUT`, the assistant's `kb_update`) takes on
 | topics | `name`, `note`, `aliases` / `remove_aliases` (`summary` is refused: it is written from the points); organizing edits in a call of their own ("Organizing topics") |
 | recordings | `projects` / `remove_projects` |
 
-The user's paths (HTTP `PUT`, `kb_update`) also take `lock_lists` and the kind's `allow_*` lists ("Removed links" above).
-For projects the owner can also send `project_mode`, `summary_policy` and `source_urls` ("Project freshness and reference-only sources").
+The user's paths (HTTP `PUT`, `kb_update`) also take `lock_lists` and the kind's `allow_*` lists ("Removed links" above), and for projects and chats `confirm_shrink` ("Replacing a summary" above).
+For projects the owner can also send `project_mode`, `summary_policy` and `source_urls` ("Project freshness and reference-only sources"). For chats the owner can send `summary_policy: "auto"`, which unlocks the summary ("Replacing a summary" above); `"off"` is reported as not saved.
 These settings are unavailable to extensions. `one_line` has no public write field. Unknown keys are rejected.
 
 A person's `summary` and `log` used to be dropped without a word (and `summary` was even locked, for nothing): summary.md is written from what is known of the person. What an extension knows of them goes in its `profile`.

@@ -65,9 +65,9 @@ func validateProjectCreate(u UserUpdate) error {
 	if u.MergeInto != "" || u.Unmerge {
 		return errors.New("kb_update: project create=true cannot be combined with merge_into or unmerge")
 	}
-	if u.Log != "" || u.Source != "" || u.Summary != "" || u.Refresh || u.RepublishSummary ||
+	if u.Log != "" || u.Source != "" || u.Summary != "" || u.ConfirmShrink || u.Refresh || u.RepublishSummary ||
 		u.AckTimelineThrough != nil || u.AckTimelineHash != "" || len(u.RetireMemory) > 0 {
-		return errors.New("kb_update: project create=true cannot be combined with log, summary, refresh, or timeline operations")
+		return errors.New("kb_update: project create=true cannot be combined with log, summary, confirm_shrink, refresh, or timeline operations")
 	}
 	if u.Chats != nil || u.People != nil || u.Projects != nil ||
 		u.RemoveChats != nil || u.RemovePeople != nil || u.RemoveProjects != nil || u.RemoveAliases != nil || u.RemoveDirs != nil ||

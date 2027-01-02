@@ -1,6 +1,6 @@
 {
   "name": "kb_update",
-  "description": "dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).",
+  "description": "summary replaces page, locks auto-rewrite (policy auto unlocks); progress: log. dirs machine:path. (Un)merge alone. User-only: parent (\"\"=root), milestones, sources (replaces), mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -57,7 +57,7 @@
       },
       "ack_timeline_through": {
         "type": "integer",
-        "description": "reviewed timeline_end; with ack_timeline_hash"
+        "description": "reviewed timeline_end"
       },
       "ack_timeline_hash": {
         "type": "string"
@@ -87,8 +87,7 @@
             "type": "string"
           },
           "target": {
-            "type": "string",
-            "format": "date"
+            "type": "string"
           },
           "state": {
             "type": "string",
@@ -131,8 +130,7 @@
         "type": "array",
         "items": {
           "type": "string"
-        },
-        "description": "replace"
+        }
       },
       "status": {
         "type": "string",
@@ -175,6 +173,9 @@
       },
       "summary": {
         "type": "string"
+      },
+      "confirm_shrink": {
+        "type": "boolean"
       },
       "log": {
         "type": "string"
@@ -241,12 +242,8 @@
       },
       "retire_memory": {
         "type": "array",
-        "maxItems": 10,
         "items": {
           "type": "object",
-          "required": [
-            "id"
-          ],
           "properties": {
             "id": {
               "type": "string"

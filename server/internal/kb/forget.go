@@ -248,6 +248,10 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 		if err := e.Store.dropLogLines(p.Slug, names); err != nil {
 			return out, err
 		}
+		// Unlike summary.md, the version an explicit edit replaced is never rewritten, so what was forgotten would stay in it.
+		if err := removeForgottenFile(e.Store.path(KindProject, p.Slug, previousSummaryFile)); err != nil {
+			return out, err
+		}
 		if purge {
 			if err := e.invalidateProjectDerivatives(p, unindex); err != nil {
 				return out, err

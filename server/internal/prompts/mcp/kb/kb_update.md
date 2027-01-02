@@ -1,4 +1,4 @@
-dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (""=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).{{template "shared/mcp_language" .}}
+summary replaces page, locks auto-rewrite (policy auto unlocks); progress: log. dirs machine:path. (Un)merge alone. User-only: parent (""=root), milestones, sources (replaces), mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -31,7 +31,7 @@ dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (""=root), m
     },
     "ack_timeline_through": {
       "type": "integer",
-      "description": "reviewed timeline_end; with ack_timeline_hash"
+      "description": "reviewed timeline_end"
     },
     "ack_timeline_hash": {
       "type": "string"
@@ -56,7 +56,7 @@ dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (""=root), m
       "properties": {
         "id": { "type": "string" },
         "title": { "type": "string" },
-        "target": { "type": "string", "format": "date" },
+        "target": { "type": "string" },
         "state": { "type": "string", "enum": ["open", "accepted", "not_accepted"] },
         "remove": { "type": "boolean" }
       }
@@ -76,8 +76,7 @@ dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (""=root), m
     },
     "source_urls": {
       "type": "array",
-      "items": { "type": "string" },
-      "description": "replace"
+      "items": { "type": "string" }
     },
     "status": {
       "type": "string",
@@ -101,6 +100,9 @@ dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (""=root), m
     },
     "summary": {
       "type": "string"
+    },
+    "confirm_shrink": {
+      "type": "boolean"
     },
     "log": {
       "type": "string"
@@ -147,10 +149,8 @@ dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (""=root), m
     },
     "retire_memory": {
       "type": "array",
-      "maxItems": 10,
       "items": {
         "type": "object",
-        "required": ["id"],
         "properties": {
           "id": { "type": "string" },
           "reason": { "type": "string" }
