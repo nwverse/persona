@@ -607,6 +607,16 @@ var movedClusters = []struct {
 		"ActivateStopLossDirective", "ClearStopLossDirective", "ExpireStopLossDirectives",
 		"ActiveStopLossSnapshot", "ListStopLossDirectives",
 	}},
+	// Conversation-start deduplication receipt persistence (#34788, #53509): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/startops/startopstore", []string{"assistant_start_ops.go"}, []string{
+		"AssistantStartOpState", "AssistantStartOpPending", "AssistantStartOpDone",
+		"AssistantStartOpFailed", "AssistantStartOpUnknown", "ParseAssistantStartOpState",
+		"AssistantStartOp",
+		"BeginAssistantStartOp", "BindAssistantStartTarget", "FinishAssistantStartOp",
+		"ForgetAssistantStartOp", "ReconcileAssistantStartOp", "DeleteExpiredAssistantStartOp",
+		"RecoverAssistantStartOps", "CleanupAssistantStartOps",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",
