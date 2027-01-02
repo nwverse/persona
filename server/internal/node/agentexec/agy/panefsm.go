@@ -41,11 +41,11 @@ type paneFSMDeps struct {
 	// Conversation resolves the active parent conversation (n.agyConversation).
 	Conversation func(id, pane string) string
 	// Look and Settle are the two ends of a look at a pane's reports: what they mean is read on disk in between.
-	Look   func(id, pane string) (look panes.AgyLook, known string, ok bool)
-	Settle func(id, pane string, look panes.AgyLook, next panes.AgyBinding) panes.AgySettled
-	// ReconcileReports runs the off-lock panebind reconciliation via the
-	// node's environment (subagent disk probes, brain opener).
-	ReconcileReports func(rep panebind.RawReports, bound panebind.Binding, cleared map[string]bool) (panebind.Binding, string, bool)
+	Look          func(id, pane string) (look panes.AgyLook, known string, ok bool)
+	Settle        func(id, pane string, look panes.AgyLook, next panes.AgyBinding) panes.AgySettled
+	SettleAllowed func(id, pane string, look panes.AgyLook, next panes.AgyBinding, allowedOthers map[string]bool) panes.AgySettled
+	// BindEnv builds the off-lock panebind probing environment for pane ("" for raw pane-less probes).
+	BindEnv func(pane string) panebind.Env
 
 	// RootFor maps a conversation to its brain root directory.
 	RootFor func(conversation string) string
@@ -411,18 +411,48 @@ func PaneResolveEchoBase(d paneFSMDeps, id, pane string) paneEchoBase {
 
 // PaneConversation resolves the pane's active parent agy conversation while
 // ignoring built-in subagent conversation IDs reported via inherited
-// HERDR_PANE_ID hooks (#13336, #32816).
+// HERDR_PANE_ID hooks (#13336, #32816), except when the pane's foreground agy
+// process owns the active kernel FLOCK on presence/<id>.lock (#53515).
 func PaneConversation(d paneFSMDeps, id, pane string) string {
+	settle := func(look panes.AgyLook, next panes.AgyBinding, allowedOthers map[string]bool) panes.AgySettled {
+		if d.SettleAllowed != nil {
+			return d.SettleAllowed(id, pane, look, next, allowedOthers)
+		}
+		return d.Settle(id, pane, look, next)
+	}
 	for range 3 {
 		look, known, ok := d.Look(id, pane)
 		if !ok || known != "" {
 			return known
 		}
+		paneEnv := d.BindEnv(pane)
+		allowShared := func(otherPane, conv string) bool {
+			dir := d.RootFor(conv)
+			return paneEnv.AllowSharedRaw(dir, conv,
+				paneEnv.IsDirectForeground(dir, conv),
+				d.BindEnv(otherPane).IsDirectForeground(dir, conv))
+		}
+		contested := look.Contested()
+		if len(contested) > 0 && !allSharedRawAllowed(allowShared, contested) {
+			settle(look, panes.AgyBinding{}, nil)
+			return ""
+		}
 		bound := look.Bound()
-		next, result, keepBound := d.ReconcileReports(rawReports(look.Pair()),
+		next, result, keepBound := paneEnv.ReconcileReports(rawReports(look.Pair()),
 			panebind.NewBinding(bound.Conversation(), bound.Verified(), rawReports(bound.VerifiedFor())), look.Cleared())
 		verifiedFor := panes.NewAgyPair(next.VerifiedFor().Herdr(), next.VerifiedFor().Hook())
-		switch d.Settle(id, pane, look, panes.NewAgyBinding(next.Conversation(), next.Verified(), verifiedFor)) {
+		var allowedOthers map[string]bool
+		if next.Conversation() != "" {
+			for _, other := range contested[next.Conversation()] {
+				if allowShared(other, next.Conversation()) {
+					if allowedOthers == nil {
+						allowedOthers = map[string]bool{}
+					}
+					allowedOthers[other] = true
+				}
+			}
+		}
+		switch settle(look, panes.NewAgyBinding(next.Conversation(), next.Verified(), verifiedFor), allowedOthers) {
 		case panes.AgyTaken:
 			return result
 		case panes.AgyLeft:
@@ -434,6 +464,17 @@ func PaneConversation(d paneFSMDeps, id, pane string) string {
 		}
 	}
 	return ""
+}
+
+func allSharedRawAllowed(allow func(otherPane, conversation string) bool, contested map[string][]string) bool {
+	for conv, others := range contested {
+		for _, other := range others {
+			if !allow(other, conv) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func rawReports(p panes.AgyPair) panebind.RawReports {

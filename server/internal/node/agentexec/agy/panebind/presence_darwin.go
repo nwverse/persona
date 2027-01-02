@@ -90,3 +90,39 @@ func PresenceLockStates(paths []string) []LockState {
 	}
 	return states
 }
+
+// PresenceLockOwnedByPIDs reports whether path holds an active kernel lock
+// owned by any process in pids, without taking flock or falling back to open
+// brain directories (#53515).
+func PresenceLockOwnedByPIDs(ctx context.Context, path string, pids []int) bool {
+	return PresenceLockOwnedByPIDsWithLsof(ctx, path, pids, runLsofDefault)
+}
+
+// PresenceLockOwnedByPIDsWithLsof is PresenceLockOwnedByPIDs with an injectable
+// lsof runner for deterministic tests.
+func PresenceLockOwnedByPIDsWithLsof(
+	ctx context.Context,
+	path string,
+	pids []int,
+	run func(context.Context, ...string) ([]byte, int, error),
+) bool {
+	if path == "" || len(pids) == 0 {
+		return false
+	}
+	if PresenceLockState(path) != LockHeld {
+		return false
+	}
+	info, _ := PresenceFile(path)
+	if info == nil {
+		return false
+	}
+	for _, pid := range pids {
+		if pid <= 0 || ctx.Err() != nil {
+			continue
+		}
+		if files, ok := OpenFilesWithLsof(ctx, pid, run); ok && filesHaveSameLock(files, path, info) {
+			return true
+		}
+	}
+	return false
+}

@@ -179,8 +179,8 @@ func (n *Node) hooksOrchDeps() agy.HooksOrchDeps {
 	}
 
 	d.Cleared = func(pane string) map[string]bool { return n.panes.View().AgyClearedSet(pane) }
-	d.SubagentOfCleared = func(conversation string, unchecked map[string]bool) bool {
-		return n.agyBindEnv(n.agyRootKnownFor).IsSubagentOfCleared(conversation, unchecked)
+	d.SubagentOfCleared = func(pane, conversation string, unchecked map[string]bool) bool {
+		return n.agyBindEnv(pane, n.agyRootKnownFor).IsSubagentOfCleared(conversation, unchecked)
 	}
 	d.Sweep = func(enabled bool, agyDataRoot string) {
 		runtimeextras.SweepStaleAgyMCPAliasDirsFor(enabled, agyDataRoot, n.logf)
@@ -246,7 +246,7 @@ func (n *Node) agyHookKind(req sockRequest) map[string]any {
 	}
 	v := n.panes.View()
 	prevAtProbe, boundAtProbe := v.AgyReport(req.Pane).Conversation(), v.AgyBound(req.Pane).Conversation()
-	probe := n.agyBindEnv(n.agyRootKnownFor).InspectHookSubagent(identity.Conversation, boundAtProbe, prevAtProbe)
+	probe := n.agyBindEnv(req.Pane, n.agyRootKnownFor).InspectHookSubagent(identity.Conversation, boundAtProbe, prevAtProbe)
 	report := panes.NewAgyReport(identity.Conversation, identity.TranscriptPath, identity.Event, time.Now()).
 		WithTurn(rep.PromptDigest, rep.InvocationSteps, rep.Settled).
 		WithProcess(nodeclient.AgyLoopbackAddr(rep.LoopbackAddr), rep.PID)

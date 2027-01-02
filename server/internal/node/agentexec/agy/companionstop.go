@@ -26,8 +26,9 @@ type companionStopDeps struct {
 	Look func(conversation string) ([]CompanionAgentRow, []CompanionHookReport)
 
 	RootFor               func(conversation string) string
-	ProbeConversation     func(dir, id string) panebind.TranscriptKind
-	ResolveSubagentParent func(dir, id string) string
+	BindEnv               func(pane string) panebind.Env
+	ProbeConversation     func(pane, dir, id string) panebind.TranscriptKind
+	ResolveSubagentParent func(pane, dir, id string) string
 	ConversationID        func(id string) (string, bool)
 	PresenceProbe         func(path string) panebind.LockState
 
@@ -169,12 +170,55 @@ func CompanionAttributedPanes(d CompanionStopDeps, conversation string) (map[str
 		}
 	}
 
+	envs := map[string]panebind.Env{}
+	envFor := func(pane string) panebind.Env {
+		if env, ok := envs[pane]; ok {
+			return env
+		}
+		env := d.BindEnv(pane)
+		envs[pane] = env
+		return env
+	}
+	probed := map[string]panebind.TranscriptKind{}
+	probe := func(pane, dir, id string) panebind.TranscriptKind {
+		key := pane + "\x00" + id
+		if k, ok := probed[key]; ok {
+			return k
+		}
+		var k panebind.TranscriptKind
+		switch {
+		case d.ProbeConversation != nil:
+			k = d.ProbeConversation(pane, dir, id)
+		case d.BindEnv != nil:
+			k = envFor(pane).ProbeConversation(dir, id)
+		default:
+			k = panebind.TranscriptMissing
+		}
+		probed[key] = k
+		return k
+	}
+	resolveParent := func(pane, dir, id string) string {
+		switch {
+		case d.ResolveSubagentParent != nil:
+			return d.ResolveSubagentParent(pane, dir, id)
+		case d.BindEnv != nil:
+			return envFor(pane).ResolveSubagentParent(dir, id)
+		default:
+			return ""
+		}
+	}
+
 	attributed := map[string]string{} // pane -> its node.agents row id ("" when unplaced)
 	for pane, c := range panes {
 		yes := c.bound == conversation
 		if !yes && !c.cleared {
 			for _, r := range c.raw {
-				if r == conversation {
+				if r != conversation {
+					continue
+				}
+				// A raw report of a built-in subagent belongs to its owning parent
+				// unless this pane owns its foreground presence FLOCK (#53515).
+				if probe(pane, d.RootFor(r), r) != panebind.TranscriptSubagent {
 					yes = true
 					break
 				}
@@ -186,9 +230,9 @@ func CompanionAttributedPanes(d CompanionStopDeps, conversation string) (map[str
 					continue
 				}
 				dir := d.RootFor(r)
-				switch d.ProbeConversation(dir, r) {
+				switch probe(pane, dir, r) {
 				case panebind.TranscriptSubagent:
-					if d.ResolveSubagentParent(dir, r) == conversation {
+					if resolveParent(pane, dir, r) == conversation {
 						yes = true
 					}
 				case panebind.TranscriptUnreadable:

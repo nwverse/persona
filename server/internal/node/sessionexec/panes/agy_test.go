@@ -211,3 +211,39 @@ func TestAgyReportsOfContestedPanes(t *testing.T) {
 		}
 	}
 }
+
+func TestLookAgyResolvableAndSettleAgyAllowed(t *testing.T) {
+	const paneA, paneB, paneC = "w1:p1", "w1:p2", "w1:p3"
+	b := agyBook(map[string]string{paneA: agyConvA, paneB: agyConvA})
+
+	// Shared raw conversation is surfaced in look.Contested() rather than failing before off-lock check.
+	lookB, knownB, okB := b.LookAgyResolvable("row-"+paneB, paneB)
+	if !okB || knownB != "" {
+		t.Fatalf("LookAgyResolvable(paneB) = (known=%q, ok=%v), want ok with empty known", knownB, okB)
+	}
+	if got := lookB.Contested()[agyConvA]; len(got) != 1 || got[0] != paneA {
+		t.Fatalf("lookB.Contested() = %v, want [%s]", lookB.Contested(), paneA)
+	}
+
+	// Settling without allowing paneA stays contested; allowing paneA settles cleanly.
+	nextB := NewAgyBinding(agyConvA, true, lookB.Pair())
+	if got := b.SettleAgyAllowed("row-"+paneB, paneB, lookB, nextB, nil); got != AgyContested {
+		t.Fatalf("SettleAgyAllowed without allowlist = %v, want AgyContested", got)
+	}
+	if got := b.SettleAgyAllowed("row-"+paneB, paneB, lookB, nextB, map[string]bool{paneA: true}); got != AgyTaken {
+		t.Fatalf("SettleAgyAllowed with paneA allowed = %v, want AgyTaken", got)
+	}
+	if got := b.View().AgyBound(paneB).Conversation(); got != agyConvA {
+		t.Fatalf("paneB bound = %q, want %q", got, agyConvA)
+	}
+
+	// If a third pane starts reporting agyConvA between Look and Settle, SettleAgyAllowed must return AgyStale.
+	lookA, _, okA := b.LookAgyResolvable("row-"+paneA, paneA)
+	if !okA {
+		t.Fatal("LookAgyResolvable(paneA) failed")
+	}
+	b.edit().acceptAnswer(agyHost(host.Orca, map[string]string{paneC: agyConvA}))
+	if got := b.SettleAgyAllowed("row-"+paneA, paneA, lookA, NewAgyBinding(agyConvB, true, lookA.Pair()), nil); got != AgyStale {
+		t.Fatalf("SettleAgyAllowed after third pane appeared = %v, want AgyStale", got)
+	}
+}

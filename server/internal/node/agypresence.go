@@ -44,6 +44,20 @@ const (
 // system the node cannot look into). A variable so tests can stand in for the platform probe.
 var agyPresenceOf = panebind.PresenceLocks
 
+func (n *Node) agyPanePIDs(ctx context.Context, pane string) []int {
+	if n != nil && n.hosts != nil {
+		if pids, err := n.paneProcesses(ctx, pane); err == nil && len(pids) > 0 {
+			return pids
+		}
+	}
+	if n != nil {
+		if pid := n.panes.View().AgyForegroundPID(pane); pid > 0 {
+			return []int{pid}
+		}
+	}
+	return nil
+}
+
 func defaultAgyPresenceLockProbe(path string) agyLockState {
 	return panebind.ResolveLockState(path, panebind.PresenceLockState, func() (map[string][]int, bool) {
 		return panebind.CachedBrainOpen(agyBrainOpen)
@@ -216,22 +230,6 @@ func agyPresenceHeldWith(dir, conversation string, companionOwns func(writtenAt,
 	return panebind.HeldWith(dir, conversation, agyTranscriptPath, agyFullTranscriptPath, agyPresenceNow(),
 		agyPresenceLockProbe, companionOwns)
 }
-
-// agyWorkEntryLocked returns the registry's turn entry for conversation, creating it. Callers hold b.mu.
-
-// agyWorkBegin records an in-flight driving call to the Antigravity companion for session id; the returned finish func
-// must be called with the call's error (and for session.interrupt, whether the companion reported settled: true).
-
-// agyWorkDelta records live streaming output from the Antigravity companion's own turn.
-
-// agyWorkObserveSessionsLocked updates active companion turns from a runtime.sessions list. Callers hold b.mu.
-
-// agyWorkRemoveConnLocked clears active turns owned by a disconnecting companion connection. Callers hold b.mu.
-
-// agyCompanionOwnsWrite reports whether a transcript write at writtenAt is attributable to the companion's own active
-// turn or its settling export window.
-
-// agyTurnActive reports whether the node currently has an in-flight or unsettled companion driving call for id.
 
 // codeAgyInTerminal refuses a call that would drive a conversation an agy in a terminal has open.
 const codeAgyInTerminal = "agy_in_terminal"

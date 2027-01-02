@@ -31,3 +31,6 @@ func PresenceLockStates(paths []string) []LockState {
 	}
 	return states
 }
+
+// PresenceLockOwnedByPIDs fails closed on platforms without an active kernel lock owner probe.
+func PresenceLockOwnedByPIDs(context.Context, string, []int) bool { return false }

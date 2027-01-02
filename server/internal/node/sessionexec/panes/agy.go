@@ -157,6 +157,21 @@ func (s *state) AgyReports() iter.Seq2[string, AgyReport] { return maps.All(s.ag
 // AgyBound is the conversation last accepted for pane.
 func (s *state) AgyBound(pane string) AgyBinding { return s.agyBound[pane] }
 
+// AgyForegroundPID returns the cached foreground PID recorded on a live or host-reported agent in pane.
+func (s *state) AgyForegroundPID(pane string) int {
+	for _, a := range s.Agents() {
+		if a.PaneID == pane && a.ForegroundPID > 0 {
+			return a.ForegroundPID
+		}
+	}
+	for a := range s.HostAgents() {
+		if a.PaneID == pane && a.ForegroundPID > 0 {
+			return a.ForegroundPID
+		}
+	}
+	return 0
+}
+
 // AgyJudged is what a hook's report was judged against, on disk and without the lock.
 type AgyJudged struct {
 	seen    string
@@ -315,26 +330,36 @@ func (p AgyPair) Names(conversation string) bool {
 // AgyClaimedElsewhere says whether another pane than pane is reported in conversation. Two reports of one pane that
 // differ both count: neither conversation is given out while its owner is contested.
 func (s *state) AgyClaimedElsewhere(pane, conversation string) bool {
+	return len(s.agyClaimantsElsewhere(pane, conversation)) > 0
+}
+
+// agyClaimantsElsewhere returns the distinct other panes currently reporting conversation.
+func (s *state) agyClaimantsElsewhere(pane, conversation string) []string {
+	if conversation == "" {
+		return nil
+	}
+	var others []string
 	for _, rows := range s.hostAgy {
 		for _, row := range rows {
-			if row.pane != pane && s.AgyReported(row).Names(conversation) {
-				return true
+			if row.pane != pane && s.AgyReported(row).Names(conversation) && !slices.Contains(others, row.pane) {
+				others = append(others, row.pane)
 			}
 		}
 	}
-	return false
+	return others
 }
 
-// AgyReportsOf is the pair reported for pane, whose live row is id. ok is false without a report, when the hosts do not
-// list the pane exactly once with this very pair, and when another pane is reported in either conversation.
-func (s *state) AgyReportsOf(id, pane string) (pair AgyPair, ok bool) {
+// agyReportsWithContested reads the pair reported for pane (whose live row is id) and returns any
+// other panes reporting the same raw herdr or hook conversation so off-lock reconciliation can
+// distinguish genuine cross-pane conflict from a directly foregrounded subagent (#53515).
+func (s *state) agyReportsWithContested(id, pane string) (pair AgyPair, contested map[string][]string, ok bool) {
 	row, ok := s.agyLive[id]
 	if !ok || row.pane != pane {
-		return AgyPair{}, false
+		return AgyPair{}, nil, false
 	}
 	pair = s.AgyReported(row)
 	if pair == (AgyPair{}) {
-		return AgyPair{}, false
+		return AgyPair{}, nil, false
 	}
 	listed, alike := 0, 0
 	for _, rows := range s.hostRows {
@@ -351,8 +376,30 @@ func (s *state) AgyReportsOf(id, pane string) (pair AgyPair, ok bool) {
 			}
 		}
 	}
-	if listed != 1 || alike != 1 || pair.herdr != "" && s.AgyClaimedElsewhere(pane, pair.herdr) ||
-		pair.hook != "" && s.AgyClaimedElsewhere(pane, pair.hook) {
+	if listed != 1 || alike != 1 {
+		return AgyPair{}, nil, false
+	}
+	if pair.herdr != "" {
+		if others := s.agyClaimantsElsewhere(pane, pair.herdr); len(others) > 0 {
+			contested = map[string][]string{pair.herdr: others}
+		}
+	}
+	if pair.hook != "" && pair.hook != pair.herdr {
+		if others := s.agyClaimantsElsewhere(pane, pair.hook); len(others) > 0 {
+			if contested == nil {
+				contested = map[string][]string{}
+			}
+			contested[pair.hook] = others
+		}
+	}
+	return pair, contested, true
+}
+
+// AgyReportsOf is the pair reported for pane, whose live row is id. ok is false without a report, when the hosts do not
+// list the pane exactly once with this very pair, and when another pane is reported in either conversation.
+func (s *state) AgyReportsOf(id, pane string) (pair AgyPair, ok bool) {
+	pair, contested, ok := s.agyReportsWithContested(id, pane)
+	if !ok || len(contested) > 0 {
 		return AgyPair{}, false
 	}
 	return pair, true
@@ -361,9 +408,10 @@ func (s *state) AgyReportsOf(id, pane string) (pair AgyPair, ok bool) {
 // AgyLook is what the book has of an Antigravity pane at one moment. Which conversation the reports mean is looked up on
 // disk, without the lock, and SettleAgy then takes the answer only if the look still holds.
 type AgyLook struct {
-	pair    AgyPair
-	bound   AgyBinding
-	cleared map[string]bool
+	pair      AgyPair
+	bound     AgyBinding
+	cleared   map[string]bool
+	contested map[string][]string
 }
 
 // Pair is the reports to look up.
@@ -374,6 +422,9 @@ func (l AgyLook) Bound() AgyBinding { return l.bound }
 
 // Cleared are the conversations left behind in the pane. The reader does not change it.
 func (l AgyLook) Cleared() map[string]bool { return l.cleared }
+
+// Contested maps any raw reported conversation in Pair to the other panes also reporting it.
+func (l AgyLook) Contested() map[string][]string { return l.contested }
 
 // LookAgy is the look at pane, whose live row is id. Without usable reports the pane's binding ends and ok is false.
 // known is the conversation when the binding already answers for these reports.
@@ -395,6 +446,32 @@ func (b *PaneBook) LookAgy(id, pane string) (look AgyLook, known string, ok bool
 		known = bound.conversation
 	}
 	return AgyLook{pair: pair, bound: bound, cleared: now.AgyClearedSet(pane)}, known, true
+}
+
+// LookAgyResolvable is LookAgy while deferring raw cross-pane report collisions to the off-lock
+// reconciler so a pane running a subagent directly (with its own foreground FLOCK) is not blocked
+// by another pane's stale subagent report (#53515).
+func (b *PaneBook) LookAgyResolvable(id, pane string) (look AgyLook, known string, ok bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.view()
+	pair, contested, ok := now.agyReportsWithContested(id, pane)
+	bound := now.agyBound[pane]
+	if !ok {
+		if bound != (AgyBinding{}) {
+			b.edit().bindAgy(pane, AgyBinding{})
+		}
+		return AgyLook{}, "", false
+	}
+	if len(contested) == 0 && bound != (AgyBinding{}) && now.AgyClaimedElsewhere(pane, bound.conversation) {
+		bound = AgyBinding{}
+		b.edit().bindAgy(pane, bound)
+	}
+	if len(contested) == 0 && bound.verified && bound.conversation != "" && !now.AgyCleared(pane, bound.conversation) &&
+		(bound.verifiedFor == pair || pair.only(bound.conversation)) {
+		known = bound.conversation
+	}
+	return AgyLook{pair: pair, bound: bound, cleared: now.AgyClearedSet(pane), contested: contested}, known, true
 }
 
 // bindAgy has pane bound to bound, the zero value for none.
@@ -424,11 +501,26 @@ var (
 // SettleAgy makes next the binding of pane, as look led to it. A conversation cleared since makes the look stale, for
 // next may be a subagent of it.
 func (b *PaneBook) SettleAgy(id, pane string, look AgyLook, next AgyBinding) AgySettled {
+	return b.SettleAgyAllowed(id, pane, look, next, nil)
+}
+
+// SettleAgyAllowed is SettleAgy while ignoring other panes in allowedOthers that off-lock
+// reconciliation proved are only stale subagent reports of next.conversation (#53515).
+func (b *PaneBook) SettleAgyAllowed(id, pane string, look AgyLook, next AgyBinding, allowedOthers map[string]bool) AgySettled {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.view()
-	if pair, ok := now.AgyReportsOf(id, pane); !ok || pair != look.pair {
+	pair, contested, ok := now.agyReportsWithContested(id, pane)
+	if !ok || pair != look.pair {
 		return AgyStale
+	}
+	for conv, others := range contested {
+		prev := look.contested[conv]
+		for _, other := range others {
+			if !slices.Contains(prev, other) {
+				return AgyStale
+			}
+		}
 	}
 	if now.AgyCleared(pane, next.conversation) {
 		b.edit().bindAgy(pane, AgyBinding{})
@@ -443,9 +535,11 @@ func (b *PaneBook) SettleAgy(id, pane string, look AgyLook, next AgyBinding) Agy
 			return AgyStale
 		}
 	}
-	if now.AgyClaimedElsewhere(pane, next.conversation) {
-		b.edit().bindAgy(pane, AgyBinding{})
-		return AgyContested
+	for _, other := range now.agyClaimantsElsewhere(pane, next.conversation) {
+		if !allowedOthers[other] {
+			b.edit().bindAgy(pane, AgyBinding{})
+			return AgyContested
+		}
 	}
 	b.edit().bindAgy(pane, next)
 	return AgyTaken

@@ -161,9 +161,10 @@ type resolvedReport struct {
 
 // Env supplies host lookups needed for disk probing without coupling this library to Node state.
 type Env struct {
-	rootFor         func(conversation string) string
-	parentSubagents func(dir, parent string) (hasInvoke bool, children map[string]bool)
-	openBrain       func(dir, id string) (*os.Root, error)
+	rootFor          func(conversation string) string
+	parentSubagents  func(dir, parent string) (hasInvoke bool, children map[string]bool)
+	openBrain        func(dir, id string) (*os.Root, error)
+	directForeground func(dir, conversation string) bool
 }
 
 // NewEnv builds a probing environment from host callbacks.
@@ -173,6 +174,42 @@ func NewEnv(
 	openBrain func(dir, id string) (*os.Root, error),
 ) Env {
 	return Env{rootFor: rootFor, parentSubagents: parentSubagents, openBrain: openBrain}
+}
+
+// WithDirectForeground returns a copy of e that treats conversations whose
+// presence/<id>.lock holds an active kernel FLOCK owned by the pane's foreground
+// agy process as standalone foreground conversations instead of subagents (#53515).
+func (e Env) WithDirectForeground(fn func(dir, conversation string) bool) Env {
+	e.directForeground = fn
+	return e
+}
+
+func (e Env) isDirectForeground(dir, conversation string) bool {
+	if e.directForeground == nil || conversation == "" {
+		return false
+	}
+	resolved := cmp.Or(dir, e.dirFor(conversation, ""))
+	if resolved == "" {
+		return false
+	}
+	return e.directForeground(resolved, conversation)
+}
+
+// IsDirectForeground reports whether conversation under dir has an active foreground presence lock
+// owned by the pane associated with e (#53515).
+func (e Env) IsDirectForeground(dir, conversation string) bool {
+	return e.isDirectForeground(dir, conversation)
+}
+
+// AllowSharedRaw reports whether a raw report of conversation shared by two panes is non-contesting:
+// the conversation is a built-in subagent on disk, and exactly one of the two panes directly owns
+// its foreground presence FLOCK (#53515).
+func (e Env) AllowSharedRaw(dir, conversation string, paneDirect, otherDirect bool) bool {
+	if dir == "" || conversation == "" || paneDirect == otherDirect {
+		return false
+	}
+	e.directForeground = nil
+	return e.ProbeConversation(dir, conversation) == TranscriptSubagent
 }
 
 func (e Env) dirFor(conversation, fallback string) string {
@@ -304,8 +341,11 @@ func (e Env) ProbeConversationWithSender(dir, conversation string) (TranscriptKi
 	kind, sender := ProbeTranscriptFile(root, TranscriptPath)
 	if kind == TranscriptMissing || kind == TranscriptEmpty {
 		if full, fullSender := ProbeTranscriptFile(root, FullTranscriptPath); full == TranscriptSubagent || full == TranscriptNormal {
-			return full, fullSender
+			kind, sender = full, fullSender
 		}
+	}
+	if kind == TranscriptSubagent && e.isDirectForeground(dir, conversation) {
+		return TranscriptNormal, ""
 	}
 	return kind, sender
 }
@@ -345,7 +385,11 @@ func (e Env) IsSubagentOfCleared(candidate string, cleared map[string]bool) bool
 	if hasFoldKey(cleared, candidate) {
 		return true
 	}
-	kind, sender := e.ProbeConversationWithSender(e.dirFor(candidate, ""), candidate)
+	dir := e.dirFor(candidate, "")
+	if e.isDirectForeground(dir, candidate) {
+		return false
+	}
+	kind, sender := e.ProbeConversationWithSender(dir, candidate)
 	if kind == TranscriptSubagent {
 		seen := map[string]bool{strings.ToLower(candidate): true}
 		cur := candidate
@@ -384,6 +428,16 @@ func (e Env) ClassifyCandidate(dir, parent, candidate string) CandidateDecision 
 	if kind == TranscriptSubagent {
 		return CandidateSubagent
 	}
+	if e.isDirectForeground(dir, candidate) {
+		switch kind {
+		case TranscriptNormal:
+			return CandidateNormal
+		case TranscriptEmpty, TranscriptUnreadable:
+			return CandidatePending
+		default:
+			return CandidateUnverified
+		}
+	}
 	hasInvoke, children := e.parentInfo(e.dirFor(parent, dir), parent)
 	if hasFoldKey(children, candidate) {
 		return CandidateSubagent
@@ -409,6 +463,9 @@ func (e Env) IsChildOfParent(parent, candidate string) bool {
 		return false
 	}
 	dir := e.dirFor(candidate, "")
+	if e.isDirectForeground(dir, candidate) {
+		return false
+	}
 	kind, sender := e.ProbeConversationWithSender(dir, candidate)
 	if kind == TranscriptSubagent {
 		if resolved := e.ResolveSubagentParent(dir, candidate); resolved != "" {
@@ -559,6 +616,9 @@ func (e Env) ReconcileReports(rep RawReports, bound Binding, cleared map[string]
 // resolves its parent conversation (and whether prevAtProbe was itself a subagent written during a launch race).
 func (e Env) InspectHookSubagent(conversation, boundAtProbe, prevAtProbe string) HookProbe {
 	dir := e.dirFor(conversation, "")
+	if e.isDirectForeground(dir, conversation) {
+		return HookProbe{}
+	}
 	kind, _ := e.ProbeConversationWithSender(dir, conversation)
 	probe := HookProbe{isSubagent: kind == TranscriptSubagent}
 	if probe.isSubagent {

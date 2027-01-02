@@ -306,35 +306,146 @@ func LocksHeld(data []byte) map[LockFile]bool {
 	return held
 }
 
+// LockHoldersForFile returns the owning PIDs of held FLOCK WRITE locks matching target in a /proc/locks snapshot.
+func LockHoldersForFile(data []byte, target LockFile) []int {
+	var pids []int
+	for _, raw := range bytes.Split(data, []byte{'\n'}) {
+		if file, pid, ok := LockedFileWithPID(raw); ok && file == target {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
 // LockedFile parses one /proc/locks line; ok is false for any other line.
 func LockedFile(raw []byte) (LockFile, bool) {
+	file, _, ok := LockedFileWithPID(raw)
+	return file, ok
+}
+
+// LockedFileWithPID parses one /proc/locks line for a held FLOCK WRITE lock,
+// returning the file identity and owning PID. Waiter lines and non-FLOCK/non-WRITE
+// entries return ok=false.
+func LockedFileWithPID(raw []byte) (LockFile, int, bool) {
 	fields := strings.Fields(string(raw))
 	// Linux fs/locks.c:
 	//   "<id>: FLOCK ADVISORY WRITE <pid> <major_hex>:<minor_hex>:<ino_dec> <start> <end>"
 	// Waiter lines insert "->" as fields[1], so checking fields[1] == "FLOCK" skips them.
 	if len(fields) < 8 {
-		return LockFile{}, false
+		return LockFile{}, 0, false
 	}
 	if !strings.HasSuffix(fields[0], ":") || fields[1] != "FLOCK" || fields[3] != "WRITE" {
-		return LockFile{}, false
+		return LockFile{}, 0, false
 	}
 	if _, err := strconv.ParseUint(strings.TrimSuffix(fields[0], ":"), 10, 64); err != nil {
-		return LockFile{}, false
+		return LockFile{}, 0, false
 	}
-	if _, err := strconv.ParseInt(fields[4], 10, 64); err != nil {
-		return LockFile{}, false
+	pid, err := strconv.ParseInt(fields[4], 10, 64)
+	if err != nil {
+		return LockFile{}, 0, false
 	}
 	parts := strings.Split(fields[5], ":")
 	if len(parts) != 3 {
-		return LockFile{}, false
+		return LockFile{}, 0, false
 	}
 	maj, err1 := strconv.ParseUint(parts[0], 16, 32)
 	min, err2 := strconv.ParseUint(parts[1], 16, 32)
 	inode, err3 := strconv.ParseUint(parts[2], 10, 64)
 	if err1 != nil || err2 != nil || err3 != nil {
-		return LockFile{}, false
+		return LockFile{}, 0, false
 	}
-	return LockFile{Major: uint32(maj), Minor: uint32(min), Ino: inode}, true
+	return LockFile{Major: uint32(maj), Minor: uint32(min), Ino: inode}, int(pid), true
+}
+
+// filesHaveSameLock reports whether any open file path in files refers to the
+// exact presence lock file at lockPath (matching cleaned paths or os.SameFile
+// so symlinks such as /home -> /data or /var -> /private/var resolve cleanly).
+func filesHaveSameLock(files []string, lockPath string, target os.FileInfo) bool {
+	base := filepath.Base(lockPath)
+	cleanTarget := filepath.Clean(lockPath)
+	for _, f := range files {
+		if filepath.Base(f) != base {
+			continue
+		}
+		if filepath.Clean(f) == cleanTarget {
+			return true
+		}
+		if target != nil {
+			if fi, err := os.Stat(f); err == nil && os.SameFile(target, fi) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// DirectForegroundLookup returns a memoized predicate reporting whether a conversation under dir
+// currently holds an active kernel FLOCK on presence/<id>.lock owned by pane's foreground agy
+// process (#53515). When fastLockCheck is true, lock files not in LockHeld return false before
+// querying panePIDs.
+func DirectForegroundLookup(
+	pane string,
+	panePIDs func(context.Context, string) []int,
+	owned func(context.Context, string, []int) bool,
+	fastLockCheck bool,
+) func(dir, conversation string) bool {
+	if pane == "" || panePIDs == nil || owned == nil {
+		return nil
+	}
+	var (
+		mu         sync.Mutex
+		pidsLoaded bool
+		pids       []int
+		results    map[string]bool
+	)
+	return func(dir, conversation string) bool {
+		if dir == "" || conversation == "" {
+			return false
+		}
+		lockPath := filepath.Join(dir, "presence", strings.ToLower(conversation)+".lock")
+		mu.Lock()
+		if cached, ok := results[lockPath]; ok {
+			mu.Unlock()
+			return cached
+		}
+		mu.Unlock()
+
+		if fastLockCheck && PresenceLockState(lockPath) != LockHeld {
+			mu.Lock()
+			if results == nil {
+				results = map[string]bool{}
+			}
+			results[lockPath] = false
+			mu.Unlock()
+			return false
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), ProbeTimeout)
+		defer cancel()
+
+		mu.Lock()
+		loaded, fgPIDs := pidsLoaded, pids
+		mu.Unlock()
+		if !loaded {
+			fgPIDs = panePIDs(ctx, pane)
+			mu.Lock()
+			if !pidsLoaded {
+				pids, pidsLoaded = fgPIDs, true
+			} else {
+				fgPIDs = pids
+			}
+			mu.Unlock()
+		}
+
+		isOwned := len(fgPIDs) > 0 && owned(ctx, lockPath, fgPIDs)
+		mu.Lock()
+		if results == nil {
+			results = map[string]bool{}
+		}
+		results[lockPath] = isOwned
+		mu.Unlock()
+		return isOwned
+	}
 }
 
 // transcriptWrittenAt returns the latest mtime across a conversation's exported

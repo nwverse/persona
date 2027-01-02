@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"syscall"
 
@@ -108,4 +109,71 @@ func PresenceLockStatesAt(paths []string, procLocksPath string) []LockState {
 		}
 	}
 	return states
+}
+
+// PresenceLockOwnedByPIDs reports whether path holds an active kernel FLOCK WRITE
+// lock in /proc/locks owned by any process in pids, without taking flock or
+// falling back to open brain directories (#53515).
+func PresenceLockOwnedByPIDs(ctx context.Context, path string, pids []int) bool {
+	return PresenceLockOwnedByPIDsAt(ctx, path, DefaultProcLocksPath, pids, OpenFiles)
+}
+
+// PresenceLockOwnedByPIDsAt is PresenceLockOwnedByPIDs with injectable procLocksPath
+// and open-file reader for deterministic tests.
+func PresenceLockOwnedByPIDsAt(
+	ctx context.Context,
+	path, procLocksPath string,
+	pids []int,
+	openFiles func(context.Context, int) ([]string, bool),
+) bool {
+	if path == "" || len(pids) == 0 {
+		return false
+	}
+	info, _ := PresenceFile(path)
+	if info == nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	data, err := os.ReadFile(procLocksPath)
+	if err != nil {
+		return false
+	}
+	target := LockFile{
+		Major: unix.Major(uint64(st.Dev)),
+		Minor: unix.Minor(uint64(st.Dev)),
+		Ino:   uint64(st.Ino),
+	}
+	holders := LockHoldersForFile(data, target)
+	if len(holders) == 0 {
+		return false
+	}
+	hasUnknownOwner := false
+	for _, holder := range holders {
+		if holder <= 0 {
+			hasUnknownOwner = true
+			continue
+		}
+		if slices.Contains(pids, holder) {
+			return true
+		}
+	}
+	// Only fall back to open-FD matching when /proc/locks cannot identify a
+	// positive holder PID (e.g. -1 for an inherited FLOCK whose creator exited);
+	// when /proc/locks names a different positive holder, a stale open FD in
+	// another pane must never claim ownership (#53515).
+	if !hasUnknownOwner || openFiles == nil {
+		return false
+	}
+	for _, pid := range pids {
+		if pid <= 0 || ctx.Err() != nil {
+			continue
+		}
+		if files, ok := openFiles(ctx, pid); ok && filesHaveSameLock(files, path, info) {
+			return true
+		}
+	}
+	return false
 }

@@ -73,3 +73,32 @@ func TestAgyPresenceScanSupportedDarwin(t *testing.T) {
 		t.Fatal("presence scans should be supported on macOS")
 	}
 }
+
+func TestPresenceLockOwnedByPIDsDarwin(t *testing.T) {
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "presence", migPbTestID+".lock")
+	runLsof := func(_ context.Context, args ...string) ([]byte, int, error) {
+		if slices.Equal(args, []string{"-n", "-P", "-p", "2002", "-Fn"}) {
+			return []byte("p2002\nf4\nn" + lockPath + "\n"), 0, nil
+		}
+		if slices.Equal(args, []string{"-n", "-P", "-p", "1001", "-Fn"}) {
+			return []byte("p1001\nf4\nn" + filepath.Join(dir, "brain", migPbTestID) + "\n"), 0, nil
+		}
+		return nil, 1, nil
+	}
+
+	if panebind.PresenceLockOwnedByPIDsWithLsof(t.Context(), lockPath, []int{2002}, runLsof) {
+		t.Fatal("missing lock file reported as owned")
+	}
+	release := presenceLockFile(t, dir, migPbTestID)
+	if !panebind.PresenceLockOwnedByPIDsWithLsof(t.Context(), lockPath, []int{2002}, runLsof) {
+		t.Fatal("held lock open by PID 2002 reported as unowned")
+	}
+	if panebind.PresenceLockOwnedByPIDsWithLsof(t.Context(), lockPath, []int{1001}, runLsof) {
+		t.Fatal("PID 1001 with only brain directory falsely reported as lock owner")
+	}
+	release()
+	if panebind.PresenceLockOwnedByPIDsWithLsof(t.Context(), lockPath, []int{2002}, runLsof) {
+		t.Fatal("released lock file still reported as owned")
+	}
+}

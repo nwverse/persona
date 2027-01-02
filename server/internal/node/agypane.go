@@ -38,21 +38,11 @@ type agyParentSubagentInfo struct {
 	children  map[string]bool
 }
 
-func (n *Node) agyBindEnv(rootFor func(string) string) panebind.Env {
-	return panebind.NewEnv(
-		rootFor,
-		func(dir, parent string) (bool, map[string]bool) {
-			info := n.agyParentSubagents(dir, parent)
-			return info.hasInvoke, info.children
-		},
-		agyBrain,
-	)
-}
-
-// agyIsSubagentOfCleared reports whether candidate is a subagent of any cleared parent conversation.
-// Callers must NOT hold n.mu (may probe transcripts on disk).
-func (n *Node) agyIsSubagentOfCleared(candidate string, cleared map[string]bool) bool {
-	return n.agyBindEnv(n.agyRootFor).IsSubagentOfCleared(candidate, cleared)
+func (n *Node) agyBindEnv(pane string, rootFor func(string) string) panebind.Env {
+	return panebind.NewEnv(rootFor, func(dir, parent string) (bool, map[string]bool) {
+		info := n.agyParentSubagents(dir, parent)
+		return info.hasInvoke, info.children
+	}, agyBrain).WithDirectForeground(panebind.DirectForegroundLookup(pane, n.agyPanePIDs, panebind.PresenceLockOwnedByPIDs, true))
 }
 
 // agyReported is the conversation the pane's agy row has been reported in, by herdr's integration or by Persona's own hook
@@ -90,27 +80,17 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 			if id != otherSession(host.Agent{Agent: agyAgent, PaneID: pane}) {
 				id = "" // another row than the pane's own does not speak for it
 			}
-			return n.panes.LookAgy(id, pane)
+			return n.panes.LookAgyResolvable(id, pane)
 		},
 		Settle: func(id, pane string, look panes.AgyLook, next panes.AgyBinding) panes.AgySettled {
-			n.mu.Lock() // a clear ends the binding and the alias under it too: neither comes back alone
-			defer n.mu.Unlock()
-			settled := n.panes.SettleAgy(id, pane, look, next)
-			if settled == panes.AgyTaken && next.Conversation() != "" {
-				if n.agyShown == nil {
-					n.agyShown = make(map[string]agyShown)
-				}
-				n.agyShown[id] = panebind.NewShownPane(next.Conversation(), time.Now())
-			}
-			return settled
+			return n.settleAgyPane(id, pane, look, next, nil)
 		},
-		ReconcileReports: func(rep panebind.RawReports, bound panebind.Binding, cleared map[string]bool) (panebind.Binding, string, bool) {
-			return n.agyBindEnv(n.agyRootFor).ReconcileReports(rep, bound, cleared)
-		},
-		RootFor:      n.agyRootFor,
-		Brain:        agyBrain,
-		Read:         n.agyRead,
-		StepsHistory: agyStepsHistory,
+		SettleAllowed: n.settleAgyPane,
+		BindEnv:       func(pane string) panebind.Env { return n.agyBindEnv(pane, n.agyRootFor) },
+		RootFor:       n.agyRootFor,
+		Brain:         agyBrain,
+		Read:          n.agyRead,
+		StepsHistory:  agyStepsHistory,
 
 		EchoItems: n.agyEchoItems,
 
@@ -189,6 +169,19 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 // built-in subagent conversation IDs reported via inherited HERDR_PANE_ID hooks (#13336, #32816).
 func (n *Node) agyConversation(id, pane string) string {
 	return agy.PaneConversation(n.paneFSMDeps(), id, pane)
+}
+
+func (n *Node) settleAgyPane(id, pane string, look panes.AgyLook, next panes.AgyBinding, allowed map[string]bool) panes.AgySettled {
+	n.mu.Lock() // a clear ends the binding and the alias under it too: neither comes back alone
+	defer n.mu.Unlock()
+	settled := n.panes.SettleAgyAllowed(id, pane, look, next, allowed)
+	if settled == panes.AgyTaken && next.Conversation() != "" {
+		if n.agyShown == nil {
+			n.agyShown = make(map[string]agyShown)
+		}
+		n.agyShown[id] = panebind.NewShownPane(next.Conversation(), time.Now())
+	}
+	return settled
 }
 
 type agyWatch struct {

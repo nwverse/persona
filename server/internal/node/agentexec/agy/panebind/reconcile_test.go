@@ -393,3 +393,91 @@ func TestInspectAndDecideSubagentHook(t *testing.T) {
 		t.Fatalf("sender-less subagent probe = %+v, want parent %s", probeNoSender, parentID)
 	}
 }
+
+func TestDirectForegroundSubagentOverride(t *testing.T) {
+	const (
+		parentID = "11111111-8888-4444-8555-666666666660"
+		subID    = "aaaaaaaa-8888-4444-8555-666666666661"
+		nestedID = "bbbbbbbb-8888-4444-8555-666666666662"
+	)
+	root := t.TempDir()
+	writeTestTranscript(t, root, parentID, TranscriptPath, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Parent task"}`+"\n")
+	writeTestTranscript(t, root, subID, TranscriptPath, fmt.Sprintf(`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=%s"}`+"\n", parentID))
+	writeTestTranscript(t, root, nestedID, TranscriptPath, fmt.Sprintf(`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=%s"}`+"\n", subID))
+
+	baseEnv := NewEnv(
+		func(string) string { return root },
+		func(_, parent string) (bool, map[string]bool) {
+			if parent == parentID {
+				return true, map[string]bool{subID: true}
+			}
+			if parent == subID {
+				return true, map[string]bool{nestedID: true}
+			}
+			return false, nil
+		},
+		openTestBrain,
+	)
+
+	// Pane B directly owns the foreground presence FLOCK for subID; Pane A does not.
+	paneBEnv := baseEnv.WithDirectForeground(func(dir, conv string) bool {
+		return dir == root && conv == subID
+	})
+	paneAEnv := baseEnv.WithDirectForeground(func(string, string) bool { return false })
+
+	// 1. ProbeConversationWithSender treats direct foreground subID as TranscriptNormal on Pane B,
+	// while keeping it TranscriptSubagent(sender=parentID) on Pane A.
+	if kind, sender := paneBEnv.ProbeConversationWithSender(root, subID); kind != TranscriptNormal || sender != "" {
+		t.Fatalf("paneB ProbeConversationWithSender(subID) = (%v, %q), want (TranscriptNormal, \"\")", kind, sender)
+	}
+	if kind, sender := paneAEnv.ProbeConversationWithSender(root, subID); kind != TranscriptSubagent || sender != parentID {
+		t.Fatalf("paneA ProbeConversationWithSender(subID) = (%v, %q), want (TranscriptSubagent, %q)", kind, sender, parentID)
+	}
+
+	// 2. ReconcileReports: Pane B binds to subID both cold and when switching from parentID;
+	// Pane A still resolves subID back to parentID with VerifiedFor caching (#32816).
+	for _, b := range []Binding{{}, NewBinding(parentID, true, RawReports{})} {
+		rep := NewRawReports(subID, "")
+		next, result, keep := paneBEnv.ReconcileReports(rep, b, nil)
+		if result != subID || keep || !next.Verified() || next.VerifiedFor() != rep {
+			t.Fatalf("paneB ReconcileReports(bound=%+v) = (%+v, %q, keep=%v), want verified %q", b, next, result, keep, subID)
+		}
+	}
+	staleRep := NewRawReports(subID, parentID)
+	nextA, resultA, _ := paneAEnv.ReconcileReports(staleRep, NewBinding(parentID, true, RawReports{}), nil)
+	if resultA != parentID || !nextA.Verified() || nextA.VerifiedFor() != staleRep {
+		t.Fatalf("paneA ReconcileReports(stale subID) = (%+v, %q), want verified %q", nextA, resultA, parentID)
+	}
+
+	// 3. Hook inspection: Pane B accepts subID hook as HookNormal; Pane A drops/seeds parentID.
+	if act, _ := DecideSubagentHook(paneBEnv.InspectHookSubagent(subID, "", ""), subID, "", ""); act != HookNormal {
+		t.Fatalf("paneB hook for direct subID = %v, want HookNormal", act)
+	}
+	if act, p := DecideSubagentHook(paneAEnv.InspectHookSubagent(subID, "", ""), subID, "", ""); act != HookSeedParent || p != parentID {
+		t.Fatalf("paneA hook for background subID = (%v, %q), want HookSeedParent(%q)", act, p, parentID)
+	}
+
+	// 4. Nested child subagent of directly-foregrounded subID resolves to subID (not grandparent parentID).
+	if got := paneBEnv.ResolveSubagentParent(root, nestedID); got != subID {
+		t.Fatalf("paneB ResolveSubagentParent(nestedID) = %q, want %q", got, subID)
+	}
+	if act, p := DecideSubagentHook(paneBEnv.InspectHookSubagent(nestedID, "", ""), nestedID, "", ""); act != HookSeedParent || p != subID {
+		t.Fatalf("paneB cold nested subagent hook = (%v, %q), want HookSeedParent(%q)", act, p, subID)
+	}
+
+	// 5. Cleared checks: clearing parentID does not suppress directly-foregrounded subID (or its nested child),
+	// whereas clearing subID itself still suppresses subID and Pane A still treats subID as cleared.
+	clearedParent := map[string]bool{parentID: true}
+	if paneBEnv.IsSubagentOfCleared(subID, clearedParent) {
+		t.Fatal("paneB direct foreground subID falsely suppressed by cleared parentID")
+	}
+	if paneBEnv.IsSubagentOfCleared(nestedID, clearedParent) {
+		t.Fatal("paneB nested child of direct foreground subID falsely suppressed by cleared parentID")
+	}
+	if !paneBEnv.IsSubagentOfCleared(subID, map[string]bool{subID: true}) {
+		t.Fatal("paneB direct foreground subID must still be suppressed when subID itself is cleared")
+	}
+	if !paneAEnv.IsSubagentOfCleared(subID, clearedParent) {
+		t.Fatal("paneA background subID must remain suppressed when parentID is cleared")
+	}
+}
