@@ -191,15 +191,35 @@ func TestQueuedMessageOfUnknownOriginStaysOnTheSegment(t *testing.T) {
 	}
 }
 
-// The wake for a reaction takes its launcher as a relayed message does, also from the queue.
-func TestQueuedReactionWakeStaysOnTheSegment(t *testing.T) {
-	r := newQueuedPinRig(t, "claude", "claude", "", assistantwire.ModelDirectionPin{DirectionID: "chat", Provider: "launcher.claude-work", Model: "claude-pinned"}, false, true)
-	r.store = &reactedStore{switchHealthMemStore: r.mem}
-	r.start()
-	startServiceLoops(t, r.relayRig)
-	r.settle(t, "the wake leaves the queue", func() bool { return r.sentWith("Owner reacted") != nil })
-	if p := r.sentWith("Owner reacted"); p["launcher"] != "claude" || p["model"] != "" {
-		t.Fatalf("it runs on %v with model %v, want the segment's claude", p["launcher"], p["model"])
+// The wake for a reaction takes its launcher as a relayed message does, sent directly or from the queue: the segment's, and
+// the pin only once the segment's was deleted.
+func TestReactionWakeRunsWhereARelayDoes(t *testing.T) {
+	pin := assistantwire.ModelDirectionPin{DirectionID: "chat", Provider: "launcher.claude-work", Model: "claude-pinned", Effort: "high"}
+	for name, tc := range map[string]struct {
+		launcher        string // the active segment's
+		pin             assistantwire.ModelDirectionPin
+		want, wantModel string
+	}{
+		"the segment's launcher runs":                {launcher: "claude", pin: pin, want: "claude"},
+		"the segment's launcher was deleted":         {launcher: "gw", pin: pin, want: "claude-work", wantModel: "claude-pinned"},
+		"the segment's launcher was deleted, no pin": {launcher: "gw", want: "claude"}, // the default
+	} {
+		for how, queued := range map[string]bool{"sent directly": false, "from the queue": true} {
+			t.Run(name+", "+how, func(t *testing.T) {
+				r := newQueuedPinRig(t, tc.launcher, "claude", "", tc.pin, false, queued) // a segment's first input always waits
+				r.store = &reactedStore{switchHealthMemStore: r.mem}
+				r.start()
+				startServiceLoops(t, r.relayRig)
+				r.settle(t, "the computer is sent the wake", func() bool { return r.sentWith("Owner reacted") != nil })
+				p := r.sentWith("Owner reacted")
+				if model, _ := p["model"].(string); p["launcher"] != tc.want || model != tc.wantModel || p["session_id"] != "active" {
+					t.Fatalf("it runs on %v with model %q in %v, want %s with %q in the active segment", p["launcher"], model, p["session_id"], tc.want, tc.wantModel)
+				}
+				if _, leaked := p[models.NamedModelParam]; leaked {
+					t.Fatalf("the computer was sent the manager's own mark: %v", p)
+				}
+			})
+		}
 	}
 }
 

@@ -614,7 +614,7 @@ func (s *Service) reactions() agentdelivery.Reactions {
 		},
 		Silent: func(ctx context.Context, m, id string) { s.conversationAttention().TrackReaction(ctx, m, id) },
 		Prepare: func(ctx context.Context, m, id string, p map[string]any) error {
-			return s.models().ApplyRelay(ctx, m, id, s.conversationModelPurpose(ctx, m, id), false, s.supervisionRoleOf(ctx, id).IsLeader(), p)
+			return s.models().Relay(ctx, m, id, s.conversationModelPurpose(ctx, m, id), false, s.supervisionRoleOf(ctx, id).IsLeader(), p, s.resolveLogicalSendModel)
 		},
 	}
 }
