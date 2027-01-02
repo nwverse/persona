@@ -54,7 +54,7 @@ export function coreGlanceState(task: CoreGlanceTask, facts: CoreGlanceFacts): G
     case "working":
       switch (task.working?.reason) {
         case "starting":
-          return { kind: "starting", since: task.working?.since };
+          return { kind: "starting", since: task.working?.since, hooksReview: task.working?.on === "hooks_review" || undefined };
         case "background":
           return { kind: "background" };
         case "reviewing":

@@ -257,13 +257,22 @@ func (n Starter) Launch(ctx context.Context, launch host.Launcher, cwd, launcher
 			return nil, n.UnknownOutcome
 		}
 		owner := n.Review.Owner(ctx)
-		var cancel context.CancelFunc
-		ctx, cancel = codexstart.ReviewContext(ctx, n.Peer, owner != nil && owner.Live())
+		caller := sessionexec.StartCallerFrom(ctx)
+		reviewCtx, cancel := codexstart.ReviewContext(ctx, n.Peer, owner != nil && owner.Live(), caller.ReplyBy())
 		defer cancel()
 		p := codexstart.ReviewPorts{Host: h, Created: created, Session: anchor, RawThread: id, CardID: randHex(16), Wait: n.opening(pane, "").Wait(StartPoll, StartWait),
-			Ask: n.Review.Ask, Connected: n.Review.Connected,
+			Ask: n.Review.Ask, Connected: n.Review.Connected, Todo: caller.Todo(),
 			Owners: func() map[string]string { return n.Holders().Owner }, MatchesThread: n.Review.MatchesThread}
-		id, err = review.Wait(ctx, p, cwd, filePrompt, began)
+		id, err = review.Wait(reviewCtx, p, cwd, filePrompt, began)
+		if err != nil && reviewCtx.Err() != nil {
+			// The review's own deadline ended it: the screen, the cleanup and the reply still need their reserve, or
+			// a failed tab close would drop the hooks_review reason from the refusal (StartFailure).
+			var stop context.CancelFunc
+			ctx, stop = context.WithTimeout(context.WithoutCancel(ctx), codexstart.ReviewReplyReserve)
+			defer stop()
+		} else {
+			ctx = reviewCtx
+		}
 		if err != nil && review.Uncertain(filePrompt != "") {
 			keep = true
 			return nil, failure(proto.CodeStartOutcomeUnknown, i18n.T(i18n.From(ctx), "node-codex-start.review_unknown"), map[string]string{"delivered": sessionexec.DeliveredUnknown})

@@ -292,21 +292,28 @@ public nonisolated struct CoreTaskWorking: Codable, Hashable, Sendable {
     /// Since when: when the Agent began starting or went to the background, or when its report came in for review.
     /// Absent while it runs (what it last did is its session's own activity) and when nothing says.
     public var since: String?
+    /// What a starting task waits on, as the To-dos view's starting line says it (its on argument): hooks_review
+    /// while its computer waits for the owner to review Codex's hooks. Absent otherwise; a client that does not know
+    /// the value says the plain starting state.
+    public var on: String?
 
-    public init(reason: CoreTaskWorkingReason = .unknown(""), since: String? = nil) {
+    public init(reason: CoreTaskWorkingReason = .unknown(""), since: String? = nil, on: String? = nil) {
         self.reason = reason
         self.since = since
+        self.on = on
     }
 
     enum CodingKeys: String, CodingKey {
         case reason
         case since
+        case on
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.reason = try c.decode(CoreTaskWorkingReason.self, forKey: .reason)
         self.since = try c.decodeIfPresent(String.self, forKey: .since)
+        self.on = try c.decodeIfPresent(String.self, forKey: .on)
     }
 }
 

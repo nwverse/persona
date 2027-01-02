@@ -7,6 +7,7 @@
   "prerequisite": "waiting for “{title}”",
   "prerequisite_more": "waiting for “{title}” and others, {count} in all",
   "starting": "Starting the Agent…",
+  "starting_hooks_review": "Waiting for you to review the Codex hooks",
   "working": "Working",
   "step": "step {step} of {steps}",
   "quiet": "Working · quiet for {age}",

@@ -688,7 +688,7 @@ func (s *Service) todoFactsWithRuns(ctx context.Context, list []listedTodo, loc 
 		linked := todobook.HasParkInteractionLink(t.Supervision)
 		t.Agents = s.taskRunLinks(ctx, t.Agents)
 		facts[i] = projectionFacts(*t, runs.sessions, loc)
-		facts[i].StartInFlight, facts[i].HasDismissedAgents = inFlight[t.ID], dismissed[i]
+		facts[i].StartInFlight, facts[i].HasDismissedAgents, facts[i].StartHooksReviewAt = inFlight[t.ID], dismissed[i], s.tasks.starts.HooksReviewSince(t.ID)
 		s.markOutsideCloseBlocker(ctx, &facts[i], t.Todo)
 		if t.DoneAt != nil && t.StartError == "" {
 			continue

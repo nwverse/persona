@@ -639,14 +639,14 @@ func (r *reading) canonicalWork(p *placement) {
 	case "waiting_agent_input":
 		p.Reason, p.Line = assistantwire.TodoReasonPersonaWorking, line(assistantwire.TodoLineKeyPersonaWorking)
 	case "queued":
-		p.Reason, p.Line = assistantwire.TodoReasonStarting, line(assistantwire.TodoLineKeyStarting)
-		p.Since = utc(cmp.Or(f.StartQueuedAt, f.UpdatedAt))
+		p.Reason = assistantwire.TodoReasonStarting
+		p.Line, p.Since = r.startingLine()
 	case "idle", "running", "waiting_owner":
 		if externalRunActive(f) {
 			r.externalRunWorkLine(p)
 		} else if f.StartInFlight && !r.localRunActive() {
-			p.Reason, p.Line = assistantwire.TodoReasonStarting, line(assistantwire.TodoLineKeyStarting)
-			p.Since = utc(cmp.Or(f.StartQueuedAt, f.UpdatedAt))
+			p.Reason = assistantwire.TodoReasonStarting
+			p.Line, p.Since = r.startingLine()
 		} else if i := slices.IndexFunc(r.runs, func(rn run) bool { return rn.found }); i >= 0 {
 			rn := r.runs[i]
 			p.Line = line(assistantwire.TodoLineKeyWorking, "run", rn.title(), "text", cmp.Or(rn.s.Activity, firstLine(rn.s.LastText)))

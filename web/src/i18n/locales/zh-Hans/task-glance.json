@@ -7,6 +7,7 @@
   "prerequisite": "等「{title}」完成",
   "prerequisite_more": "等「{title}」等 {count} 个任务完成",
   "starting": "正在启动 Agent…",
+  "starting_hooks_review": "等你审阅 Codex 的 hooks",
   "working": "正在做",
   "step": "第 {step} / {steps} 步",
   "quiet": "正在做 · {age}没有动静",

@@ -337,7 +337,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	// them on a card or reuse them in another approval flow.
 	loop, write, read, externalRead := dispatchcap.NativeClaims(ix)
 	planSelfEntered := ix.Kind == proto.IxPlan && ix.PlanSelfEntered
-	ix = codexq.StripCardFields(ix)
+	ix = codexq.StripCardFields(s.tasks.starts.NoteHooksReview(ix))
 	outboundvoice.ScrubIngress(&ix)
 	if approvaldurable.ReservedCard(ix) {
 		return proto.Resolution{}, errReservedCard

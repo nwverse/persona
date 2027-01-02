@@ -42,6 +42,8 @@ type ReviewSetup struct {
 	Prepared, Owner, FooterOnly, Tall, FailClose bool
 	Count                                        string
 	Wait                                         time.Duration
+	// ReplyWithin is the reply budget the start's caller sends (reply_within_ms); zero sends none.
+	ReplyWithin time.Duration
 }
 type ReviewFactory func(*testing.T, ReviewSetup) ReviewFixture
 
@@ -169,7 +171,51 @@ func CheckReviewPrepared(t *testing.T, makeRig ReviewFactory) {
 	}
 }
 
+// CheckReviewReplyBudget holds a to-do's keyed start whose owner never answers to the reply budget its caller sent:
+// the hooks_review refusal arrives before that caller stops waiting, after the failed-start cleanup, and the card says
+// which to-do it holds and keeps its owner-only, irreversible shape.
+func CheckReviewReplyBudget(t *testing.T, makeRig ReviewFactory) {
+	const review = 1500 * time.Millisecond
+	budget := codexstart.ReviewReplyReserve + review
+	r := makeRig(t, ReviewSetup{Owner: true, Count: "8", ReplyWithin: budget})
+	never := make(chan struct{})
+	t.Cleanup(func() { close(never) })
+	r.Answer(func(proto.Interaction) proto.Resolution {
+		select {
+		case <-never:
+		case <-time.After(8 * time.Second):
+		}
+		return proto.Resolution{}
+	})
+	sent := time.Now()
+	_, err := r.Start(t.Context(), reviewPrompt, false, proto.NewStartIdempotencyKey(sent))
+	took := time.Since(sent)
+	code, data := r.Refusal(err)
+	if code != proto.CodeAgentStartStalled || data["reason"] != proto.StartReasonHooksReview || data["delivered"] != "none" {
+		t.Fatalf("lost the hooks_review refusal: %s %v %v", code, data, err)
+	}
+	if took < review || took > review+5*time.Second {
+		t.Fatalf("refusal after %s, want about %s", took, review)
+	}
+	cards := r.Cards()
+	if len(cards) != 1 {
+		t.Fatalf("cards: %v", cards)
+	}
+	ix := cards[0]
+	if ix.StartTodo != "sample-todo" || ix.ToolName != proto.ToolCodexStartHooks || !ix.Private || ix.Reversible == nil || *ix.Reversible ||
+		ix.ExpiresAt.After(sent.Add(budget-codexstart.ReviewReplyReserve+time.Second)) {
+		t.Fatalf("card: %+v", ix)
+	}
+	if keys := r.Trace("pane.send_keys"); len(keys) != 0 {
+		t.Fatalf("input without consent: %v", keys)
+	}
+	if len(r.Trace("tab.close", "pane.close")) == 0 || r.Abandoned() != 0 {
+		t.Fatalf("failed cleanup after the review's deadline: pending=%d", r.Abandoned())
+	}
+}
+
 func CheckReviewReceipt(t *testing.T, makeRig ReviewFactory) {
+	t.Run("reply budget", func(t *testing.T) { CheckReviewReplyBudget(t, makeRig) })
 	for _, terminal := range []bool{false, true} {
 		t.Run(map[bool]string{true: "terminal", false: "owner"}[terminal], func(t *testing.T) {
 			r := makeRig(t, ReviewSetup{Owner: true, Count: "8"})

@@ -25,10 +25,25 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // ReviewWait bounds one owner decision independently of the initial start.
 const ReviewWait = 10 * time.Minute
+
+// ReviewReplyReserve is the part of a caller's reply budget the review leaves for what follows it: reading the
+// screen, closing the tab and the reply's own trip. A manager that stops waiting first reads only its own timeout and
+// never the hooks_review refusal that stops automatic retries (launcher health's terminal review).
+const ReviewReplyReserve = time.Minute
+
+// ReviewLimit is how long the review may wait at most: ReviewWait, or less when the caller stops waiting for the reply
+// by replyBy. Zero or less means the reply cannot wait for the owner at all.
+func ReviewLimit(now, replyBy time.Time) time.Duration {
+	if replyBy.IsZero() {
+		return ReviewWait
+	}
+	return min(ReviewWait, replyBy.Sub(now)-ReviewReplyReserve)
+}
 
 type ReviewPorts = reviewPorts
 
@@ -41,6 +56,8 @@ type reviewPorts struct {
 	Owners                     func() map[string]string
 	MatchesThread              func(string, string) bool
 	Wait                       Wait
+	// Todo is the to-do the manager started this for; the card names it so the manager can show the to-do waiting.
+	Todo string
 }
 
 type pinnedDialog interface {
@@ -49,12 +66,15 @@ type pinnedDialog interface {
 
 // A transport ending is not a cancellation of a reserved start. Keep explicit
 // cancellation for local callers and the absolute review deadline in all cases.
-func ReviewContext(ctx context.Context, peer *rpc.Peer, reserved bool) (context.Context, context.CancelFunc) {
+// replyBy (zero: none) shortens the deadline so the refusal reaches a caller
+// that stops waiting then (ReviewLimit).
+func ReviewContext(ctx context.Context, peer *rpc.Peer, reserved bool, replyBy time.Time) (context.Context, context.CancelFunc) {
 	conn := rpc.ConnContext(ctx)
+	limit := ReviewLimit(time.Now(), replyBy)
 	if !reserved || conn == ctx {
-		return context.WithTimeout(ctx, ReviewWait)
+		return context.WithTimeout(ctx, limit)
 	}
-	detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), ReviewWait)
+	detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
 	stop := context.AfterFunc(ctx, func() {
 		if peer.Err() == nil && conn.Err() == nil {
 			cancel()
@@ -75,7 +95,7 @@ func (r *Review) Card(ctx context.Context, id, session, cwd string) proto.Intera
 	}
 	return proto.Interaction{
 		ID: "codex-start-" + id, Agent: "codex", SessionID: session, Cwd: cwd,
-		Kind: proto.IxQuestion, ToolName: "codex_start_hooks", Private: true, Reversible: new(false),
+		Kind: proto.IxQuestion, ToolName: proto.ToolCodexStartHooks, Private: true, Reversible: new(false),
 		Resumable: true, CanCancel: true, CreatedAt: time.Now().UTC(), ExpiresAt: until.UTC(),
 		Questions: []proto.Question{{
 			Question: question,
@@ -412,6 +432,7 @@ func (r *Review) wait(ctx context.Context, cwd, filePrompt string, began time.Ti
 			switch {
 			case !asked:
 				ix = r.Card(ctx, p.CardID, p.Session, cwd)
+				ix.StartTodo = wireids.TodoID(p.Todo)
 				asked = true
 				ch := make(chan proto.Resolution, 1)
 				answer = ch

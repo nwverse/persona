@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 )
@@ -32,5 +33,29 @@ func TestReviewNeedsTheSameCompleteDialogAndShortcut(t *testing.T) {
 		if r.Matches(changed) {
 			t.Errorf("accepted stale screen: %s", changed)
 		}
+	}
+}
+
+// The review leaves the caller's reply its reserve; a caller that says nothing keeps the whole wait.
+func TestReviewLimitLeavesTheReplyItsReserve(t *testing.T) {
+	now := time.Date(2026, 12, 27, 19, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		replyBy time.Time
+		want    time.Duration
+	}{
+		{time.Time{}, codexstart.ReviewWait},
+		{now.Add(5 * time.Minute), 4 * time.Minute},
+		{now.Add(time.Hour), codexstart.ReviewWait},
+		{now.Add(30 * time.Second), -30 * time.Second},
+	} {
+		if got := codexstart.ReviewLimit(now, tc.replyBy); got != tc.want {
+			t.Errorf("ReviewLimit(%v) = %s, want %s", tc.replyBy, got, tc.want)
+		}
+	}
+	// A reply budget already spent ends the review before it asks anyone.
+	ctx, cancel := codexstart.ReviewContext(t.Context(), nil, false, time.Now().Add(codexstart.ReviewReplyReserve/2))
+	defer cancel()
+	if ctx.Err() == nil {
+		t.Fatal("review outlived its caller's reply")
 	}
 }

@@ -147,6 +147,12 @@ export interface CoreTaskWorking {
    * Absent while it runs (what it last did is its session's own activity) and when nothing says.
    */
   since?: string;
+  /**
+   * What a starting task waits on, as the To-dos view's starting line says it (its on argument): hooks_review while
+   * its computer waits for the owner to review Codex's hooks. Absent otherwise; a client that does not know the value
+   * says the plain starting state.
+   */
+  on?: string;
 }
 
 /**

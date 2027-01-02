@@ -19,13 +19,14 @@ type StartClaims struct {
 	active            map[string]*startResult
 	reserved          map[string]*startResult
 	plans, admissions map[string]int
+	calls             map[string]*startCall
 	changed           func()
 }
 
 func NewStartClaims() StartClaims {
 	return StartClaims{
 		active: make(map[string]*startResult), reserved: make(map[string]*startResult),
-		plans: make(map[string]int), admissions: make(map[string]int),
+		plans: make(map[string]int), admissions: make(map[string]int), calls: make(map[string]*startCall),
 	}
 }
 

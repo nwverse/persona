@@ -35,6 +35,9 @@ type Facts struct {
 	// StartInFlight reports that this manager process currently has an active session.start launch in flight
 	// for the to-do (before its session has been linked), so projection surfaces working/starting instead of idle/queued.
 	StartInFlight bool `json:"-"`
+	// StartHooksReviewAt is when that start began to wait for the owner to review Codex's hooks on its computer
+	// (the private codex_start_hooks card); zero when it does not wait for that.
+	StartHooksReviewAt time.Time `json:"-"`
 	// HasDismissedAgents reports that the to-do had linked Agent rows that were soft-unlinked (dismissed_at set) and
 	// stripped from the wire Agents list. Legacy rows left in canonical running with every Agent dismissed use
 	// this so projection settles them out of working instead of spinning forever.
