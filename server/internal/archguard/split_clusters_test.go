@@ -1021,6 +1021,15 @@ var movedClusters = []struct {
 		"compileTodoCategorySettings", "todoCategoryBody", "todoCategoryOwner", "writeTodoCategoryError",
 		"todoCategoryQueueLimit", "todoCategoryStoreWait", "todoCategoryTimeout", "errTodoCategoriesStale",
 		"errTodoCategoriesUnavailable", "errTodoCategoryRuleGone", "errTodoCategoryUnknown"}},
+	// The first part of the to-dos' read model (#43445): the pushed read's validator, the timeline's feed rules, the
+	// repository gate's inputs and the request echo filter. The row lists the names that left the root and those the
+	// package exports. todo_revision.go, todo_timeline.go and todo_projection.go stay as the root's callers, so only the
+	// echo filter's file has a prefix; the alias todoRevisionPrefs, the constant todoTimelineFeedCap and the gate's
+	// one-line functions stay for the root's other callers.
+	{"assistant", "assistant/todo/readmodel", []string{"task_brief_request_echo"}, []string{
+		"withoutRequestEcho", "withGoalReview", "todoRevisionMatches", "todoTimelineDecisions", "repoGatePRObservations", "toRepoGatePR",
+		"Reader", "Prefs", "RevisionMatches", "WithoutRequestEcho", "RepoGateInputs", "LinkedRepoGateInputs", "pullRequestsSeen",
+		"Timeline", "TimelineFeed", "TimelineFeedCap", "TimelineKinds", "NamesItsMachines"}},
 	// manager.json's reader (#7891): the sections of the manager's manager.json that the hub's hello used to carry,
 	// read, checked and laid over the hello, with the project review's section. main.go, service.go, bus.go, the other
 	// callers and the root's tests call ownconfig.Read and ReadCommandGatePolicy directly; the root's tests that go
