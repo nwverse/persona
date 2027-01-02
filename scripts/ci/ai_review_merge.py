@@ -790,26 +790,74 @@ def run_trusted_public_gates(
     return (len(failures) == 0), failures
 
 
-def check_core_admission_metadata(
-    root: Path,
-    *,
-    base_sha: str,
-    head_sha: str,
-    pr: dict[str, Any],
-) -> tuple[bool, str]:
-    """Enforce mandatory `core-change` label and non-placeholder Q1-Q3 section on tier-core changes.
+def extract_core_change_section_lines(body: str, heading: str) -> list[str]:
+    """Return non-empty lines inside the exact `heading` section, ignoring HTML comments and fenced headings."""
+    text = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
+    fence: str | None = None
+    in_section = False
+    section_lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        opening = re.match(r"(`{3,}|~{3,})", stripped)
+        if fence:
+            if (
+                opening
+                and stripped[0] == fence[0]
+                and len(opening.group(1)) >= len(fence)
+                and stripped == opening.group(1)
+            ):
+                fence = None
+            elif in_section and stripped:
+                section_lines.append(stripped)
+            continue
+        if opening:
+            fence = opening.group(1)
+            continue
+        if re.match(r"#{1,6}\s", stripped):
+            if in_section:
+                break
+            in_section = stripped == heading
+            continue
+        if in_section and stripped:
+            section_lines.append(stripped)
+    return section_lines
 
-    Reads the trusted base checkout's `schema/core-paths.txt` via `scripts/test/core_paths.py`
-    and `scripts/hooks/core-change-check.py` (when present in the trusted repository) and lists
-    changed paths via `git diff --no-renames --name-only -z <base>...<head>` so renames inspect
-    both old and new names. Returns `(True, ...)` for repositories without `schema/core-paths.txt`.
-    """
-    core_paths_file = Path(root) / "schema" / "core-paths.txt"
-    core_paths_mod_file = Path(root) / "scripts" / "test" / "core_paths.py"
-    core_check_file = Path(root) / "scripts" / "hooks" / "core-change-check.py"
-    if not (core_paths_file.is_file() and core_paths_mod_file.is_file() and core_check_file.is_file()):
-        return True, "no core-paths governance in this repository"
 
+def missing_core_q1_q3_answers(body: str, *, heading: str, placeholder_re: re.Pattern[str]) -> list[str]:
+    """Return which of Q1, Q2, Q3 lack a substantive (non-placeholder) answer under `heading`."""
+    section_lines = extract_core_change_section_lines(body, heading)
+    if not section_lines:
+        return ["Q1", "Q2", "Q3"]
+
+    answers: dict[str, list[str]] = {"Q1": [], "Q2": [], "Q3": []}
+    current_q: str | None = None
+    q_marker = re.compile(r"^(?:[-*>]\s*)?(?:\*\*|__)?(Q[123])(?:\*\*|__)?(?:\s*[:\-–—.]|\s+|$)(.*)$", re.IGNORECASE)
+    for line in section_lines:
+        match = q_marker.match(line)
+        if match:
+            current_q = match.group(1).upper()
+            remainder = re.sub(r"^[\s:*_\-–—.]+", "", match.group(2)).strip()
+            if remainder:
+                answers[current_q].append(remainder)
+        elif current_q is not None:
+            cleaned = re.sub(r"^[-*>]\s*", "", line).strip()
+            if cleaned:
+                answers[current_q].append(cleaned)
+
+    missing: list[str] = []
+    for q in ("Q1", "Q2", "Q3"):
+        substantive = [
+            part
+            for part in answers[q]
+            if part and not placeholder_re.fullmatch(part)
+        ]
+        if not substantive:
+            missing.append(q)
+    return missing
+
+
+def list_changed_files_from_git(root: Path, base_sha: str, head_sha: str) -> list[str] | None:
+    """Return exact changed paths (both old and new names on renames) from fetched Git objects, or None on error."""
     proc = subprocess.run(
         [
             "git",
@@ -827,12 +875,33 @@ def check_core_admission_metadata(
         timeout=120,
     )
     if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()[:300]
-        return False, f"could not list changed paths for core admission check: {err}"
+        return None
+    return [name for name in proc.stdout.decode("utf-8", "surrogateescape").split("\0") if name]
 
-    changed_files = [
-        name for name in proc.stdout.decode("utf-8", "surrogateescape").split("\0") if name
-    ]
+
+def check_core_admission_metadata(
+    root: Path,
+    *,
+    base_sha: str,
+    head_sha: str,
+    pr: dict[str, Any],
+) -> tuple[bool, str]:
+    """Enforce mandatory `core-change` label and non-placeholder Q1-Q3 answers on tier-core changes.
+
+    Reads the trusted base checkout's `schema/core-paths.txt` via `scripts/test/core_paths.py`
+    and `scripts/hooks/core-change-check.py` (when present in the trusted repository) and lists
+    changed paths via `git diff --no-renames --name-only -z <base>...<head>` so renames inspect
+    both old and new names. Returns `(True, ...)` for repositories without `schema/core-paths.txt`.
+    """
+    core_paths_file = Path(root) / "schema" / "core-paths.txt"
+    core_paths_mod_file = Path(root) / "scripts" / "test" / "core_paths.py"
+    core_check_file = Path(root) / "scripts" / "hooks" / "core-change-check.py"
+    if not (core_paths_file.is_file() and core_paths_mod_file.is_file() and core_check_file.is_file()):
+        return True, "no core-paths governance in this repository"
+
+    changed_files = list_changed_files_from_git(root, base_sha, head_sha)
+    if changed_files is None:
+        return False, "could not list changed paths from Git for core admission check"
     if not changed_files:
         return True, "no changed files"
 
@@ -859,15 +928,16 @@ def check_core_admission_metadata(
     missing: list[str] = []
     if cc_mod.LABEL not in labels:
         missing.append(f"label '{cc_mod.LABEL}'")
-    if cc_mod.reason(body) is None:
-        missing.append(f"non-placeholder '{cc_mod.HEADING}' section")
+    missing_qs = missing_core_q1_q3_answers(body, heading=cc_mod.HEADING, placeholder_re=cc_mod.PLACEHOLDER)
+    if missing_qs:
+        missing.append(f"substantive {'/'.join(missing_qs)} answer(s) under '{cc_mod.HEADING}'")
     if missing:
         return (
             False,
             f"PR touches {len(touched_core)} tier-core path(s) ({', '.join(touched_core[:5])}) "
             f"but is missing: {', '.join(missing)}",
         )
-    return True, f"core admission metadata present for {len(touched_core)} tier-core path(s)"
+    return True, f"core admission metadata (label + Q1-Q3) present for {len(touched_core)} tier-core path(s)"
 
 
 def check_merge_eligibility(
@@ -1246,15 +1316,29 @@ def run_exact_head_merge(
             )
         return True, "all configured required checks enforced by branch ruleset"
 
+    def _resolve_changed_paths_fail_closed() -> list[str] | None:
+        """Determine PR changed paths from fetched Git objects first, then PR files API; None on failure."""
+        git_paths = list_changed_files_from_git(config.root, fetched_base_sha, fetched_head_sha)
+        if git_paths is not None:
+            return git_paths
+        try:
+            return gh.list_pull_files(config.pr_number)
+        except MergeGateError as err:
+            log(f"Warning: could not determine changed paths for PR #{config.pr_number}: {err}")
+            return None
+
     if req_state == "green" and latest_mergeable_state in ("clean", "has_hooks", "unstable"):
         log(f"All required checks green; executing exact-head squash merge for PR #{config.pr_number}")
         dispatched_post_merge: list[str] = []
         if not config.dry_run:
-            changed_paths: list[str] = []
-            try:
-                changed_paths = gh.list_pull_files(config.pr_number)
-            except MergeGateError as err:
-                log(f"Warning: could not list PR #{config.pr_number} files before merge: {err}")
+            changed_paths = _resolve_changed_paths_fail_closed()
+            if changed_paths is None:
+                reason = (
+                    f"could not determine changed paths for PR #{config.pr_number}; deferring merge so "
+                    "post-merge publication triggers are never silently skipped"
+                )
+                log(reason)
+                return {"action": "deferred", "reason": reason, "required_checks": req_details}
             try:
                 gh.squash_merge(
                     config.pr_number,
@@ -1265,13 +1349,20 @@ def run_exact_head_merge(
             except MergeGateError as err:
                 # If GitHub rejects direct merge due to ruleset / pending checks (HTTP 405/409/422),
                 # verify whether already merged; otherwise fall back to native auto-merge only when
-                # branch ruleset actually enforces all required checks.
+                # branch ruleset actually enforces all required checks and no extension publish path changed.
                 recheck = gh.get_pull_request(config.pr_number)
                 if recheck.get("merged"):
                     log(f"PR #{config.pr_number} confirmed merged on recheck")
                 else:
                     node_id = str(recheck.get("node_id") or latest_pr.get("node_id") or "")
                     if node_id and any(code in str(err) for code in ("HTTP 405", "HTTP 409", "HTTP 422")):
+                        if config.extensions_publish_workflow and touches_extensions_publish_paths(changed_paths):
+                            reason = (
+                                f"PR #{config.pr_number} touches extension publication paths; deferring native "
+                                "auto-merge so direct merge can dispatch extensions-publish.yml once checks pass"
+                            )
+                            log(reason)
+                            return {"action": "deferred", "reason": reason, "required_checks": req_details}
                         safe_am, safe_reason = _can_safely_enable_native_auto_merge()
                         if not safe_am:
                             log(f"Direct merge rejected and native auto-merge refused: {safe_reason}")
@@ -1328,12 +1419,21 @@ def run_exact_head_merge(
         }
 
     # Native auto-merge enabled via GITHUB_TOKEN also suppresses downstream push events on `main`,
-    # so defer native auto-merge for PRs touching extension-publish paths and let the post-CI
-    # direct merge path handle both squash merge and explicit extensions-publish.yml dispatch.
-    try:
-        pending_changed_paths = gh.list_pull_files(config.pr_number)
-    except MergeGateError:
-        pending_changed_paths = []
+    # so defer native auto-merge when changed paths cannot be determined (fail closed) or touch
+    # extension-publish paths, letting direct merge handle explicit extensions-publish.yml dispatch.
+    pending_changed_paths = _resolve_changed_paths_fail_closed()
+    if pending_changed_paths is None:
+        reason = (
+            f"could not determine changed paths for PR #{config.pr_number}; deferring native auto-merge "
+            "so extension publication triggers are never silently skipped"
+        )
+        log(reason)
+        return {
+            "action": "deferred",
+            "reason": reason,
+            "head_sha": config.expected_head_sha,
+            "required_checks": req_details,
+        }
     if config.extensions_publish_workflow and touches_extensions_publish_paths(pending_changed_paths):
         reason = (
             f"PR #{config.pr_number} touches extension publication paths; deferring native auto-merge "

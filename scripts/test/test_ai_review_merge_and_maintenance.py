@@ -756,7 +756,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         self.assertIn("cross-repository fork", res["reason"])
         self.assertEqual(gh.updated_branches, [])
 
-    def test_core_admission_metadata_blocks_missing_label_or_rationale(self):
+    def test_core_admission_metadata_blocks_missing_label_or_incomplete_q1_q3(self):
         # Mock git diff returning a real tier-core file from schema/core-paths.txt.
         fake_diff = subprocess.CompletedProcess(
             ["git"], 0, stdout=b"server/internal/proto/proto.go\x00", stderr=b""
@@ -770,15 +770,38 @@ class ExactHeadMergeGateTests(unittest.TestCase):
             )
             self.assertFalse(ok)
             self.assertIn("core-change", reason)
-            self.assertIn("## Why this must change the core", reason)
+            self.assertIn("Q1/Q2/Q3", reason)
 
+            # Only Q1 answered (Q2 and Q3 missing or placeholder) must fail closed.
+            ok_partial, reason_partial = ai_review_merge.check_core_admission_metadata(
+                ROOT,
+                base_sha=BASE_SHA,
+                head_sha=HEAD_SHA,
+                pr=make_pr(
+                    labels=["core-change"],
+                    body=(
+                        "Fixes #1\n\n## Why this must change the core\n\n"
+                        "- Q1: Shared wire protocol field.\n"
+                        "- Q2: n/a\n"
+                    ),
+                ),
+            )
+            self.assertFalse(ok_partial)
+            self.assertIn("Q2/Q3", reason_partial)
+
+            # Complete Q1, Q2, Q3 answers pass.
             ok_good, _ = ai_review_merge.check_core_admission_metadata(
                 ROOT,
                 base_sha=BASE_SHA,
                 head_sha=HEAD_SHA,
                 pr=make_pr(
                     labels=["core-change"],
-                    body="Fixes #1\n\n## Why this must change the core\n\nQ1: Shared protocol field.\n",
+                    body=(
+                        "Fixes #1\n\n## Why this must change the core\n\n"
+                        "- **Q1**: Existing extension points cannot expose the hub wire envelope.\n"
+                        "- **Q2**: Splitting still requires the shared protocol struct in proto.go.\n"
+                        "- **Q3**: Domain-neutral transport field with no vendor or vertical hardcoding.\n"
+                    ),
                 ),
             )
             self.assertTrue(ok_good)
@@ -840,7 +863,7 @@ class ExactHeadMergeGateTests(unittest.TestCase):
                 )
             )
 
-    def test_extensions_pr_defers_native_auto_merge_while_checks_pending(self):
+    def test_extensions_pr_and_unreadable_changed_paths_defer_fail_closed(self):
         gh = FakeMergeGitHubClient(
             pr=make_pr(mergeable_state="blocked"),
             check_runs=[
@@ -859,6 +882,49 @@ class ExactHeadMergeGateTests(unittest.TestCase):
         self.assertEqual(res["action"], "deferred")
         self.assertIn("extension publication paths", res["reason"])
         self.assertEqual(gh.auto_merges, [])
+
+        # If both git diff and PR files API fail, direct merge and native auto-merge must defer fail-closed.
+        class FailingFilesGH(FakeMergeGitHubClient):
+            def list_pull_files(self, pr_number: int) -> list[str]:
+                raise ai_review_merge.MergeGateError("HTTP 503 files API unavailable")
+
+        gh_fail_direct = FailingFilesGH(
+            pr=make_pr(mergeable_state="clean"),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+            ],
+        )
+        with mock.patch.object(ai_review_merge, "list_changed_files_from_git", return_value=None):
+            res_direct = ai_review_merge.run_exact_head_merge(
+                make_merge_config(),
+                gh_factory=lambda *a, **kw: gh_fail_direct,
+                object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+                gate_runner=lambda *a, **kw: (True, []),
+                core_admission_checker=_pass_core_admission,
+            )
+        self.assertEqual(res_direct["action"], "deferred")
+        self.assertIn("could not determine changed paths", res_direct["reason"])
+        self.assertEqual(gh_fail_direct.squash_merges, [])
+
+        gh_fail_am = FailingFilesGH(
+            pr=make_pr(mergeable_state="blocked"),
+            check_runs=[
+                {"id": 1, "name": "MA Review", "head_sha": HEAD_SHA, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "CI required", "head_sha": HEAD_SHA, "status": "in_progress", "conclusion": None},
+            ],
+        )
+        with mock.patch.object(ai_review_merge, "list_changed_files_from_git", return_value=None):
+            res_am = ai_review_merge.run_exact_head_merge(
+                make_merge_config(),
+                gh_factory=lambda *a, **kw: gh_fail_am,
+                object_fetcher=lambda *a, **kw: (BASE_SHA, HEAD_SHA),
+                gate_runner=lambda *a, **kw: (True, []),
+                core_admission_checker=_pass_core_admission,
+            )
+        self.assertEqual(res_am["action"], "deferred")
+        self.assertIn("could not determine changed paths", res_am["reason"])
+        self.assertEqual(gh_fail_am.auto_merges, [])
 
 
 class PRMaintenanceTests(unittest.TestCase):
