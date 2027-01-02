@@ -435,24 +435,16 @@ struct ChatWorkspaceSplit<Chat: View, ChatHeader: View, Workspace: View>: View {
 struct ChatAgentStatusBar: View {
     /// Current session key, used to resolve any backing direction to-do for 1-tap return in the main canvas.
     var sessionKey: SessionKey? = nil
-    let isWorking: Bool
     /// Compact chip layout when the chat column is narrowed beside an open workspace split (P0-2 #2).
     var compactPanes: Bool = false
-    /// Nil when steer toggle is unavailable; true = Steer (interrupt/deliver now), false = Queue.
-    let steerMode: Bool?
-    let onToggleSteer: (() -> Void)?
     @Environment(\.unifiedSidebar) private var unified
     @Environment(\.padRouter) private var padRouter
 
-    /// Pure visibility gate: hides the entire bar (zero vertical height) when neither a backing to-do link
-    /// nor an active working Steer/Queue toggle is available. Workspace panes and permission modes live in the
-    /// top header / side rail / More menu and are never duplicated above the composer.
-    nonisolated static func shouldShow(
-        hasBackingTodo: Bool,
-        isWorking: Bool,
-        hasSteerToggle: Bool
-    ) -> Bool {
-        hasBackingTodo || (isWorking && hasSteerToggle)
+    /// Pure visibility gate: hides the entire bar (zero vertical height) when no backing to-do link applies.
+    /// Workspace panes, permission modes, and running Steer/Queue controls live in the header / side rail / composer
+    /// primary button (#53107, #53156) and are never duplicated above the composer.
+    nonisolated static func shouldShow(hasBackingTodo: Bool) -> Bool {
+        hasBackingTodo
     }
 
     private var resolvedBackingTodo: (id: String, title: String, directionID: String?)? {
@@ -473,12 +465,7 @@ struct ChatAgentStatusBar: View {
     var body: some View {
         let backingTodo = resolvedBackingTodo
         let showsBackingTodo = backingTodo != nil && padRouter != nil
-        let showsSteer = isWorking && steerMode != nil && onToggleSteer != nil
-        let hasContent = Self.shouldShow(
-            hasBackingTodo: showsBackingTodo,
-            isWorking: isWorking,
-            hasSteerToggle: steerMode != nil && onToggleSteer != nil
-        )
+        let hasContent = Self.shouldShow(hasBackingTodo: showsBackingTodo)
         if hasContent {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: compactPanes ? Theme.Space.xs : Theme.Space.s) {
@@ -510,9 +497,6 @@ struct ChatAgentStatusBar: View {
                         .accessibilityLabel(String(localized: "Back to to-do \(backingTodo.title) [Direction Tree]"))
                         .accessibilityIdentifier("chat-backing-todo-chip")
                     }
-                    if showsSteer, let steerMode, let onToggleSteer {
-                        steerChip(steerMode: steerMode, action: onToggleSteer)
-                    }
                 }
                 .padding(.leading, Theme.Space.m)
                 .padding(.trailing, Theme.Space.xl)
@@ -521,25 +505,6 @@ struct ChatAgentStatusBar: View {
             .edgeFade()
             .accessibilityIdentifier("chat-agent-status-bar")
         }
-    }
-
-    private func steerChip(steerMode: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: Theme.Space.xxs) {
-                ThemedIcon(steerMode ? Theme.Icon.sendMail : Theme.Icon.time)
-                Text(steerMode ? String(localized: "Steer") : String(localized: "Queue"))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .font(Theme.Font.labelStrong)
-            .padding(.horizontal, Theme.Space.s)
-            .padding(.vertical, Theme.Space.xxs)
-            .foregroundStyle(steerMode ? Color.white : Theme.accent)
-            .background(steerMode ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Theme.accentTint), in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityIdentifier("status-bar-steer-toggle")
     }
 }
 

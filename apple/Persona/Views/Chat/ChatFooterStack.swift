@@ -212,10 +212,9 @@ struct ChatActiveFooterStack<SourceReason: View>: View {
 }
 
 #if os(iOS)
-/// Renders only non-duplicated interactive controls (backing direction to-do link and active working Steer/Queue
-/// toggle); hides completely (`EmptyView`) when neither applies.
+/// Renders only non-duplicated interactive controls (backing direction to-do link); hides completely (`EmptyView`)
+/// when none applies. Steer/Queue selection lives inside the composer's trailing primary button (#53107, #53156).
 private struct ChatDuoStatusBarView: View {
-    @Environment(AppModel.self) private var model
     let key: SessionKey
     let style: ChatStyle
     let pane: SessionPane
@@ -223,22 +222,10 @@ private struct ChatDuoStatusBarView: View {
     let session: Session?
 
     var body: some View {
-        // On Assistant chats, the Steer/Queue toggle is merged directly into `AssistantActionBar`'s single horizontal
-        // row so status controls never stack into two rows above the composer.
         if style == .dev {
-            let isTaskRouted = model.hasActiveTaskRoute(for: key)
-            let canChoose = model.canChooseRunningSendMode(for: key, session: session, isTaskRouted: isTaskRouted)
-            let steerPref: Bool? = canChoose ? (model.runningSendMode(for: key, session: session) == .steer) : nil
             ChatAgentStatusBar(
                 sessionKey: key,
-                isWorking: status.isActive,
-                compactPanes: pane != .chat,
-                steerMode: steerPref,
-                onToggleSteer: steerPref == nil ? nil : {
-                    guard let current = steerPref else { return }
-                    Haptics.tap()
-                    model.setRunningSendMode(current ? .queue : .steer, for: key)
-                }
+                compactPanes: pane != .chat
             )
         }
     }
@@ -907,14 +894,10 @@ private struct ChatAssistantTaskFooterView: View {
             if !NativeTemplateStore.shared.plainMainChat || layout.reading {
                 // It steps aside with the cards while the @ list is open: above the keyboard they do not fit together.
                 if !mentionOpen {
-                    let isTaskRouted = model.hasActiveTaskRoute(for: key)
-                    let assistantSteer: Bool? = if isTaskRouted {
-                        nil
-                    } else if usesShellComposer {
-                        model.canChooseRunningSendMode(for: key, session: session)
-                            ? (model.runningSendMode(for: key, session: session) == .steer)
-                            : nil
-                    } else if status.isActive, let s = session, s.steersQueue {
+                    // Shell composers (all iOS/iPadOS chats) host running Steer/Queue selection inside
+                    // `ShellComposerBar`'s trailing primary button (#53107, #53156); keep the fallback
+                    // inline chip only for non-shell macOS/visionOS composers without that control.
+                    let assistantSteer: Bool? = if !usesShellComposer, !model.hasActiveTaskRoute(for: key), status.isActive, let s = session, s.steersQueue {
                         model.followUpPreference(for: s) ?? false
                     } else {
                         nil
@@ -930,11 +913,7 @@ private struct ChatAssistantTaskFooterView: View {
                         onToggleSteer: assistantSteer == nil ? nil : {
                             guard let current = assistantSteer else { return }
                             Haptics.tap()
-                            if usesShellComposer {
-                                model.setRunningSendMode(current ? .queue : .steer, for: key)
-                            } else {
-                                Task { await model.setInterjectBackground(!current) }
-                            }
+                            Task { await model.setInterjectBackground(!current) }
                         },
                         composerTyping: composerTyping
                     )

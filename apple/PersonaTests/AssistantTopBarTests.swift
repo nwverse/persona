@@ -937,26 +937,10 @@ struct AssistantTopBarTests {
     }
 
     @Test func streamlinedStatusBarHidesWhenEmptyAndDropsDuplicatedControls() throws {
-        // Idle chat with no backing to-do hides completely.
-        #expect(!ChatAgentStatusBar.shouldShow(
-            hasBackingTodo: false, isWorking: false, hasSteerToggle: false
-        ))
-        // Working chat without steer support still hides completely (no duplicate "Working…" status text).
-        #expect(!ChatAgentStatusBar.shouldShow(
-            hasBackingTodo: false, isWorking: true, hasSteerToggle: false
-        ))
-        // Idle chat with steer capability stays hidden until actively working.
-        #expect(!ChatAgentStatusBar.shouldShow(
-            hasBackingTodo: false, isWorking: false, hasSteerToggle: true
-        ))
-        // Working chat with steer capability shows the Steer/Queue toggle.
-        #expect(ChatAgentStatusBar.shouldShow(
-            hasBackingTodo: false, isWorking: true, hasSteerToggle: true
-        ))
+        // Chat with no backing to-do hides completely (Steer/Queue now lives in the composer primary button, #53107/#53156).
+        #expect(!ChatAgentStatusBar.shouldShow(hasBackingTodo: false))
         // Backing to-do link shows on its own.
-        #expect(ChatAgentStatusBar.shouldShow(
-            hasBackingTodo: true, isWorking: false, hasSteerToggle: false
-        ))
+        #expect(ChatAgentStatusBar.shouldShow(hasBackingTodo: true))
 
         // Guard against regressing removed/duplicated controls back into ChatAgentStatusBar.
         let appleRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -965,7 +949,7 @@ struct AssistantTopBarTests {
         #expect(!splitSource.contains("status-bar-context"))
         #expect(!splitSource.contains("status-bar-pane-"))
         #expect(!splitSource.contains("status-bar-permission-mode"))
-        #expect(splitSource.contains("status-bar-steer-toggle"))
+        #expect(!splitSource.contains("status-bar-steer-toggle"))
         #expect(splitSource.contains("chat-backing-todo-chip"))
 
         // Guard unified capsule usage, compact height, and opaque full-height header fog across Persona and Agent headers.
