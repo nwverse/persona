@@ -254,6 +254,10 @@ func (p *managedCDPPipe) call(ctx context.Context, sessionID, method string, par
 	p.writeMu.Unlock()
 	if writeErr != nil {
 		p.forget(id)
+		// A timed-out or partial write can leave an unterminated frame on the shared pipe. Tear the transport down
+		// so the exit watcher discards the browser and the next lease starts a fresh one instead of concatenating
+		// requests onto a desynchronized stream.
+		p.Close()
 		return writeErr
 	}
 	select {
@@ -374,8 +378,8 @@ func (p *managedCDPPipe) CloseWrite() error {
 	return err
 }
 
-// Close closes both parent pipe ends. It is shared-transport teardown for browser stop/exit only, never for a single
-// logical client handle.
+// Close closes both parent pipe ends. It is shared-transport teardown for browser stop/exit or a failed shared
+// write, never for a single logical client handle.
 func (p *managedCDPPipe) Close() {
 	if p == nil {
 		return

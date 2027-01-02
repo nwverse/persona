@@ -2110,6 +2110,59 @@ type testCDPPipeCommand struct {
 	Params    json.RawMessage
 }
 
+type partialFailWriter struct {
+	mu     sync.Mutex
+	closed bool
+	err    error
+	wrote  int
+}
+
+func (w *partialFailWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	// Emit only a prefix to simulate a write deadline interrupting a large frame mid-message.
+	n := len(p) / 2
+	w.wrote += n
+	return n, w.err
+}
+
+func (w *partialFailWriter) Close() error {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
+	return nil
+}
+
+func TestManagedCDPPipeWriteFailureClosesSharedTransport(t *testing.T) {
+	readEnd, writeEnd := io.Pipe()
+	defer writeEnd.Close()
+	writeErr := errors.New("write timeout")
+	w := &partialFailWriter{err: writeErr}
+	pipe := newManagedCDPPipe(readEnd, w)
+
+	err := pipe.call(context.Background(), "", "Runtime.evaluate", map[string]any{"expression": "1"}, nil)
+	if !errors.Is(err, writeErr) {
+		t.Fatalf("write failure error = %v, want %v", err, writeErr)
+	}
+	select {
+	case <-pipe.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("write failure left the shared CDP pipe open")
+	}
+	w.mu.Lock()
+	closed, wrote := w.closed, w.wrote
+	w.mu.Unlock()
+	if !closed || wrote == 0 {
+		t.Fatalf("write failure cleanup = closed:%v wrote:%d, want closed after partial write", closed, wrote)
+	}
+	if !pipe.isDone() {
+		t.Fatal("write failure did not mark the shared CDP pipe done")
+	}
+	if err := pipe.call(context.Background(), "", "Runtime.evaluate", map[string]any{"expression": "2"}, nil); err == nil {
+		t.Fatal("call on a pipe torn down by write failure succeeded")
+	}
+}
+
 type testCDPPipePeer struct {
 	pipe   *managedCDPPipe
 	mu     sync.Mutex
