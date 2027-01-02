@@ -11,6 +11,9 @@ import (
 // cannot answer in time. It decides and does nothing: the core keeps the message, the claim on it and its delivery.
 type OwnerMessageRouter interface {
 	RouteOwnerMessage(ctx context.Context, m OwnerMessage) OwnerMessageRoute
+	// AnswerOwnerMessage answers a message that was routed to OwnerMessageAnswer from what m can read. "" is no answer:
+	// the message is then the main conversation's.
+	AnswerOwnerMessage(ctx context.Context, m OwnerMessage) string
 }
 
 // OwnerMessage is one message and everything a decision about it may use. The core lists only leads the main
@@ -20,9 +23,27 @@ type OwnerMessage struct {
 	// Doing is what the main conversation works on now, "" when not known.
 	Doing string
 	Leads []OwnerMessageLead
+	// Earlier are the latest messages answered this way, oldest first.
+	Earlier []OwnerMessageAnswered
+	// Read is what the main conversation itself may read, as text for the model, "" when there is nothing. query is for
+	// OwnerMessageNotes alone.
+	Read func(ctx context.Context, what OwnerMessageRead, query string) string
 	// Ask is one call of the assistant.reception model with a JSON answer. ctx bounds it.
 	Ask func(ctx context.Context, system, input string, out any) error
 }
+
+// OwnerMessageAnswered is a message and the answer it had.
+type OwnerMessageAnswered struct{ Said, Answer string }
+
+// OwnerMessageRead is something an answer may read. There is nothing here that writes.
+type OwnerMessageRead string
+
+const (
+	OwnerMessageNow       OwnerMessageRead = "now"       // the owner's date and time
+	OwnerMessageTodos     OwnerMessageRead = "todos"     // the open to-dos and how they stand
+	OwnerMessageFollowups OwnerMessageRead = "followups" // what is scheduled
+	OwnerMessageNotes     OwnerMessageRead = "notes"     // the knowledge base, searched for query
+)
 
 // OwnerMessageLead is a direction lead a message may go to.
 type OwnerMessageLead struct {

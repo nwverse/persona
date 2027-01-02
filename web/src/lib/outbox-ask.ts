@@ -17,7 +17,7 @@ import {
 } from "./outbox";
 import { canResumeOnSend, resumeMessageBody } from "./stopped-resume";
 import { getState } from "./store";
-import { assertDelivered, isKept, showKept, type KeptReply } from "./undelivered";
+import { answeredBeside, assertDelivered, isKept, showKept, type KeptReply } from "./undelivered";
 
 /** Both message routes use the ID and credentials captured before the write was queued. */
 function postEntry<T>(
@@ -92,6 +92,13 @@ export async function sendEntry(mid: string, sid: string, e: OutboxEntry, flight
     };
     const r = await postEntry<({ queued?: boolean; launcher_note?: string; waits_on_computer?: boolean } & DeliveryReply & KeptReply) | undefined>(
       mid, sid, e.id, flight.request, json, resume, beforeRetry);
+    if (answeredBeside(r)) {
+      // answered beside the busy conversation (#52083): the feed has the message and its answer, and no line comes for it
+      flight.finish("failed");
+      forgetOutgoing(key, e.id);
+      write(key, list(key).filter((x) => x.id !== e.id));
+      return true;
+    }
     assertDelivered(r); // a bare operation receipt is no delivery (#10194)
     if (!flight.current()) {
       if (list(key).includes(e)) keepFailed(mid, sid, e, new ApiError(502, "", { delivered: "unknown" }));

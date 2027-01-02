@@ -1,4 +1,8 @@
-package hub
+// Package surfacerelay is the hub's side of surface stream protocol 2: it checks and sequences the frames of a surface
+// that is being built, and keeps its actions locked until the finished view is checked and stored.
+//
+//persona:layer application
+package surfacerelay
 
 import (
 	"context"
@@ -10,8 +14,8 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-// surfaceRelayKey scopes stream protocol 2 state to a single conversation and surface_id.
-type surfaceRelayKey struct {
+// relayKey scopes stream protocol 2 state to a single conversation and surface_id.
+type relayKey struct {
 	conversation string
 	surfaceID    wire.SurfaceID
 }
@@ -19,15 +23,16 @@ type surfaceRelayKey struct {
 // SurfaceRegisterFunc persists a validated UI v14 View upon surface_commit and returns its durable card key and version.
 type SurfaceRegisterFunc func(ctx context.Context, conversation, surfaceID string, view *wire.View) (viewKey string, version int64, err error)
 
-// surfaceRelay enforces stream protocol 2 sequencing, schema/CheckAssistantView validation, and the read-only lock on
+// Relay enforces stream protocol 2 sequencing, schema/CheckAssistantView validation, and the read-only lock on
 // persistent reply/open actions until surface_commit passes both CheckAssistantView and durable registration.
-type surfaceRelay struct {
+type Relay struct {
 	mu       sync.Mutex
-	surfaces map[surfaceRelayKey]*wire.SurfaceReducer
+	surfaces map[relayKey]*wire.SurfaceReducer
 }
 
-func newSurfaceRelay() *surfaceRelay {
-	return &surfaceRelay{surfaces: map[surfaceRelayKey]*wire.SurfaceReducer{}}
+// New is a relay with no surface yet.
+func New() *Relay {
+	return &Relay{surfaces: map[relayKey]*wire.SurfaceReducer{}}
 }
 
 // ProcessFrame validates and advances one stream protocol 2 frame, returning the authoritative Hub-stamped
@@ -39,7 +44,7 @@ func newSurfaceRelay() *surfaceRelay {
 //   - A surface_commit that fails CheckAssistantView or register() is converted into a surface_abort envelope with
 //     readonly:true and the surface's fallback text.
 //   - Out-of-order or malformed frames are rejected without relaxing readonly.
-func (sr *surfaceRelay) ProcessFrame(ctx context.Context, conversation string, rawFrame []byte, register SurfaceRegisterFunc) (wire.SurfaceStreamEnvelope, error) {
+func (sr *Relay) ProcessFrame(ctx context.Context, conversation string, rawFrame []byte, register SurfaceRegisterFunc) (wire.SurfaceStreamEnvelope, error) {
 	if conversation == "" {
 		return wire.SurfaceStreamEnvelope{}, errors.New("surface stream: conversation is required")
 	}
@@ -58,11 +63,11 @@ func (sr *surfaceRelay) ProcessFrame(ctx context.Context, conversation string, r
 	frame.ViewKey = ""
 	frame.Version = 0
 
-	key := surfaceRelayKey{conversation: conversation, surfaceID: frame.SurfaceID}
+	key := relayKey{conversation: conversation, surfaceID: frame.SurfaceID}
 
 	sr.mu.Lock()
 	if sr.surfaces == nil {
-		sr.surfaces = map[surfaceRelayKey]*wire.SurfaceReducer{}
+		sr.surfaces = map[relayKey]*wire.SurfaceReducer{}
 	}
 	red := sr.surfaces[key]
 	if red == nil {
@@ -176,9 +181,9 @@ func (sr *surfaceRelay) ProcessFrame(ctx context.Context, conversation string, r
 }
 
 // CanExecutePersistentAction reports whether persistent reply/open actions are unlocked for (conversation, surfaceID).
-func (sr *surfaceRelay) CanExecutePersistentAction(conversation, surfaceID string) bool {
+func (sr *Relay) CanExecutePersistentAction(conversation, surfaceID string) bool {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
-	red := sr.surfaces[surfaceRelayKey{conversation: conversation, surfaceID: wire.SurfaceID(surfaceID)}]
+	red := sr.surfaces[relayKey{conversation: conversation, surfaceID: wire.SurfaceID(surfaceID)}]
 	return red != nil && !red.ReadOnly()
 }

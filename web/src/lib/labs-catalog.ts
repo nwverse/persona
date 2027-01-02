@@ -6,6 +6,7 @@ export const UI_LABS = [
   "focused_directions", "task_detail_tabs", "rpg_role_icons", "main_context_menu",
   "main_tray_exclude_directions",
   "front_lane_shadow",
+  "front_lane",
   "verify_drawer", "review_report", "sidebar_keep_place", "code_projects",
   "sidebar_derived_click_popover",
   "kb_topic_tree", "side_workspace", "extension_conversation", "session_insights", "selection_menu",

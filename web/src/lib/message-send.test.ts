@@ -60,7 +60,7 @@ describe("per-message hub feedback", () => {
     expect(feedback()).toBe("sending");
     expect(fake.send).toHaveBeenCalledWith(expect.objectContaining({ type: "subscribe", machine_id: "example", session_id: "chat" }));
     // beside the manager, the send declares that it shows a message held for an Agent whose computer is away (#10661)
-    expect(flight.request.headers).toEqual({ "X-Persona-Manager": "assistant", "X-Persona-Features": "agent_message_hold" });
+    expect(flight.request.headers).toEqual({ "X-Persona-Manager": "assistant", "X-Persona-Features": "agent_message_hold, front_lane" });
   });
   it("selects the newest active feedback while preserving ended, missing and per-ID projections", () => {
     const older = beginMessageSend("example", "chat", "older");

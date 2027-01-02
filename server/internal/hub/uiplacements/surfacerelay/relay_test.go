@@ -1,4 +1,4 @@
-package hub
+package surfacerelay
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 )
 
 func TestSurfaceRelayReadOnlyLockUntilVerifiedCommitAndRegistration(t *testing.T) {
-	sr := newSurfaceRelay()
+	sr := New()
 	ctx := context.Background()
 	conv := "conv_1"
 
@@ -67,7 +67,7 @@ func TestSurfaceRelayReadOnlyLockUntilVerifiedCommitAndRegistration(t *testing.T
 }
 
 func TestSurfaceRelayConvertsFailedCommitOrRegistrationToAbort(t *testing.T) {
-	sr := newSurfaceRelay()
+	sr := New()
 	ctx := context.Background()
 	conv := "conv_2"
 

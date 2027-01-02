@@ -137,7 +137,7 @@ describe("a send from another page (lib/outbox.ts)", () => {
     const r = queueToSession("m1", "s1", { text: "Synthetic message k1" });
     await expect(r.sent).resolves.toBe(true);
     // the send declares the feature itself: a page whose socket is down has no client_hello for the hub to go by
-    expect(calls.find((c) => c.url.endsWith("/messages"))).toEqual({ url: "/api/v1/sessions/m1/s1/messages", method: "POST", features: "agent_message_hold" });
+    expect(calls.find((c) => c.url.endsWith("/messages"))).toEqual({ url: "/api/v1/sessions/m1/s1/messages", method: "POST", features: "agent_message_hold, front_lane" });
     expect(getState().outbox["m1/s1"] ?? []).toEqual([]);
     expect(ids()).toEqual(["k1"]);
     expect(getSession("m1", "s1")?.undelivered?.[0].computer).toBe("Laptop");

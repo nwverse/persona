@@ -34,6 +34,8 @@ type holdManager struct {
 	ignoresHold bool
 	holdsAll    bool
 	heldAhead   bool
+	params      []assistantwire.SendParams // what it was asked to prepare
+	answers     bool                       // it answers beside the conversation when an app can show that (#52083)
 }
 
 func (k *holdManager) sends() []devicewire.NodeCall {
@@ -72,6 +74,11 @@ func holdHub(t *testing.T, row proto.Session) (*Hub, *Machine, *holdManager) {
 		case assistantwire.MethodSendParams: // an assistant conversation's message runs as it came
 			var p assistantwire.SendParams
 			_ = json.Unmarshal(raw, &p)
+			k.mu.Lock()
+			defer k.mu.Unlock()
+			if k.params = append(k.params, p); k.answers && p.FrontLane {
+				return map[string]any{"params": map[string]any{assistantwire.FrontLaneTakenParam: true}}, nil
+			}
 			return map[string]any{"params": p.Params}, nil
 		case assistantwire.MethodHTTP:
 			var req assistantwire.HTTPRequest

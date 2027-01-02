@@ -237,6 +237,7 @@ func (a assistantRemote) SendParams(ctx context.Context, machine, session string
 		Lang:           string(a.h.contextLang(ctx)),
 		Human:          personSent(ctx),
 		ReplyInput:     legacyAppOwner(ctx),
+		FrontLane:      ctx.Value(frontLaneKey{}) != nil,
 		OriginDeviceID: wireids.DeviceID(originDeviceID(ctx)),
 	}
 	if tok := shareTurnTokenOf(ctx); tok != "" {

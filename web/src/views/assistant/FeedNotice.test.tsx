@@ -90,6 +90,20 @@ describe("FeedLineView notice", () => {
     expect(card?.textContent).toBe(text);
   });
 
+  it.each([false, true])("draws an answer given beside a busy conversation as the message and its answer (simplified: %s)", async (simplified) => {
+    const front_lane = { client_msg_id: "m1", said: "How many are left?", answer: "Two: **Alpha** and Beta." };
+    act(() => root.render(<FeedLineView item={item("notice", { text: "You asked: How many are left?", front_lane })} simplified={simplified} />));
+    await vi.waitFor(async () => {
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      expect(host.querySelector('[data-testid="front-lane-answer"]')).not.toBeNull();
+    }, { timeout: 5000 });
+    const line = host.querySelector('[data-testid="front-lane-answer"]');
+    expect(line?.textContent).toContain("How many are left?");
+    expect(line?.textContent).toContain("Two: Alpha and Beta.");
+    expect(line?.textContent).toContain(t("assistant-tasks.front_lane_answered"));
+    expect(host.querySelector('[data-testid="feed-notice"]')).toBeNull();
+  });
+
   it("still skips a kind it does not know", () => {
     act(() => root.render(<FeedLineView item={item("something_newer", { text: "not for this client" })} />));
     expect(host.innerHTML).toBe("");

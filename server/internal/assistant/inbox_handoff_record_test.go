@@ -272,7 +272,7 @@ func TestInboxRecordHandoffDerivesStableClientID(t *testing.T) {
 	h.Service.inbox.Hold()
 	derived := it.Handoffs[0].Op
 	h.Service.inbox.Release()
-	if !validClientID(derived) {
+	if !record.ValidClientID(derived) {
 		t.Fatalf("derived client id %q is not valid", derived)
 	}
 
@@ -294,7 +294,7 @@ func TestInboxRecordHandoffDerivesStableClientID(t *testing.T) {
 	h.Service.inbox.Hold()
 	firstOp, secondOp := it.Handoffs[0].Op, it.Handoffs[1].Op
 	h.Service.inbox.Release()
-	if firstOp != derived || secondOp == derived || !validClientID(secondOp) {
+	if firstOp != derived || secondOp == derived || !record.ValidClientID(secondOp) {
 		t.Fatalf("derived ops %q and %q", firstOp, secondOp)
 	}
 	if entries := recordedChainForSession(h, it, record.ChainAgent, "derived-target"); len(entries) != 1 {
