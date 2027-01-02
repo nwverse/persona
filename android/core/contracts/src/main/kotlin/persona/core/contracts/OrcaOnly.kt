@@ -58,6 +58,7 @@ fun Session.inOrcaOnly(): Session = copy(
     title = bot?.name.orEmpty(), bot = (bot ?: SessionBot()).copy(blocked = true, untitled = false), agentName = null, slotName = null,
     lastText = null, asks = null, activity = null, activityAt = null, attentionReason = null, failureReason = null,
     suggestion = null, suggestionRisky = false, queued = null, queuedRelayed = null, undelivered = null,
+    capabilities = capabilities?.copy(queueRevision = null), // the queue's name goes with the queue
     turnError = null, turnErrorKind = null, turnErrorResetsAt = null, turnErrorResumes = null, turnErrorCode = null,
     startError = null, startErrorCode = null, startErrorArgs = null,
     work = work?.let { WorkState(phase = it.phase, running = it.running, needsYou = it.needsYou, failed = it.failed, doneRecent = it.doneRecent,

@@ -318,7 +318,7 @@ class SpaceProWave39TranscriptMutationsTest {
         val hubGen = controller.state.value.machineTelemetry.hubGeneration
 
         // Stale hubGen is fenced cleanly.
-        controller.sendQueuedNow(session.key, expectedHubGen = hubGen + 77L)
+        controller.sendQueuedNow(session, expectedHubGen = hubGen + 77L)
         scope.advanceUntilIdle()
         assertEquals(0, sendNowCalls)
 
@@ -326,7 +326,7 @@ class SpaceProWave39TranscriptMutationsTest {
         controller.removeQueuedMessage(session.key, removeIndex = 0, expectedHubGen = hubGen)
         scope.runCurrent()
         assertTrue(controller.state.value.transcriptMutationsBySession[session.key]?.busy == true)
-        controller.sendQueuedNow(session.key, expectedHubGen = hubGen)
+        controller.sendQueuedNow(session, expectedHubGen = hubGen)
         scope.runCurrent()
         assertEquals(0, sendNowCalls)
 
@@ -339,7 +339,7 @@ class SpaceProWave39TranscriptMutationsTest {
         )
 
         // Send now, retry undelivered, stop-background-and-send, delete undelivered.
-        controller.sendQueuedNow(session.key, expectedHubGen = hubGen)
+        controller.sendQueuedNow(session, expectedHubGen = hubGen)
         scope.advanceUntilIdle()
         assertEquals(1, sendNowCalls)
         assertEquals(
@@ -390,22 +390,67 @@ class SpaceProWave39TranscriptMutationsTest {
         }
         val errorKind = { flow.value.transcriptMutationsBySession[session.key]?.feedbackErrorKind }
 
-        coord.sendQueuedNow(session.key, expectedHubGen = 7L)
+        coord.sendQueuedNow(session, expectedHubGen = 7L)
         scope.advanceUntilIdle()
         assertEquals(SpatialTranscriptMutationErrorKind.NothingQueued, errorKind())
         assertEquals(listOf(session.key to 7L), refreshed)
 
         refusal = HubFailure(HubError.Server, status = 409, code = "send_now_unrecognized", message = "Not recognized")
-        coord.sendQueuedNow(session.key, expectedHubGen = 7L)
+        coord.sendQueuedNow(session, expectedHubGen = 7L)
         scope.advanceUntilIdle()
         assertEquals(SpatialTranscriptMutationErrorKind.Refused, errorKind())
         assertEquals(2, refreshed.size)
 
         refusal = HubFailure(HubError.Server, status = 409, code = "node_outdated", message = "Update the node")
-        coord.sendQueuedNow(session.key, expectedHubGen = 7L)
+        coord.sendQueuedNow(session, expectedHubGen = 7L)
         scope.advanceUntilIdle()
         assertEquals(SpatialTranscriptMutationErrorKind.NodeOutdated, errorKind())
         assertEquals(2, refreshed.size)
+    }
+
+    /**
+     * Send now names the queue the card drew, also when the list moved on before the press went out (#53353), and is not
+     * offered while the node cannot read the queue.
+     */
+    @Test
+    fun sendNowNamesTheDrawnQueue() = runTest {
+        val scope = TestScope(StandardTestDispatcher(testScheduler))
+        fun codex(revision: String, unverified: Boolean = false) = testAgentSession(
+            status = "working",
+            queued = listOf("same words"),
+            capabilities = SessionCapabilities(send = true, queueSendNow = true, queueRevision = revision, queueUnverified = unverified),
+        ).copy(agent = "codex", paneId = null)
+        val drawn = codex("rev-a")
+        assertTrue(SpatialTranscriptMutationsModel.canSendQueuedNow(drawn))
+        assertFalse(SpatialTranscriptMutationsModel.canSendQueuedNow(codex("rev-a", unverified = true)))
+
+        val flow = MutableStateFlow(SpatialUiState(sessions = listOf(codex("rev-b"))))
+        val asked = mutableListOf<String?>()
+        val coord = SpatialTranscriptMutationsCoordinator(
+            hubStorageLock = Any(),
+            state = flow,
+            defaultScope = scope,
+            currentGenLocked = { 7L },
+            activeScopeLocked = { scope },
+            activeLiveConnectionLocked = { null },
+            activeDemoHubLocked = { null },
+            onRefreshSessionsAndItems = { _, _ -> },
+            onOpenForkedSession = { _, _ -> },
+        )
+        coord.chatActionsOverride = object : ChatActions {
+            override suspend fun isMuted(session: Session) = false
+            override suspend fun execute(session: Session, action: ChatAction) = ChatActionResult.Done
+            override suspend fun verify(session: Session, action: ChatAction) = ChatActionResult.Done
+            override suspend fun sendQueuedNow(session: Session) { asked += session.capabilities?.queueRevision }
+        }
+        coord.sendQueuedNow(drawn, expectedHubGen = 7L)
+        scope.advanceUntilIdle()
+        assertEquals(listOf<String?>("rev-a"), asked)
+
+        flow.value = flow.value.copy(sessions = listOf(codex("rev-a", unverified = true)))
+        coord.sendQueuedNow(drawn, expectedHubGen = 7L)
+        scope.advanceUntilIdle()
+        assertEquals(1, asked.size)
     }
 
     @Test

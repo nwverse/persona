@@ -82,10 +82,11 @@ internal val Session.reordersQueue: Boolean get() = canEditQueue
 
 /**
  * Its own queued messages can be sent now (`POST …/queue/send-now`): honors `capabilities.queue_send_now` when
- * declared, else Claude Code in a terminal pane or a Persona conversation. Only where the phone may send.
+ * declared, else Claude Code in a terminal pane or a Persona conversation. Only where the phone may send, and not
+ * while the node cannot read the queue (`queue_unverified`, as on the web).
  */
 internal val Session.sendsQueueNow: Boolean
-    get() = canSend && (capabilities?.queueSendNow ?: (steersQueue || assistant))
+    get() = canSend && capabilities?.queueUnverified != true && (capabilities?.queueSendNow ?: (steersQueue || assistant))
 
 /**
  * What a refused Send Now says: the hub's own sentence for a 409 it words in the reader's language (nothing_queued,
@@ -153,7 +154,8 @@ internal fun ChatQueueStrip(
     var relayFeedback by remember(session.key) { mutableStateOf<QueueRelayFeedback?>(null) }
     // The user's own come first; only they are changed (an index past them is a relayed message).
     val own = session.ownQueued
-    val snapshotKey = remember(session.key, own, queued) { QueueSnapshotKey(session.key, own, queued) }
+    val revision = session.capabilities?.queueRevision.orEmpty()
+    val snapshotKey = remember(session.key, own, queued, revision) { QueueSnapshotKey(session.key, own, queued, revision) }
     val relaysSummary = remember(session.key, own, queued) { QueuedRelaysSummary.fromRelayedSlice(queued.drop(own)) }
     var optimistic by remember { mutableStateOf(QueueOptimisticState()) }
     var holdTimerJob by remember { mutableStateOf<Job?>(null) }
@@ -266,7 +268,8 @@ internal fun ChatQueueStrip(
         }
     }
     fun sendNow() {
-        val order = sendNowOptimisticOrder(own, isRuntime = session.sourceKind == "runtime")
+        // Codex takes the first message alone in the main assistant and in a terminal too (web `sendsOne`).
+        val order = sendNowOptimisticOrder(own, isRuntime = session.sourceKind == "runtime" || session.agent == "codex")
         operate({ sendNowFailure(it, resources) }, optimisticOrder = order) {
             it.sendQueuedNow(session)
             onNotice(resources.getString(R.string.chat_queue_sent_now))

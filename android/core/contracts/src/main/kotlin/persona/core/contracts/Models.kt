@@ -522,6 +522,13 @@ data class SessionCapabilities(
     /** Queued messages can be sent immediately through `POST …/queue/send-now`; null from an older node. */
     @SerialName("queue_send_now") val queueSendNow: Boolean? = null,
     /**
+     * The node's name for the queue this row shows. Codex takes Send now only for the queue the owner saw, so it goes
+     * back as `expected_queue_revision`; null from an older node and for an agent whose queue has no name.
+     */
+    @SerialName("queue_revision") val queueRevision: String? = null,
+    /** The node could not read the queue: what is shown may no longer be what waits, so it is not sent from here. */
+    @SerialName("queue_unverified") val queueUnverified: Boolean? = null,
+    /**
      * A model picked while the Agent works waits for the turn to end instead of being refused (`model_queue`,
      * docs/protocol/protocol.md "Queuing a model change"); null from an older node: the app keeps its busy rule.
      */

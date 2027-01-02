@@ -1089,6 +1089,11 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
     The queue opens at the new row if it was folded. The hub's queue update confirms the same row and clears its status.
     Idle sends and the Send now shortcut start in the transcript. Edit and Delete can take back a local send before its request
     starts, or apply to the confirmed row after the request starts. Failed and held sends use the conversation's recovery controls.
+    On Codex, Send now, Edit and Delete name the queue the panel shows (`expected_queue_revision`). A list summary that
+    already names a newer one does not change that name; the chat's next full read does, with the messages (#53353).
+    For a message that read has not brought yet, Edit and Delete read the queue first and name that one.
+    Ctrl/⌘+Enter on a queue with a name sends its first message and then the typed one, which would change the name. An
+    extension's panel keeps no outbox, so there the typed one still goes first and Send now is refused.
     A Persona chat's queue (#4342) offers the same for the user's own messages: the hub's answer to a take-back carries the message's photos, which go
     back in the tray, and Send now's tooltip says the step it is on stops or goes on in the background. Its queue holds only the words, so a
     row has the photo mark when this browser sent the message with photos. Messages from other conversations come last (`queued_relayed`),

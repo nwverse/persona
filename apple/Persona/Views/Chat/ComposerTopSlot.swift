@@ -39,7 +39,7 @@ struct ComposerQueuedTop: View {
         if !queued.isEmpty || !sending.isEmpty {
             let relays = queued.dropFirst(own).map { QueuedRelay($0) }
             let unconfirmedState = QueueUnconfirmedState(own: own, positions: session?.unconfirmedQueuedPositions ?? [])
-            let sendsNow = session?.steersQueue == true
+            let sendsNow = session?.offersSendNow == true
             let showsSendNow = unconfirmedState.showsSendNow(sendsNow: sendsNow)
             let canDeliverRelays = model.canDeliverQueuedRelays(key)
             let deliveringRelays = model.deliveringRelays.contains(key)
@@ -62,6 +62,7 @@ struct ComposerQueuedTop: View {
                     allUnconfirmed: allUnconfirmed,
                     previewIsUnconfirmed: previewIsUnconfirmed,
                     showsSendNow: showsSendNow,
+                    revision: session?.shownQueueRevision,
                     deliverInHeader: deliverInHeader,
                     deliveringRelays: deliveringRelays,
                     persona: persona
@@ -111,7 +112,7 @@ struct ComposerQueuedTop: View {
     }
 
     private func header(total: Int, preview: QueuedDraft?, relayedSubtitle: Text?, allUnconfirmed: Bool,
-                        previewIsUnconfirmed: Bool, showsSendNow: Bool, deliverInHeader: Bool,
+                        previewIsUnconfirmed: Bool, showsSendNow: Bool, revision: String?, deliverInHeader: Bool,
                         deliveringRelays: Bool, persona: String) -> some View {
         let layout = typeSize >= Theme.interfaceLargestTypeSize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.xs))
@@ -124,7 +125,7 @@ struct ComposerQueuedTop: View {
                 allUnconfirmed: allUnconfirmed,
                 previewIsUnconfirmed: previewIsUnconfirmed
             )
-            headerAction(showsSendNow: showsSendNow, deliverInHeader: deliverInHeader,
+            headerAction(showsSendNow: showsSendNow, revision: revision, deliverInHeader: deliverInHeader,
                          deliveringRelays: deliveringRelays, persona: persona)
         }
         .padding(.horizontal, Theme.Space.xl)
@@ -192,14 +193,15 @@ struct ComposerQueuedTop: View {
     }
 
     @ViewBuilder
-    private func headerAction(showsSendNow: Bool, deliverInHeader: Bool, deliveringRelays: Bool, persona: String) -> some View {
+    private func headerAction(showsSendNow: Bool, revision: String?, deliverInHeader: Bool, deliveringRelays: Bool,
+                              persona: String) -> some View {
         if busy || (deliverInHeader && deliveringRelays) {
             ProgressView()
                 .controlSize(.mini)
                 .tapTargetFrame()
                 .accessibilityLabel(deliverInHeader && deliveringRelays ? Text("Queuing… [Queue Strip]") : Text("Sending… [Queue Strip]"))
         } else if showsSendNow {
-            Button(action: sendNow) {
+            Button { sendNow(seen: revision) } label: {
                 Text("Send Now [Queue Strip]")
                     .font(Theme.Font.captionStrong)
                     .lineLimit(1)
@@ -223,10 +225,11 @@ struct ComposerQueuedTop: View {
         }
     }
 
-    private func sendNow() {
+    /// `revision` is the queue this header drew (`Session.shownQueueRevision`).
+    private func sendNow(seen revision: String?) {
         busy = true
         Task {
-            await model.sendQueuedNow(key)
+            await model.sendQueuedNow(key, seen: revision)
             busy = false
         }
     }

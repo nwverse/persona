@@ -2,6 +2,7 @@ package persona.core.domain.models
 
 import persona.core.contracts.BackgroundTask
 import persona.core.contracts.Session
+import persona.core.contracts.SessionCapabilities
 
 /**
  * [this] row with what a summary row leaves out taken from [old], the same session's row held before (iOS
@@ -30,6 +31,7 @@ fun Session.keepingDetails(old: Session?): Session {
         workflows = workflows ?: old.workflows,
         queued = queued ?: old.queued,
         queuedRelayed = if (queued == null) old.queuedRelayed else queuedRelayed,
+        capabilities = if (queued == null) capabilities?.keepingQueueName(old.capabilities) else capabilities,
         withdrawnQueuedIds = withdrawnQueuedIds ?: old.withdrawnQueuedIds,
         ports = ports ?: old.ports,
         suggestion = suggestion ?: old.suggestion,
@@ -53,6 +55,17 @@ fun Session.keepingDetails(old: Session?): Session {
         channels = channels.ifEmpty { old.channels },
         guest = guest || old.guest,
     )
+}
+
+/**
+ * A summary's capabilities beside the queue kept from the row that [shown] came with. A summary leaves the queue out yet
+ * names the one that waits now, and Send now must name the queue the owner sees, never vouch for a message they have
+ * not seen. A queue that could not be read counts as read again only when the node names that same queue.
+ */
+fun SessionCapabilities.keepingQueueName(shown: SessionCapabilities?): SessionCapabilities {
+    val name = shown?.queueRevision.orEmpty()
+    val unread = shown?.queueUnverified == true && (name.isEmpty() || queueRevision != name)
+    return copy(queueRevision = shown?.queueRevision, queueUnverified = if (unread) true else queueUnverified)
 }
 
 /**

@@ -35,6 +35,10 @@ export interface ComposerQueueState {
   readonly steersQueue: boolean;
   readonly editableQueue: boolean;
   readonly reordersQueue: boolean;
+  /** The node's name for this queue (`capabilities.queue_revision`), which Send now returns; empty where it has none. */
+  readonly revision: string;
+  /** The node could not read the queue (`capabilities.queue_unverified`): what is shown may no longer be what waits. */
+  readonly unverified: boolean;
 }
 
 interface ParsedQueueEntry {
@@ -106,7 +110,7 @@ export function canMoveQueueItem(queue: ComposerQueueState, index: number, delta
 
 /** Returns true when `Send now` should be offered (including awaiting-projection follow-ups per #34621). */
 export function canSendQueueNow(queue: ComposerQueueState): boolean {
-  return queue.steersQueue && (queue.sendableOwnCount > 0 || queue.awaitingProjectionCount > 0);
+  return queue.steersQueue && !queue.unverified && (queue.sendableOwnCount > 0 || queue.awaitingProjectionCount > 0);
 }
 
 /** Returns true when the composer queue strip has queued items or awaiting-projection follow-ups. */
@@ -356,6 +360,8 @@ export function extractComposerQueue(
     preview: preview,
     steersQueue: steersQueue,
     editableQueue: editableQueue,
-    reordersQueue: reordersQueue
+    reordersQueue: reordersQueue,
+    revision: caps && typeof caps['queue_revision'] === 'string' ? caps['queue_revision'] as string : '',
+    unverified: !!caps && caps['queue_unverified'] === true
   };
 }

@@ -80,8 +80,10 @@ struct QueueStrip: View {
     private var total: Int { queued.count + sending.count }
     /// Local photo counts derived by `ChatStore` for the own rows; Agent attachment marks come from `QueuedDraft`.
     var photoMarks: [Int] = []
-    /// Send Now (`Session.steersQueue`).
+    /// Send Now (`Session.offersSendNow`).
     var sendsNow = false
+    /// The queue drawn here, which Send Now names (`Session.shownQueueRevision`).
+    var revision: String? = nil
     /// Move Up / Down (`Session.reordersQueue`).
     var reorders = false
     /// Take Back to Edit / Delete (`Session.canEditQueue`, `capabilities.queue_edit`).
@@ -112,7 +114,7 @@ struct QueueStrip: View {
     private static let visibleRows: CGFloat = 3
 
     init(key: SessionKey, queued: [String], own: Int, unconfirmed: Set<Int> = [], sending: [PendingMessage] = [],
-         photoMarks: [Int] = [], sendsNow: Bool = false, reorders: Bool = false, edits: Bool = false,
+         photoMarks: [Int] = [], sendsNow: Bool = false, revision: String? = nil, reorders: Bool = false, edits: Bool = false,
          canDeliverRelays: Bool = false, persona: String? = nil, agentName: String = "Claude") {
         self.key = key
         self.queued = queued
@@ -121,6 +123,7 @@ struct QueueStrip: View {
         self.sending = sending
         self.photoMarks = photoMarks
         self.sendsNow = sendsNow
+        self.revision = revision
         self.reorders = reorders
         self.edits = edits
         self.canDeliverRelays = canDeliverRelays
@@ -250,8 +253,8 @@ struct QueueStrip: View {
 
     private func sendNow() {
         busy = true
-        Task {
-            await model.sendQueuedNow(key)
+        Task { [revision] in
+            await model.sendQueuedNow(key, seen: revision)
             busy = false
         }
     }

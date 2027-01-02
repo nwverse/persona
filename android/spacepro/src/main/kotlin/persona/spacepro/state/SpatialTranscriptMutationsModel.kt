@@ -87,9 +87,9 @@ object SpatialTranscriptMutationsModel {
         return index in 0 until session.ownQueued
     }
 
-    /** True when [session] allows triggering "Send now" on queued messages. */
+    /** True when [session] allows triggering "Send now" on queued messages: not while the node cannot read its queue. */
     fun canSendQueuedNow(session: Session?): Boolean =
-        session != null && session.steersQueue && session.ownQueued > 0
+        session != null && session.steersQueue && session.capabilities?.queueUnverified != true && session.ownQueued > 0
 
     /** True when [row] is a committed assistant reply eligible for "Branch to new chat" (`POST …/fork`). */
     fun canForkRow(session: Session?, row: TranscriptRow.MessageRow): Boolean {

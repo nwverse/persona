@@ -43,7 +43,7 @@ function harness(failure) {
   };
   const run = new Function(...Object.keys(env), stripTypeScriptTypes(body) + '\nreturn runConversationQueueSendNow;')(...Object.values(env));
   let busy = '';
-  const send = (current = () => true) => run(owner, { machine: 'mac', session: 'agent' }, 'mac/agent',
+  const send = (current = () => true) => run(owner, { machine: 'mac', session: 'agent' }, '', 'mac/agent',
     () => busy, v => { busy = v; }, (gen, scope, target) => gen === generation && current(scope, target));
   return {
     send, toasts, reported, calls,

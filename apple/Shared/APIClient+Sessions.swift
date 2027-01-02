@@ -878,11 +878,16 @@ nonisolated extension APIClient {
     /// Gives the agent what waits in its queue now (#6088, Claude Code's own send-now: a command it runs moves to the
     /// background, a reply it writes starts again with the messages). 409 `nothing_queued`, `send_now_unsupported`,
     /// `send_now_unrecognized` (#2467), `send_now_in_doubt`; an older node `node_outdated`. The hub's words for them are
-    /// in the reader's language.
-    func sendQueuedNow(_ k: SessionKey, stopBackground: Bool = false) async throws {
-        if stopBackground {
-            struct Body: Encodable, Sendable { let stop_background = true }
-            try await post(sp(k) + "/queue/send-now", body: Body(), timeout: 30)
+    /// in the reader's language. `revision` is the queue the owner saw (`Session.shownQueueRevision`): Codex sends only
+    /// that queue's first message. Without one the request is the one older nodes know.
+    func sendQueuedNow(_ k: SessionKey, revision: String?, stopBackground: Bool = false) async throws {
+        struct Body: Encodable, Sendable {
+            let expected_queue_revision: String?
+            let stop_background: Bool?
+        }
+        if revision != nil || stopBackground {
+            let body = Body(expected_queue_revision: revision, stop_background: stopBackground ? true : nil)
+            try await post(sp(k) + "/queue/send-now", body: body, timeout: 30)
         } else {
             try await post(sp(k) + "/queue/send-now", timeout: 30)
         }

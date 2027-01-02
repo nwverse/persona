@@ -7,12 +7,14 @@ import persona.core.contracts.SessionKey
  *
  * Keying by [sessionKey], [own] count, and [queued] contents ensures switching sessions, receiving
  * a hub update, or having [own] shrink (for example via `queuedRelayed` increasing or agent
- * consumption) immediately releases any stale hold without flicker or out-of-bounds indexing.
+ * consumption) immediately releases any stale hold without flicker or out-of-bounds indexing. [revision] is the
+ * node's name for the queue: another message can read the same as the one just sent.
  */
 internal data class QueueSnapshotKey(
     val sessionKey: SessionKey,
     val own: Int,
     val queued: List<String>,
+    val revision: String = "",
 )
 
 /** One optimistic projection of the user's own queued indices while a mutation settles. */

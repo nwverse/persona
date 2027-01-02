@@ -155,10 +155,12 @@ internal class SpatialTranscriptMutationsCoordinator(
         }
     }
 
+    /** [shown] is the row the card drew when it was pressed: the queue it names is what the owner saw, not one read since. */
     fun sendQueuedNow(
-        sessionKey: SessionKey,
+        shown: Session,
         expectedHubGen: Long? = null,
     ) {
+        val sessionKey = shown.key
         launchMutation(sessionKey, expectedHubGen) { ctx ->
             if (!SpatialTranscriptMutationsModel.canSendQueuedNow(ctx.session)) {
                 finishError(ctx, SpatialTranscriptMutationErrorKind.NothingQueued, null)
@@ -193,7 +195,7 @@ internal class SpatialTranscriptMutationsCoordinator(
                 finishError(ctx, SpatialTranscriptMutationErrorKind.HubUnsupported, null)
                 return@launchMutation
             }
-            api.sendQueuedNow(ctx.session)
+            api.sendQueuedNow(shown)
             finishSuccess(ctx, SpatialTranscriptMutationNoticeKind.QueueSentNow)
             onRefreshSessionsAndItems(sessionKey, ctx.hubGen)
         }

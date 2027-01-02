@@ -2384,8 +2384,8 @@ class SpatialAppController(
     fun removeQueuedMessage(sessionKey: SessionKey, removeIndex: Int, expectedHubGen: Long? = null) =
         transcriptMutationsCoordinator.removeQueuedMessage(sessionKey, removeIndex, expectedHubGen)
 
-    fun sendQueuedNow(sessionKey: SessionKey, expectedHubGen: Long? = null) =
-        transcriptMutationsCoordinator.sendQueuedNow(sessionKey, expectedHubGen)
+    fun sendQueuedNow(shown: Session, expectedHubGen: Long? = null) =
+        transcriptMutationsCoordinator.sendQueuedNow(shown, expectedHubGen)
 
     fun retryUndeliveredMessage(sessionKey: SessionKey, messageId: String, expectedHubGen: Long? = null) =
         transcriptMutationsCoordinator.retryUndelivered(sessionKey, messageId, expectedHubGen)

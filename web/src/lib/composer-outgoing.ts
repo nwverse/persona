@@ -51,3 +51,18 @@ export function markEdgeAuthRejected(out: Outgoing): void {
 export function wasEdgeAuthRejected(out: Outgoing): boolean {
   return edgeAuthRejected.has(out);
 }
+
+const sendNowOf = new WeakMap<Outgoing, () => void | Promise<void>>();
+
+/** Keeps the Send now of a Ctrl/⌘+Enter with its message: it takes the queue as it was at that press. */
+export function attachSendNow(out: Outgoing, sendNow: () => void | Promise<void>): void {
+  sendNowOf.set(out, sendNow);
+}
+
+/** Runs the Send now kept with `out`, once, for whoever asks first: the composer after the message, or a host before it,
+ *  where the message would give the queue another name (Codex, #53353). */
+export async function runAttachedSendNow(out: Outgoing): Promise<void> {
+  const sendNow = sendNowOf.get(out);
+  sendNowOf.delete(out);
+  await sendNow?.();
+}

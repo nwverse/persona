@@ -1,0 +1,157 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "the_main_assistant_on_codex_names_the_queue_it_shows",
+      "description": "主助手的 Codex 队列：请求带上所见队列的名字。",
+      "source": "server/internal/node/assistant/codex_queue_send_now.go",
+      "derived": true,
+      "input": {
+        "rows": [
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "queued": ["first", "second"], "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": "rev-a"}}
+        ]
+      },
+      "expected": {"shows": ["first", "second"], "offered": true, "request": {"expected_queue_revision": "rev-a"}}
+    },
+    {
+      "name": "a_codex_agent_names_the_queue_it_shows",
+      "description": "Codex Agent 的队列走同一规则。",
+      "source": "server/internal/node/codexqueue/act.go",
+      "derived": true,
+      "input": {
+        "rows": [
+          {"machine_id": "m1", "session_id": "s1", "agent": "codex", "source_kind": "codex_app_server", "status": "working", "state": "working", "queued": ["first"], "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": "rev-a"}}
+        ]
+      },
+      "expected": {"shows": ["first"], "offered": true, "request": {"expected_queue_revision": "rev-a"}}
+    },
+    {
+      "name": "a_summary_does_not_rename_the_queue_it_leaves_out",
+      "description": "摘要行不含队列却带着新名字：界面上的旧队列保留自己的名字。",
+      "source": "server/internal/node/assistant/codex_queue_send_now.go",
+      "derived": true,
+      "input": {
+        "rows": [
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "queued": ["same words"], "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": "rev-a"}},
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "waiting": true, "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": "rev-b"}}
+        ]
+      },
+      "expected": {"shows": ["same words"], "offered": true, "request": {"expected_queue_revision": "rev-a"}}
+    },
+    {
+      "name": "the_next_full_row_brings_its_own_name",
+      "description": "下一条完整行同时带来新队列和它的名字。",
+      "source": "server/internal/node/assistant/codex_queue_send_now.go",
+      "derived": true,
+      "input": {
+        "rows": [
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "queued": ["same words"], "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": "rev-a"}},
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "waiting": true, "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": "rev-b"}},
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "queued": ["same words"], "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": "rev-b"}}
+        ]
+      },
+      "expected": {"shows": ["same words"], "offered": true, "request": {"expected_queue_revision": "rev-b"}}
+    },
+    {
+      "name": "a_queue_that_could_not_be_read_is_not_offered",
+      "description": "节点没能读到队列：消息仍显示，不提供立即发送。",
+      "source": "web/src/views/shell/chat/QueuePanel.tsx",
+      "derived": true,
+      "input": {
+        "rows": [
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "queued": ["first"], "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_unverified": true}}
+        ]
+      },
+      "expected": {"shows": ["first"], "offered": false}
+    },
+    {
+      "name": "a_summary_that_could_not_read_the_queue_withdraws_the_offer",
+      "description": "摘要行说队列没读到：立即收回立即发送。",
+      "source": "web/src/views/shell/chat/QueuePanel.tsx",
+      "derived": true,
+      "input": {
+        "rows": [
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "queued": ["first"], "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": "rev-a"}},
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "waiting": true, "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_unverified": true}}
+        ]
+      },
+      "expected": {"shows": ["first"], "offered": false}
+    },
+    {
+      "name": "the_same_queue_read_again_is_offered_again",
+      "description": "节点再次说出同一队列的名字后恢复提供。",
+      "source": "web/src/views/shell/chat/QueuePanel.tsx",
+      "derived": true,
+      "input": {
+        "rows": [
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "queued": ["first"], "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": "rev-a"}},
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "waiting": true, "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_unverified": true}},
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "waiting": true, "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": "rev-a"}}
+        ]
+      },
+      "expected": {"shows": ["first"], "offered": true, "request": {"expected_queue_revision": "rev-a"}}
+    },
+    {
+      "name": "another_queue_read_after_a_failure_waits_for_its_full_row",
+      "description": "读取失败后换了队列：等它的完整行到了再提供。",
+      "source": "web/src/views/shell/chat/QueuePanel.tsx",
+      "derived": true,
+      "input": {
+        "rows": [
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "queued": ["first"], "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": "rev-a"}},
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "waiting": true, "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_unverified": true}},
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "waiting": true, "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": "rev-b"}}
+        ]
+      },
+      "expected": {"shows": ["first"], "offered": false}
+    },
+    {
+      "name": "an_older_node_gets_the_request_it_knows",
+      "description": "旧节点不给名字：请求与原来一样，没有正文。",
+      "source": "web/src/views/chat/queue-send-now.ts",
+      "derived": true,
+      "input": {
+        "rows": [
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "queued": ["first"], "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true}}
+        ]
+      },
+      "expected": {"shows": ["first"], "offered": true, "request": null}
+    },
+    {
+      "name": "claude_in_a_terminal_names_no_queue",
+      "description": "终端里的 Claude Code 没有队列名：请求不变。",
+      "source": "web/src/views/chat/queue-send-now.ts",
+      "derived": true,
+      "input": {
+        "rows": [
+          {"machine_id": "m1", "session_id": "s1", "agent": "claude", "pane_id": "w1:p1", "status": "working", "state": "working", "queued": ["first"], "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true}}
+        ]
+      },
+      "expected": {"shows": ["first"], "offered": true, "request": null}
+    },
+    {
+      "name": "an_empty_name_is_no_name",
+      "description": "空名字等于没有名字。",
+      "source": "web/src/views/chat/queue-send-now.ts",
+      "derived": true,
+      "input": {
+        "rows": [
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "queued": ["first"], "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": ""}}
+        ]
+      },
+      "expected": {"shows": ["first"], "offered": true, "request": null}
+    },
+    {
+      "name": "a_name_that_cannot_be_read_does_not_lose_the_row",
+      "description": "名字的类型不对时只丢名字，不丢整行。",
+      "source": "apple/Shared/SessionModels.swift",
+      "derived": true,
+      "input": {
+        "rows": [
+          {"machine_id": "m1", "session_id": "s1", "assistant": true, "agent": "codex", "status": "working", "state": "working", "queued": ["first"], "capabilities": {"send": true, "queue_send_now": true, "queue_edit": true, "queue_revision": 7}}
+        ]
+      },
+      "expected": {"shows": ["first"], "offered": true, "request": null}
+    }
+  ]
+}

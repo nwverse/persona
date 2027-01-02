@@ -39,9 +39,9 @@ final class ComposerDeliveryCoordinator {
     var sendRefusal: SendRefusal?
     /// Conversations with a `POST …/relays/deliver` request currently in flight (per-conversation double-submit guard).
     var deliveringRelays: Set<SessionKey> = []
-    /// Session waiting for owner confirmation to stop running background tasks and send queued messages now (409
-    /// `reason == "background_tasks"`, aligned with Web `queue-send-now.ts`).
-    var pendingBackgroundSendNow: SessionKey?
+    /// Send Now waiting for owner confirmation to stop running background tasks (409 `reason == "background_tasks"`,
+    /// aligned with Web `queue-send-now.ts`).
+    var pendingBackgroundSendNow: BackgroundSendNow?
     /// Launcher chosen in an assistant chat for its next messages (model switch).
     var assistantLaunchers: [SessionKey: String] = [:]
     /// The model picked for the next message here, with assistantLaunchers (nil: the launcher's default).
@@ -571,18 +571,19 @@ final class ComposerDeliveryCoordinator {
         }
     }
 
-    /// Gives the agent its queued messages now instead of at its next tool boundary (#6088).
-    func sendQueuedNow(_ key: SessionKey, stopBackground: Bool = false, in model: AppModel) async {
+    /// Gives the agent its queued messages now instead of at its next tool boundary (#6088). `revision` is the queue the
+    /// owner saw when they pressed Send Now, also when they confirm it later; a newer one never stands in for it.
+    func sendQueuedNow(_ key: SessionKey, seen revision: String?, stopBackground: Bool = false, in model: AppModel) async {
         guard allowSend(key, in: model), let api = model.api(key.group), model.session(key)?.hasSendableQueued == true else { return }
         do {
-            try await api.sendQueuedNow(key, stopBackground: stopBackground)
-            if pendingBackgroundSendNow == key { pendingBackgroundSendNow = nil }
+            try await api.sendQueuedNow(key, revision: revision, stopBackground: stopBackground)
+            if pendingBackgroundSendNow?.key == key { pendingBackgroundSendNow = nil }
             Haptics.success()
             model.toast = Toast(String(localized: "Sent to the agent now [Queue Strip]"), style: .success)
         } catch let err as APIError where err.status == 409 {
             let reason = err.fields["reason"] ?? err.fields["code"] ?? ""
             if reason == "background_tasks", !stopBackground {
-                pendingBackgroundSendNow = key
+                pendingBackgroundSendNow = BackgroundSendNow(key: key, revision: revision)
                 return
             }
             if reason == "nothing_queued" {
@@ -590,6 +591,8 @@ final class ComposerDeliveryCoordinator {
                 return
             }
             model.show(err)
+            // The queue is not the one they saw: show what waits now and leave sending it to them.
+            if err.code == "send_now_unrecognized" { await model.refreshSessionDetail(key, force: true) }
         } catch {
             model.show(error)
         }

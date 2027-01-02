@@ -3734,7 +3734,7 @@ final class AppModel {
         get { composerDelivery.deliveringRelays }
         set { composerDelivery.deliveringRelays = newValue }
     }
-    var pendingBackgroundSendNow: SessionKey? {
+    var pendingBackgroundSendNow: BackgroundSendNow? {
         get { composerDelivery.pendingBackgroundSendNow }
         set { composerDelivery.pendingBackgroundSendNow = newValue }
     }

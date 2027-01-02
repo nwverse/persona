@@ -22,6 +22,7 @@ import persona.core.designsystem.JInlineStatus
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.resolve
+import persona.core.domain.models.keepingQueueName
 import persona.core.domain.sort.StoppedAgentResumeCoordinator
 import persona.core.domain.sort.StoppedAgentResumeException
 import persona.core.domain.sort.StoppedResumeFailureKind
@@ -75,9 +76,9 @@ internal fun mergedResumedSession(base: Session, resumed: Session): Session {
         withdrawnQueuedIds = resumed.withdrawnQueuedIds ?: base.withdrawnQueuedIds,
         undelivered = resumed.undelivered?.takeIf { it.isNotEmpty() } ?: base.undelivered,
         status = resumed.status.takeUnless { it == "unknown" || it == "offline" || it == "interrupted" } ?: "idle",
-        capabilities = resumed.capabilities?.let { caps ->
+        capabilities = (resumed.capabilities?.let { caps ->
             if (caps.send) caps else caps.copy(read = true, send = true)
-        } ?: base.capabilities?.copy(read = true, send = true),
+        } ?: base.capabilities?.copy(read = true, send = true))?.keepingQueueName(queuedSource.capabilities),
     )
 }
 

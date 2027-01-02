@@ -18,6 +18,13 @@ struct SendRefusal: Identifiable {
     var id: UUID { messageID }
 }
 
+/// A Send Now that waits for the owner to agree to stop background tasks, with the queue they saw when they pressed it:
+/// agreeing later is not agreeing to a message that took its place.
+nonisolated struct BackgroundSendNow: Equatable, Sendable {
+    let key: SessionKey
+    let revision: String?
+}
+
 /// The same operation can have a check-only Retry first and a send-anyway Retry later.
 nonisolated struct HeldActionTarget: Hashable, Codable, Sendable {
     let session: SessionKey

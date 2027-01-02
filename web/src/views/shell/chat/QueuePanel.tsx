@@ -31,7 +31,7 @@ import { ChatPicture, type PictureSource } from "../../chat/ChatPicture";
 import { t } from "../../../i18n";
 import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector, ResolveOffline } from "../../chat/QueueBackgroundWait";
 import { matchesQueuedEntry, useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "../../chat/queue-entries";
-import { ownQueuedSlice } from "../../chat/queue-handoff";
+import { ownQueuedSlice, shownQueueRevision } from "../../chat/queue-handoff";
 import { restoreQueued, type QueuedImage } from "../../chat/queue-restore";
 import { readQueueSession, sendQueuedNow } from "../../chat/queue-send-now";
 import { isAccountRestrictedSession, startRelayDeliverFlight, useRelayDeliverInFlight } from "../../chat/relay-deliver-flight";
@@ -638,7 +638,7 @@ function QueuePanelBody({
     if (!editable || waitingForPeers || originalQueue !== queueKey || Date.now() >= withdraw.deadline) return retryWithdraw();
     // A later lookup cannot authorize deleting a replacement with the same caption.
     if (source && source.capabilities?.queue_revision !== session.capabilities?.queue_revision) {
-      if (source.capabilities?.queue_revision) upsertSession(source);
+      if (!source.capabilities?.queue_unverified) upsertSession(source); // an empty queue has no name, yet it was read
       return retryWithdraw();
     }
     const { id, del, entry, deadline } = withdraw;
@@ -745,7 +745,7 @@ function QueuePanelBody({
     const targetSid = session.session_id;
     const targetManager = session.manager;
     const targetSendNow = onSendNow;
-    const revision = session.capabilities?.queue_revision;
+    const revision = shownQueueRevision(session);
     const targetAgent = agent;
     const affected = (r: Row) => sendsOne ? r === nextInput : canSend(r);
     const mine = { order: identity.filter((i) => !affected(ownRows[i])), queue: queueKey };

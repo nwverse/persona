@@ -63,6 +63,13 @@ nonisolated extension ModelsWireScope {
         /// Antigravity CLI pane says false although its queue takes Send Now. Nil from an older node, or a value this app
         /// cannot read: the app keeps the web's fallback (`Session.canEditQueue`).
         @LossyOptional var queueEdit: Bool? = nil
+        /// The node's name for the queue this row shows (`queue_revision`; web `QueuePanel.tsx` `sendNow`). Codex takes Send
+        /// Now only for the queue the owner saw, so it goes back as `expected_queue_revision`. Nil from an older node and
+        /// for an agent whose queue has no name.
+        @LossyOptional var queueRevision: String? = nil
+        /// The node could not read the queue (`queue_unverified`; web `QueuePanel.tsx` `canEdit`): what is shown may no
+        /// longer be what waits, so it is not sent from here.
+        @LossyOptional var queueUnverified: Bool? = nil
         /// A model picked while the session works waits for its turn to end (`model_queue`, #38346; docs/protocol/protocol.md
         /// "Queuing a model change"): a Claude Code terminal, an Antigravity conversation. Nil from an older node, or a value
         /// this app cannot read: the model rows stay closed while it works (`SessionModes.modelBusy`).
@@ -81,10 +88,21 @@ nonisolated extension ModelsWireScope {
             case permissionModes = "permission_modes"
             case queueSendNow = "queue_send_now"
             case queueEdit = "queue_edit"
+            case queueRevision = "queue_revision"
+            case queueUnverified = "queue_unverified"
             case modelQueue = "model_queue"
             #if os(iOS)
             case stopCause = "stop_cause"
             #endif
+        }
+
+        /// A summary leaves the queue out, yet its capabilities name the queue that waits now. The queue kept from the full
+        /// row keeps the name it came with, so Send Now never vouches for a message the owner has not seen. One that
+        /// could not be read counts as read again only when the node names that same queue.
+        mutating func keepQueueName(of shown: SessionCapabilities?) {
+            let name = shown?.queueRevision ?? ""
+            if shown?.queueUnverified == true, name.isEmpty || queueRevision != name { queueUnverified = true }
+            queueRevision = shown?.queueRevision
         }
 
         /// Projects per-session takeover state through the driver descriptor's unified `DriverTakeoverKind` (`w7-f5`).
@@ -995,6 +1013,13 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         guard canSend else { return false }
         if let declared = capabilities?.queueSendNow { return declared }
         return assistant || (sourceKind != "runtime" && (isClaude || isCodex || isAgy))
+    }
+    /// Send Now is offered for the queue as it is shown: not while the node cannot read it (`queue_unverified`).
+    var offersSendNow: Bool { steersQueue && capabilities?.queueUnverified != true }
+    /// What Send Now says the owner saw (`expected_queue_revision`); nil where the node names no queue.
+    var shownQueueRevision: String? {
+        guard let revision = capabilities?.queueRevision, !revision.isEmpty else { return nil }
+        return revision
     }
     /// Its own queued messages can be edited — taken back to the composer, deleted, or reordered — as on the web
     /// (`QueuePanel.tsx` `editable`): the node's `capabilities.queue_edit` wins. An older node that omits it keeps the
@@ -2152,6 +2177,7 @@ nonisolated extension Session {
         row.queued = old.queued
         row.queuedUnconfirmed = old.queuedUnconfirmed
         row.queuedRelayed = old.queuedRelayed
+        row.capabilities?.keepQueueName(of: old.capabilities)
         if row.withdrawnQueuedIDs == nil { row.withdrawnQueuedIDs = old.withdrawnQueuedIDs }
         // Not known here, or a hub that leaves them out of a summary; a chat that lost its last tag says `[]` (#38511).
         if row.tags == nil { row.tags = old.tags }

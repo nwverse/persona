@@ -185,7 +185,10 @@ class HttpChatActions internal constructor(
 
     override suspend fun sendQueuedNow(session: Session) {
         // The node presses the keys and waits for the queue to leave the screen (iOS gives it 30 s): the slow client's timeout covers it.
-        slow(api("sessions", session.machineId, session.sessionId, "queue", "send-now"), "POST", ByteArray(0).toRequestBody()).use {
+        val revision = session.capabilities?.queueRevision.orEmpty()
+        val body = if (revision.isEmpty()) ByteArray(0).toRequestBody()
+            else buildJsonObject { put("expected_queue_revision", revision) }.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        slow(api("sessions", session.machineId, session.sessionId, "queue", "send-now"), "POST", body).use {
             if (!it.isSuccessful) throw HubFailure.from(it)
         }
     }

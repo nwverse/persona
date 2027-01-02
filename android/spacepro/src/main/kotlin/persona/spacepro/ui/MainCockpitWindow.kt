@@ -1950,8 +1950,8 @@ private fun CockpitDetail(
                     onRemoveQueued = { key, index ->
                         controller.removeQueuedMessage(key, index, expectedHubGen = detailHubGen)
                     },
-                    onSendQueuedNow = { key ->
-                        controller.sendQueuedNow(key, expectedHubGen = detailHubGen)
+                    onSendQueuedNow = { shown ->
+                        controller.sendQueuedNow(shown, expectedHubGen = detailHubGen)
                     },
                     onRetryUndelivered = { key, id ->
                         controller.retryUndeliveredMessage(key, id, expectedHubGen = detailHubGen)

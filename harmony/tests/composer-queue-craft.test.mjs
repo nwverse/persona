@@ -80,7 +80,9 @@ test('extractComposerQueue aligns with Hub queued_relayed, capabilities.queue_se
       preview: '',
       steersQueue: false,
       editableQueue: true,
-      reordersQueue: false
+      reordersQueue: false,
+      revision: '',
+      unverified: false
     });
   }
 

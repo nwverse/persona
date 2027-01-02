@@ -58,6 +58,7 @@ class ChatQueueStripTest {
     private class Queue : ChatActions {
         val kept = mutableListOf<List<Int>>()
         var sentNow = 0
+        val asked = mutableListOf<Session>()
         var refusal: Exception? = null
         override suspend fun isMuted(session: Session) = false
         override suspend fun execute(session: Session, action: ChatAction): ChatActionResult = ChatActionResult.Done
@@ -73,6 +74,7 @@ class ChatQueueStripTest {
             return QueueEdit(session.queued.orEmpty(), photos)
         }
         override suspend fun sendQueuedNow(session: Session) {
+            asked += session
             gate?.await()
             refusal?.let { throw it }
             sentNow++
@@ -871,6 +873,87 @@ class ChatQueueStripTest {
         rule.waitForIdle()
         rule.onNodeWithContentDescription("第 1 条：先跑测试").assertExists()
         assertEquals("排队里已经没有消息了", notices.last())
+    }
+
+    /** Codex starts the head alone, so only that row goes; the press names the queue it was drawn from, also when another one
+     *  arrives while it is out, and a refusal brings the newest queue back without asking again (#53353). */
+    @Test fun sendNowForCodexNamesTheDrawnQueueAndHidesOnlyItsHead() {
+        fun codex(revision: String, vararg texts: String) = Session(machineId = "box", sessionId = "s1", title = "Refactor", agent = "codex",
+            status = "working", queued = texts.toList(),
+            capabilities = SessionCapabilities(send = true, queueSendNow = true, queueEdit = true, queueRevision = revision))
+        val gate = CompletableDeferred<Unit>()
+        val queue = Queue().apply {
+            this.gate = gate
+            refusal = Refusal(409, "send_now_unrecognized", "无法确认队首")
+        }
+        val notices = mutableListOf<String>()
+        var session by mutableStateOf(codex("rev-a", "先跑测试", "再改 README"))
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(session, queue, ChatComposerState(), { notices += it }, {}, initiallyExpanded = true)
+            }
+        }
+        rule.onNodeWithText("立即发送").performClick()
+        rule.waitForIdle()
+        rule.onAllNodesWithText("先跑测试").assertCountEquals(0)
+        rule.onAllNodesWithText("再改 README").assertCountEquals(1)
+
+        session = codex("rev-b", "先跑测试", "换过的一条")
+        rule.waitForIdle()
+        gate.complete(Unit)
+        rule.waitUntil(10_000) { notices.isNotEmpty() }
+        rule.waitForIdle()
+        assertEquals(listOf("无法确认队首"), notices)
+        assertEquals(listOf("rev-a"), queue.asked.map { it.capabilities?.queueRevision })
+        rule.onAllNodesWithText("先跑测试").assertCountEquals(1)
+        rule.onAllNodesWithText("换过的一条").assertCountEquals(1)
+
+        // The user's own next press names the queue now on screen.
+        queue.refusal = null
+        rule.onNodeWithText("立即发送").performClick()
+        rule.waitForIdle()
+        assertEquals(listOf("rev-a", "rev-b"), queue.asked.map { it.capabilities?.queueRevision })
+        assertEquals(1, queue.sentNow)
+    }
+
+    /** The sent message went, and another device queued one with the same words: it is shown at once. */
+    @Test fun anotherCodexMessageWithTheSameWordsIsShownAtOnce() {
+        fun codex(revision: String) = Session(machineId = "box", sessionId = "s1", title = "Refactor", agent = "codex",
+            status = "working", queued = listOf("继续"),
+            capabilities = SessionCapabilities(send = true, queueSendNow = true, queueEdit = true, queueRevision = revision))
+        val queue = Queue()
+        var session by mutableStateOf(codex("rev-a"))
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(session, queue, ChatComposerState(), {}, {}, initiallyExpanded = true)
+            }
+        }
+        rule.onNodeWithText("立即发送").performClick()
+        rule.waitForIdle()
+        assertEquals(listOf("rev-a"), queue.asked.map { it.capabilities?.queueRevision })
+        rule.onAllNodesWithText("继续").assertCountEquals(0)
+
+        session = codex("rev-b")
+        rule.waitForIdle()
+        rule.onAllNodesWithText("继续").assertCountEquals(1)
+    }
+
+    /** The node could not read the queue: the messages stay, Send now goes until it can. */
+    @Test fun aQueueTheNodeCouldNotReadOffersNoSendNow() {
+        var unread by mutableStateOf(true)
+        val session = Session(machineId = "box", sessionId = "s1", title = "Refactor", agent = "codex", status = "working",
+            queued = listOf("先跑测试"), capabilities = SessionCapabilities(send = true, queueSendNow = true, queueRevision = "rev-a"))
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                ChatQueueStrip(session.copy(capabilities = session.capabilities?.copy(queueUnverified = unread)), Queue(), ChatComposerState(),
+                    {}, {}, initiallyExpanded = true)
+            }
+        }
+        rule.onNodeWithText("立即发送").assertDoesNotExist()
+        rule.onAllNodesWithText("先跑测试").assertCountEquals(1)
+        unread = false
+        rule.waitForIdle()
+        rule.onNodeWithText("立即发送").assertExists()
     }
 
     @Test fun ownCountShrinkReleasesOptimisticHoldWithoutIndexOutOfBounds() {

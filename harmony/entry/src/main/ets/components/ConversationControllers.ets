@@ -356,9 +356,12 @@ export async function runConversationOcr(
   toastCenter.success(tr('vision_ocr_inserted'));
 }
 
+// `revision` names the queue the strip drew when it was tapped: Codex sends the head of that queue alone. It is never
+// read again here, since a newer one would vouch for a message the owner has not seen.
 export async function runConversationQueueSendNow(
   owner: ClientModel,
   row: ResourceRow,
+  revision: string,
   busyKey: string,
   getBusyTarget: () => string,
   setBusyTarget: (v: string) => void,
@@ -373,7 +376,7 @@ export async function runConversationQueueSendNow(
   try {
     await owner.repo().call(
       '/api/v1/sessions/' + encodeURIComponent(row.machine) + '/' + encodeURIComponent(row.session || row.id) + '/queue/send-now',
-      'POST', {}, '', admit, false, undefined, true
+      'POST', revision ? Wire.payload(['expected_queue_revision'], [revision]) : {}, '', admit, false, undefined, true
     );
     sent = true;
   } catch (error) {

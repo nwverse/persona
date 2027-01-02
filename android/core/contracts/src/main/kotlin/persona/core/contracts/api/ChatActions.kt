@@ -90,7 +90,8 @@ interface ChatActions {
      * through Claude Code's own send-now, which the node presses (a command it runs goes on in the background, a reply it
      * writes starts again with the messages). Only for `Session.steersQueue`. Refusals are 409 with a `code`
      * (nothing_queued, send_now_unsupported, send_now_unrecognized, send_now_in_doubt, node_outdated) and the hub's words
-     * for it in the reader's language. Not idempotent: a failure is reported, never retried.
+     * for it in the reader's language. Not idempotent: a failure is reported, never retried. [session] is the row the
+     * owner pressed it on, never one read since: its `queue_revision` is what tells Codex which message they saw.
      */
     suspend fun sendQueuedNow(session: Session): Unit = throw UnsupportedOperationException("Send now unavailable")
 

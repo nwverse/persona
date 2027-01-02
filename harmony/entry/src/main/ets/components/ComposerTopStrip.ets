@@ -32,7 +32,7 @@ export struct ComposerTopStrip {
   @Param relayKey: string = '';
   @Param delivering: boolean = false;
   @Event onDeliverRelays: (key: string) => void = () => {};
-  @Event onSendNow: () => void = () => {};
+  @Event onSendNow: (revision: string) => void = (_revision: string) => {};
   @Event onEditQueued: (index: number) => void = () => {};
   @Event onDeleteQueued: (index: number) => void = () => {};
   @Event onMoveQueued: (index: number, delta: -1 | 1) => void = () => {};
@@ -262,7 +262,7 @@ export struct ComposerTopStrip {
           .enabled(!this.busy)
           .onClick(() => {
             Haptics.tap();
-            this.onSendNow();
+            this.onSendNow(this.queue.revision);
           })
           .id('composer.queue.send_now')
         }

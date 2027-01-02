@@ -2592,12 +2592,12 @@ export struct Conversation {
       onSendNow: (chip: ComposerSuggestionChip) => this.sendSuggestionNow(chip)
     })
   }
-  private async sendQueuedNow(): Promise<void> {
+  private async sendQueuedNow(revision: string): Promise<void> {
     if (!this.sendCurrent()) return;
     const owner = this.model, row = owner.selected;
     const stillCurrent = (gen: number, scope: string, target: string): boolean =>
       this.active && this.model === owner && owner.owns(gen, scope) && owner.target() === target;
-    await runConversationQueueSendNow(owner, row, this.dock.queueSendNowKey(owner, row),
+    await runConversationQueueSendNow(owner, row, revision, this.dock.queueSendNowKey(owner, row),
       (): string => this.queueSendNowTarget, (v: string): void => {
         this.queueSendNowTarget = v;
         if (v) this.reading.jumpToLatest();
@@ -2812,7 +2812,7 @@ export struct Conversation {
               (): boolean => owner === this.model && this.sendCurrent() && !this.viewingHistory, showRelayNotice);
           },
           busy: this.queueSendNowTarget !== '' && this.queueSendNowTarget === this.dock.queueSendNowKey(),
-          onSendNow: () => { void this.sendQueuedNow(); },
+          onSendNow: (revision: string) => { void this.sendQueuedNow(revision); },
           onEditQueued: (index: number) => { void this.mutateQueued(index, 'edit'); },
           onDeleteQueued: (index: number) => { void this.mutateQueued(index, 'delete'); },
           onMoveQueued: (index: number, delta: -1 | 1) => { void this.mutateQueued(index, 'move', delta); }

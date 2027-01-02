@@ -37,7 +37,7 @@ import { overlayAbove } from "../../../lib/overlay-open";
 import { useComposition } from "../../../lib/ime";
 import { COMPACT_COMPOSER, COMPOSER_LINES, lineCount, offersExpand } from "../../chat/composer-grow";
 import type { FollowUpDeliveryMode, FollowUpOverride } from "../../chat/follow-up-delivery";
-import { markComposerDraftRecovery, wasEdgeAuthRejected, type Outgoing } from "../../../lib/composer-outgoing";
+import { attachSendNow, markComposerDraftRecovery, runAttachedSendNow, wasEdgeAuthRejected, type Outgoing } from "../../../lib/composer-outgoing";
 import { FollowUpModeToggle, type FollowUpModeToggleProps } from "../../chat/FollowUpModeToggle";
 import { INPUT_MAX } from "../../chat/dock";
 import { ComposerStagedArea } from "../../chat/ComposerStagedArea";
@@ -1499,6 +1499,7 @@ function ComposerBody({
       ...(followUpOverride ? { followUpOverride } : {}),
       ...(bypassQueue ? { sendNow: true } : {}),
       ...(quoteReply ? { quoteReply: true } : {}) });
+    if (bypassQueue && onSendNow) attachSendNow(payload, onSendNow);
     const ok = await onSend(payload).catch((error) => {
       settleImages(false);
       settlePasted(false);
@@ -1509,7 +1510,7 @@ function ComposerBody({
     settleImages(!ok && current);
     settlePasted(!ok && current && !edgeAuthFoldUnmountedPasted);
     if (!current) return;
-    if (ok && bypassQueue) await onSendNow?.();
+    if (ok && bypassQueue) await runAttachedSendNow(payload);
     if (ok) {
       history.record(skillDraft(refs, writeInlineDraft(fullDoc)));
     } else {

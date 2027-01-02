@@ -119,8 +119,8 @@ extension AppModel {
         await composerDelivery.deliverQueuedRelays(key, in: self)
     }
 
-    func sendQueuedNow(_ key: SessionKey, stopBackground: Bool = false) async {
-        await composerDelivery.sendQueuedNow(key, stopBackground: stopBackground, in: self)
+    func sendQueuedNow(_ key: SessionKey, seen revision: String?, stopBackground: Bool = false) async {
+        await composerDelivery.sendQueuedNow(key, seen: revision, stopBackground: stopBackground, in: self)
     }
 
     func followUpPreference(for row: Session) -> Bool? {

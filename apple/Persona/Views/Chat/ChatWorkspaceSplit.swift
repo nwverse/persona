@@ -56,14 +56,14 @@ struct ChatDuoExtrasModifier: ViewModifier {
             }
             .stackSegment()
             .alert(String(localized: "Stop Background Tasks & Send Now?"), isPresented: Binding(
-                get: { model.pendingBackgroundSendNow == key },
-                set: { if !$0, model.pendingBackgroundSendNow == key { model.pendingBackgroundSendNow = nil } }
-            )) {
+                get: { model.pendingBackgroundSendNow?.key == key },
+                set: { if !$0, model.pendingBackgroundSendNow?.key == key { model.pendingBackgroundSendNow = nil } }
+            ), presenting: model.pendingBackgroundSendNow) { pending in
                 Button(String(localized: "Stop & Send Now"), role: .destructive) {
-                    Task { await model.sendQueuedNow(key, stopBackground: true) }
+                    Task { await model.sendQueuedNow(pending.key, seen: pending.revision, stopBackground: true) }
                 }
                 Button(String(localized: "Cancel"), role: .cancel) { model.pendingBackgroundSendNow = nil }
-            } message: {
+            } message: { _ in
                 Text(String(localized: "Running background tasks are holding the queue. Stop them to deliver your queued messages immediately."))
             }
             .stackSegment()

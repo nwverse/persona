@@ -82,7 +82,7 @@ import persona.spacepro.state.TranscriptRow
 @Immutable
 data class TranscriptMutationActions(
     val onRemoveQueued: (SessionKey, Int) -> Unit,
-    val onSendQueuedNow: (SessionKey) -> Unit,
+    val onSendQueuedNow: (Session) -> Unit,
     val onRetryUndelivered: (SessionKey, String) -> Unit,
     val onDeleteUndelivered: (SessionKey, String) -> Unit,
     val onStopBackgroundAndSendUndelivered: (SessionKey, String) -> Unit,
@@ -448,7 +448,7 @@ internal fun SpatialTranscriptInspectorBody(
                             queuedItems = queuedItems,
                             busy = mutationBusy,
                             onRemoveAt = mutationActions?.let { actions -> { idx -> actions.onRemoveQueued(sessionKey, idx) } },
-                            onSendNow = mutationActions?.let { actions -> { actions.onSendQueuedNow(sessionKey) } },
+                            onSendNow = mutationActions?.let { actions -> { actions.onSendQueuedNow(session) } },
                         )
                     }
                 }

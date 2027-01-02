@@ -11,6 +11,7 @@ dependencies {
     implementation(libs.jsch)
     implementation(libs.tink.android)
     testImplementation(libs.coroutines.test)
+    testImplementation(testFixtures(project(":core:domain")))
     testImplementation("com.squareup.okhttp3:mockwebserver:${libs.versions.okhttp.get()}")
     testImplementation("com.squareup.okhttp3:okhttp-tls:${libs.versions.okhttp.get()}")
     // A real SSH server for the tunnel's tests; eddsa lets it check this device's Ed25519 key.

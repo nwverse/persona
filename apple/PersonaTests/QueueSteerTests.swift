@@ -191,7 +191,7 @@ struct QueueSteerTests {
         let agy = try session(#","agent":"agy","pane_id":"w1:p1","queued":["one"]"# + Self.caps(sendNow: true))
         #expect(agy.steersQueue)
         model.applySessions([MachineRef(group: "", id: "m"): [agy]])
-        await model.sendQueuedNow(SessionKey(machineID: "m", sessionID: "s"))
+        await model.sendQueuedNow(SessionKey(machineID: "m", sessionID: "s"), seen: agy.shownQueueRevision)
         #expect(hub.sent("POST", "/api/v1/sessions/m/s/queue/send-now").count == 1)
         #expect(model.toast?.style == .success, "\(String(describing: model.toast?.message))")
     }
@@ -249,7 +249,7 @@ struct QueueSteerTests {
         await model.moveQueued(key, index: 2, by: -1)
 
         model.applySessions([ref: [try session(#","assistant":true,"queued":["relay"],"queued_relayed":1"#)]])
-        await model.sendQueuedNow(key)
+        await model.sendQueuedNow(key, seen: model.session(key)?.shownQueueRevision)
         #expect(hub.sent("POST", "/api/v1/sessions/m/s/queue").isEmpty, "relayed messages are not queue-edit indexes")
         #expect(hub.sent("POST", "/api/v1/sessions/m/s/queue/send-now").isEmpty, "nothing of the user's own waits to send")
     }
@@ -625,7 +625,7 @@ struct QueueSteerTests {
                 + Self.caps(sendNow: true, queueEdit: true)
         )
         model.applySessions([ref: [allUnconfirmed]])
-        await model.sendQueuedNow(key)
+        await model.sendQueuedNow(key, seen: model.session(key)?.shownQueueRevision)
         #expect(hub.sent("POST", "/api/v1/sessions/m/s/queue/send-now").isEmpty,
                 "must not send when every own queued entry is delivery-unconfirmed")
 
@@ -635,7 +635,7 @@ struct QueueSteerTests {
                 + Self.caps(sendNow: true, queueEdit: true)
         )
         model.applySessions([ref: [mixed]])
-        await model.sendQueuedNow(key)
+        await model.sendQueuedNow(key, seen: model.session(key)?.shownQueueRevision)
         #expect(hub.sent("POST", "/api/v1/sessions/m/s/queue/send-now").count == 1)
         #expect(model.toast?.style == .success)
     }

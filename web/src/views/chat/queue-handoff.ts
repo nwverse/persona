@@ -171,6 +171,12 @@ export interface QueueSnapshotStatus {
   completeRow: boolean;
 }
 
+/** The name Send now gives the queue on the page (`expected_queue_revision`). A list summary names the queue that waits
+ *  now but leaves its messages out, so a row that shows none has no name to give (#53353). */
+export function shownQueueRevision(session: Pick<Session, "queued" | "capabilities"> | undefined): string | undefined {
+  return session?.queued?.length ? session.capabilities?.queue_revision : undefined;
+}
+
 /** Whether `session.queued` can authoritatively prove a restored queued entry has left the queue.
  *  Summary rows (`waiting` boolean), incomplete lookups, offline state, and in-flight refreshes never
  *  count as authoritative dequeue evidence. */
