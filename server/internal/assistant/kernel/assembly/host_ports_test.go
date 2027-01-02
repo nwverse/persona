@@ -33,7 +33,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/pageroutine"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/rulebooks"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/searchindex"
@@ -49,7 +48,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/workouts"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/domainkit/opt"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -1216,40 +1214,24 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 
 	t.Run("NewFleetLive", func(t *testing.T) {
 		full := FleetLivePorts{
-			Computers:                 func() ports.Devices { return nil },
-			Cutoffs:                   func() map[[2]string]time.Time { return nil },
-			DecoratedInto:             func(string, []proto.Session, map[[2]string]time.Time) []proto.Session { return nil },
-			FleetMachines:             func() []fleetlive.Machine { return nil },
-			FleetOn:                   func() bool { return false },
-			ForgetCountsTold:          func() {},
-			HideAgentIntroducedUnread: func(context.Context) bool { return false },
-			Hub:                       func() ports.Hub { return nil },
-			MachineName:               func(id string) string { return id },
-			MutedAs:                   func(string, string, string) bool { return false },
-			PruneRemovedFoldMachines:  func() {},
-			TellCounts:                func(assistantwire.CountsView) {},
-			TellTrays:                 func([]fleetlive.Input, []fleetlive.Input, []proto.Interaction) {},
-			TodoCounts:                func() opt.Option[assistantwire.TodoCounts] { return opt.None[assistantwire.TodoCounts]() },
-			TurnStarts:                func() func(string) time.Time { return func(string) time.Time { return time.Time{} } },
-			VisiblePendingCards:       func(map[[2]string]time.Time) ([]proto.Interaction, map[string]bool) { return nil, nil },
+			Cutoffs:                  func() map[[2]string]time.Time { return nil },
+			DecoratedInto:            func(string, []proto.Session, map[[2]string]time.Time) []proto.Session { return nil },
+			FleetMachines:            func() []fleetlive.Machine { return nil },
+			MutedAs:                  func(string, string, string) bool { return false },
+			PruneRemovedFoldMachines: func() {},
+			TellCounts:               func(assistantwire.CountsView) {},
+			TellTrays:                func([]fleetlive.Input, []fleetlive.Input, []proto.Interaction) {},
+			VisiblePendingCards:      func(map[[2]string]time.Time) ([]proto.Interaction, map[string]bool) { return nil, nil },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewFleetLive(nil, full) })
 		assertRequiredPorts(t, full, []portDrop[FleetLivePorts]{
-			{"Computers", func(p *FleetLivePorts) { p.Computers = nil }},
 			{"Cutoffs", func(p *FleetLivePorts) { p.Cutoffs = nil }},
 			{"DecoratedInto", func(p *FleetLivePorts) { p.DecoratedInto = nil }},
 			{"FleetMachines", func(p *FleetLivePorts) { p.FleetMachines = nil }},
-			{"FleetOn", func(p *FleetLivePorts) { p.FleetOn = nil }},
-			{"ForgetCountsTold", func(p *FleetLivePorts) { p.ForgetCountsTold = nil }},
-			{"HideAgentIntroducedUnread", func(p *FleetLivePorts) { p.HideAgentIntroducedUnread = nil }},
-			{"Hub", func(p *FleetLivePorts) { p.Hub = nil }},
-			{"MachineName", func(p *FleetLivePorts) { p.MachineName = nil }},
 			{"MutedAs", func(p *FleetLivePorts) { p.MutedAs = nil }},
 			{"PruneRemovedFoldMachines", func(p *FleetLivePorts) { p.PruneRemovedFoldMachines = nil }},
 			{"TellCounts", func(p *FleetLivePorts) { p.TellCounts = nil }},
 			{"TellTrays", func(p *FleetLivePorts) { p.TellTrays = nil }},
-			{"TodoCounts", func(p *FleetLivePorts) { p.TodoCounts = nil }},
-			{"TurnStarts", func(p *FleetLivePorts) { p.TurnStarts = nil }},
 			{"VisiblePendingCards", func(p *FleetLivePorts) { p.VisiblePendingCards = nil }},
 		}, func(p FleetLivePorts) { NewFleetLive(nonNilBase, p) })
 		if NewFleetLive(nonNilBase, full) == nil {
