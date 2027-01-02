@@ -2309,13 +2309,31 @@ func TestManagedCDPPipeLogicalHandlesIsolateAuthAndClose(t *testing.T) {
 	}
 	peer.expectNoCommand(t)
 
-	hA.close()
+	closeA := make(chan struct{})
+	go func() {
+		hA.close()
+		close(closeA)
+	}()
+	cmd = peer.nextCommand(t)
+	var detach struct {
+		SessionID string `json:"sessionId"`
+	}
+	if cmd.Method != "Target.detachFromTarget" || json.Unmarshal(cmd.Params, &detach) != nil || detach.SessionID != "sid-A" {
+		t.Fatalf("closing A detach = method=%s session=%s params=%s, want sid-A", cmd.Method, cmd.SessionID, cmd.Params)
+	}
+	peer.send(t, map[string]any{"id": cmd.ID, "result": map[string]any{}})
+	select {
+	case <-closeA:
+	case <-time.After(3 * time.Second):
+		t.Fatal("closing handle A did not return after detach response")
+	}
 	if releasedA.Load() != 1 || releasedB.Load() != 0 {
 		t.Fatalf("released A/B = %d/%d after closing A, want 1/0", releasedA.Load(), releasedB.Load())
 	}
 	if peer.pipe.isDone() {
 		t.Fatal("closing handle A closed the shared CDP pipe")
 	}
+	peer.expectNoCommand(t)
 	peer.send(t, map[string]any{
 		"method": "Fetch.authRequired", "sessionId": "sid-B",
 		"params": map[string]any{"requestId": "req-B", "authChallenge": map[string]any{"source": "Proxy"}},
@@ -2348,12 +2366,75 @@ func TestManagedCDPPipeLogicalHandlesIsolateAuthAndClose(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("handle B call did not complete")
 	}
-	hB.close()
+	closeB := make(chan struct{})
+	go func() {
+		hB.close()
+		close(closeB)
+	}()
+	cmd = peer.nextCommand(t)
+	detach = struct {
+		SessionID string `json:"sessionId"`
+	}{}
+	if cmd.Method != "Target.detachFromTarget" || json.Unmarshal(cmd.Params, &detach) != nil || detach.SessionID != "sid-B" {
+		t.Fatalf("closing B detach = method=%s session=%s params=%s, want sid-B", cmd.Method, cmd.SessionID, cmd.Params)
+	}
+	peer.send(t, map[string]any{"id": cmd.ID, "result": map[string]any{}})
+	select {
+	case <-closeB:
+	case <-time.After(3 * time.Second):
+		t.Fatal("closing handle B did not return after detach response")
+	}
 	if releasedB.Load() != 1 {
 		t.Fatalf("released B = %d, want 1", releasedB.Load())
 	}
 	if peer.pipe.isDone() {
 		t.Fatal("closing every logical handle closed the shared CDP pipe")
+	}
+}
+
+func TestManagedLinuxCDPCloseDetachesPersistentTabSessions(t *testing.T) {
+	managedTestEnv(t)
+	fake := newFakeCDPServer(t)
+	rec := installFakeManagedProcess(t, fake)
+	managedCDPIdle = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var tid string
+	for i := 0; i < 3; i++ {
+		if _, err := Call(ctx, json.RawMessage(`{"session":"managed-reuse","script":"return 1"}`)); err != nil {
+			t.Fatalf("call %d: %v", i+1, err)
+		}
+		st := cdpSessions.get("managed-reuse")
+		st.mu.Lock()
+		cur := st.pages["p1"]
+		st.mu.Unlock()
+		if cur == "" {
+			t.Fatalf("call %d did not keep its persistent p1 target", i+1)
+		}
+		if tid == "" {
+			tid = cur
+		} else if cur != tid {
+			t.Fatalf("call %d recreated p1 target %q, want reused %q", i+1, cur, tid)
+		}
+		fake.mu.Lock()
+		openSessions := len(fake.sessions)
+		detaches := 0
+		for _, c := range fake.methodsSeen {
+			if c.Method == "Target.detachFromTarget" {
+				detaches++
+			}
+		}
+		fake.mu.Unlock()
+		if openSessions != 0 {
+			t.Fatalf("after call %d, %d flattened CDP sessions remain attached", i+1, openSessions)
+		}
+		if detaches < i+1 {
+			t.Fatalf("after call %d, saw %d Target.detachFromTarget commands, want at least %d", i+1, detaches, i+1)
+		}
+	}
+	if rec.count() != 1 {
+		t.Fatalf("repeated calls started %d browsers, want 1 shared managed browser", rec.count())
 	}
 }
 

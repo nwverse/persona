@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -331,14 +332,20 @@ func (p *managedCDPPipe) sessionOwner(sessionID string) *cdpClient {
 	return p.sessionOwners[sessionID]
 }
 
-func (p *managedCDPPipe) discardSessions(owner *cdpClient) {
+// takeSessions removes and returns every flattened CDP session owned by owner, sorted for deterministic
+// Target.detachFromTarget ordering when a logical handle closes.
+func (p *managedCDPPipe) takeSessions(owner *cdpClient) []string {
 	p.mu.Lock()
+	sids := make([]string, 0, len(p.sessionOwners))
 	for sid, o := range p.sessionOwners {
 		if o == owner {
+			sids = append(sids, sid)
 			delete(p.sessionOwners, sid)
 		}
 	}
 	p.mu.Unlock()
+	slices.Sort(sids)
+	return sids
 }
 
 func (p *managedCDPPipe) acquireGuard(ctx context.Context) (func(), error) {
@@ -662,7 +669,14 @@ func (c *cdpClient) close() {
 				delete(c.pipe.subs, id)
 				c.pipe.mu.Unlock()
 			}
-			c.pipe.discardSessions(c)
+			sessions := c.pipe.takeSessions(c)
+			if len(sessions) > 0 {
+				dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				for _, sid := range sessions {
+					_ = c.pipe.call(dctx, "", "Target.detachFromTarget", map[string]any{"sessionId": sid}, nil)
+				}
+				cancel()
+			}
 			if c.release != nil {
 				c.release()
 				c.release = nil
