@@ -1273,8 +1273,20 @@ final class ChatScratch {
         var timelinePolicyFingerprint: String = ""
         var timelineEntriesVersion: Int = 0
         var feedTimelineEntriesVersion: Int = 0
-        /// `ChatStore.backgroundCallsRevision` of a frozen Agent chat, whose transcript's revision does not move with it.
+        /// `ChatStore.backgroundCallsRevision` of a frozen chat, whose transcript's revision does not move with it.
         var backgroundCallsRevision: Int = 0
+
+        /// Whether lines projected for this key are the ones for `now` too: the same key, or one that differs only in that
+        /// the feed was settled and is not any more. Settling lets a card show whose message is not in the chat, and it
+        /// stays once shown (`U7.LiveTimeline.settledFallbackIDs`). Every message that arrives unsettles the feed until its
+        /// rows are built: the chat was projected with its old rows for that, and again with the new ones (#53195).
+        func stands(for now: LinesKey) -> Bool {
+            if self == now { return true }
+            guard feedSettled, !now.feedSettled else { return false }
+            var settled = now
+            settled.feedSettled = true
+            return self == settled
+        }
     }
     #if canImport(PersonaAgentSwitch)
     /// Next oldest `engine_history` window to load on scroll-up (`EngineTimeline.next`), kept unobserved in scratch.
@@ -1407,7 +1419,7 @@ final class ChatScratch {
         heldFor = nil
         guard let kept = keyBeforeHold else { return }
         keyBeforeHold = nil
-        if linesKey == kept.held, kept.drawn == key { linesKey = key }
+        if linesKey == kept.held, kept.drawn.stands(for: key) { linesKey = kept.drawn }
     }
 
     /// This page has projected its lines once: only its first projection may build just the newest blocks.
@@ -1422,6 +1434,10 @@ final class ChatScratch {
     @MainActor static var debugLinesCacheObserver: ((SessionKey, Bool, Int) -> Void)?
     /// The lines on screen were kept for a chat that froze (`holdDrawnLines`).
     @MainActor static var debugLinesHeldObserver: ((SessionKey) -> Void)?
+    /// The key the lines had and the one they are projected for now.
+    @MainActor static var debugMissObserver: ((SessionKey, LinesKey?, LinesKey) -> Void)?
+    /// Hands over the page's `handleScrollPhaseChange`, so a test can scroll it as a finger does.
+    @MainActor static var debugScrollHandler: ((SessionKey, @escaping (ScrollPhase, ScrollPhase) -> Void) -> Void)?
     #endif
     /// Card reply adjacency and jump targets computed once per `lines` rebuild (`CardReplyPlacement`, #24998).
     var cardReplyPlaces: [String: CardReplyPlace] = [:]

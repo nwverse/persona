@@ -573,13 +573,16 @@ struct ChatView: View {
         let key = ctx.key
         let scope = ctx.scope
         if frozen == nil { scratch.releaseDrawnLines(key) }
-        if scratch.linesKey == key, scratch.reading.scope == scope {
+        if scratch.linesKey?.stands(for: key) == true, scratch.reading.scope == scope {
             #if DEBUG
             scratch.linesCacheHits &+= 1
             ChatScratch.debugLinesCacheObserver?(shownKey, true, scratch.lines.count)
             #endif
             return scratch.lines
         }
+        #if DEBUG
+        ChatScratch.debugMissObserver?(shownKey, scratch.linesKey, key)
+        #endif
         // A conversation shown again in a new page: its lines from when it was last shown, if nothing changed since.
         let sharesLines = ChatLinesSwitchCache.eligible(style: style, backgroundActivity: backgroundActivity,
                                                         readOnlyTranscript: readOnlyTranscript, viewingSubagent: viewing != nil,
@@ -601,7 +604,8 @@ struct ChatView: View {
         // Items newer than the blocks on screen count as frozen in too (`Frozen.seq`): those are still to be drawn.
         guard !store.isRebuilding else { return }
         let drawn = makeLinesKeyContext(frozen: nil)
-        guard scratch.linesKey == drawn.key, scratch.reading.scope == drawn.scope else { return }
+        guard let key = scratch.linesKey, key.stands(for: drawn.key), scratch.reading.scope == drawn.scope,
+              drawn.publishedFeedWindow == itemsFeedWindow(store.items) else { return }
         scratch.holdDrawnLines(under: makeLinesKeyContext(frozen: frozen).key)
         #if DEBUG
         ChatScratch.debugLinesHeldObserver?(shownKey)
@@ -619,11 +623,11 @@ struct ChatView: View {
             ? frozen.map { f in Self.prefixCount(store.items) { ($0.seq, $0.part) <= (f.seq, f.part) } }
             : nil
         let usesPublishedBlocks = !historyActive && !(frozenCut != nil && ((frozenCut ?? 0) < store.items.count || store.isRebuilding))
-        // A frozen Agent chat has the same lines whether they come from the published blocks or, once something newer has
-        // arrived, from the items up to the cut: one key for both, so an arrival does not project what is held back. An
-        // Assistant chat's feed window differs between the two.
-        let keysPublishedBlocks = usesPublishedBlocks && !(style == .dev && frozenCut != nil)
-        let publishedFeedWindow: ChatLines.FeedWindow? = usesPublishedBlocks ? {
+        // A frozen chat has the same lines whether they come from the published blocks or, once something newer has arrived,
+        // from the items up to the cut: one key and one feed window (`itemsFeedWindow`) for both, so an arrival does not
+        // project what is on screen again.
+        let keysPublishedBlocks = usesPublishedBlocks && frozenCut == nil
+        let publishedFeedWindow: ChatLines.FeedWindow? = keysPublishedBlocks ? {
             let window = store.blocksWindow
             return ChatLines.feedWindow(
                 assistant: style == .assistant,
@@ -784,7 +788,7 @@ struct ChatView: View {
                                        timelinePolicyFingerprint: splitPolicy?.fingerprint ?? "",
                                        timelineEntriesVersion: store.timelineEntriesVersion,
                                        feedTimelineEntriesVersion: style == .assistant ? TasksStore.shared.timelineEntriesVersion(for: u7Conversation) : 0,
-                                       backgroundCallsRevision: style == .dev && frozenCut != nil ? store.backgroundCallsRevision : 0)
+                                       backgroundCallsRevision: frozenCut != nil ? store.backgroundCallsRevision : 0)
         return LinesKeyContext(
             key: key,
             scope: readingScope,
@@ -801,6 +805,20 @@ struct ChatView: View {
             modeStamps: modeStamps,
             liveModelState: liveModelState,
             splitPolicy: splitPolicy
+        )
+    }
+
+    /// The feed's window when the lines come from `items` instead of the published blocks.
+    private func itemsFeedWindow(_ items: some Collection<Item>, viewingBranchHistory: Bool = false) -> ChatLines.FeedWindow {
+        ChatLines.feedWindow(
+            assistant: style == .assistant,
+            viewingBranchHistory: viewingBranchHistory,
+            loadedOnce: store.loadedOnce || store.anchored,
+            hasMore: store.hasMore,
+            reloadingHistory: store.isReloadingHistory,
+            items: items,
+            anchored: store.anchored,
+            settledUnanchored: store.unanchoredFeedSettled
         )
     }
 
@@ -881,16 +899,7 @@ struct ChatView: View {
         if let publishedFeedWindow {
             feedWindow = publishedFeedWindow
         } else {
-            feedWindow = ChatLines.feedWindow(
-                assistant: style == .assistant,
-                viewingBranchHistory: branchView?.viewingHistory == true,
-                loadedOnce: store.loadedOnce || store.anchored,
-                hasMore: store.hasMore,
-                reloadingHistory: store.isReloadingHistory,
-                items: visibleItems,
-                anchored: store.anchored,
-                settledUnanchored: store.unanchoredFeedSettled
-            )
+            feedWindow = itemsFeedWindow(visibleItems, viewingBranchHistory: branchView?.viewingHistory == true)
         }
         let allFeed: [FeedItem]
         if feedWindow.holdUnanchored {

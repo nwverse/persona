@@ -5,7 +5,7 @@ Pitfalls, odd behavior and the decisions made at the time (formerly "Lessons" in
 ## A cached projection must stay valid through the scroll that reads it (#53195)
 
 Production samples of `chat.scroll` showed `ChatView.currentLines` projecting the whole transcript in chats where nothing
-had arrived. Its cache compared the right inputs; the key was wrong in two ways.
+had arrived. Its cache compared the right inputs; the key was wrong in three ways.
 
 - **A key read before work that moves it on is stale when it is stored.** `LinesKey.feedU7Version` was read, then
   `U7.LiveTimeline.project` took in the transcript and advanced that version, then the lines were kept under the old one: each
@@ -14,10 +14,13 @@ had arrived. Its cache compared the right inputs; the key was wrong in two ways.
 - **A state that means "keep what is drawn" is not a new input.** A finger on the list sets `frozen`, which is in the key,
   so every drag projected twice to draw what was on screen. When the chat freezes with its lines up to date they are moved
   to the frozen chat's key (`ChatScratch.holdDrawnLines`), and back when it lets go with nothing changed.
+- **"Nothing may be shown yet" is not a new input either.** Each message that arrives unsettles the feed until its rows are
+  built, which projected the old rows once more before the new ones. Lines made while it was settled stand when it no longer
+  is (`LinesKey.stands`), because what settling let show stays.
 
 Count projections, not hits, in a test that goes through the gesture (`draggingAChatWhereNothingArrivedProjectsNothing`).
-Read a profile's percentages against all main-thread samples: a frame timer shown at 6.9% was 6.9% of the named app
-symbols in the list, and 0.04% of the samples.
+Work out a profile's percentages against all main-thread samples before choosing what to fix: a frame timer reported at
+6.9% of a scroll was 0.04% of them, the projections were 0.88%.
 
 ## What the Persona page read and landed while parked (#51159)
 

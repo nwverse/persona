@@ -338,6 +338,9 @@ struct ChatLinesCacheTests {
         private(set) var projections: [Int] = []
         private(set) var lines = 0
         private(set) var held = 0
+        /// The inputs that made each projection: the fields of the lines' key that had changed.
+        private(set) var reasons: [[String]] = []
+        private var scrolled: ((ScrollPhase, ScrollPhase) -> Void)?
 
         init(_ name: String, style: ChatStyle, items: [Item]) async throws {
             key = SessionKey(group: "\(name)-\(UUID().uuidString)", machineID: "box", sessionID: "\(name)-\(UUID().uuidString)")
@@ -355,6 +358,8 @@ struct ChatLinesCacheTests {
                 if !hit { self.projections.append(count) }
             }
             ChatScratch.debugLinesHeldObserver = { [weak self] key in if key == self?.key { self?.held += 1 } }
+            ChatScratch.debugMissObserver = { [weak self] key, had, now in if key == self?.key { self?.reasons.append(Self.changed(had, now)) } }
+            ChatScratch.debugScrollHandler = { [weak self] key, handler in if key == self?.key { self?.scrolled = handler } }
             window.rootViewController = UIHostingController(rootView: NavigationStack { ChatView(key: key, style: style) }.environment(model))
             window.isHidden = false
             try await rest()
@@ -364,6 +369,8 @@ struct ChatLinesCacheTests {
         func close() {
             ChatScratch.debugLinesCacheObserver = nil
             ChatScratch.debugLinesHeldObserver = nil
+            ChatScratch.debugMissObserver = nil
+            ChatScratch.debugScrollHandler = nil
             window.isHidden = true
         }
 
@@ -381,17 +388,18 @@ struct ChatLinesCacheTests {
         }
 
         func finger(down: Bool) async throws {
-            let list = try #require(Self.lists(in: window).max { $0.contentSize.height < $1.contentSize.height })
-            if down {
-                list.delegate?.scrollViewWillBeginDragging?(list)
-            } else {
-                list.delegate?.scrollViewDidEndDragging?(list, willDecelerate: false)
+            let scrolled = try #require(scrolled, "the page has a list")
+            for (from, to) in down ? [(ScrollPhase.idle, ScrollPhase.tracking), (.tracking, .interacting)] : [(.interacting, .idle)] {
+                scrolled(from, to)
             }
             try await rest()
         }
 
-        private static func lists(in view: UIView) -> [UIScrollView] {
-            ((view as? UIScrollView).map { [$0] } ?? []) + view.subviews.flatMap(lists)
+        private static func changed(_ had: ChatScratch.LinesKey?, _ now: ChatScratch.LinesKey) -> [String] {
+            guard let had else { return ["first"] }
+            return zip(Mirror(reflecting: had).children, Mirror(reflecting: now).children).compactMap { a, b in
+                "\(a.value)" == "\(b.value)" ? nil : a.label
+            }
         }
     }
 
@@ -415,23 +423,24 @@ struct ChatLinesCacheTests {
             #expect(page.held == drag, "the drag froze the chat with its lines up to date")
             try await page.finger(down: false)
         }
-        #expect(page.projections.count == before, "three drags projected \(page.projections.count - before) times")
+        #expect(page.projections.count == before, "three drags projected for \(page.reasons.dropFirst(before))")
         #expect(page.lines == lines)
     }
 
-    /// What arrives while the finger is down waits, and an Agent's frozen chat is not projected for it; let go at the newest
-    /// end, the chat is projected once and shows it.
-    @Test func whatArrivesDuringADragIsProjectedOnceAfterIt() async throws {
-        let page = try await Page("arrive", style: .dev, items: conversation)
+    /// What arrives while the finger is down waits, and the frozen chat is not projected for it; let go at the newest end, the
+    /// chat is projected once and shows it.
+    @Test(arguments: [ChatStyle.assistant, .dev])
+    func whatArrivesDuringADragIsProjectedOnceAfterIt(style: ChatStyle) async throws {
+        let page = try await Page("arrive", style: style, items: conversation)
         defer { page.close() }
         let before = page.projections.count, lines = page.lines
         try await page.finger(down: true)
         #expect(page.held == 1)
         try await page.receive(textItem(101, role: "user", text: "One more"))
         try await page.receive(textItem(102, text: "And its answer"))
-        #expect(page.projections.count == before && page.lines == lines, "the frozen chat stays as it was drawn")
+        #expect(page.projections.count == before && page.lines == lines, "the frozen chat was projected for \(page.reasons.dropFirst(before))")
         try await page.finger(down: false)
-        #expect(page.projections.count == before + 1, "let go: \(page.projections.count - before) projections")
+        #expect(page.projections.count == before + 1, "let go: projected for \(page.reasons.dropFirst(before))")
         #expect(page.lines > lines, "what arrived shows")
     }
 
@@ -447,7 +456,7 @@ struct ChatLinesCacheTests {
         #expect(page.projections.count == before, "a call like any other changes no line")
         page.store.tasks.started.insert("call-1")
         try await page.rest()
-        #expect(page.projections.count == before + 1)
+        #expect(page.projections.count == before + 1, "projected for \(page.reasons.dropFirst(before))")
     }
 
     /// `U7.LiveTimeline.project` moves the timeline's version on, which is part of the lines' key: read before the
@@ -462,12 +471,12 @@ struct ChatLinesCacheTests {
             let version = ChatTimelineU7Store.shared.timelineVersion(for: page.key.sessionID)
             try await page.receive(textItem(201 + n, role: n % 2 == 0 ? "user" : "assistant", text: "Update \(n)"))
             #expect(ChatTimelineU7Store.shared.timelineVersion(for: page.key.sessionID) > version, "the projection moved the timeline on")
-            #expect(page.projections.count == before + 1, "update \(n): \(page.projections.count - before) projections")
+            #expect(page.projections.count == before + 1, "update \(n) projected for \(page.reasons.dropFirst(before))")
         }
         let before = page.projections.count
         TasksStore.shared.received(noticeFeed("card", conversation: page.key.sessionID, at: 400), group: page.key.group)
         try await page.rest()
-        #expect(page.projections.count == before + 1, "a card: \(page.projections.count - before) projections")
+        #expect(page.projections.count == before + 1, "a card projected for \(page.reasons.dropFirst(before))")
     }
 
     @Test func chatFooterStackDoesNotRedrawOnUnrelatedStoreItemsAndShortCircuitsEarlyReturns() async throws {

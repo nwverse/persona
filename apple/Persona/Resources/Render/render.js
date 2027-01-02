@@ -4,10 +4,17 @@
 let count = 0;
 
 // The box of everything drawn: KaTeX moves its pieces with relative offsets (a fraction's numerator, a sum's limits)
-// outside its own box, so its box alone cut the formula off. [x, y, width, height] in the page.
+// outside its own box, so its box alone cut the formula off. What a box clips does not count, the box does: a root's line
+// and a brace are paths 400 em long cut to the formula's width, and every formula with one came out 2048 pt wide.
+// [x, y, width, height] in the page.
 function size(el) {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const e of [el, ...el.querySelectorAll("*")]) {
+  const clipped = new Set();
+  for (const e of [el, ...el.querySelectorAll("*")]) { // a parent comes before its children
+    if (e !== el && (clipped.has(e.parentElement) || getComputedStyle(e.parentElement).overflowX !== "visible")) {
+      clipped.add(e);
+      continue;
+    }
     const r = e.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) continue;
     x0 = Math.min(x0, r.left); y0 = Math.min(y0, r.top);

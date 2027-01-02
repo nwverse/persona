@@ -97,7 +97,8 @@ final class MarkdownRenderer {
 
     /// Part of every key: bumped when the drawing changes (the bundled scripts, the template), so old pictures go.
     /// 10: inline formulas cropped to themselves and carrying their baseline (`InlineFormula`).
-    nonisolated static let version = "10"
+    /// 11: formulas with a root or a stretched brace as wide as they are, not 2048 pt (`render.js`, `size`).
+    nonisolated static let version = "11"
 
     nonisolated static func key(_ kind: Kind, _ source: String, dark: Bool, points: CGFloat) -> String {
         let id = [version, kind.rawValue, source, kind == .mermaid && dark ? "dark" : "", String(Int(points * 10))].joined(separator: "\n")

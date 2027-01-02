@@ -152,7 +152,7 @@ struct ChatTimelineU7PropertyTests {
     /// #53195), so what is projected from the same input again must be the same: new items and cards, a clear, an edited
     /// message's rewind and cards the rewind retired or holds included.
     @Test func projectingTheSameInputAgainGivesTheSameOrder() {
-        var moved = 0, rewinds = 0, held = 0
+        var moved = 0, rewinds = 0, held = 0, fallbacks = 0
         for seed in 1...60 {
             var rng = SplitMix64(state: UInt64(9000 + seed))
             let timeline = U7.LiveTimeline(conversation: "again-\(seed)")
@@ -198,9 +198,15 @@ struct ChatTimelineU7PropertyTests {
                 let again = timeline.project(input)
                 #expect(again.order == first.order && again.held == first.held && again.causalActive == first.causalActive,
                         "seed \(seed), step \(step)")
+                // Nor does the feed no longer being settled: a card that showed for it stays (`ChatScratch.LinesKey.stands`).
+                if input.settled {
+                    input.settled = false
+                    #expect(timeline.project(input).order == first.order, "seed \(seed), step \(step): unsettled")
+                    fallbacks += first.settled.count
+                }
             }
         }
-        #expect(moved > 0 && rewinds > 0 && held > 0, "the run moved the timeline, rewound it and held cards")
+        #expect(moved > 0 && rewinds > 0 && held > 0 && fallbacks > 0, "the run moved the timeline, rewound it, held cards and settled some")
     }
 
     @Test func randomizedOutOfOrderDeliveryAndDuplicatesConverge() {

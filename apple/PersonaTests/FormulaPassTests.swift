@@ -224,7 +224,11 @@ struct FormulaPassTests {
             #expect(a.size == b.size && a.scale == b.scale, "\(tex): \(a.size) alone, \(b.size) in a pass")
             #expect(abs((a.baselineOffsetFromBottom ?? -1) - (b.baselineOffsetFromBottom ?? -2)) < 0.01, "\(tex)")
             #expect(b.renderingMode == .alwaysTemplate)
-            #expect(try alpha(a) == alpha(b), "\(tex) at \(points) pt: its pixels differ")
+            // A root and a brace are drawn as paths far longer than the formula, cut to its width.
+            #expect(a.size.width < points * 12, "\(tex) at \(points) pt is \(a.size.width) pt wide")
+            let off = zip(try alpha(a), try alpha(b)).map { abs(Int($0) - Int($1)) }
+            // One step of 255 is the rounding of a path's edge further down the page.
+            #expect((off.max() ?? 0) <= 1, "\(tex) at \(points) pt: \(off.count { $0 > 0 }) of \(off.count) pixels differ, by up to \(off.max() ?? 0) of 255")
         }
     }
 

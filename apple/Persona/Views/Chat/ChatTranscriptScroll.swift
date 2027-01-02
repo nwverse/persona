@@ -2160,6 +2160,9 @@ extension ChatView {
     }
 
     @inline(never) func buildChatScroll(lines: [ChatLine]) -> AnyView {
+        #if DEBUG
+        ChatScratch.debugScrollHandler?(shownKey) { handleScrollPhaseChange(from: $0, to: $1) }
+        #endif
         let store = store
         let pending = shownPending
         #if os(iOS)
