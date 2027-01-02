@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
@@ -175,7 +177,7 @@ func (n *Node) runAgentInPane(ctx context.Context, pane, launcher string) (*prot
 	}
 	// Serialize the whole start with any other work-agent start or abandoned-start cleanup for this pane. The first
 	// listedPane was only a cheap lookup; read it again after the wait before trusting the occupancy checks below.
-	unlock := n.execution().Writes().Take(workAgentPaneLockPrefix + p.PaneID)
+	unlock := n.execution().Writes().Take(startflow.PaneLockPrefix + p.PaneID)
 	defer unlock()
 	p, err = n.browser().ListedPane(ctx, pane)
 	if err != nil {

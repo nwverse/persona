@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -74,12 +75,12 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	checks.CheckStaleSource(t, context.WithValue(ctx, callerSpaceSnapshotKey{}, stale))
 	checks.CheckPrivate(t, ctx, func(testing.TB) { startRecording(s) }, s.meetingHooks().JustMeSent, s.meetingHooks().JustMeStarted, s.meetingHooks().JustMeNow, func(m, id string) bool { _, _, _, kept := s.TitlePolicy(m, id, ""); return kept })
 	checks.CheckInternalTaskWrites(t, ctx, withOutwardReader(ctx), func(id, origin, sup, sp, agM, agS string) {
-		putTodo(s, Todo{ID: id, Title: "Protected task", Origin: origin, Supervision: map[bool]*Supervision{true: {Supervisor: sup}}[sup != ""], Spaces: map[bool][]TodoSpace{true: {{MachineID: "qa-machine", Space: sp}}}[sp != ""], Agents: map[bool][]TodoAgent{true: {{MachineID: agM, SessionID: agS}}}[agS != ""]})
+		putTodo(s, todobook.Todo{ID: id, Title: "Protected task", Origin: origin, Supervision: map[bool]*todobook.Supervision{true: {Supervisor: sup}}[sup != ""], Spaces: map[bool][]todobook.TodoSpace{true: {{MachineID: "qa-machine", Space: sp}}}[sp != ""], Agents: map[bool][]todobook.TodoAgent{true: {{MachineID: agM, SessionID: agS}}}[agS != ""]})
 	})
 	checks.CheckTaskRelays(t, ctx, func(machine, sid, space, origin string) bool {
-		link := TodoSpace{MachineID: machine, Space: space}
-		putTodo(s, Todo{ID: sid, Origin: origin, Spaces: []TodoSpace{link}, Agents: []TodoAgent{{MachineID: machine, SessionID: sid}}})
-		task, open := s.todos.activeTodo([2]string{machine, sid})
+		link := todobook.TodoSpace{MachineID: machine, Space: space}
+		putTodo(s, todobook.Todo{ID: sid, Origin: origin, Spaces: []todobook.TodoSpace{link}, Agents: []todobook.TodoAgent{{MachineID: machine, SessionID: sid}}})
+		task, open := s.book().ActiveTodo([2]string{machine, sid})
 		return open && task.ID == sid && len(task.Spaces) == 1 && task.Spaces[0] == link
 	})
 	checks.CheckGrid(t, ctx, withOutwardReader(ctx), "every fact readable")
@@ -94,9 +95,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 		todoStore
 	}{store, newFailTodoLoadStore()}
 	s.setStore(func() Store { return &broken })
-	s.todos.mu.Lock()
-	s.todos.loaded = false
-	s.todos.mu.Unlock()
+	resetColdBookForTest(s)
 	checks.CheckUnavailableTodos(t, ctx, s.ensureTodosLoaded)
 	checks.CheckGrid(t, ctx, withOutwardReader(ctx), "to-dos unreadable", "qa-main", "qa-plain-1", "qa-health-1", "missing-source", "task-parent", "sender-ordinary")
 }

@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
@@ -961,14 +963,12 @@ func TestMessageSendM5SecurityRedLinesNeverAutoSendOrLearnRules(t *testing.T) {
 		h.in.conns = []connector.Connector{botConn, extPlug}
 
 		// Mint one active todo + exact composite one-shot grant on the service.
-		h.Service.todos.mu.Lock()
-		if h.Service.todos.todos == nil {
-			h.Service.todos.todos = map[string]*Todo{}
+		if todoRowsForTest(h.Service) == nil {
+			replaceTodoRowsForTest(h.Service, map[string]*todobook.Todo{})
 		}
-		h.Service.todos.todos["td_1"] = &Todo{
+		putTodoAt(h.Service, "td_1", todobook.Todo{
 			ID: "td_1", Title: "Release follow-up", Origin: "s1",
-		}
-		h.Service.todos.mu.Unlock()
+		})
 		msg, err := outboundtext.Prepare(exactText, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -1046,19 +1046,17 @@ func TestMessageSendM5PolicyAndVisibilityGuardsIntact(t *testing.T) {
 
 	t.Run("todoPolicyBlocked stops outward send for agent on isolated todo", func(t *testing.T) {
 		h, _, _, _ := outboundTestHub(t)
-		h.Service.todos.mu.Lock()
-		if h.Service.todos.todos == nil {
-			h.Service.todos.todos = map[string]*Todo{}
+		if todoRowsForTest(h.Service) == nil {
+			replaceTodoRowsForTest(h.Service, map[string]*todobook.Todo{})
 		}
-		if h.Service.todos.activeBySession == nil {
-			h.Service.todos.activeBySession = map[[2]string]string{}
+		if todoActiveForTest(h.Service) == nil {
+			replaceActiveForTest(h.Service, map[[2]string]string{})
 		}
-		h.Service.todos.todos["td_iso"] = &Todo{
-			ID: "td_iso", Title: "Isolated health work", Spaces: []TodoSpace{{Space: SpaceHealth}},
-			Agents: []TodoAgent{{MachineID: "server", SessionID: "worker_iso"}},
-		}
-		h.Service.todos.activeBySession[[2]string{"server", "worker_iso"}] = "td_iso"
-		h.Service.todos.mu.Unlock()
+		putTodoAt(h.Service, "td_iso", todobook.Todo{
+			ID: "td_iso", Title: "Isolated health work", Spaces: []todobook.TodoSpace{{Space: SpaceHealth}},
+			Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "worker_iso"}},
+		})
+		bookSetActiveKeyForTest(h.Service, [2]string{"server", "worker_iso"}, "td_iso")
 
 		_, err := h.Service.toolMessageSend(context.Background(), "server", "worker_iso", standingJSON(t, map[string]any{
 			"channel": "lark", "target": "ou_example_alice", "text": "Leaking health info", "idempotency_key": "iso-1",

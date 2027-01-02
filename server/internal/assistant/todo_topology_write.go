@@ -2,10 +2,10 @@ package assistant
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -16,88 +16,49 @@ type todoTopologyWrite struct {
 	at      time.Time
 	created []db.TodoRow
 	edited  []db.TodoRow
-	ledgers map[string]*Supervision
+	ledgers map[string]*todobook.Supervision
+	write   func(*todoTopologyWrite) error
+}
+
+func (w *todoTopologyWrite) ApplyTopology(_ context.Context, at time.Time, tx *topology.Write) error {
+	w.at, w.pg = at, tx
+	return w.write(w)
+}
+
+func (w *todoTopologyWrite) CreatedRows() []db.TodoRow { return w.created }
+
+func (w *todoTopologyWrite) EditedRows() []todobook.TopologyEditedRow {
+	rows := make([]todobook.TopologyEditedRow, 0, len(w.edited))
+	for _, row := range w.edited {
+		rows = append(rows, todobook.NewTopologyEditedRow(todobook.WithTopologyEditedRowRow(row), todobook.WithTopologyEditedRowLedger(w.ledgers[row.ID])))
+	}
+	return rows
 }
 
 // writeTodoTopology keeps the graph still from validation through commit and cache publication. It gives
-// readers the whole batch under todos.mu and releases the writers before running any notification effects.
+// readers the whole batch under the book's lock and releases the writers before running any notification effects.
 // It reads the to-dos in ids into memory before the transaction, which must not borrow a second connection. The
-// history sweep, a delete and clearing todos.loaded all need todos.writing, so those rows stay until it is released.
-func (s *Service) writeTodoTopology(ctx context.Context, ids []string, prepare func() error, write func(*todoTopologyWrite) error) ([]Todo, error) {
-	var updated []Todo
-	var categoryChanges []string
-	var retired [][2]string
-	var after []func()
-	err := func() error {
-		s.todos.writing.Lock()
-		defer s.todos.writing.Unlock()
-		s.supervise.writeMu.Lock()
-		defer s.supervise.writeMu.Unlock()
-		if !s.todosLoaded() {
-			return errTodosUnavailable
-		}
-		if err := s.todos.window.EnsureLinks(ctx, "", nil, &ids); err != nil {
-			return err
-		}
-		if prepare != nil {
-			if err := prepare(); err != nil {
-				return err
-			}
-		}
-		w := &todoTopologyWrite{s: s, at: time.Now().UTC()}
-		if s.todoDB() != nil {
-			st, ok := s.store().(topology.Store)
-			if !ok {
-				return errors.New("to-do store does not support topology transactions")
-			}
-			if err := topology.TransactGraph(ctx, st, w.at, func(tx topology.Write) error {
-				w.pg = &tx
-				return write(w)
-			}); err != nil {
-				return err
-			}
-		} else if err := write(w); err != nil {
-			return err
-		}
-
-		s.todos.mu.Lock()
-		defer s.todos.mu.Unlock()
-		for _, row := range w.created {
-			updated = append(updated, s.addTodoRowLocked(ctx, row))
-			categoryChanges = append(categoryChanges, row.ID)
-		}
-		for _, row := range w.edited {
-			current := s.todos.todos[row.ID]
-			categoryChanged := current != nil && (current.Title != row.Title || current.Project != row.Project)
-			if ledger := w.ledgers[row.ID]; ledger != nil {
-				ledger.Progress = current.Supervision.Progress
-				current.Supervision = ledger
-			}
-			out, keys, effect, ok := s.setTodoRowLocked(row.ID, row, nil)
-			if ok {
-				updated = append(updated, out)
-				retired = append(retired, keys...)
-				if categoryChanged {
-					categoryChanges = append(categoryChanges, row.ID)
-				}
-			}
-			if effect != nil {
-				after = append(after, effect)
-			}
-		}
-		return nil
-	}()
+// history sweep and a delete both need the book's writer, so those rows stay until it is released.
+func (s *Service) writeTodoTopology(ctx context.Context, ids []string, prepare func() error, write func(*todoTopologyWrite) error) ([]todobook.Todo, error) {
+	w := &todoTopologyWrite{s: s, write: write}
+	result, err := s.book().Reorganize(ctx, ids, prepare, w, s.todoDB() != nil)
 	if err != nil {
 		return nil, err
 	}
-	for _, effect := range after {
-		effect()
+	updated := make([]todobook.Todo, 0, len(result.Updated))
+	for _, row := range result.Updated {
+		updated = append(updated, formatOwnedTodo(row))
 	}
-	for _, id := range categoryChanges {
+	for i := range result.Effects {
+		out := formatOwnedTodo(result.Effects[i].Out())
+		result.Effects[i].SetOut(out)
+		s.runTodoRowEffects(result.Effects[i])
+	}
+	for _, id := range result.CategoryIDs {
 		s.categoryAfterTodoWrite(ctx, id)
 	}
-	if len(after) > 0 || len(retired) > 0 {
-		s.todoRowSet(ctx, retired)
+	if len(result.Effects) > 0 || len(result.RetiredKeys) > 0 {
+		s.todoRowSet(ctx, result.RetiredKeys)
 	} else if len(updated) > 0 {
 		s.todosChanged(ctx)
 	}
@@ -112,7 +73,7 @@ func (w *todoTopologyWrite) lockTodos(ctx context.Context, ids []string) error {
 	for _, id := range cleanIDs(ids) {
 		selected[id] = true
 	}
-	todos, err := w.s.todos.read(ctx, selected, nil, w.pg)
+	todos, err := w.s.book().LockTopologyTodos(ctx, cleanIDs(ids), w.pg)
 	if err != nil {
 		return err
 	}
@@ -121,7 +82,7 @@ func (w *todoTopologyWrite) lockTodos(ctx context.Context, ids []string) error {
 	}
 	rows := make([]db.TodoRow, len(todos))
 	for i, t := range todos {
-		rows[i] = todoRowOf(t)
+		rows[i] = todobook.RowFromTodo(t)
 	}
 	return w.pg.LockExpected(ctx, rows)
 }
@@ -191,17 +152,9 @@ func (w *todoTopologyWrite) EditRelationTodo(ctx context.Context, row db.TodoRow
 }
 
 func (w *todoTopologyWrite) CloseRelationSource(ctx context.Context, source, target string) error {
-	var row db.TodoRow
-	if w.pg != nil {
-		closed, err := w.pg.CloseMerged(ctx, source, target)
-		if err != nil {
-			return err
-		}
-		row = *closed
-	} else {
-		cur, _ := w.s.todos.resident(source)
-		row = todoRowOf(cur)
-		row.ProjectMerged(target, w.at)
+	row, err := w.s.book().CloseRelationSource(ctx, source, target, w.pg)
+	if err != nil {
+		return err
 	}
 	w.edited = append(w.edited, row)
 	return nil
@@ -212,33 +165,9 @@ func (w *todoTopologyWrite) ProjectRelationAfter(ctx context.Context, id string)
 }
 
 func (w *todoTopologyWrite) projectAfter(ctx context.Context, id string) error {
-	var row db.TodoRow
-	if w.pg != nil {
-		saved, err := w.pg.ProjectAfter(ctx, id)
-		if err != nil {
-			return err
-		}
-		row = *saved
-	} else {
-		current, _ := w.s.todos.resident(id)
-		row = todoRowOf(current)
-		for _, pending := range w.created {
-			if pending.ID == id {
-				row = pending
-				break
-			}
-		}
-		edges, err := w.blockers().Blockers(ctx, id)
-		if err != nil {
-			return err
-		}
-		var after []string
-		for _, edge := range edges {
-			if edge.LegacyAfter && edge.State != db.TodoBlockerStateCancelled {
-				after = append(after, edge.TargetRef)
-			}
-		}
-		row.After = after
+	row, err := w.s.book().ProjectRelationAfter(ctx, id, w.pg, w.created)
+	if err != nil {
+		return err
 	}
 	for i := range w.created {
 		if w.created[i].ID == id {
@@ -279,12 +208,12 @@ func (w *todoTopologyWrite) createBoundTodo(ctx context.Context, row db.TodoRow,
 	return blockers.write(ctx, w.blockers(), row.ID, &row.After, w.at)
 }
 
-func (s *Service) insertTaskTodo(ctx context.Context, row db.TodoRow, repositories *repository.CreateBindings, blockers todoBlockerBindings) (Todo, error) {
+func (s *Service) insertTaskTodo(ctx context.Context, row db.TodoRow, repositories *repository.CreateBindings, blockers todoBlockerBindings) (todobook.Todo, error) {
 	if !blockers.needed(row.After) {
 		return s.insertTodo(ctx, row, repositories)
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return Todo{}, err
+		return todobook.Todo{}, err
 	}
 	if f := s.pieceWriteHook; f != nil && row.PartOf != "" {
 		f(row.ID)
@@ -294,14 +223,14 @@ func (s *Service) insertTaskTodo(ctx context.Context, row db.TodoRow, repositori
 		return w.createBoundTodo(ctx, row, repositories, blockers)
 	})
 	if err != nil {
-		return Todo{}, err
+		return todobook.Todo{}, err
 	}
 	return updated[0], nil
 }
 
-func (s *Service) insertToolTodo(ctx context.Context, row db.TodoRow, plan db.TodoEdit, bindings *repository.CreateBindings, blockers todoBlockerBindings) (Todo, bool, error) {
+func (s *Service) insertToolTodo(ctx context.Context, row db.TodoRow, plan db.TodoEdit, bindings *repository.CreateBindings, blockers todoBlockerBindings) (todobook.Todo, bool, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return Todo{}, false, err
+		return todobook.Todo{}, false, err
 	}
 	if _, transactional := s.store().(topology.Store); !transactional && s.todoDB() != nil && !blockers.needed(row.After) {
 		// A single ordinary write still works with a store that has no multi-row transaction.
@@ -311,7 +240,7 @@ func (s *Service) insertToolTodo(ctx context.Context, row db.TodoRow, plan db.To
 	if f := s.pieceWriteHook; f != nil && row.PartOf != "" {
 		f(row.ID)
 	}
-	var duplicate Todo
+	var duplicate todobook.Todo
 	var found bool
 	prepare := func() error {
 		if duplicate, found = s.openTodoLike(row.Title, row.Kind, plan); found {
@@ -329,7 +258,7 @@ func (s *Service) insertToolTodo(ctx context.Context, row db.TodoRow, plan db.To
 		return w.createBoundTodo(ctx, row, bindings, blockers)
 	})
 	if err != nil {
-		return Todo{}, false, err
+		return todobook.Todo{}, false, err
 	}
 	if found {
 		return duplicate, true, nil
@@ -337,6 +266,6 @@ func (s *Service) insertToolTodo(ctx context.Context, row db.TodoRow, plan db.To
 	return updated[0], false, nil
 }
 
-func checkTodoCreateRetry(ctx context.Context, list func(context.Context, string) ([]db.TodoBlockerRow, error), t Todo, requested db.TodoRow, bindings *repository.CreateBindings, blockers todoBlockerBindings) error {
-	return topology.CheckCreateRetry(ctx, list, todoRowOf(t), requested, bindings, blockers)
+func checkTodoCreateRetry(ctx context.Context, list func(context.Context, string) ([]db.TodoBlockerRow, error), t todobook.Todo, requested db.TodoRow, bindings *repository.CreateBindings, blockers todoBlockerBindings) error {
+	return topology.CheckCreateRetry(ctx, list, todobook.RowFromTodo(t), requested, bindings, blockers)
 }

@@ -114,7 +114,7 @@ func (n *Node) codexAppHistoryChat(id string) (codexdaemon.Source, appdb.Thread,
 		return codexdaemon.NewSource(n.traexHome(), id, ""), t, true
 	}
 	src, ok := n.codexPool.Source(id)
-	if !ok || n.codexBlocked(id) || n.ownedAssistantSource(id) { // as findTranscriptPath: no transcript of these here
+	if !ok || n.CodexBlocked(id) || n.ownedAssistantSource(id) { // as findTranscriptPath: no transcript of these here
 		return codexdaemon.Source{}, appdb.Thread{}, false
 	}
 	t, paginated := codexPaginatedThreadOf(src)

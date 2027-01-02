@@ -151,7 +151,7 @@ func (s *Service) retryGatewayWait(ctx context.Context, plan *TaskPlan, i int, t
 			return
 		}
 	}
-	todo, _ := s.todoNow(task.TodoID)
+	todo, _ := s.book().Now(task.TodoID)
 	readiness, err := s.taskTodoReadiness(ctx, todo, task)
 	if err != nil {
 		s.logf("task %s: quota queue: read prerequisites: %v", task.TodoID, err)
@@ -186,7 +186,7 @@ func (s *Service) gatewayTaskReadyAt(ctx context.Context, task PlanTask, since t
 		}
 		return false, errors.New("task store cannot verify the queued start")
 	}
-	todo, ok := s.todoNow(task.TodoID)
+	todo, ok := s.book().Now(task.TodoID)
 	return ok && unstartedTodo(todo) && todo.PlanID == task.planID &&
 		(todo.ReopenedAt == nil || !todo.ReopenedAt.After(since)), nil
 }

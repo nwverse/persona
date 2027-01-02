@@ -287,8 +287,8 @@ func TestRuntimeTaskSessionStaysOpenOnAccept(t *testing.T) {
 			f.mu.Lock()
 			f.sessions["box"] = []proto.Session{row}
 			f.mu.Unlock()
-			todo := Todo{ID: fmt.Sprintf("todo_rt_accept_%t", tc.terminal), Origin: "conv1", Title: "Runtime task",
-				Agents: []TodoAgent{{MachineID: "box", SessionID: row.SessionID, Cwd: "/work"}}}
+			todo := todobook.Todo{ID: fmt.Sprintf("todo_rt_accept_%t", tc.terminal), Origin: "conv1", Title: "Runtime task",
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: row.SessionID, Cwd: "/work"}}}
 			putTodo(s, todo)
 			var retireCalls, closeCalls int
 			f.answerNode(deviceSessionRetire, func(machine string, raw json.RawMessage) (any, error) {
@@ -365,9 +365,9 @@ func TestCloseDoneTaskAgentsRetiresRuntimeSessions(t *testing.T) {
 				closeCalls++
 				return map[string]any{"ok": true}, nil
 			})
-			putTodo(s, Todo{ID: fmt.Sprintf("todo_rt_done_%t_%t", tc.terminal, tc.reversible), Origin: "conv1", Title: "Done runtime task",
+			putTodo(s, todobook.Todo{ID: fmt.Sprintf("todo_rt_done_%t_%t", tc.terminal, tc.reversible), Origin: "conv1", Title: "Done runtime task",
 				DoneAt: &doneAt, DoneBy: db.DoneByReview,
-				Agents: []TodoAgent{{MachineID: "box", SessionID: row.SessionID, Cwd: "/work"}}})
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: row.SessionID, Cwd: "/work"}}})
 			seen := doneSeen{}
 			s.closeDoneTaskAgents(t.Context(), taskCloseRefused{}, seen)
 			s.closeDoneTaskAgents(t.Context(), taskCloseRefused{}, seen)

@@ -34,7 +34,7 @@ type prRouteAnswer struct {
 
 // routePREvent transfers a replayable forge observation to the Outbox before resolving a destination.
 // Feedback cursors can advance as soon as the Outbox owns the event.
-func (s *Service) routePREvent(ctx context.Context, t Todo, ev prRoutedEvent, held *TaskReview) (prRouteAnswer, error) {
+func (s *Service) routePREvent(ctx context.Context, t todobook.Todo, ev prRoutedEvent, held *todobook.TaskReview) (prRouteAnswer, error) {
 	box, ok := s.todoOutbox()
 	if !ok {
 		if !ev.ParkAt.IsZero() {
@@ -191,15 +191,15 @@ func (s *Service) dispatchPREvent(ctx context.Context, box todoruntime.Outbox, e
 	return prRouteAnswer{fallback: e.Key(), cause: errors.New(d.Failure)}, nil
 }
 
-func (s *Service) todoHasDeliveryAgent(t Todo, machine, session string) bool {
-	return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+func (s *Service) todoHasDeliveryAgent(t todobook.Todo, machine, session string) bool {
+	return slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool {
 		return a.SessionID == session && a.ReleasedAt == nil && a.DismissedAt == nil && s.canonical(a.MachineID) == s.canonical(machine)
 	})
 }
 
-func (s *Service) prEventTarget(ctx context.Context, d prEventDelivery) (Todo, bool, error) {
+func (s *Service) prEventTarget(ctx context.Context, d prEventDelivery) (todobook.Todo, bool, error) {
 	ev := d.Event
-	t, ok := s.todoNow(ev.TodoID)
+	t, ok := s.book().Now(ev.TodoID)
 	if !ok || !taskOpen(t) || ev.ParkAt.IsZero() && !ev.Inbox && !s.prEventsRouteToAgentOn(ctx) {
 		return t, false, nil
 	}
@@ -256,7 +256,7 @@ func (s *Service) prEventTarget(ctx context.Context, d prEventDelivery) (Todo, b
 	return t, false, nil
 }
 
-func (s *Service) deliverPRFeedback(ctx context.Context, t Todo, ev prRoutedEvent) error {
+func (s *Service) deliverPRFeedback(ctx context.Context, t todobook.Todo, ev prRoutedEvent) error {
 	answer, err := s.routePREvent(ctx, t, ev, nil)
 	if err != nil || answer.cause == nil {
 		return err
@@ -264,7 +264,7 @@ func (s *Service) deliverPRFeedback(ctx context.Context, t Todo, ev prRoutedEven
 	return s.queuePRFallback(ctx, t, ev, answer)
 }
 
-func (s *Service) queuePRFallback(ctx context.Context, t Todo, ev prRoutedEvent, answer prRouteAnswer) error {
+func (s *Service) queuePRFallback(ctx context.Context, t todobook.Todo, ev prRoutedEvent, answer prRouteAnswer) error {
 	if t.Supervision == nil {
 		return s.relayUnsupervisedCI(ctx, t, ev, answer)
 	}
@@ -288,7 +288,7 @@ func (s *Service) queuePRFallback(ctx context.Context, t Todo, ev prRoutedEvent,
 
 // relayUnsupervisedCI tells the conversation an unsupervised task came from of a CI failure its Agent could not take, as
 // Inbox forwarding does. Without one the next replay tries the Agent again.
-func (s *Service) relayUnsupervisedCI(ctx context.Context, t Todo, ev prRoutedEvent, answer prRouteAnswer) error {
+func (s *Service) relayUnsupervisedCI(ctx context.Context, t todobook.Todo, ev prRoutedEvent, answer prRouteAnswer) error {
 	box, ok := s.todoOutbox()
 	if !ok || !ev.Inbox || ev.Kind != prEventKindCIFailure {
 		return answer.cause
@@ -353,7 +353,7 @@ type prStatusRoutes struct {
 	conflictFallback, reviewFallback, terminalFallback todoruntime.Key
 }
 
-func (s *Service) routePREvents(ctx context.Context, t Todo, cur stages.TodoStage, held *TaskReview, status stages.TodoPRStatus) (prStatusRoutes, error) {
+func (s *Service) routePREvents(ctx context.Context, t todobook.Todo, cur stages.TodoStage, held *todobook.TaskReview, status stages.TodoPRStatus) (prStatusRoutes, error) {
 	var routes prStatusRoutes
 	if held != nil && held.AgentWait != nil && held.AgentWait.Outcome == "" {
 		// wait_until owns the exact worker and requested event subset. The generic PR router must not send a
@@ -369,14 +369,14 @@ func (s *Service) routePREvents(ctx context.Context, t Todo, cur stages.TodoStag
 		case ev.Kind == prEventKindMerged || ev.Kind == prEventKindClosed:
 			routes.terminal, routes.terminalFallback = answer.cause == nil, answer.fallback
 			if answer.cause != nil && (todobook.ParkPREvent(held) == prEventMerged && status.State == "closed" ||
-				todobook.ExternalParkPRURL(held) == "" && !parkPRsResolved(t, held, status.URL, nil)) {
+				todobook.ExternalParkPRURL(held) == "" && !todobook.ParkPRsResolved(t, held, status.URL, nil)) {
 				if err := s.queuePRFallback(ctx, t, ev, answer); err != nil {
 					return routes, err
 				}
 			}
 		case ev.Kind == prEventKindConflict:
 			routes.conflict, routes.conflictFallback = answer.cause == nil, answer.fallback
-		case ev.Kind == prEventKindReview && (parkReviewChangeRequested(held, status) || todobook.ExternalParkPRURL(held) != "" && status.SubmittedReview.ID > 0 && todobook.ParkPREvent(held) == prEventTerminalOrReview):
+		case ev.Kind == prEventKindReview && (todobook.ParkReviewChangeRequested(held, status) || todobook.ExternalParkPRURL(held) != "" && status.SubmittedReview.ID > 0 && todobook.ParkPREvent(held) == prEventTerminalOrReview):
 			routes.review, routes.reviewFallback = answer.cause == nil, answer.fallback
 		case answer.cause != nil:
 			if err := s.queuePRFallback(ctx, t, ev, answer); err != nil {
@@ -406,7 +406,7 @@ func (s *Service) replayPREvent(ctx context.Context, box todoruntime.Outbox, obs
 	if err != nil || answer.cause == nil {
 		return err
 	}
-	t, ok := s.todoNow(key.TodoID())
+	t, ok := s.book().Now(key.TodoID())
 	if !ok {
 		return stages.DropDelivery(ctx, box, e, namedClientID)
 	}

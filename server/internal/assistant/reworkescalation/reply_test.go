@@ -1,7 +1,9 @@
 package reworkescalation
 
-import "strings"
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // The moved reply formatter must keep the exact supervisor wording the existing root tests assert on.
 func TestReplyPreservesWording(t *testing.T) {

@@ -254,7 +254,7 @@ func nonTestGoFilesIn(dir string) ([]string, error) {
 // start (the hub's guard, hubSessionGuards; the manager's own: KeepStart and Starting, larkxdm/visitor_starts.go). An id
 // made anywhere else fails until it is listed; one listed that makes none any more fails too.
 var nodeIDMints = map[string]string{
-	"claudeCLI.openEmpty": "a cleared session's fresh Claude Code session: session.clear (the hub: carry)",
+	"claudeCLI.OpenEmpty": "a cleared session's fresh Claude Code session: session.clear (the hub: carry)",
 	// A session's id.
 	"claudeStart.Start": "a terminal agent's session started under the node's id when none is given: session.start and session.start.work " +
 		"(the hub asks agents.start_params; the manager's own: KeepStart), panes.agent (the hub: carry), a side chat's start (session.fork: " +

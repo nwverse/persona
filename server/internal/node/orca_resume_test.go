@@ -13,20 +13,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
-	"github.com/nwverse/persona/server/internal/testkit"
-
-	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // Resuming a stopped Codex, TRAE CLI or pi session on Orca the way herdr does (#17044): a new terminal in the Orca
@@ -109,7 +109,7 @@ func TestOrcaResumesAStoppedCodex(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": {"codex", "-m", "gpt-6"}})
 	n, o, procs, cwd := orcaCodexNode(t, "cx")
 	if s := byID(listSessions(t, n))[startThread]; s.Capabilities == nil || !s.Capabilities.Terminal || s.Capabilities.Send ||
-		s.ReadOnlyReason != stoppedReason {
+		s.ReadOnlyReason != startflow.StoppedReason {
 		t.Fatalf("the stopped Codex is not offered Resume: %+v (%+v)", s, s.Capabilities)
 	}
 	o.Reset()
@@ -393,7 +393,7 @@ func TestPiResumedInOrca(t *testing.T) {
 	h.scan = (&fakeProcs{}).scan
 	n.hosts = host.NewRegistry(h)
 	n.eng.name = proto.EngineOrca
-	t.Cleanup(n.starts.close)
+	t.Cleanup(n.sessionLaunch.Close)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	o.SetWorktrees(orcarttest.Worktree("wt-proj", cwd, "refs/heads/main"))
 	file := filepath.Join(home, ".pi/agent/sessions/x_"+piSID+".jsonl")

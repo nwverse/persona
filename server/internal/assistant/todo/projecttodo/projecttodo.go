@@ -7,12 +7,10 @@ package projecttodo
 // Every write goes through the same steps: authorization at entry (no target read) → a prequery for the recorded
 // operation → the to-do writer and its memory snapshots → one store transaction (db.CreateProjectTodo /
 // db.UpdateProjectTodo) → the projection into memory. What is returned is checked once more (db.ReturnVerify) while the
-// writer is still held. No database lock is held while todos.mu is taken.
+// writer is still held. No database lock is held while the book's lock is taken.
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,13 +18,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -37,21 +35,13 @@ const (
 	maxProjectTodoSnapshot = 4 << 20
 )
 
-// Host is what the component needs of the assistant: the store, its own manager id, the to-do writer (todos.writing)
-// and the in-memory book. Every method that takes todos.mu takes it only briefly and never while a database lock is
-// held.
+// Host is what the project routes keep on the root side: the store, its own manager id, visibility evidence and the
+// mainline after-write effects. The write sequence and in-memory rows live in the Book passed to Routes/AdminRoutes.
 type Host interface {
 	// Store is the assistant's store; the database is taken from it (store()).
 	Store() any
 	// ManagerID is this manager's id.
 	ManagerID() string
-	// Writer is the to-do writer (todos.writing): the lock every to-do write holds.
-	Writer() sync.Locker
-	// Row is the in-memory to-do as a row (presence and done only: a cold history row has its notes left out).
-	Row(id string) (db.TodoRow, bool)
-	// Rows are the to-dos as rows with their full details, cold history loaded in one batch read (no database lock is
-	// held); a to-do whose details cannot be read is absent, and the caller fails closed.
-	Rows(ctx context.Context, ids []string) (map[string]db.TodoRow, error)
 	// Shown tells, for each id, whether its visibility verdict is shown; untold when some cannot be told now.
 	Shown(ctx context.Context, ids []string) (shown map[string]bool, untold bool, err error)
 	// CompletionBlocked is nil when an integration open -> done of id is one the mainline would let through with
@@ -59,12 +49,9 @@ type Host interface {
 	// no outside decision, investigation finding, active commitment (external wait, open PR, external run, watch) or
 	// task-close hold keeps open. Anything else is refused (blocked_by_policy) rather than completed past a guard.
 	CompletionBlocked(ctx context.Context, id string) error
-	// AddRow puts a newly committed row into memory. SetRow replaces a kept row (false: not kept) and returns the
-	// mainline's after-write effects (row set, category refresh, a completion's outcome record, push and cleanup), run
-	// once the writer is released; after reports each completion follow-up kind as fulfilled only when it is observed
-	// done.
-	AddRow(ctx context.Context, row db.TodoRow)
-	SetRow(id string, row db.TodoRow) (after func(context.Context) map[string]string, applied bool)
+	// ProjectWriteEffects runs the mainline effects of a published project row after the write boundary releases and
+	// returns the per-follow-up fulfillment marks the route records.
+	ProjectWriteEffects(effects book.RowEffects) func(context.Context) map[string]string
 	// TodosChanged schedules the merged refresh (no per-client receipt).
 	TodosChanged(ctx context.Context)
 	Logf(format string, args ...any)
@@ -90,14 +77,14 @@ func (c *server) store() (*db.DB, bool) {
 	return nil, false
 }
 
-// snaps are the memory snapshots of ids taken holding the writer (one verdict read for all); untold when some verdict
-// cannot be told now (the caller refuses rather than guess).
+// snaps are the memory snapshots of ids (one verdict read for all); untold when some verdict cannot be told now (the
+// caller refuses rather than guess).
 func (c *server) snaps(ctx context.Context, ids []string) (map[string]db.ProjectTodoSnap, bool, error) {
 	shown, untold, err := c.h.Shown(ctx, ids)
 	if err != nil || untold {
 		return nil, true, err
 	}
-	rows, err := c.h.Rows(ctx, ids)
+	rows, err := c.work.WindowEvidence(ctx, ids)
 	if err != nil {
 		return nil, true, err
 	}
@@ -111,7 +98,7 @@ func (c *server) snaps(ctx context.Context, ids []string) (map[string]db.Project
 	return out, false, nil
 }
 
-// snap is the memory snapshot of one to-do, taken holding the writer: its in-memory fields and whether it is shown.
+// snap is the memory snapshot of one to-do: its in-memory fields and whether it is shown.
 func (c *server) snap(ctx context.Context, id string) db.ProjectTodoSnap {
 	snaps, untold, err := c.snaps(ctx, []string{id})
 	if err != nil || untold {
@@ -120,11 +107,14 @@ func (c *server) snap(ctx context.Context, id string) db.ProjectTodoSnap {
 	return snaps[id]
 }
 
-type server struct{ h Host }
+type server struct {
+	h    Host
+	work *book.Book
+}
 
 // Routes registers the integration routes through handle.
-func Routes(h Host, handle func(pattern string, fn http.HandlerFunc)) {
-	c := &server{h: h}
+func Routes(h Host, work *book.Book, handle func(pattern string, fn http.HandlerFunc)) {
+	c := &server{h: h, work: work}
 	handle(assistantwire.RouteProjectTodoScope, c.ptScope)
 	handle(assistantwire.RouteProjectTodoCreate, c.ptCreate)
 	handle(assistantwire.RouteProjectTodoUpdate, c.ptUpdate)
@@ -132,14 +122,6 @@ func Routes(h Host, handle func(pattern string, fn http.HandlerFunc)) {
 	handle(assistantwire.RouteProjectTodoOp, c.ptOp)
 	handle(assistantwire.RouteProjectTodoList, c.ptList)
 	handle(assistantwire.RouteProjectTodoPreview, c.ptPreview)
-}
-
-func randomHex(n int) string {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
-	}
-	return hex.EncodeToString(b)
 }
 
 // --- wire shapes ---
@@ -276,15 +258,9 @@ func decodeStrict(r *http.Request, w http.ResponseWriter, v any) *db.ProjectTodo
 
 // --- snapshots and the check before a reply ---
 
-// ptRV is db.ReturnVerify with the one retry of a moved snapshot; the caller holds the to-do writer.
+// ptRV is db.ReturnVerify with the one retry of a moved snapshot; the Book owns the write sequence.
 func (c *server) ptRV(ctx context.Context, d *db.DB, in db.RVInput) (db.RVResult, error) {
-	for try := 0; ; try++ {
-		in.Snap = c.snap(ctx, in.TodoID)
-		res, err := d.ReturnVerify(ctx, in)
-		if err != nil || !res.Moved || try == 1 {
-			return res, err
-		}
-	}
+	return c.work.ReadProject(ctx, d, in, c.h)
 }
 
 func opOut(o *db.ProjectTodoOp) *ptOpOut {
@@ -389,45 +365,20 @@ func (c *server) ptCreate(w http.ResponseWriter, r *http.Request) {
 		ptAttemptRefused(w, opKey, identity, attempt)
 		return
 	}
-	// the to-do writer
-	c.h.Writer().Lock()
-	unlocked := false
-	unlock := func() {
-		if !unlocked {
-			unlocked = true
-			c.h.Writer().Unlock()
-		}
-	}
-	defer unlock()
+	// The prequery's same identity is verified through the book's read boundary.
 	if dec == "same" {
 		c.ptReplyTerminal(ctx, w, d, p, r.PathValue("binding"), db.RouteCreate, same)
 		return
 	}
 	// A replay is decided against the to-do the key maps to, bound to its memory snapshot (visibility included).
-	var res db.ProjectTodoCreateResult
-	for try := 0; ; try++ {
-		snapID, merr := d.MappedTodoID(ctx, p.CredentialID, key)
-		if merr != nil {
-			err = merr
-			break
-		}
-		var snap db.ProjectTodoSnap
-		if snapID != "" {
-			snap = c.snap(ctx, snapID)
-		}
-		now := time.Now().UTC()
-		res, err = d.CreateProjectTodo(ctx, db.ProjectTodoCreate{Principal: p, PathBinding: r.PathValue("binding"), Manager: c.h.ManagerID(),
-			OpID: in.OpID, Generation: in.Generation, SourceKey: key, OriginRef: in.OriginRef, Title: in.Title, Notes: in.Notes,
-			Row: db.TodoRow{ID: "todo_" + randomHex(8), CreatedAt: now, UpdatedAt: now}, SnapTodoID: snapID, Snap: snap})
-		if err != nil || !res.Moved || try == 1 {
-			break
-		}
-	}
+	createIn := db.ProjectTodoCreate{Principal: p, PathBinding: r.PathValue("binding"), Manager: c.h.ManagerID(),
+		OpID: in.OpID, Generation: in.Generation, SourceKey: key, OriginRef: in.OriginRef, Title: in.Title, Notes: in.Notes}
+	res, err := c.work.CreateProject(ctx, d, createIn, c.h)
 	switch {
 	case err != nil:
 		c.h.Logf("project todo: create %s: %v", opKey, err)
 		ptAttemptRefused(w, opKey, identity, ptErr(http.StatusServiceUnavailable, "commit_unknown", "attempt", true))
-		go c.recoverOp(context.WithoutCancel(ctx), d, opKey) // waits for the writer; projects it if the commit did land
+		go c.recoverOp(context.WithoutCancel(ctx), d, opKey) // projects it if the commit did land
 		return
 	case res.Moved:
 		ptAttemptRefused(w, opKey, res.Identity, ptErr(http.StatusServiceUnavailable, "snapshot_moved", "attempt", true))
@@ -440,11 +391,9 @@ func (c *server) ptCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.Created != nil {
-		c.h.AddRow(context.WithoutCancel(ctx), *res.Created)
 		c.register(ctx, d, opKey, "projected")
 	}
 	c.ptReplyTerminal(ctx, w, d, p, r.PathValue("binding"), db.RouteCreate, res.Op)
-	unlock()
 	if res.Created != nil {
 		c.ptScheduleRefresh(ctx, d, opKey)
 	}
@@ -588,15 +537,6 @@ func (c *server) ptUpdate(w http.ResponseWriter, r *http.Request) {
 		ptAttemptRefused(w, opKey, identity, attempt)
 		return
 	}
-	c.h.Writer().Lock()
-	unlocked := false
-	unlock := func() {
-		if !unlocked {
-			unlocked = true
-			c.h.Writer().Unlock()
-		}
-	}
-	defer unlock()
 	if dec == "same" {
 		c.ptReplyTerminal(ctx, w, d, p, binding, db.RouteUpdate, same)
 		return
@@ -609,25 +549,11 @@ func (c *server) ptUpdate(w http.ResponseWriter, r *http.Request) {
 		c.ptAdjudicate(ctx, w, d, db.AdjudicateInput{Principal: p, PathBinding: binding, Manager: c.h.ManagerID(), Route: db.RouteUpdate,
 			TodoID: todoID, InstanceID: in.InstanceID, Generation: in.Generation, Snap: c.snap(ctx, todoID), Reject: rej})
 	}
-	// Mainline prechecks with the writer held (todo_plan.go editTodoChecked): a completion the mainline's close guards
-	// would hold, or one they would have work to do for, is a deterministic refusal. The adjudication rechecks that the
-	// key maps to this to-do before writing it, so nothing is decided from another to-do's state.
-	cur, present := c.h.Row(todoID)
 	done := set.Status != nil && *set.Status == "done"
-	var guard error
-	if present && done && cur.DoneAt == nil {
-		guard = c.h.CompletionBlocked(ctx, todoID)
-	}
-	if guard != nil {
-		adjudicate(reject("blocked_by_policy"))
-		return
-	}
-	upd.Snap = c.snap(ctx, todoID)
 	edit := db.TodoEdit{Title: set.Title, Notes: set.Notes}
 	if done {
 		reason := "project_todo:" + p.BindingID // the integration's completion, never the owner's own
 		edit.DoneReason = &reason
-		edit.CloseGuard = func() error { return guard } // decided before the transaction, never from live memory in it
 	}
 	if set.NotesClear {
 		empty := ""
@@ -636,19 +562,17 @@ func (c *server) ptUpdate(w http.ResponseWriter, r *http.Request) {
 	if set.Status != nil {
 		edit.Done = &done
 	}
-	var res db.ProjectTodoUpdateResult
-	for try := 0; ; try++ {
-		res, err = d.UpdateProjectTodo(ctx, upd, edit, time.Now().UTC())
-		if err != nil || !res.Moved || try == 1 {
-			break
-		}
-		upd.Snap = c.snap(ctx, todoID)
+	outcome, err := c.work.UpdateProject(ctx, d, upd, edit, c.h)
+	if book.IsProjectGuardBlocked(err) {
+		adjudicate(reject("blocked_by_policy"))
+		return
 	}
+	res := outcome.Result
 	switch {
 	case err != nil:
 		c.h.Logf("project todo: update %s: %v", opKey, err)
 		ptAttemptRefused(w, opKey, identity, ptErr(http.StatusServiceUnavailable, "commit_unknown", "attempt", true))
-		go c.recoverOp(context.WithoutCancel(ctx), d, opKey) // waits for the writer; projects it if the commit did land
+		go c.recoverOp(context.WithoutCancel(ctx), d, opKey) // projects it if the commit did land
 		return
 	case res.Attempt != nil:
 		ptAttemptRefused(w, opKey, identity, res.Attempt)
@@ -666,13 +590,14 @@ func (c *server) ptUpdate(w http.ResponseWriter, r *http.Request) {
 		adjudicate(*res.Reject)
 		return
 	}
-	// 9 projection, still holding the writer
-	after, applied := c.h.SetRow(todoID, *res.Row)
+	// The projection registration and after-effects run once the write boundary is released.
+	applied := outcome.Applied
+	var after func(context.Context) map[string]string
 	if applied {
+		after = c.h.ProjectWriteEffects(outcome.Effects)
 		c.register(ctx, d, opKey, "projected")
 	}
 	c.ptReplyTerminal(ctx, w, d, p, binding, db.RouteUpdate, res.Op)
-	unlock()
 	if applied {
 		c.ptScheduleRefresh(ctx, d, opKey)
 	}
@@ -724,8 +649,6 @@ func (c *server) ptGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	c.h.Writer().Lock()
-	defer c.h.Writer().Unlock()
 	rv, err := c.ptRV(ctx, d, db.RVInput{Principal: p, PathBinding: r.PathValue("binding"), Manager: c.h.ManagerID(), Route: db.RouteGet,
 		TodoID: r.PathValue("todo_id")})
 	switch {
@@ -796,27 +719,14 @@ func (c *server) ptMembers(w http.ResponseWriter, r *http.Request, route string)
 		return nil, false
 	}
 	ctx := r.Context()
-	c.h.Writer().Lock()
-	defer c.h.Writer().Unlock()
-	var res db.MembersResult
-	for try := 0; ; try++ {
-		ids, err := d.ScopeTodoIDs(ctx, p.CredentialID)
-		if err != nil {
-			writePTError(w, ptErr(http.StatusServiceUnavailable, "store_unavailable", "route", true))
-			return nil, false
-		}
-		snaps, untold, err := c.snaps(ctx, ids)
-		if err != nil || untold {
+	res, err := c.work.ProjectMembers(ctx, d, p, r.PathValue("binding"), c.h.ManagerID(), route, c.h)
+	if err != nil {
+		if errors.Is(err, book.ErrProjectVisibilityUnknown) {
 			writePTError(w, ptErr(http.StatusServiceUnavailable, "visibility_unknown", "route", true))
-			return nil, false
-		}
-		if res, err = d.ScopeMembers(ctx, p, r.PathValue("binding"), c.h.ManagerID(), route, snaps); err != nil {
+		} else {
 			writePTError(w, ptErr(http.StatusServiceUnavailable, "store_unavailable", "route", true))
-			return nil, false
 		}
-		if !res.Moved || try == 1 {
-			break
-		}
+		return nil, false
 	}
 	switch {
 	case res.Refused != nil:
@@ -886,7 +796,9 @@ func (c *server) projectTodoAuthorize(ctx context.Context, q assistantwire.Proje
 // projectTodoRecover runs once after the to-dos are loaded: every follow-up pending from before this start becomes
 // manual (it cannot be told executed or not), then every projection not yet refresh_scheduled is completed.
 // Recover runs once after the to-dos are loaded (see projectTodoRecover below).
-func Recover(ctx context.Context, h Host) { (&server{h: h}).projectTodoRecover(ctx) }
+func Recover(ctx context.Context, work *book.Book, h Host) {
+	(&server{h: h, work: work}).projectTodoRecover(ctx)
+}
 
 func (c *server) projectTodoRecover(ctx context.Context) {
 	d, ok := c.store()
@@ -928,34 +840,22 @@ func (c *server) recoverOp(ctx context.Context, d *db.DB, opKey string) {
 // project: writer → the row and registry → memory takes the committed row → projected (or retired_before_publish) →
 // release → (redo after-effects) → todosChanged → refresh_scheduled.
 func (c *server) project(ctx context.Context, d *db.DB, opKey string, redo bool) {
-	c.h.Writer().Lock()
-	var row *db.TodoRow
-	var reg db.ProjectionRow
-	err := settle(ctx, func(ctx context.Context) (err error) { row, reg, err = d.ReadProjection(ctx, opKey); return err })
-	if err != nil || reg.State != "pending" && reg.State != "projected" {
-		c.h.Writer().Unlock()
+	var outcome book.ProjectRecoverOutcome
+	err := settle(ctx, func(step context.Context) error {
+		var callErr error
+		outcome, callErr = c.work.RecoverProject(step, d, opKey, func(next string) { c.register(ctx, d, opKey, next) })
+		return callErr
+	})
+	if err != nil || outcome.Next() == "" {
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			c.h.Logf("project todo: projection %s: %v", opKey, err)
 		}
 		return
 	}
-	next := "projected"
 	var after func(context.Context) map[string]string
-	switch {
-	case reg.State == "projected":
-	case row == nil:
-		next = "retired_before_publish"
-	default:
-		if _, present := c.h.Row(row.ID); present {
-			after, _ = c.h.SetRow(row.ID, *row)
-		} else {
-			c.h.AddRow(context.WithoutCancel(ctx), *row)
-		}
+	if effects := outcome.Effects(); effects != nil {
+		after = c.h.ProjectWriteEffects(*effects)
 	}
-	if reg.State == "pending" {
-		c.register(ctx, d, opKey, next)
-	}
-	c.h.Writer().Unlock()
 	if redo && after != nil {
 		var states []string
 		err := settle(ctx, func(ctx context.Context) (err error) { states, err = d.FollowupStates(ctx, opKey); return err })
@@ -966,7 +866,7 @@ func (c *server) project(ctx context.Context, d *db.DB, opKey string, redo bool)
 			}
 		}
 	}
-	if next == "projected" {
+	if outcome.Next() == "projected" {
 		c.ptScheduleRefresh(ctx, d, opKey)
 	}
 }

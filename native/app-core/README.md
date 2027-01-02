@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents` / `agent_bots` / `attention`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `graph_layout` / `minutes_wait` / `prompt_cache`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents` / `agent_bots` / `attention`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `graph_layout` / `minutes_wait` / `prompt_cache`, `bot_sessions` / `passed_up_cards` / `chat_export`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -147,6 +147,7 @@ emulator results never fill the physical-device column.
 | `rewind_edit` | [36 edit decisions, 26 rewind points and 8 branch views](../../spec/fixtures/rewind-edit/README.md), bounded matrices and malformed inputs | All 70 under CheckJNI, plus Kotlin edit and branch comparisons | All 70, independent C11 client | | All 70 through the helper, optional hook and TypeScript fallback | Compile and declaration checks only | No production reader switch (#52822) | No device run |
 | `graph_layout` / `minutes_wait` / `prompt_cache` | [19 layouts](../../spec/fixtures/graph-layout/README.md), [17 lines](../../spec/fixtures/minutes-wait/README.md) and [6 estimates](../../spec/fixtures/prompt-cache/README.md), bounded matrices and refusals | All 42 under CheckJNI, debug/test only | All 42, independent C11 client | | All 42 through the helper and optional hooks | Compile and declaration checks only | Android Debug compares layouts; HarmonyOS reuses validated wait lines (#52981) | No device run |
 | `session_info` / `provider_import_link` / `inbox_sources` | [53 session decisions](../../spec/fixtures/session-info/README.md), [61 link cases](../../spec/fixtures/provider-import-link/README.md), [six visibility decisions](../../spec/fixtures/inbox-sources/presence.json), [one options list](../../spec/fixtures/inbox-sources/options.json) and bounded matrices | All 121 under CheckJNI, host/debug only | All 121, independent C11 client | | All 121 through the helper and optional hooks | Compile and declaration checks only | Android Debug compares session replies and Inbox presence; HarmonyOS reuses validated presence and choices (#52981) | No device run |
+| `bot_sessions` / `passed_up_cards` / `chat_export` | [30 rows](../../spec/fixtures/bot-sessions/README.md), [13 trays](../../spec/fixtures/passed-up-cards/README.md), [5 documents](../../spec/fixtures/chat-export/README.md), bounded matrices and refusals | All 48 under CheckJNI, plus Kotlin readers | All 48, independent C11 client | | All 48 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52945) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `todo_counts` / `pref_scope` / `file_types` | [11 filed lists](../../spec/fixtures/todo-counts/README.md), [nine snapshots](../../spec/fixtures/pref-scope/cases.json), [two real files](../../spec/fixtures/file-types/README.md), bounded matrices and refusals | All 22, host/debug only | All 22, independent C11 client | | All 22 through the helper and optional hooks | Exports and declarations checked, module not loaded | Replay only (#52668) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -1161,6 +1162,56 @@ cargo build --locked -p persona-core-ohos --example host_replay
 PERSONA_CORE_HOST_REPLAY="$PWD/target/debug/examples/host_replay" node --test tests/session_provider_inbox_differential.mjs
 ```
 
+## Bot chats, passed-up cards and Markdown export (#52945)
+
+For native maintainers comparing the existing implementations offline. The [ordered manifest](tests/chat_projections_manifest.json)
+contains names, not answers. Run these synchronous replays off the UI thread. No app page calls them. Both the
+session-row and pending-card requests use the 512 KiB limit; transcript export uses the larger frame budget below.
+
+- `bot_sessions` accepts one **undecorated** `{row, seen_at}` as in the Go fleetstate test. An empty receipt means
+  unseen. A bot has no inferred or retained question and its result counts as seen. Explicit runtime reminders still
+  stand, and a pending card can still take priority. The result spells out `state`, `awaits_reply`, `unseen_result`,
+  `asks` and `bot` even when the wire omits a zero value. Published rows still use the manager's decisions.
+- `passed_up_cards` takes `{main, lead, manager, sessions, interactions, mutes?}` for the default manager on the primary
+  hub. It returns the two conversations' **own** authoritative request IDs in input order, not Agent/task rows,
+  display copies or a badge total. A folded child's home selects the conversation. Only the asker supplies the mute
+  and hide switches. Compare both ordered lists with Android; Web docks its own cards first, so compare Main membership.
+- `chat_export` takes `{meta, words, work, partial, items, time}` and returns one JSON string including its final
+  newline. Supply `time: "utc"` to display RFC 3339 instants at UTC minute precision, or `"formatted"` for already
+  formatted `ts` values. Provide the fixture's word templates and `partialUnknown` for partial history with no
+  usable time. Withdrawn items are not retained: exclude them before choosing the first timestamp, grouping messages
+  or pairing tool outputs. The first readable time on other items counts even for hidden work. Pass unique retained
+  IDs and the original JSON field order for tool input. The SDK encoder preserves property order and number spelling;
+  clip the pretty input and the result separately at 4,000 code points. A server cut takes the unnumbered warning.
+  The host frame budget is 16 MiB; refuse oversize exports instead of claiming a complete file. Reading pages, device
+  redaction, clipboard size limits and file writes stay with the caller.
+
+Outside the fixtures, the reference readers differ. Web exports the raw history, including withdrawn drafts. Space
+Pro skips their bodies but can still use their timestamps and tool attachments. The differential sends **retained**
+items to both readers and also feeds Rust the unfiltered input to check that the result is the same. For malformed
+scalar tool inputs the projection follows Web's `Object.keys`: a nonempty string has indexed characters, a boolean,
+number or empty string has no keys. Space Pro instead serializes every non-null scalar. The raw Web checks also cover
+CRLF notices and historical recovery tags; these are not claims of identical device clipboard behavior.
+
+The `chat-replay` feature reuses the existing regex dependency and stays out of Android Release. An invalid request
+returns an empty C buffer, a non-null empty JNI string or a NAPI error. Each optional ArkTS hook calls the supplied
+pure TypeScript reader once on absence, exception or rejected decode. These are host checks, not device evidence.
+
+Run the [live differential](tests/chat_projections_differential.mjs) from the repository root with Node.js 24, the
+locked Web dependencies and Go. A test overlay calls fleetstate, `closeout.AskOf` and the wire encoder. The optional
+trace carries Web Markdown for the real Space Pro reader, not Rust answers. The Host-JNI test independently compares
+both trays with Android on all six delegation fields and 256 combinations each.
+
+```sh
+trace_dir=$(mktemp -d)
+cargo build --locked --manifest-path native/app-core/Cargo.toml -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/native/app-core/target/debug/examples/host_replay" \
+  PERSONA_CHAT_EXPORT_TRACE="$trace_dir/exports.json" node --test native/app-core/tests/chat_projections_differential.mjs
+android/gradlew -p android :core:rustcore:test
+android/gradlew -p android -PpersonaChatExportTrace="$trace_dir/exports.json" :spacepro:testDebugUnitTest \
+  --tests '*SpaceProWave39TranscriptMutationsTest.canonicalChatExport*'
+```
+
 ## Filed counts, preference scope and file types (#52668)
 
 For native maintainers checking existing contracts offline. These synchronous replays belong off the UI thread.
@@ -1594,6 +1645,8 @@ snapshots and 13 grouped trays, `persona_core_project_triage` for 75 decisions, 
 published snapshots, `persona_core_project_prompt_cache` for six estimates,
 `persona_core_project_session_info` for 53 lookups, `persona_core_project_provider_import_link` for seven encodes
 and 54 pastes, `persona_core_project_inbox_sources` for six presence cases and one list of choices,
+`persona_core_project_bot_sessions` for 30 rows, `persona_core_project_passed_up_cards` for 13 pairs of lists and
+`persona_core_project_chat_export` for five Markdown documents,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
 for the four account decisions and their visible windows, `persona_core_project_agent_names` for ten singles and three batches,
 `persona_core_project_todo_counts` for 11 lists, `persona_core_project_pref_scope` for nine snapshots and both reports,
@@ -1918,6 +1971,7 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectNavigation`, `coreProjectUsageWindows`, `coreProjectAgentNames`,
 `coreProjectForward`, `coreProjectTimeRule`, `coreProjectInputClip`, `coreProjectRewindEdit`,
 `coreProjectGraphLayout`, `coreProjectMinutesWait`, `coreProjectPromptCache`,
+`coreProjectBotSessions`, `coreProjectPassedUpCards`, `coreProjectChatExport`,
 `coreProjectTodoCounts`, `coreProjectPrefScope`, `coreProjectFileTypesExt`, `coreProjectFileTypes`,
 `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),

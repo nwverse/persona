@@ -14,6 +14,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -769,14 +770,10 @@ class SpaceProWave39TranscriptMutationsTest {
             exported = metaObj["exported"]!!.jsonPrimitive.content,
         )
 
-        val cases = root["cases"]!!.jsonArray
-        assertEquals("Expected 5 canonical chat-export cases", 5, cases.size)
-        for (caseEl in cases) {
-            val c = caseEl.jsonObject
-            val caseName = c["name"]!!.jsonPrimitive.content
+        fun checkExport(c: JsonObject, header: SpatialTranscriptExportMeta, labels: SpatialTranscriptExportWords,
+                        expectedMarkdown: String, caseName: String) {
             val work = c["work"]!!.jsonPrimitive.booleanOrNull == true
             val partial = c["partial"]!!.jsonPrimitive.booleanOrNull == true
-            val expectedMarkdown = c["markdown"]!!.jsonPrimitive.content
             val rawItemsArray = c["items"]!!.jsonArray
             val items = ArrayList<Item>(rawItemsArray.size)
             val vizMeta = HashMap<String, SpatialExportVisualizationMeta>()
@@ -793,13 +790,41 @@ class SpaceProWave39TranscriptMutationsTest {
             }
             val actual = SpatialTranscriptActionsModel.exportItemsMarkdown(
                 items = items,
-                meta = meta,
-                words = words,
+                meta = header,
+                words = labels,
                 includeWork = work,
                 partial = partial,
                 visualizationMetaByItemId = vizMeta,
             )
             assertEquals("Canonical chat-export mismatch on case '$caseName'", expectedMarkdown, actual)
+        }
+
+        val cases = root["cases"]!!.jsonArray
+        assertEquals("Expected 5 canonical chat-export cases", 5, cases.size)
+        for (caseEl in cases) {
+            val c = caseEl.jsonObject
+            checkExport(c, meta, words, c.getValue("markdown").jsonPrimitive.content, c.getValue("name").jsonPrimitive.content)
+        }
+
+        // Optional live differential. The trace carries the Web reader's Markdown, never Rust answers.
+        System.getProperty("persona.chat.export.trace")?.let { path ->
+            val trace = lenientJson.parseToJsonElement(File(path).readText()).jsonArray
+            assertEquals(5 + (12 + 10 + 10) * 4, trace.size)
+            for ((i, entry) in trace.withIndex()) {
+                val input = entry.jsonObject.getValue("input").jsonObject
+                val header = input.getValue("meta").jsonObject
+                val exportMeta = SpatialTranscriptExportMeta(
+                    title = header.getValue("title").jsonPrimitive.content,
+                    agent = header.getValue("agent").jsonPrimitive.content,
+                    computer = header["computer"]?.jsonPrimitive?.contentOrNull,
+                    folder = header["folder"]?.jsonPrimitive?.contentOrNull,
+                    exported = header["exported"]?.jsonPrimitive?.content.orEmpty(),
+                )
+                val labels = input.getValue("words").jsonObject
+                val exportWords = words.copy(partialUnknown = labels.getValue("partialUnknown").jsonPrimitive.content)
+                checkExport(input, exportMeta, exportWords, entry.jsonObject.getValue("markdown").jsonPrimitive.content, "trace $i")
+            }
+            println("Space Pro: ${trace.size} complete exports matched Web")
         }
 
         // Verify UTC conversion on non-UTC offsets + pairing-link & Bearer redaction inside exportItemsMarkdown.

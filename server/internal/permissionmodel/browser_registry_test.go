@@ -590,3 +590,126 @@ func TestAgentBrowserInheritedCeilingIsMonotonic(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentBrowserToolNamesAndRunClassificationDescriptors(t *testing.T) {
+	t.Parallel()
+	names := permissionmodel.AgentBrowserToolNames()
+	wantTools := []string{
+		permissionmodel.AgentBrowserToolMachines,
+		permissionmodel.AgentBrowserToolLook,
+		permissionmodel.AgentBrowserToolRun,
+		permissionmodel.AgentBrowserToolFetchDownload,
+	}
+	if !reflect.DeepEqual(names, wantTools) {
+		t.Fatalf("AgentBrowserToolNames() = %q, want %q", names, wantTools)
+	}
+	actions := map[string]string{
+		permissionmodel.AgentBrowserToolMachines:      permissionmodel.AgentBrowserActionMachines,
+		permissionmodel.AgentBrowserToolLook:          permissionmodel.AgentBrowserActionLook,
+		permissionmodel.AgentBrowserToolRun:           permissionmodel.AgentBrowserActionRun,
+		permissionmodel.AgentBrowserToolFetchDownload: permissionmodel.AgentBrowserActionDownload,
+	}
+	for tool, action := range actions {
+		if got, ok := permissionmodel.AgentBrowserActionForTool(tool); !ok || got != action {
+			t.Errorf("AgentBrowserActionForTool(%q) = %q, %v; want %q", tool, got, ok, action)
+		}
+		if got, ok := permissionmodel.AgentBrowserToolForAction(action); !ok || got != tool {
+			t.Errorf("AgentBrowserToolForAction(%q) = %q, %v; want %q", action, got, ok, tool)
+		}
+	}
+	for _, rejected := range []string{
+		"browser_run", "browser_fetch_download", "browser.cookies.list", "agent.browser.run",
+		"agent_browser_secret_fill", "agent_browser_cookie_access", "cdp_send",
+	} {
+		if _, ok := permissionmodel.AgentBrowserActionForTool(rejected); ok {
+			t.Errorf("AgentBrowserActionForTool(%q) accepted", rejected)
+		}
+	}
+	for _, rejectedAction := range []string{
+		permissionmodel.AgentBrowserActionSecretFill,
+		permissionmodel.AgentBrowserActionCookieAccess,
+		permissionmodel.AgentBrowserActionPolicyChange,
+		"agent.browser.unknown",
+	} {
+		if _, ok := permissionmodel.AgentBrowserToolForAction(rejectedAction); ok {
+			t.Errorf("AgentBrowserToolForAction(%q) accepted", rejectedAction)
+		}
+	}
+
+	// Tool capability completeness: both new tools are registered as built-in capabilities.
+	builtin := permissionmodel.BuiltinToolNames()
+	for _, tool := range []string{permissionmodel.AgentBrowserToolRun, permissionmodel.AgentBrowserToolFetchDownload} {
+		found := false
+		for _, name := range builtin {
+			if name == tool {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("builtin tool registry is missing %q", tool)
+		}
+	}
+
+	// Read-only run keeps only the workspace read track; mutating keeps the canonical outward descriptor.
+	registry, err := permissionmodel.NewCapabilityRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := permissionmodel.RegisterAgentBrowserCapabilities(registry); err != nil {
+		t.Fatal(err)
+	}
+	readOnly, err := permissionmodel.AgentBrowserRunDescriptor(true)
+	if err != nil {
+		t.Fatalf("read-only descriptor: %v", err)
+	}
+	if !reflect.DeepEqual(readOnly.Tracks, []permissionmodel.CapabilityTrack{permissionmodel.TrackWorkspaceDevice}) ||
+		len(readOnly.SubDomains) != 0 || readOnly.SideEffect != permissionmodel.SideEffectRead {
+		t.Fatalf("read-only descriptor = %+v", readOnly)
+	}
+	mutating, err := permissionmodel.AgentBrowserRunDescriptor(false)
+	if err != nil {
+		t.Fatalf("mutating descriptor: %v", err)
+	}
+	if !reflect.DeepEqual(mutating.Tracks, []permissionmodel.CapabilityTrack{permissionmodel.TrackWorkspaceDevice, permissionmodel.TrackOutwardPersonal}) ||
+		!reflect.DeepEqual(mutating.SubDomains, []permissionmodel.SubDomain{permissionmodel.SubSpeakingAsOwner}) ||
+		mutating.SideEffect != permissionmodel.SideEffectOutward {
+		t.Fatalf("mutating descriptor = %+v", mutating)
+	}
+	credential, err := permissionmodel.AgentBrowserRunDescriptor(false, permissionmodel.SubPasswordsLogin)
+	if err != nil {
+		t.Fatalf("credential descriptor: %v", err)
+	}
+	if credential.SideEffect != permissionmodel.SideEffectCredential ||
+		!reflect.DeepEqual(credential.Tracks, []permissionmodel.CapabilityTrack{permissionmodel.TrackWorkspaceDevice, permissionmodel.TrackOutwardPersonal, permissionmodel.TrackCredentialsSovereignty}) {
+		t.Fatalf("credential descriptor = %+v", credential)
+	}
+	if _, err := permissionmodel.AgentBrowserRunDescriptor(true, permissionmodel.SubPolicySettingsMutation); err == nil {
+		t.Fatal("unsupported compound sub-domain accepted")
+	}
+	// Compose a read-only run through EvaluateAgentBrowser: DeveloperVelocity owner_direct allows it.
+	if err := registry.Register(readOnly); err != nil {
+		t.Fatal(err)
+	}
+	run := permissionmodel.EvalRequest{
+		Trigger: permissionmodel.TriggerContext{Source: permissionmodel.TriggerOwnerDirect},
+		Action:  permissionmodel.AgentBrowserActionRun,
+		Target:  "mac",
+	}
+	res := permissionmodel.EvaluateAgentBrowser(run, permissionmodel.DeveloperVelocityPreset(), registry)
+	if res.Outcome != permissionmodel.OutcomeAllow {
+		t.Fatalf("read-only run under developer_velocity = %+v, want allow", res)
+	}
+	// Mutating run under DeveloperVelocity still requires confirmation; the standalone gate fails closed on it.
+	if err := registry.Register(mutating); err != nil {
+		t.Fatal(err)
+	}
+	res = permissionmodel.EvaluateAgentBrowser(run, permissionmodel.DeveloperVelocityPreset(), registry)
+	if res.Outcome != permissionmodel.OutcomeConfirm {
+		t.Fatalf("mutating run under developer_velocity = %+v, want confirm", res)
+	}
+	res = permissionmodel.EvaluateAgentBrowser(run, permissionmodel.FullCustodyPreset(), registry)
+	if res.Outcome != permissionmodel.OutcomeAllowAudit {
+		t.Fatalf("mutating run under full_custody = %+v, want allow_audit", res)
+	}
+}

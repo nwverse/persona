@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -20,9 +21,9 @@ func TestContinuationTimedOutViewOnlyHistory(t *testing.T) {
 			e := newThreadEnv(t, nil)
 			e.sessions("box", proto.Session{SessionID: "agent01", SourceKind: "codex_history", Status: status,
 				State: proto.StateIdle, Capabilities: &proto.SessionCapabilities{Read: true}})
-			putTodo(e.s, Todo{ID: "todo_timeout", Title: "Resume work", Origin: "m1",
-				Supervision: &Supervision{Supervisor: "m1", State: reviewTimedOut, UpdatedAt: time.Now()},
-				Agents:      []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
+			putTodo(e.s, todobook.Todo{ID: "todo_timeout", Title: "Resume work", Origin: "m1",
+				Supervision: &todobook.Supervision{Supervisor: "m1", State: reviewTimedOut, UpdatedAt: time.Now()},
+				Agents:      []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
 			e.f.answerNode(deviceSessionStop, func(string, json.RawMessage) (any, error) {
 				return nil, &rpc.Error{Code: "codex_read_only", Message: "no terminal or launcher control"}
 			})
@@ -71,7 +72,7 @@ func TestContinuationViewOnlyHistoryKeepsUncertainWork(t *testing.T) {
 				state = ""
 			}
 			e.sessions("box", row)
-			putTodo(e.s, Todo{ID: "todo_timeout", Title: "Resume work", Origin: "m1", Supervision: &Supervision{Supervisor: "m1", State: state, UpdatedAt: time.Now()}, Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
+			putTodo(e.s, todobook.Todo{ID: "todo_timeout", Title: "Resume work", Origin: "m1", Supervision: &todobook.Supervision{Supervisor: "m1", State: state, UpdatedAt: time.Now()}, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
 			fail := func(string, json.RawMessage) (any, error) {
 				return nil, &rpc.Error{Code: "codex_read_only", Message: "no terminal or launcher control"}
 			}
@@ -92,7 +93,7 @@ func TestContinuationViewOnlyHistoryKeepsUncertainWork(t *testing.T) {
 func TestContinuationTimedOutAbsentHistory(t *testing.T) {
 	e := newThreadEnv(t, nil)
 	e.sessions("box")
-	putTodo(e.s, Todo{ID: "todo_timeout", Title: "Resume work", Origin: "m1", Supervision: &Supervision{Supervisor: "m1", State: reviewTimedOut, UpdatedAt: time.Now()}, Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01", Agent: "codex"}}})
+	putTodo(e.s, todobook.Todo{ID: "todo_timeout", Title: "Resume work", Origin: "m1", Supervision: &todobook.Supervision{Supervisor: "m1", State: reviewTimedOut, UpdatedAt: time.Now()}, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01", Agent: "codex"}}})
 	e.f.answerNode("session.info", func(string, json.RawMessage) (any, error) {
 		return map[string]any{"session_id": "agent01", "stop_cause": proto.StopTimeout}, nil
 	})
@@ -134,7 +135,7 @@ func TestContinuationAbsentHistoryNeedsCurrentTimeoutProof(t *testing.T) {
 			case "not timed out":
 				state = ""
 			}
-			todo := Todo{ID: "todo_timeout", Title: "Resume work", Origin: "m1", Supervision: &Supervision{Supervisor: "m1", State: state, UpdatedAt: time.Now()}, Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01", Agent: "codex"}}}
+			todo := todobook.Todo{ID: "todo_timeout", Title: "Resume work", Origin: "m1", Supervision: &todobook.Supervision{Supervisor: "m1", State: state, UpdatedAt: time.Now()}, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01", Agent: "codex"}}}
 			putTodo(e.s, todo)
 			e.f.answerNode("session.info", func(string, json.RawMessage) (any, error) {
 				if name == "info failure" {

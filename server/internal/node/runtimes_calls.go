@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
@@ -444,10 +446,10 @@ func (n *Node) runtimeSessionLocallyHeld(id string) bool {
 	if n.hasOwnSession(id) || n.isAssistantSession(id) || n.runtimeAssistant(id) || n.switching().UnderWay(id) {
 		return true
 	}
-	if r := n.starts.get(id); r != nil && r.ended.IsZero() {
+	if n.sessionLaunch.Starting(id) {
 		return true
 	}
-	if n.processes.ExternalStartPending(id) || n.startsBegun.within(id, n.startWait()) {
+	if n.processes.ExternalStartPending(id) || n.sessionLaunch.Recent().Within(id, time.Now(), n.startWait(), 0) {
 		return true
 	}
 	if st, ok := n.state.Get(id); ok && (st.AwaitingFirstMessage() || !st.StartedAt().IsZero() && time.Since(st.StartedAt()) < n.startWait()) {
@@ -856,7 +858,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeowner.Conn, method s
 		syntheticSegment := nodeassistant.IsSyntheticSegmentMsgID(string(opts.ClientMsgID))
 		sendCloseGen := h.CloseGenOf(p.SessionID)
 		err := n.execution().Deliveries().OnceReplacing(string(opts.ClientMsgID), previous, func() error {
-			release, err := n.execution().InputTurn(ctx, p.SessionID, &n.starts, n.books().Switches())
+			release, err := n.execution().InputTurn(ctx, p.SessionID, &n.sessionLaunch, n.books().Switches())
 			if err != nil {
 				if retry != nil {
 					return echoUnconfirmed()
@@ -1086,32 +1088,11 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeowner.Conn, method s
 		}
 		return runtimeextras.OKResult(err), err, true
 	case "session.archive", "session.archive_guarded", "session.unarchive":
-		// Its own archive (archive.go): one that has none keeps the archive Persona's alone.
-		if !caps.Archive || strings.Contains(p.SessionID, subagentSep) {
-			return archiveUnsupported(label + " has no archive the node can drive"), nil, true
+		res, err, changed := startflow.RuntimeArchive(ctx, method, p.SessionID, p.RetirementToken, label, caps.Archive, n.execution(), &n.sessionLaunch, n.books().Switches(), n.runtimes, h, expectGen, call)
+		if changed {
+			n.publishSessionsSoon()
 		}
-		if method == "session.archive_guarded" && strings.TrimSpace(p.RetirementToken) == "" {
-			return nil, sessionexec.Refusal("bad_request", "retirement_token is required", nil), true
-		}
-		if method == "session.archive" || method == "session.archive_guarded" {
-			release, err := n.execution().InputTurn(ctx, p.SessionID, &n.starts, n.books().Switches())
-			if err != nil {
-				return nil, err, true
-			}
-			defer release()
-		}
-		if _, err := call(method, runtimeextras.ArchiveCallParams(p.SessionID, p.RetirementToken)); err != nil {
-			if runtimeextras.RPCCode(err) == "unsupported" || strings.HasPrefix(err.Error(), "unknown method") {
-				return archiveUnsupported(err.Error()), nil, true
-			}
-			return nil, err, true
-		}
-		if method == "session.archive" || method == "session.archive_guarded" {
-			if n.runtimes.MarkArchivedAtGen(h, p.SessionID, expectGen, true) {
-				n.publishSessionsSoon()
-			}
-		}
-		return nativeArchiveResult{Native: nativeArchiveDone, Via: "runtime"}, nil, true
+		return res, err, true
 	case "session.seen":
 		if caps.Seen && !strings.Contains(p.SessionID, subagentSep) {
 			err = runtimeextras.SendSeen(proto.NewRuntimeSeen(p.SessionID, p.RuntimeReadTurn), h.Row, call)

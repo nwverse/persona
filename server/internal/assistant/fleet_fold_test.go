@@ -112,8 +112,8 @@ func TestPublishedListFoldsChildren(t *testing.T) {
 // to-dos, for the machine it folds only, and folds them as hidden rows (fleetinventory's TestFoldSessionsLeavesHiddenOut).
 func TestFoldLeavesReviewersOut(t *testing.T) {
 	s := withKnowledge(&Service{})
-	s.todos.todos = map[string]*Todo{"todo_r": {ID: "todo_r", Title: "x",
-		Agents: []TodoAgent{{MachineID: "m1", SessionID: "reviewer", Source: todobook.SourceReview}}}}
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_r": {ID: "todo_r", Title: "x",
+		Agents: []todobook.TodoAgent{{MachineID: "m1", SessionID: "reviewer", Source: todobook.SourceReview}}}})
 	again := []proto.Session{
 		foldRow("lead", proto.StateIdle, nil),
 		foldRow("reviewer", proto.StateNeedsYou, func(s *proto.Session) { s.IsSubagent, s.ParentSessionID = true, "lead" }),

@@ -141,18 +141,19 @@ func TestDecisionChatEndedAskKeepsDismissal(t *testing.T) {
 			if kind == "accepted" {
 				acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) { a.AcceptedAt = time.Now() })
 			} else {
-				s.todos.mu.Lock()
 				switch kind {
 				case "reopened":
 					at := asked.Add(time.Second)
-					s.todos.todos[todo.ID].ReopenedAt = &at
+					bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.ReopenedAt = &at })
+
 				case "closed":
 					at := time.Now()
-					s.todos.todos[todo.ID].DoneAt = &at
+					bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &at })
+
 				case "ended review":
-					s.todos.todos[todo.ID].Supervision.State = todobook.ReviewRework
+					bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.State = todobook.ReviewRework })
+
 				}
-				s.todos.mu.Unlock()
 			}
 			sent := len(sentToAgent(f))
 			_, _, err := s.routeDecisionAnswer(context.Background(), "conv1", todo.ID, asked.Format(timeKeyLayout), "Use the alternative.")
@@ -183,9 +184,7 @@ func TestDecisionChatCheckedRoutingKeepsDismissal(t *testing.T) {
 	f.mu.Lock()
 	f.afterList = map[string]func(){todo.Agents[0].MachineID: func() {
 		at := asked.Add(time.Second)
-		s.todos.mu.Lock()
-		s.todos.todos[todo.ID].ReopenedAt = &at
-		s.todos.mu.Unlock()
+		bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.ReopenedAt = &at })
 	}}
 	f.mu.Unlock()
 	ctx, cancel := context.WithTimeout(listHooked(t.Context()), 5*time.Second)

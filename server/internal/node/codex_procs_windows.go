@@ -18,7 +18,7 @@ import (
 
 // Codex on Windows has no ps, lsof or /proc to be found by (codex_discovery.go, codex_openfiles.go): its processes are
 // read from the process table and their PEB (procs_windows.go), and what a process holds open from its own handle
-// table. Nothing here starts a process; the scan runs every 30 seconds and again before a resume (codexHeldNow).
+// table. Nothing here starts a process; the scan runs every 30 seconds and again before a resume (CodexHeldNow).
 
 // scanOpenRolloutsOS lists the rollouts each process has open: the disk files among its handles (duplicated into this
 // process for a moment, nothing read from them) whose names are rollouts. ok is false when a process still running

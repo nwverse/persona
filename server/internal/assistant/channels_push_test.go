@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -39,7 +40,7 @@ func TestFeishuPushesAreSkippedWithoutTheLarkModule(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		sendTestLarkReminder(s, "m1", "s1", "title", "body", Todo{ID: "todo_1", RemindAt: &remind})
+		sendTestLarkReminder(s, "m1", "s1", "title", "body", todobook.Todo{ID: "todo_1", RemindAt: &remind})
 	}()
 	select {
 	case <-done:

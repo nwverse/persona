@@ -3,12 +3,13 @@ package node
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -59,10 +60,10 @@ func TestManagedLauncherCommandAndProbeUseVisibleProgram(t *testing.T) {
 		t.Fatalf("managed launcher command %q names the resolved path (bin %q)", cmd, n.bin)
 	}
 	p := n.probeFor(t.Context(), probeID, "gw", []string{"/bin/bash"})
-	if p.program != n.bin {
-		t.Fatalf("probe program %q, bin %q", p.program, n.bin)
+	if p.Program() != n.bin {
+		t.Fatalf("probe program %q, bin %q", p.Program(), n.bin)
 	}
-	refused, _ := p.verdict(typed("$ ", n.bin+" launch gw")+"\nbash: "+n.bin+": No such file or directory\n$ ", shellBack)
+	refused, _ := p.Verdict(typed("$ ", n.bin+" launch gw")+"\nbash: "+n.bin+": No such file or directory\n$ ", shellBack)
 	var re *rpc.Error
 	if !errors.As(refused, &re) || re.Code != proto.CodeLauncherMissing || !strings.Contains(string(re.Data), n.bin) {
 		t.Fatalf("a terminal without the program is the launcher missing there: %v %s", refused, refusalJSON(refused))

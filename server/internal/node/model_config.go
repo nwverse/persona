@@ -15,6 +15,7 @@ import (
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -27,7 +28,7 @@ import (
 type modelExecution struct {
 	modelswitch.Execution
 	startEcho       *transcriptindex.EchoRecord
-	taskSpace       *taskSpace
+	taskSpace       *startflow.Space
 	opening         *record.OpeningRecord
 	launcherGuessed bool
 }

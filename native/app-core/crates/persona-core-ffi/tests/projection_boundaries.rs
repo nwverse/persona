@@ -421,6 +421,33 @@ fn c_abi_sidebar_and_usage_readers_keep_empty_results_distinct_from_failure() {
     }
 }
 
+#[cfg(all(feature = "chat-replay", not(feature = "release-android")))]
+#[test]
+fn c_abi_chat_replays_distinguish_owned_empty_results_from_rejection() {
+    use persona_core::{
+        persona_core_project_bot_sessions as bots, persona_core_project_chat_export as export,
+        persona_core_project_passed_up_cards as cards,
+    };
+    use serde_json::json;
+
+    let data: Value =
+        serde_json::from_str(include_str!("../../../../../spec/fixtures/chat-export/cases.json")).unwrap();
+    let document = json!({"items":[], "meta":{"title":"Notes", "agent":""}, "words":data["words"],
+        "time":"utc", "work":false, "partial":false});
+    let empty = json!({"sessions":[],"interactions":[],"main":"m","lead":"l","manager":"assistant"});
+    for replay in [bots, cards, export] {
+        for bad in [b"".as_slice(), b"\xff", b"null", b"{}", b"[]", b"{", b"{}{}"] {
+            assert!(call(replay, bad).is_none());
+        }
+    }
+    assert_eq!(
+        project(bots, &json!({"row":{"status":"idle"},"seen_at":""})),
+        json!({"state":"idle","bot":null,"awaits_reply":false,"unseen_result":false,"asks":""})
+    );
+    assert_eq!(project(cards, &empty), json!({"main":[], "lead":[]}));
+    assert_eq!(project(export, &document), "# Notes\n");
+}
+
 #[test]
 fn c_abi_needs_you_distinguishes_zero_from_invalid_and_returns_owned_rows() {
     let doc: Value = serde_json::from_slice(&fs::read(fixtures().join("needs-you/cases.json")).unwrap()).unwrap();

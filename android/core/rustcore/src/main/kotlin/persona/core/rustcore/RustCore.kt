@@ -203,6 +203,13 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectInboxSources(input: String): String
 
+    /** Host/debug only. Consume the hub's decorated session in the app, not this node replay. */
+    @JvmStatic external fun projectBotSessions(input: String): String
+
+    @JvmStatic external fun projectPassedUpCards(input: String): String
+
+    @JvmStatic external fun projectChatExport(input: String): String
+
     /** Host/debug replays only. These do not replace hub counts, settings or file previews. */
     @JvmStatic external fun projectTodoCounts(input: String): String
 

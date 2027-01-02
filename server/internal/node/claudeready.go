@@ -8,7 +8,6 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/osproc"
-	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // The pure Claude-ready screen classification and key selection live in
@@ -106,61 +105,6 @@ func (p readyPanePort) OnboardingBlockHint(ctx context.Context) string {
 	return p.n.onboardingBlockHint(ctx)
 }
 
-// readyDialogPolicy adapts the node's startup dialog table and refusal error constructors to claude.ReadyDialogPolicy.
-type readyDialogPolicy struct{}
-
-func (readyDialogPolicy) MatchDialog(screenText string, acceptBypass, declineExternal bool) (string, bool, []string) {
-	d, keys := matchStartDialog(claudeStartDialogs, screenText, startDialogPolicy{
-		AcceptBypass:           acceptBypass,
-		DeclineExternalImports: declineExternal,
-	})
-	if d == nil {
-		return "", false, nil
-	}
-	return d.Name, d.Started, keys
-}
-
-func (readyDialogPolicy) UnknownDialog(screenText string, acceptBypass, declineExternal bool) *screen.Dialog {
-	return unknownStartDialog(screenText, startDialogPolicy{
-		AcceptBypass:           acceptBypass,
-		DeclineExternalImports: declineExternal,
-	})
-}
-
-func (readyDialogPolicy) DialogError(d *screen.Dialog) error { return unknownDialogError(d) }
-
-func (readyDialogPolicy) ExternalImportsShown(screenText string) bool {
-	return externalImportsShown(screenText)
-}
-
-func (readyDialogPolicy) MayHaveShellMiss(screenText string) bool {
-	return mayHaveShellMiss(screenText)
-}
-
-func (readyDialogPolicy) LineRejectedError(line string) error { return &startLineRejected{line: line} }
-
-func (readyDialogPolicy) NotDelivered(wait time.Duration) error { return startNotDelivered(wait) }
-
-// readyProbeAdapter exposes the unexported startProbe evidence surface.
-type readyProbeAdapter struct{ p *startProbe }
-
-func (a *readyProbeAdapter) Echoed(screenText string) bool { return a.p.echoed(screenText) }
-func (a *readyProbeAdapter) ClaudeCame(screenText string) bool {
-	return a.p.claudeCame(screenText)
-}
-func (a *readyProbeAdapter) MayBeRejected(screenText string) bool {
-	return a.p.mayBeRejected(screenText)
-}
-func (a *readyProbeAdapter) Verdict(screenText string, shellBack func() bool) (error, string) {
-	return a.p.verdict(screenText, shellBack)
-}
-func (a *readyProbeAdapter) RejectedLine(screenText string) string {
-	return a.p.rejectedLine(screenText)
-}
-func (a *readyProbeAdapter) Unread() bool                 { return a.p.unread() }
-func (a *readyProbeAdapter) AcceptBypass() bool           { return a.p.acceptBypass }
-func (a *readyProbeAdapter) DeclineExternalImports() bool { return a.p.declineExternalImports }
-
 // readyExitAdapter keeps the stateful paneStartExit sample progress.
 type readyExitAdapter struct {
 	e *paneStartExit
@@ -178,13 +122,13 @@ func (n *Node) waitReady(ctx context.Context, pane string, probe *startProbe) (*
 	timing := claude.NewReadyTiming(start, ready, n.readinessPoll(), claudeGoneWait)
 	var rp claude.ReadyProbe
 	if probe != nil {
-		rp = &readyProbeAdapter{p: probe}
+		rp = probe
 	}
 	exit := &readyExitAdapter{e: &paneStartExit{}, n: n}
 	if probe != nil {
-		exit.e.file = probe.startFile
+		exit.e.file = probe.File()
 	}
-	return claude.WaitReady(ctx, pane, rp, exit, timing, readyPanePort{n}, readyDialogPolicy{})
+	return claude.WaitReady(ctx, pane, rp, exit, timing, readyPanePort{n})
 }
 
 func lastLines(s string, n int) string { return osproc.LastLines(s, n) }

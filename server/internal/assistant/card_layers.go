@@ -3,6 +3,10 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"slices"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy/cardledger"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
@@ -11,9 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"strings"
-	"time"
 )
 
 // The card ledger records the decision rights behind each card or push. The owner decides only six
@@ -299,7 +300,7 @@ func cardLedgerReport(day string, rows []cardCount) string {
 	return cardpolicy.FormatLedgerReport(day, rows, cardCategoryOf)
 }
 
-// cardLedgerFrom is where the report comes from (relayMsg.From and Tool), cardLedgerTitle its label above the main
+// cardLedgerFrom is where the report comes from (relay.Message.From and Tool), cardLedgerTitle its label above the main
 const (
 	cardLedgerFrom  = "card_ledger"
 	cardLedgerTitle = "Card ledger"

@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spacework"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/herdr"
@@ -611,11 +612,14 @@ func (s *Service) WorkspaceOccupant(ctx context.Context, machine, cwd, except st
 	}
 	owner, ownerDir := s.tasks.workspaces.Claimant(managedworkspace.At(machine, want), cwd, except, overlaps)
 	if owner != "" {
-		if t, ok := s.todoNow(owner); ok {
+		if t, ok := s.book().Now(owner); ok {
 			return t.ID, t.Title, ownerDir
 		}
 	}
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.ID != except && t.DoneAt == nil && !t.Cancelled() }) {
+	if s.ensureTodosLoaded(ctx) != nil {
+		return "", "", ""
+	}
+	for _, t := range s.book().ActiveTracked(ctx, except) {
 		for _, a := range t.Agents {
 			if s.effectiveBoardMachine(a.MachineID) == machine && overlaps(a.Cwd) && s.taskAgentHoldsWorkspace(ctx, a) {
 				return t.ID, t.Title, a.Cwd
@@ -625,7 +629,7 @@ func (s *Service) WorkspaceOccupant(ctx context.Context, machine, cwd, except st
 	return "", "", ""
 }
 
-func (s *Service) taskAgentHoldsWorkspace(ctx context.Context, a TodoAgent) bool {
+func (s *Service) taskAgentHoldsWorkspace(ctx context.Context, a todobook.TodoAgent) bool {
 	if a.ReleasedAt != nil || a.DismissedAt != nil || a.StartError != "" {
 		return false
 	}
