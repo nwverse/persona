@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1177,6 +1178,47 @@ class MergeVerifyRepoTests(unittest.TestCase):
         self.assertFalse(stale_parent.exists(), "stale merge-verify-* directory should be swept")
         self.assert_cleaned_up()
 
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_sigterm_during_temp_directory_and_worktree_creation(self):
+        """Interrupt real creations before the caller has received the path or Git result."""
+        self.write_files({"server/pkg/api/extra.go": "package api\n"})
+        head = self.commit("Add Extra")
+        script = """
+import signal, subprocess, sys, tempfile
+sys.path.insert(0, sys.argv[1])
+import merge_verify as mv
+
+if sys.argv[2] == "mkdir":
+    mkdtemp = tempfile.mkdtemp
+    def interrupt_after_create(*args, **kwargs):
+        path = mkdtemp(*args, **kwargs)
+        signal.raise_signal(signal.SIGTERM)
+        return path
+    tempfile.mkdtemp = interrupt_after_create
+else:
+    popen = subprocess.Popen
+    def interrupt_after_add(argv, **kwargs):
+        if "worktree" not in argv or "add" not in argv:
+            return popen(argv, **kwargs)
+        # Keep the lock that Git holds while populating a new worktree.
+        argv.insert(argv.index("add") + 1, "--lock")
+        proc = popen(argv, **kwargs)
+        if proc.wait(timeout=10) == 0:
+            signal.raise_signal(signal.SIGTERM)
+        return proc
+    subprocess.Popen = interrupt_after_add
+sys.exit(mv.main(sys.argv[3:]))
+"""
+        for stage in ("mkdir", "add"):
+            with self.subTest(stage=stage):
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", script, str(ROOT / "scripts/ci"), stage,
+                     "--root", str(self.repo), "--base", self.base, "--head", head],
+                    cwd=self.repo, env=self.env, capture_output=True, encoding="utf-8", errors="replace", timeout=15,
+                )
+                self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+                self.assert_cleaned_up()
+
     @unittest.skipIf(os.name == "nt", "POSIX watchkill simulation")
     def test_watchkill_pr_watch_timeout_cleans_up_worktree_and_sigterm_ignoring_child(self):
         """N-P1-3 (watchkill): when pr_watch_common.run times out, SIGTERM immediately SIGKILLs child and cleans worktree."""
@@ -1184,7 +1226,11 @@ class MergeVerifyRepoTests(unittest.TestCase):
         fake_go = fake_exe.write(
             self.bin_dir / "go",
             fake_exe.PYTHON + (
-                "import os, signal, time\n"
+                "import os, signal, sys, time\n"
+                "if sys.argv[1] == 'env':\n"  # Host discovery runs before git worktree add.
+                "    print('{}')\n"
+                "    sys.exit(0)\n"
+                "assert os.path.isfile('../.git')\n"
                 "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
                 f"with open({str(pid_file)!r}, 'w', encoding='utf-8') as f:\n"
                 "    f.write(str(os.getpid()))\n"
@@ -1197,7 +1243,7 @@ class MergeVerifyRepoTests(unittest.TestCase):
         head = self.commit("Add Extra")
 
         env = dict(self.env, PATH=str(self.bin_dir) + os.pathsep + self.env["PATH"])
-        with self.assertRaises(pr_watch_common.WatchError):
+        with self.assertRaisesRegex(pr_watch_common.WatchError, "command timed out"):
             pr_watch_common.run(
                 [sys.executable, "-B", str(ROOT / "scripts/ci/merge_verify.py"),
                  "--root", str(self.repo), "--base", self.base, "--head", head],
@@ -1208,22 +1254,22 @@ class MergeVerifyRepoTests(unittest.TestCase):
                 wait_for_group=True,
             )
         self.assert_cleaned_up()
-        if pid_file.is_file():
-            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            alive = True
-            for _ in range(20):
-                try:
-                    os.kill(child_pid, 0)
-                except ProcessLookupError:
-                    alive = False
-                    break
-                time.sleep(0.05)
-            if alive:
-                try:
-                    os.kill(child_pid, 9)
-                except ProcessLookupError:
-                    pass
-            self.assertFalse(alive, f"SIGTERM-ignoring child {child_pid} survived watchkill")
+        self.assertTrue(pid_file.is_file(), "watchkill timed out before the child started in the worktree")
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        alive = True
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        if alive:
+            try:
+                os.kill(child_pid, 9)
+            except ProcessLookupError:
+                pass
+        self.assertFalse(alive, f"SIGTERM-ignoring child {child_pid} survived watchkill")
 
     def test_web_extra_prebuild_postbuild_and_hardlink_cache_tamper_protection(self):
         """N-P2-3 (A12) & N-P2-4 (A7) & N-P2-7: extra prebuild/postbuild run, cache is read-only & tamper-invalidated,

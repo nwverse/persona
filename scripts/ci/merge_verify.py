@@ -189,7 +189,9 @@ NPM_LOCK_ERROR_RE = re.compile(
 NPM_LIFECYCLE_ERROR_RE = re.compile(r"(?:ELIFECYCLE|npm (?:error|ERR!) command failed)", re.I)
 WEB_INSTALL_INPUT_FILES = frozenset({"web/package.json", "web/package-lock.json", "web/.npmrc"})
 
-# Active child processes tracked so SIGTERM immediately SIGKILLs them without waiting 5s.
+# The CLI is single-threaded. Only interrupt a child wait once run_bounded owns the child.
+_STOP_SIGNAL = None
+_CLEANING_UP = False
 _ACTIVE_PROCS = set()
 _OWNER_META_STATE = {"path": None, "root": None, "pid": None}
 _SERVER_TEST_ENV_CACHE = None
@@ -477,8 +479,14 @@ def terminate_process_group(process, grace=GROUP_TERM_GRACE_SECONDS, immediate_k
         _close_pipes(process)
 
 
+def _check_stop():
+    if _STOP_SIGNAL is not None and not _CLEANING_UP:
+        raise SystemExit(128 + _STOP_SIGNAL)
+
+
 def run_bounded(command, cwd, timeout, env=None, label="", merge_stderr=True):
     """Run command in its own process group with a strict timeout; return (returncode, stdout, stderr)."""
+    _check_stop()
     if timeout <= 0:
         raise VerifyError(
             f"merge verify: {label or command[0]} timed out (total budget exhausted); merge refused "
@@ -501,10 +509,14 @@ def run_bounded(command, cwd, timeout, env=None, label="", merge_stderr=True):
         process = subprocess.Popen(resolve_command(command, env=env), **popen_kwargs)
     except OSError as error:
         raise VerifyError(f"merge verify: could not run {label or command[0]}: {error}") from None
-    _ACTIVE_PROCS.add(process)
-    _write_owner_meta()
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
+        try:
+            _ACTIVE_PROCS.add(process)
+            _check_stop()  # A signal during Popen must not orphan the new session.
+            _write_owner_meta()
+            stdout, stderr = process.communicate(timeout=timeout)
+        finally:
+            _ACTIVE_PROCS.discard(process)
     except subprocess.TimeoutExpired:
         terminate_process_group(process)
         raise TimeoutError(label or command[0]) from None
@@ -512,7 +524,6 @@ def run_bounded(command, cwd, timeout, env=None, label="", merge_stderr=True):
         terminate_process_group(process, immediate_kill=True)
         raise
     finally:
-        _ACTIVE_PROCS.discard(process)
         _write_owner_meta()
     return process.returncode, stdout or "", stderr or ""
 
@@ -645,20 +656,16 @@ def rmtree_force(path):
 
 
 def cleanup_worktrees_and_temp(root, trees, temp_dir):
-    """Remove temporary detached worktrees and temp directory, guarded against duplicate SIGTERM."""
-    prev_sigterm = None
-    if not WINDOWS:
-        try:
-            prev_sigterm = signal.getsignal(signal.SIGTERM)
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        except (ValueError, OSError):
-            prev_sigterm = None
+    """Finish cleanup even if another stop arrives while Git is removing a worktree."""
+    global _CLEANING_UP
+    _CLEANING_UP = True
     try:
         for tree in trees:
             if tree is None:
                 continue
             try:
-                git(root, "worktree", "remove", "--force", str(tree), check=False, timeout=20)
+                # An interrupted add can leave our own worktree locked during checkout.
+                git(root, "worktree", "remove", "--force", "--force", str(tree), check=False, timeout=20)
             except VerifyError:
                 pass
             if Path(tree).exists():
@@ -670,11 +677,7 @@ def cleanup_worktrees_and_temp(root, trees, temp_dir):
         if temp_dir is not None and Path(temp_dir).exists():
             rmtree_force(temp_dir)
     finally:
-        if prev_sigterm is not None:
-            try:
-                signal.signal(signal.SIGTERM, prev_sigterm)
-            except (ValueError, OSError):
-                pass
+        _CLEANING_UP = False
 
 
 def sweep_stale_worktrees(root, temp_parent, timeout=30):
@@ -1871,10 +1874,10 @@ def _vet_failure_reproduces_on_base(
     try:
         if base_tree_box[0] is None:
             bt = Path(temp_dir) / "base-tree"
+            worktrees_to_clean.append(bt)
             git(root, "worktree", "add", "-q", "--detach", str(bt), base_sha,
                 timeout=min(DEFAULT_GIT_TIMEOUT, check_budget))
             base_tree_box[0] = bt
-            worktrees_to_clean.append(bt)
         bt = base_tree_box[0]
         base_mod_root = bt if mod_dir == "." else bt / mod_dir
         roots = (merged_mod_root, base_mod_root)
@@ -2190,10 +2193,10 @@ def _compare_light_failures_on_base(
                 f"(adjust {BASE_COMPARE_TIMEOUT_ENV}/{TOTAL_TIMEOUT_ENV} or set {SKIP_ENV}=1)"
             )
         bt = Path(temp_dir) / "base-tree"
+        worktrees_to_clean.append(bt)
         git(root, "worktree", "add", "-q", "--detach", str(bt), base_sha,
             timeout=min(DEFAULT_GIT_TIMEOUT, remaining))
         base_tree_box[0] = bt
-        worktrees_to_clean.append(bt)
         return bt
 
     def _go_test(cwd, pkg, label, run=None, skip=None, json_output=False):
@@ -3501,6 +3504,7 @@ def check(root, base, head, out=print):
         os.umask(prev_umask | 0o022)
     try:
         temp_dir = Path(tempfile.mkdtemp(prefix="merge-verify-", dir=temp_parent))
+        _check_stop()  # mkdtemp may have created the directory before returning its name.
         _OWNER_META_STATE["path"] = temp_dir / ".owner.json"
         _OWNER_META_STATE["root"] = str(root)
         _OWNER_META_STATE["pid"] = os.getpid()
@@ -3508,9 +3512,9 @@ def check(root, base, head, out=print):
         gocache_dir = resolve_persistent_gocache(root, temp_dir, base_env)
         go_paths_env = resolve_host_go_paths(base_env, timeout=min(30.0, max(5.0, deadline - time.monotonic())))
         tree = temp_dir / "tree"
+        worktrees_to_clean.append(tree)
         git(root, "worktree", "add", "-q", "--detach", str(tree), base_sha,
             timeout=min(DEFAULT_GIT_TIMEOUT, deadline - time.monotonic()))
-        worktrees_to_clean.append(tree)
         merged = git(
             tree,
             "-c", "user.name=merge-pr",
@@ -3563,10 +3567,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not WINDOWS:
         def _handle_sigterm(signum, _frame):
-            # Immediately SIGKILL active child process groups so cleanup finishes well inside pr_watch's stop grace.
-            for proc in list(_ACTIVE_PROCS):
-                terminate_process_group(proc, immediate_kill=True)
-            raise SystemExit(128 + signum)
+            global _STOP_SIGNAL
+            if _STOP_SIGNAL is None:
+                _STOP_SIGNAL = signum
+                # Let run_bounded kill and reap once, outside the signal handler.
+                if _ACTIVE_PROCS:
+                    _check_stop()
         signal.signal(signal.SIGTERM, _handle_sigterm)
         signal.signal(signal.SIGINT, _handle_sigterm)
     try:
@@ -3582,6 +3588,8 @@ def main(argv=None):
         # (exit 2), never code refusals (exit 1 -> merge-pr.sh exit 3).
         traceback.print_exc(file=sys.stderr)
         return 2
+    finally:
+        _check_stop()
     return 0
 
 
