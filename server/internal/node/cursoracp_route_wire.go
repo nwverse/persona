@@ -410,7 +410,7 @@ func (n *Node) sendCursorInput(ctx context.Context, t nodeassistant.Target, h *r
 	}
 	commit()
 	if n.state != nil {
-		n.state.CursorDelivered(id, cmp.Or(launcher, cursorAgent), cwd, mode, callerModeExplicit, isMain, nextOpening)
+		n.state.CursorDelivered(id, cmp.Or(launcher, cursorAgent), cwd, model, eff, mode, callerModeExplicit, isMain, nextOpening)
 	}
 	if res.Queued() {
 		sessionexec.MarkQueued(ctx, false)

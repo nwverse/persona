@@ -71,6 +71,23 @@ func TestWorkAgentCommand(t *testing.T) {
 			want: "cursor-agent --model Q(cursor/grok-4.7) --trust --force",
 		},
 		{
+			name:     "cursor preserves bracketed parameterized 1m CLI syntax",
+			launcher: "cursor", program: agentexec.CursorProgram, model: "gemini-4-neon[context=1m,reasoning_effort=high]",
+			mode: proto.ModeBypass,
+			want: "cursor-agent --model Q(gemini-4-neon[context=1m,reasoning_effort=high]) --trust --force",
+		},
+		{
+			name:     "cursor does not silently strip explicit [1m] suffix to default tier",
+			launcher: "cursor", program: agentexec.CursorProgram, model: "gemini-4-neon-high[1m]",
+			mode: proto.ModeBypass,
+			want: "cursor-agent --model Q(gemini-4-neon-high[1m]) --trust --force",
+		},
+		{
+			name:     "pi keeps [1m] suffix unchanged",
+			launcher: "pi", program: "pi", model: "claude-opus-4-6[1m]",
+			want: "pi --model Q(claude-opus-4-6[1m]) --approve",
+		},
+		{
 			name:     "cursor plan",
 			launcher: "cursor-agent", program: agentexec.CursorProgram, mode: proto.ModePlan,
 			want: "cursor-agent --trust --mode plan",

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -546,4 +547,89 @@ func TestCursorACPStartAndRespawnPreserveOneMillionContext(t *testing.T) {
 		row := h.findRow(sid)
 		return row != nil && row.Model == "gemini-4-neon-high[1m]" && row.ContextWindow == 1_000_000
 	})
+}
+
+func TestCursorACPPreCompact300KDoesNotOverride1MAfterSwitchAndReload(t *testing.T) {
+	home := t.TempDir()
+	cursorHome := filepath.Join(home, ".cursor")
+	t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
+	uuid := "62345678-1234-4321-8123-1234567890ab"
+	srv := newFakeACPServer(t, cursorHome, "parameterized", uuid)
+
+	// Simulate an existing disk PreCompact snapshot from an earlier 300K compaction on this session.
+	stale300K := newPreCompactSnapshot(uuid, "auto", 91.0, 273_000, 300_000, 40, 28, true, 1, 1.2, time.Now().UTC())
+	h := startACPBridgeHarness(t, home, nil, func(b *cursorACPBridge) {
+		b.preCompactSnapshot = func(conv string) (PreCompactSnapshot, bool) {
+			if strings.EqualFold(conv, uuid) {
+				return stale300K, true
+			}
+			return PreCompactSnapshot{}, false
+		}
+	})
+	workDir := t.TempDir()
+
+	// 1. Start at 300k, simulate historical 300k PreCompact recordedWindow, then switch to [1m].
+	raw, err := h.call("session.start", map[string]any{
+		"cwd":             workDir,
+		"model":           "gemini-4-neon-high",
+		"permission_mode": proto.ModeDefault,
+		"prompt":          "initial 300k turn",
+	})
+	if err != nil {
+		t.Fatalf("session.start 300k: %v", err)
+	}
+	var startRes struct {
+		Session proto.Session `json:"session"`
+	}
+	if err := json.Unmarshal(raw, &startRes); err != nil {
+		t.Fatalf("unmarshal start: %v", err)
+	}
+	sid := startRes.Session.SessionID
+	srv.waitEvent(t, "session/prompt", 1)
+
+	if _, err := h.call("session.modes", map[string]any{
+		"session_id": sid,
+		"model":      "gemini-4-neon-high[1m]",
+	}); err != nil {
+		t.Fatalf("session.modes 1m: %v", err)
+	}
+	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
+		row := h.findRow(sid)
+		return row != nil && row.Model == "gemini-4-neon-high[1m]" && row.ContextWindow == 1_000_000
+	})
+
+	// 2. Close process and reload via session.send: loadSession invokes syncPreCompactSnapshotLocked
+	// with the historical 300K disk snapshot, yet live ACP context=1m must keep ContextWindow=1000000.
+	if _, err := h.call("session.close", map[string]any{"session_id": sid}); err != nil {
+		t.Fatalf("session.close: %v", err)
+	}
+	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
+		row := h.findRow(sid)
+		return row == nil || row.Status == proto.StatusOffline
+	})
+
+	if _, err := h.call("session.send", map[string]any{"session_id": sid, "text": "post-reload turn on 1m"}); err != nil {
+		t.Fatalf("session.send after reload: %v", err)
+	}
+	srv.waitEvent(t, "session/prompt", 2)
+
+	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
+		row := h.findRow(sid)
+		return row != nil && row.Model == "gemini-4-neon-high[1m]" && row.ContextWindow == 1_000_000
+	})
+
+	// 3. Also verify zero-token updateContextUsageLocked with stale PreCompact snapshot stays 1M.
+	s, err := h.bridge.getOrDiscoverSession(sid)
+	if err != nil {
+		t.Fatalf("getOrDiscoverSession: %v", err)
+	}
+	s.mu.Lock()
+	s.items = nil
+	s.postCompactBase = 0
+	s.syncPreCompactSnapshotLocked(stale300K)
+	_, zeroWin := s.updateContextUsageLocked(h.bridge.contextWindowLookup)
+	s.mu.Unlock()
+	if zeroWin != 1_000_000 {
+		t.Fatalf("zero-token ContextWindow after stale 300K sync = %d, want 1000000", zeroWin)
+	}
 }

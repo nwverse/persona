@@ -126,8 +126,21 @@ func TestCursorContextConcurrentAccess(t *testing.T) {
 func TestCursorContextWindowResolution(t *testing.T) {
 	lookup1M := func(string, int, int) int { return 1_000_000 }
 	lookupZero := func(string, int, int) int { return 0 }
-	if w := resolveContextWindow(lookup1M, "claude-opus-4-6", "200k", 128_000, 0); w != 128_000 {
-		t.Fatalf("preCompact window priority failed: got %d, want 128000", w)
+	// Live ACP context option takes precedence over historical PreCompact snapshots
+	// (e.g. after switching a 300k session to 1m, a stale 300k snapshot must not win).
+	if w := resolveContextWindow(lookup1M, "gemini-4-neon-high[1m]", "1m", 300_000, 0); w != 1_000_000 {
+		t.Fatalf("live ACP 1m priority over stale PreCompact failed: got %d, want 1000000", w)
+	}
+	if w := resolveContextWindow(lookup1M, "claude-opus-4-6", "200k", 128_000, 0); w != 200_000 {
+		t.Fatalf("live ACP 200k priority over PreCompact failed: got %d, want 200000", w)
+	}
+	// Explicit [1m] model suffix beats a smaller stale PreCompact snapshot even before ACP reports context.
+	if w := resolveContextWindow(lookupZero, "gemini-4-neon-high[1m]", "", 300_000, 0); w != 1_000_000 {
+		t.Fatalf("explicit [1m] model priority over stale 300k PreCompact failed: got %d, want 1000000", w)
+	}
+	// When ACP does not report a context option and model has no [1m], PreCompact beats model lookup.
+	if w := resolveContextWindow(lookup1M, "claude-opus-4-6", "", 128_000, 0); w != 128_000 {
+		t.Fatalf("preCompact window priority without ACP context failed: got %d, want 128000", w)
 	}
 	if w := resolveContextWindow(nil, "auto", "256k", 0, 0); w != 256_000 {
 		t.Fatalf("ACP config window priority failed: got %d, want 256000", w)

@@ -64,6 +64,7 @@ type standaloneOpts struct {
 	isAssistant       func(sessionID string) bool
 	cursorHistory     bool
 	cursorACP         *bool
+	useRealCursor     bool
 	claudeDirsBlocked []string
 	beforeConfigure   func(*standaloneHarness)
 }
@@ -80,6 +81,7 @@ type standaloneHarness struct {
 	mu       sync.Mutex
 	notifies []testNotify
 	mcpCalls []hubMCPCall
+	sessions map[string]json.RawMessage
 }
 
 func shortTempDir(t *testing.T, prefix string) string {
@@ -104,7 +106,13 @@ func installFakeCursorAgent(t *testing.T) {
 if [ "$1" = --model ]; then shift 2; fi
 case "$1" in
   status) echo 'Logged in as test' ;;
-  models) echo 'auto - Auto (default)' ;;
+  models)
+    if [ -n "$FAKE_CURSOR_MODELS_OUTPUT" ]; then
+      printf '%s\n' "$FAKE_CURSOR_MODELS_OUTPUT"
+    else
+      echo 'auto - Auto (default)'
+    fi
+    ;;
   acp) GO_WANT_FAKE_CURSOR_ACP=1 exec "$PERSONA_TEST_CURSOR_EXE" acp ;;
   *) exit 2 ;;
 esac
@@ -131,11 +139,13 @@ func startStandaloneCursorNode(t *testing.T, opts standaloneOpts) *standaloneHar
 	if err := os.MkdirAll(cursorHome, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", home)
+	if !opts.useRealCursor {
+		t.Setenv("HOME", home)
+		t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
+		t.Setenv("PERSONA_CURSOR_ACP", "")
+		installFakeCursorAgent(t)
+	}
 	t.Setenv("PERSONA_HOME", dir)
-	t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
-	t.Setenv("PERSONA_CURSOR_ACP", "")
-	installFakeCursorAgent(t)
 
 	host, err := node.New("test")
 	if err != nil {
@@ -163,6 +173,7 @@ func startStandaloneCursorNode(t *testing.T, opts standaloneOpts) *standaloneHar
 			sessionsMap[k] = raw
 		}
 	}
+	h.sessions = sessionsMap
 	stateLoaded := make(chan struct{})
 	var stateLoadOnce sync.Once
 
@@ -627,6 +638,47 @@ func runFakeCursorACPServer() {
 	stdinClosed := make(chan struct{})
 	defer close(stdinClosed)
 
+	oneMModels := func(curModel string) map[string]any {
+		return map[string]any{
+			"currentModelId": curModel,
+			"availableModels": []map[string]any{
+				{"modelId": "gemini-4-neon[reasoning_effort=high]", "name": "Gemini Neon"},
+				{"modelId": "gemini-4-neon[context=1m,reasoning_effort=high]", "name": "Gemini Neon 1M"},
+			},
+		}
+	}
+	oneMConfigOptions := func(ctxVal, effVal string) []map[string]any {
+		if ctxVal == "" {
+			ctxVal = "300k"
+		}
+		if effVal == "" {
+			effVal = "high"
+		}
+		return []map[string]any{
+			{
+				"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gemini-4-neon",
+				"options": []map[string]any{
+					{"value": "gemini-4-neon", "name": "Gemini Neon"},
+				},
+			},
+			{
+				"id": "context", "name": "Context", "category": "model_config", "type": "select", "currentValue": ctxVal,
+				"options": []map[string]any{
+					{"value": "300k", "name": "300k"},
+					{"value": "1m", "name": "1m"},
+				},
+			},
+			{
+				"id": "reasoning_effort", "name": "Reasoning Effort", "category": "thought_level", "type": "select", "currentValue": effVal,
+				"options": []map[string]any{
+					{"value": "low", "name": "Low"},
+					{"value": "medium", "name": "Medium"},
+					{"value": "high", "name": "High"},
+				},
+			},
+		}
+	}
+
 	handleRequest := func(msg cursor.EAcpRPCMessage) {
 		replyOK := func(result any) {
 			send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": result})
@@ -671,11 +723,16 @@ func runFakeCursorACPServer() {
 			if scenario != "no_store_db_until_complete" {
 				saveSession(st)
 			}
-			replyOK(map[string]any{
+			newReply := map[string]any{
 				"sessionId": uuid,
 				"modes":     map[string]any{"currentModeId": "agent"},
 				"models":    map[string]any{"currentModelId": st.Model},
-			})
+			}
+			if scenario == "1m_context" {
+				newReply["models"] = oneMModels("gemini-4-neon[reasoning_effort=high]")
+				newReply["configOptions"] = oneMConfigOptions("300k", "high")
+			}
+			replyOK(newReply)
 		case "session/load":
 			var p struct {
 				SessionID  string           `json:"sessionId"`
@@ -700,10 +757,16 @@ func runFakeCursorACPServer() {
 					"params": map[string]any{"sessionId": p.SessionID, "update": ev},
 				})
 			}
-			replyOK(map[string]any{
+			loadReply := map[string]any{
 				"modes":  map[string]any{"currentModeId": st.Mode},
 				"models": map[string]any{"currentModelId": st.Model},
-			})
+			}
+			if scenario == "1m_context" {
+				// Simulate real Cursor ACP session/load dropping context=1m back to default 300k.
+				loadReply["models"] = oneMModels("gemini-4-neon[reasoning_effort=high]")
+				loadReply["configOptions"] = oneMConfigOptions("300k", "high")
+			}
+			replyOK(loadReply)
 		case "session/set_mode":
 			var p struct {
 				ModeID string `json:"modeId"`
@@ -729,7 +792,33 @@ func runFakeCursorACPServer() {
 				saveSession(curSession)
 			}
 			sessionMu.Unlock()
+			if scenario == "1m_context" {
+				ctxVal := "300k"
+				if strings.Contains(p.ModelID, "context=1m") {
+					ctxVal = "1m"
+				}
+				replyOK(map[string]any{"configOptions": oneMConfigOptions(ctxVal, "high")})
+				return
+			}
 			replyOK(map[string]any{})
+		case "session/set_config_option":
+			var p struct {
+				ConfigID string `json:"configId"`
+				Value    string `json:"value"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			appendTrace(traceFile, map[string]any{"event": "session/set_config_option", "configId": p.ConfigID, "value": p.Value})
+			ctxVal := "300k"
+			if p.ConfigID == "context" && p.Value == "1m" {
+				ctxVal = "1m"
+				sessionMu.Lock()
+				if curSession != nil {
+					curSession.Model = "gemini-4-neon[context=1m,reasoning_effort=high]"
+					saveSession(curSession)
+				}
+				sessionMu.Unlock()
+			}
+			replyOK(map[string]any{"configOptions": oneMConfigOptions(ctxVal, "high")})
 		case "session/prompt":
 			var p struct {
 				SessionID string           `json:"sessionId"`
@@ -937,6 +1026,20 @@ func runFakeCursorACPServer() {
 				return
 
 			default:
+				if scenario == "1m_context" {
+					// Emit stale 300k usage_update during a 1M turn to verify Persona does not downgrade to 300k.
+					send(map[string]any{
+						"jsonrpc": "2.0", "method": "session/update",
+						"params": map[string]any{
+							"sessionId": p.SessionID,
+							"update": map[string]any{
+								"sessionUpdate": "usage_update",
+								"used":          12345,
+								"size":          300000,
+							},
+						},
+					})
+				}
 				replyText := "echo:" + text
 				if triggerText != text {
 					replyText = "echo:" + strings.TrimSpace(triggerText)

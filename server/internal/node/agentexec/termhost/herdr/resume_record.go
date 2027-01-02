@@ -25,6 +25,7 @@ type launchRecord struct {
 	TaskInstructions                 string
 	Agent                            string // "claude" (empty means claude), "codex", "traex", "pi"
 	Launcher, Settings, Hooks, Model string
+	CLIModel                         string // optional CLI-formatted --model override (e.g. Cursor "[context=1m,...]")
 	ConfigDir                        string // a pinned Claude profile for a fork or takeover
 	// Cwd and MCPPolicy select and describe this launch's third-party MCP exposure.
 	Cwd string

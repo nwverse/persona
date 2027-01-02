@@ -218,6 +218,26 @@ func CursorModel(cached proto.LauncherModels, model, effort string) (string, err
 	return model, nil
 }
 
+// ResolveCursorPaneStartModel resolves a folded Cursor model row and optional effort into the concrete `--model` ID
+// `cursor-agent` accepts, using the cached catalog when available and fetching once on cache miss.
+func ResolveCursorPaneStartModel(key, model, effort string, fetch func() (proto.LauncherModels, error)) (string, error) {
+	if model == "" {
+		return "", nil
+	}
+	cached, _, ok := CachedModels(key)
+	if !ok {
+		c, err := fetch()
+		if err != nil {
+			if effort == "" {
+				return model, nil
+			}
+			return "", fmt.Errorf("verify Cursor model %q at effort %q: %w", model, effort, err)
+		}
+		cached = c
+	}
+	return CursorModel(cached, model, effort)
+}
+
 // CatalogAgent resolves the family without running a CLI. An empty result
 // means the runtime or a live probe must identify the launcher.
 func (n Config) CatalogAgent(name, agentType string) string {

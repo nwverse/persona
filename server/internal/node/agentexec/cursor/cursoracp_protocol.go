@@ -54,9 +54,10 @@ var (
 	// tests substitute an in-process pipe transport without branching in start/wait/stop.
 	openCursorACPTransport = openExecCursorACPTransport
 
-	// openCursorACPProbeTransport opens a short-lived ACP transport for model catalog
-	// context-window probing. Defaults to `cursor-agent -f acp` so temp-dir session/new
-	// does not hit Workspace Trust prompts; unit tests override this with fakeACPServer.
+	// openCursorACPProbeTransport opens a short-lived read-only ACP transport for model
+	// catalog context-window probing. Defaults to `cursor-agent acp` (no --trust or -f;
+	// catalog.go falls back to an already-trusted directory when an untrusted temp dir
+	// triggers Workspace Trust Required); unit tests override this with fakeACPServer.
 	openCursorACPProbeTransport = defaultOpenCursorACPProbeTransport
 )
 
@@ -124,7 +125,7 @@ func defaultOpenCursorACPProbeTransport(ctx context.Context, cwd string) (cursor
 	if bin == "" {
 		return cursorACPTransport{}, fmt.Errorf("%w: cursor-agent executable not found on PATH", errCursorACPUnavailable)
 	}
-	cmd := exec.CommandContext(ctx, bin, "-f", "acp")
+	cmd := exec.CommandContext(ctx, bin, "acp")
 	return startCursorACPTransportFromCmd(cmd, cwd, nil)
 }
 

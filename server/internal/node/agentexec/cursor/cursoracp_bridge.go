@@ -2266,7 +2266,7 @@ func (s *cursorACPSession) applySessionMetadataLocked(modes *acpModesState, mode
 		cat := strings.ToLower(strings.TrimSpace(opt.Category))
 		id := strings.ToLower(strings.TrimSpace(opt.ID))
 		switch {
-		case cat == "thought_level" || id == "reasoning_effort" || id == "reasoning" || id == "thinking" || id == "effort" || id == "thought_level":
+		case isACPThoughtConfigOption(opt):
 			s.thoughtConfigID = opt.ID
 			s.thoughtValues = slices.Clone(opt.Options)
 			s.acpThought = strings.TrimSpace(opt.CurrentValue)

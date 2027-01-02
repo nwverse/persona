@@ -32,10 +32,11 @@ type fakeACPState struct {
 }
 
 type fakeACPServerConfig struct {
-	cursorHome  string
-	scenario    string
-	uuid        string
-	rejectModel atomic.Bool
+	cursorHome   string
+	scenario     string
+	uuid         string
+	untrustedCwd string
+	rejectModel  atomic.Bool
 
 	mu      sync.Mutex
 	trace   []map[string]any
@@ -370,6 +371,10 @@ func (c *fakeACPServerConfig) serve(ctx context.Context, stopCh <-chan struct{},
 				"persona_home": envMap["PERSONA_HOME"],
 				"mcpServers":   p.MCPServers,
 			})
+			if c.untrustedCwd != "" && p.Cwd == c.untrustedCwd {
+				replyErr(-32600, "Invalid request: Workspace Trust Required: "+p.Cwd+" is not trusted")
+				return
+			}
 			uuid := "11111111-2222-4333-8444-555555555555"
 			if c.uuid == "random" {
 				ns := uint64(time.Now().UnixNano())

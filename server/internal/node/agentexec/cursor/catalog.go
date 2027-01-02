@@ -2,7 +2,9 @@ package cursor
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -23,6 +25,11 @@ const (
 // probeCursorACPContexts discovers per-model ACP context window tiers (e.g. 300k/1m).
 // Overridden in unit tests when testing Catalog.Models directly.
 var probeCursorACPContexts = defaultProbeCursorACPContexts
+
+// probeCursorACPTrustedDirs returns candidate already-trusted workspace directories to retry
+// when `session/new` rejects an untrusted random temp dir with Workspace Trust Required.
+// Overridden in unit tests.
+var probeCursorACPTrustedDirs = defaultCursorACPProbeTrustedDirs
 
 // Catalog is the Cursor CLI's model source: what `cursor-agent models` prints, with only the efforts it lists.
 type Catalog struct{ shell agentexec.LauncherShell }
@@ -58,6 +65,7 @@ func (c Catalog) Models(ctx context.Context, ask agentexec.CatalogAsk) (agentexe
 		return agentexec.CatalogAnswer{}, err
 	}
 	if contexts := probeCursorACPContexts(ctx, dir, models); len(contexts) > 0 {
+		rememberCursorACPContexts(contexts)
 		models = applyCursorACPContexts(models, contexts)
 	}
 	return agentexec.CatalogAnswer{Models: proto.LauncherModels{Agent: string(agentexec.FamilyCursor), Models: models, EffortRule: proto.EffortRuleListed}}, nil
@@ -97,13 +105,7 @@ func defaultProbeCursorACPContexts(ctx context.Context, dir string, models []pro
 	}
 	defer proc.Close()
 
-	var newRes acpSessionNewResult
-	sessCtx, sessCancel := context.WithTimeout(probeCtx, cursorACPContextProbeSessionTimeout)
-	err = proc.Call(sessCtx, "session/new", agentjson.Object{
-		"cwd":        dir,
-		"mcpServers": []any{},
-	}, &newRes)
-	sessCancel()
+	newRes, err := openCursorACPProbeSession(probeCtx, proc, dir)
 	if err != nil || strings.TrimSpace(newRes.SessionID) == "" {
 		return nil
 	}
@@ -133,6 +135,21 @@ func defaultProbeCursorACPContexts(ctx context.Context, dir string, models []pro
 		}
 		if ctxOpt, found := findACPContextConfigOption(opts); found {
 			if mc, valid := parseACPModelContext(ctxOpt); valid {
+				if thoughtOpt, ok := findACPThoughtConfigOption(opts); ok {
+					mc.ThoughtConfigID = strings.TrimSpace(thoughtOpt.ID)
+					mc.ThoughtDefault = strings.TrimSpace(thoughtOpt.CurrentValue)
+					if len(thoughtOpt.Options) > 0 {
+						mc.ThoughtValues = make([]string, 0, len(thoughtOpt.Options))
+						for _, tv := range thoughtOpt.Options {
+							if v := strings.TrimSpace(tv.Value); v != "" {
+								mc.ThoughtValues = append(mc.ThoughtValues, v)
+							}
+						}
+					}
+				}
+				if _, ok := findACPFastConfigOption(opts); ok {
+					mc.HasFastOption = true
+				}
 				results[key] = mc
 			}
 		}
@@ -170,7 +187,122 @@ func defaultProbeCursorACPContexts(ctx context.Context, dir string, models []pro
 		}
 		recordContext(val, res.ConfigOptions)
 	}
+	if len(results) > 0 {
+		rememberCursorACPContexts(results)
+	}
 	return results
+}
+
+func openCursorACPProbeSession(probeCtx context.Context, proc *cursorACPProc, primaryDir string) (acpSessionNewResult, error) {
+	tryNew := func(cwd string) (acpSessionNewResult, error) {
+		var res acpSessionNewResult
+		sessCtx, sessCancel := context.WithTimeout(probeCtx, cursorACPContextProbeSessionTimeout)
+		err := proc.Call(sessCtx, "session/new", agentjson.Object{
+			"cwd":        cwd,
+			"mcpServers": []any{},
+		}, &res)
+		sessCancel()
+		return res, err
+	}
+
+	res, err := tryNew(primaryDir)
+	if err == nil && strings.TrimSpace(res.SessionID) != "" {
+		return res, nil
+	}
+	if !isACPWorkspaceTrustError(err) {
+		return res, err
+	}
+
+	seen := map[string]bool{}
+	markSeen := func(p string) bool {
+		clean := filepath.Clean(strings.TrimSpace(p))
+		if clean == "" || seen[clean] {
+			return false
+		}
+		realPath := ""
+		if resolved, evalErr := filepath.EvalSymlinks(clean); evalErr == nil && resolved != "" {
+			if seen[resolved] {
+				return false
+			}
+			realPath = resolved
+		}
+		seen[clean] = true
+		if realPath != "" {
+			seen[realPath] = true
+		}
+		return true
+	}
+	markSeen(primaryDir)
+
+	for _, cand := range probeCursorACPTrustedDirs(primaryDir) {
+		if probeCtx.Err() != nil {
+			return acpSessionNewResult{}, probeCtx.Err()
+		}
+		if !markSeen(cand) {
+			continue
+		}
+		st, statErr := os.Stat(cand)
+		if statErr != nil || !st.IsDir() {
+			continue
+		}
+		res, err = tryNew(cand)
+		if err == nil && strings.TrimSpace(res.SessionID) != "" {
+			return res, nil
+		}
+		if !isACPWorkspaceTrustError(err) {
+			return res, err
+		}
+	}
+	return res, err
+}
+
+func isACPWorkspaceTrustError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "workspace trust")
+}
+
+// defaultCursorACPProbeTrustedDirs returns candidate already-trusted directories for read-only
+// ACP catalog probing when an ephemeral temp dir triggers Workspace Trust Required (e.g. macOS
+// /var/folders/...). It never writes or modifies Cursor's trust metadata and never reads user
+// chat transcripts or private sessions.
+func defaultCursorACPProbeTrustedDirs(_ string) []string {
+	var out []string
+	home := strings.TrimSpace(userHome())
+	if home != "" {
+		out = append(out, home)
+	}
+	if runtime.GOOS != "windows" {
+		out = append(out, "/tmp")
+	}
+	if tmp := strings.TrimSpace(os.TempDir()); tmp != "" {
+		out = append(out, tmp)
+	}
+	if root := cursorUsageRoot(home); root != "" {
+		matches, _ := filepath.Glob(filepath.Join(root, "projects", "*", ".workspace-trusted"))
+		const maxTrustedScan = 8
+		added := 0
+		for _, path := range matches {
+			if added >= maxTrustedScan {
+				break
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			var doc struct {
+				WorkspacePath string `json:"workspacePath"`
+			}
+			if json.Unmarshal(raw, &doc) == nil {
+				if p := strings.TrimSpace(doc.WorkspacePath); p != "" {
+					out = append(out, p)
+					added++
+				}
+			}
+		}
+	}
+	return out
 }
 
 func findACPModelConfigOption(opts []acpConfigOption) (acpConfigOption, bool) {
@@ -187,6 +319,30 @@ func findACPModelConfigOption(opts []acpConfigOption) (acpConfigOption, bool) {
 func findACPContextConfigOption(opts []acpConfigOption) (acpConfigOption, bool) {
 	for _, opt := range opts {
 		if strings.EqualFold(strings.TrimSpace(opt.ID), "context") {
+			return opt, true
+		}
+	}
+	return acpConfigOption{}, false
+}
+
+func isACPThoughtConfigOption(opt acpConfigOption) bool {
+	cat := strings.ToLower(strings.TrimSpace(opt.Category))
+	id := strings.ToLower(strings.TrimSpace(opt.ID))
+	return cat == "thought_level" || id == "reasoning_effort" || id == "reasoning" || id == "thinking" || id == "effort" || id == "thought_level"
+}
+
+func findACPThoughtConfigOption(opts []acpConfigOption) (acpConfigOption, bool) {
+	for _, opt := range opts {
+		if isACPThoughtConfigOption(opt) {
+			return opt, true
+		}
+	}
+	return acpConfigOption{}, false
+}
+
+func findACPFastConfigOption(opts []acpConfigOption) (acpConfigOption, bool) {
+	for _, opt := range opts {
+		if strings.EqualFold(strings.TrimSpace(opt.ID), "fast") {
 			return opt, true
 		}
 	}

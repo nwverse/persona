@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -182,13 +183,17 @@ func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok b
 	if !validID(id) && !runtimeowner.ValidID(id) {
 		return nil, false
 	}
+	_, program, isWork := workAgent(spec.Agent)
+	if spec.CLIModel, ok = cursor.ResolveTerminalRestoreModel(program, spec.Model, spec.Effort, spec.CLIModel, nil); !ok {
+		return nil, false
+	}
 	return n.resumeArgv("", func(q func(string) string) string {
 		if restore.ByCodexStart() {
 			return localInvocation(n.bin, q) + " codex-start --herdr-resume " + n.herdrCodexLauncher(spec, q) +
 				codexTaskFlags(spec.TaskInstructions, q) + " resume " + id
 		}
 		command := ""
-		if _, program, ok := workAgent(spec.Agent); ok {
+		if isWork {
 			command = n.workAgentRestore(spec, restore, program, id, q)
 		} else {
 			command = n.launcherConfig().LauncherCommandQ(spec.Launcher, q) + codexTaskFlags(spec.TaskInstructions, q) + " resume " + id
@@ -207,7 +212,7 @@ func (n *Node) workAgentRestore(spec agentLaunch, restore herdr.Restore, program
 			effort = ""
 		}
 	}
-	command := workAgentResume(spec.Agent, workAgentCommand(launcher, program, model, effort, spec.Mode), resumeID)
+	command := workAgentResume(spec.Agent, agentexec.WorkAgentCommand(launcher, program, cmp.Or(spec.CLIModel, model), effort, spec.Mode, "", q), resumeID)
 	if spec.Visitor && restore.BehindVisitor() {
 		command = nodekit.VisitorTyped(n.bin, id, command, program, q)
 	}
@@ -255,6 +260,9 @@ func (n *Node) reportResume(ctx context.Context, h *herdrHost, pane string, spec
 	guard := ""
 	if launchhook.Configured(nil) {
 		guard = launchhook.EnvVar
+	}
+	if _, program, _ := workAgent(spec.Agent); spec.CLIModel == "" {
+		spec.CLIModel, _ = cursor.ResolveTerminalRestoreModel(program, spec.Model, spec.Effort, "", n.refreshCursorCatalog(ctx, spec.Launcher))
 	}
 	argv, ok := n.agentResumeArgv(spec, spec.ID)
 	if !ok && guard != "" && (restore.ByCodexStart() || spec.Managed || n.managedLauncher(spec.Launcher)) {

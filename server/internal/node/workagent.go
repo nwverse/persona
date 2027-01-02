@@ -87,15 +87,9 @@ func (n *Node) workAgentPlanStartAllowed(ctx context.Context, kind, launcher str
 func workAgentCommand(launcher, program, model, effort, mode string) string {
 	return workAgentCommandWithSettings(launcher, program, model, effort, mode, "")
 }
-
 func workAgentCommandWithSettings(launcher, program, model, effort, mode, settingsJSON string) string {
-	// The command/mode rules are the shared pure agentexec policy; the node
-	// injects its login-shell-aware quoting.
 	return agentexec.WorkAgentCommand(launcher, program, model, effort, mode, settingsJSON, localShellQuote)
 }
-
-// A suffixed model is a concrete native variant. Select the sibling variant
-// for an explicit effort so the two CLI options agree, including on restore.
 func agyEffortModel(model, effort string) string {
 	resolved, _ := proto.ResolveEffortVariantModel(model, effort)
 	return resolved
@@ -117,28 +111,12 @@ func (n *Node) agyPaneStartModel(ctx context.Context, launcher, model, effort st
 // cursorPaneStartModel resolves a folded Cursor model row and optional effort into the concrete `--model` ID
 // `cursor-agent` accepts, while passing direct concrete IDs through unchanged.
 func (n *Node) cursorPaneStartModel(ctx context.Context, launcher, model, effort string) (string, error) {
-	if model == "" {
-		return "", nil
-	}
 	name := cmp.Or(launcher, cursorAgent)
 	key := n.home + "\x00" + name + "\x00" + cursorAgent + "\x00" + n.launcherConfig().CatalogFingerprint(name)
-	cached, _, ok := launchers.CachedModels(key)
-	if !ok {
-		c, err := n.launcherModels(ctx, name, cursorAgent, false)
-		if err != nil {
-			if effort == "" {
-				return model, nil
-			}
-			return "", fmt.Errorf("verify Cursor model %q at effort %q: %w", model, effort, err)
-		}
-		cached = c
-	}
-	return launchers.CursorModel(cached, model, effort)
+	return launchers.ResolveCursorPaneStartModel(key, model, effort, func() (proto.LauncherModels, error) {
+		return n.launcherModels(ctx, name, cursorAgent, false)
+	})
 }
-
-// cursorStartMode is the permission mode a Cursor start runs in: the one it names, else Allow all, as Persona starts
-// Claude Code and agy.
-func cursorStartMode(mode string) string { return cmp.Or(mode, proto.ModeBypass) }
 
 // agyStartMode is the permission mode an agy start runs in: the one it names, else Allow all, as Persona starts Claude
 // Code. A new terminal start with plan runs --mode plan unless EnforceReadonly is requested or the launcher conflicts.
@@ -246,7 +224,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	start.beforeType(pane, cwd)
 	shells := n.startPaneShells(ctx, launch, created)
 	command := start.baseCommand(launcher)
-	rawCmd := start.wrapVisitor(ctx, workAgentCommandWithSettings(command, program, model, effort, mode, settingsJSON), program)
+	rawCmd := start.wrapVisitor(ctx, workAgentCommandWithSettings(command, program, cmp.Or(settings.cliModel, model), effort, mode, settingsJSON), program)
 	rawCmd = start.resumeCommand(pane, resumeConv, rawCmd)
 	cmd := classic.WithHerdrAgent(classic.TypedHerdrAgent(launch, herdrName, shells...), rawCmd)
 	cmd = start.commandEnv(ctx, cmd, shells...)
@@ -392,7 +370,7 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 	n.BindPaneSeen(pane, id, time.Now)
 	n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
 	return panes.WriteCurrent(id, n.ResolveAlias, func(id string) {
-		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})
+		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, CLIModel: cursor.CachedTerminalCLIModel(kind, model, effort), Effort: effort, Mode: mode, ID: id})
 	})
 }
 
@@ -748,8 +726,8 @@ func (o cursorPaneOwner) Submit(ctx context.Context, id string, req inputwire.Me
 
 // workAgentStartSettings are the resolved command and start-time facts one family needs before the tab is opened.
 type workAgentStartSettings struct {
-	model, effort, mode, settingsJSON string
-	autoDegraded                      bool
+	model, cliModel, effort, mode, settingsJSON string
+	autoDegraded                                bool
 }
 
 // workAgentStartOwner owns the family-specific differences of starting a work agent in a fresh herdr pane. The common
@@ -782,10 +760,8 @@ func (n *Node) workAgentStartOwner(kind string) workAgentStartOwner {
 // override only the steps their CLI actually has.
 type defaultWorkAgentStartOwner struct{}
 
-func (defaultWorkAgentStartOwner) beforeType(string, string) {}
-func (defaultWorkAgentStartOwner) baseCommand(launcher string) string {
-	return launcher
-}
+func (defaultWorkAgentStartOwner) beforeType(string, string)          {}
+func (defaultWorkAgentStartOwner) baseCommand(launcher string) string { return launcher }
 func (defaultWorkAgentStartOwner) wrapVisitor(_ context.Context, rawCmd, _ string) string {
 	return rawCmd
 }
@@ -799,8 +775,7 @@ func (defaultWorkAgentStartOwner) afterRegistered(context.Context, string, *pane
 }
 func (defaultWorkAgentStartOwner) beforeFirstMessage(context.Context, string) {}
 
-// piWorkAgentStartOwner is the generic typed-CLI start: no model/effort/mode flags, no hooks and no pane-specific
-// readiness or trust step. A visitor start is wrapped for the terminal isolation profile.
+// piWorkAgentStartOwner is the generic typed-CLI start with optional visitor isolation.
 type piWorkAgentStartOwner struct {
 	defaultWorkAgentStartOwner
 	n *Node
@@ -819,11 +794,17 @@ func (o piWorkAgentStartOwner) wrapVisitor(ctx context.Context, rawCmd, program 
 	return rawCmd
 }
 
-// cursorWorkAgentStartOwner resolves the folded Cursor model and its default permission mode, installs the cursor
-// launch hooks, records the launch before the command and waits for its input box before the first message.
+// cursorWorkAgentStartOwner resolves the folded Cursor model, installs hooks, and waits for readiness.
 type cursorWorkAgentStartOwner struct {
 	defaultWorkAgentStartOwner
 	n *Node
+}
+
+func (n *Node) refreshCursorCatalog(ctx context.Context, launcher string) func() error {
+	return func() error {
+		_, err := n.launcherModels(ctx, cmp.Or(launcher, cursorAgent), cursorAgent, true)
+		return err
+	}
 }
 
 func (o cursorWorkAgentStartOwner) prepare(ctx context.Context, launcher, model, effort, mode string, orch *proto.OrchestratorConfig) (workAgentStartSettings, error) {
@@ -834,16 +815,22 @@ func (o cursorWorkAgentStartOwner) prepare(ctx context.Context, launcher, model,
 	if err != nil {
 		return workAgentStartSettings{}, err
 	}
+	cliModel, err := cursor.PrepareTerminalCLIModel(resolved, effort, o.n.refreshCursorCatalog(ctx, launcher))
+	if err != nil {
+		return workAgentStartSettings{}, sessionexec.Refusal("cursor_1m_terminal_unavailable", err.Error(), nil)
+	}
 	mode = cmp.Or(mode, o.n.cursorDefaultPermissionMode())
 	o.n.cursor.EnsureHooksForLaunch(o.n.cursorHookSettings(), o.n.logf) // the pane reports its conversation from the first event
-	// The concrete model names the effort, so none is recorded beside it.
-	return workAgentStartSettings{model: resolved, mode: mode}, nil
+	if cliModel == resolved {
+		effort = ""
+	}
+	return workAgentStartSettings{model: resolved, cliModel: cliModel, effort: effort, mode: mode}, nil
 }
 func (o cursorWorkAgentStartOwner) beforeType(pane, cwd string) {
-	o.n.cursor.NoteLaunch(pane, cwd, time.Now()) // before the command: only what this Cursor reports counts
+	o.n.cursor.NoteLaunch(pane, cwd, time.Now())
 }
 func (o cursorWorkAgentStartOwner) beforeFirstMessage(ctx context.Context, pane string) {
-	o.n.waitCursorReady(ctx, pane) // its input box first (workagent_first.go)
+	o.n.waitCursorReady(ctx, pane)
 }
 
 // agyWorkAgentStartOwner owns Antigravity's model/effort/mode and orchestrator settings, its launcher quoting and

@@ -146,13 +146,17 @@ func parseCursorContextOption(raw string) int {
 }
 
 // resolveContextWindow returns the best-known context window for a Cursor ACP session:
-// PreCompact ground truth > ACP context config option > known model window > conservative default.
+// live ACP context config option > explicit "[1m]" model marker (beats a smaller stale
+// PreCompact snapshot) > PreCompact ground truth > known model window > conservative default.
 func resolveContextWindow(lookup func(model string, recorded, used int) int, model, acpContext string, recordedWindow, used int) int {
-	if recordedWindow > 0 {
-		return recordedWindow
-	}
 	if w := parseCursorContextOption(acpContext); w > 0 {
 		return w
+	}
+	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(model)), proto.OneMillionSuffix) && recordedWindow < 1_000_000 {
+		return 1_000_000
+	}
+	if recordedWindow > 0 {
+		return recordedWindow
 	}
 	if lookup != nil {
 		if w := lookup(model, 0, used); w > 0 {
@@ -266,7 +270,15 @@ func cursorPreCompactNotice(snap PreCompactSnapshot) proto.Item {
 // (e.g. after session/load or reconnect) without emitting a duplicate notice. s.mu is held.
 func (s *cursorACPSession) syncPreCompactSnapshotLocked(snap PreCompactSnapshot) {
 	if snap.contextWindowSize > 0 {
-		s.recordedWindow = snap.contextWindowSize
+		acpWin := parseCursorContextOption(s.acpContext)
+		explicit1M := strings.HasSuffix(strings.ToLower(strings.TrimSpace(s.model)), proto.OneMillionSuffix)
+		// Do not let a historical PreCompact snapshot (e.g. 300k from before switching to 1M)
+		// overwrite a live ACP context window or an explicit "[1m]" model tier.
+		staleForACP := acpWin > 0 && acpWin != snap.contextWindowSize
+		staleFor1M := explicit1M && snap.contextWindowSize < 1_000_000
+		if !staleForACP && !staleFor1M {
+			s.recordedWindow = snap.contextWindowSize
+		}
 	}
 	if snap.compactions > s.compactions {
 		s.compactions = snap.compactions
@@ -290,12 +302,12 @@ func (s *cursorACPSession) updateContextUsageLocked(lookup func(model string, re
 	used = s.postCompactBase + scaled
 	if used <= 0 {
 		s.contextTokens = 0
-		if s.recordedWindow > 0 {
-			s.contextWindow = s.recordedWindow
-		} else if w := parseCursorContextOption(s.acpContext); w > 0 {
+		if w := parseCursorContextOption(s.acpContext); w > 0 {
 			s.contextWindow = w
-		} else if strings.HasSuffix(strings.ToLower(strings.TrimSpace(s.model)), proto.OneMillionSuffix) {
+		} else if strings.HasSuffix(strings.ToLower(strings.TrimSpace(s.model)), proto.OneMillionSuffix) && s.recordedWindow < 1_000_000 {
 			s.contextWindow = 1_000_000
+		} else if s.recordedWindow > 0 {
+			s.contextWindow = s.recordedWindow
 		}
 		return 0, s.contextWindow
 	}
