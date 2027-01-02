@@ -42,6 +42,7 @@ class AndroidPackageReportTests(unittest.TestCase):
                     self.assertNotIn('meeting-echo', features, target)
                     self.assertNotIn('status-replay', features, target)
                     self.assertNotIn('snapshot-replay', features, target)
+                    self.assertNotIn('lookup-background-presets', features, target)
 
     def test_release_rejects_extra_or_missing_jni_and_partial_abis(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -166,6 +167,9 @@ class AndroidPackageReportTests(unittest.TestCase):
                                'Java_persona_core_rustcore_NativeBridge_projectSpeakersAlign', 'persona_core_project_speakers_align',
                                'Java_persona_core_rustcore_NativeBridge_projectAgentHighlights', 'persona_core_project_agent_highlights',
                                'Java_persona_core_rustcore_NativeBridge_projectTodoPush', 'persona_core_project_todo_push',
+                               'Java_persona_core_rustcore_NativeLookupReplay_projectPeopleLookupBounds', 'persona_core_project_people_lookup_bounds',
+                               'Java_persona_core_rustcore_NativeLookupReplay_projectMainChatBackground', 'persona_core_project_main_chat_background',
+                               'Java_persona_core_rustcore_NativeLookupReplay_projectOnboardPresets', 'persona_core_project_onboard_presets',
                                'Java_persona_core_rustcore_NativeBridge_projectTodoCounts', 'persona_core_project_todo_counts',
                                'Java_persona_core_rustcore_NativeBridge_projectPrefScope', 'persona_core_project_pref_scope',
                                'Java_persona_core_rustcore_NativeBridge_projectFileTypesExt', 'persona_core_project_file_types_ext',

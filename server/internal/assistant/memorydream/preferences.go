@@ -9,10 +9,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance/provenancestore"
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistant/spaceborrow"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -470,7 +470,7 @@ func isOwnerPinnedDreamLocked(ctx context.Context, pStore provenance.Store, mach
 		return false, nil
 	}
 	latest, err := pStore.LatestArtifactProvenanceVersion(ctx, dreamArtifactID(machine, cwd))
-	if errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return false, nil
 	}
 	if err != nil {
@@ -492,7 +492,7 @@ func ensureDreamBaselineLocked(ctx context.Context, pStore provenance.Store, mac
 	if err == nil {
 		return nil
 	}
-	if !errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if !errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return err
 	}
 	req := provenance.NewWriteRequest(
@@ -508,10 +508,10 @@ func ensureDreamBaselineLocked(ctx context.Context, pStore provenance.Store, mac
 
 func recordDreamProvenanceDedupLocked(ctx context.Context, pStore provenance.Store, req provenance.WriteRequest, runID assistantwire.MemoryDreamOperationID, content string) error {
 	latest, err := pStore.LatestArtifactProvenanceVersion(ctx, req.ArtifactID())
-	if err == nil && latest.LineageID == assistantwire.ProvenanceLineageID(runID) && latest.ContentDigest == db.ArtifactContentDigest(content) {
+	if err == nil && latest.LineageID == assistantwire.ProvenanceLineageID(runID) && latest.ContentDigest == provenancestore.ArtifactContentDigest(content) {
 		return nil
 	}
-	if err != nil && !errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+	if err != nil && !errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 		return err
 	}
 	_, err = provenance.RecordVersionLocked(ctx, pStore, req)

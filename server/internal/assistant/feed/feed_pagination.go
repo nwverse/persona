@@ -105,7 +105,7 @@ func (s *Component) OpenFeed(ctx context.Context, conversation string, before ti
 		var openPlans map[string]bool
 		items, openPlans = s.keptFeed(conversation, Window{after: after, before: before})
 		items = slices.DeleteFunc(items, func(it assistantwire.FeedItem) bool {
-			_, todoOpen := s.host.Todo(it.Ref)
+			_, todoOpen := s.todo(it.Ref)
 			return !feedwindow.Open(it.Kind, openPlans[it.Ref], todoOpen, it.Body)
 		})
 		feedwindow.SortItems(items)

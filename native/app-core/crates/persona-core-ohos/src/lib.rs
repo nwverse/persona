@@ -404,6 +404,21 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_project_people_lookup_bounds(input: String) -> Result<String> {
+        persona_core::people_lookup_bounds::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_main_chat_background(input: String) -> Result<String> {
+        persona_core::main_chat_background::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_onboard_presets(input: String) -> Result<String> {
+        persona_core::onboard_presets::project_json(&input).map_err(napi_ohos::Error::from_reason)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_project_todo_counts(input: String) -> Result<String> {
         persona_core::todo_counts::project_json(&input).map_err(napi_ohos::Error::from_reason)
     }

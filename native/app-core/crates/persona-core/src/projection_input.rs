@@ -8,7 +8,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 // Fixed protocol expressions only, compiled once. Never accept a caller's pattern.
-#[cfg(any(feature = "chat-search", feature = "chat-replay"))]
+#[cfg(any(
+    feature = "chat-search",
+    feature = "chat-replay",
+    feature = "lookup-background-presets"
+))]
 macro_rules! pattern {
     ($pattern:expr) => {{
         static RE: std::sync::LazyLock<regex_lite::Regex> =
