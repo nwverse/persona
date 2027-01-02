@@ -337,7 +337,7 @@ func TestNonOwnerPlanWaitsDoNotPush(t *testing.T) {
 		first := requestTestPiece(t, e.s, root, "First prerequisite")
 		dependent := requestTestPiece(t, e.s, root, "Dependent work", first.ID)
 		e.s.mainPlansWait = false
-		plan := requestTestPlan(t, e.s, dependent)
+		plan := requestTestPlan(t, e.s, requestGateTask(dependent, ""))
 		// The request gate itself is not an owner-Start reason: the safe plan releases automatically, while the
 		// dependent stays in the request-gate queue and nothing launches or pushes before acceptance.
 		if plan.State != planStarted || plan.Tasks[0].RequestGate != root.ID ||

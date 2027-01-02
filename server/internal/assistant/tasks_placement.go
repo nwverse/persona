@@ -1437,7 +1437,7 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 		cp.ReadonlyMode = ""
 		cp.LegacyMode = t.Permission
 	}
-	recorded := cp // its notes are for the launch record: the caller reads a note in the result as a swapped launcher
+	recorded := cp // the notes of an earlier resolution are for the launch record only, not for this result's card line
 	recorded.Notices = taskapp.KeepStartNotices(t.Resolved, cp)
 	t.Resolved = &recorded
 	s.models().ApplyResolvedToParams(ctx, cp, params, agent)

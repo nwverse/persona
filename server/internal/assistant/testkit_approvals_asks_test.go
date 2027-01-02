@@ -988,14 +988,8 @@ func requestTestPiece(t *testing.T, service *Service, root todobook.Todo, title 
 	return mustTodo(t, service, title)
 }
 
-func requestTestPlan(t *testing.T, service *Service, pieces ...todobook.Todo) *TaskPlan {
+func requestTestPlan(t *testing.T, service *Service, tasks ...PlanTask) *TaskPlan {
 	t.Helper()
-	var tasks []PlanTask
-	for _, piece := range pieces {
-		task := readonlyTestTask("")
-		task.Machine, task.Title, task.ReuseTodo = "server", piece.Title, piece.ID
-		tasks = append(tasks, task)
-	}
 	ctx := context.Background()
 	output, err := service.toolTaskPlan(ctx, "conv1", readonlyTaskArgs(t, tasks...))
 	if err != nil {
@@ -1009,6 +1003,12 @@ func requestTestPlan(t *testing.T, service *Service, pieces ...todobook.Todo) *T
 		return plan
 	}
 	return readonlyFeedPlan(t, service, "conv1")
+}
+
+func requestGateTask(piece todobook.Todo, ownerStep string) PlanTask {
+	task := readonlyTestTask("")
+	task.Machine, task.Title, task.ReuseTodo, task.OwnerStep = "server", piece.Title, piece.ID, ownerStep
+	return task
 }
 
 func requestTestSetup(t *testing.T, env *todoEnv) todobook.Todo {

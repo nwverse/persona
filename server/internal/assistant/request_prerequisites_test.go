@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -56,7 +55,7 @@ func TestRequestPrerequisitesDispatch(t *testing.T) {
 		second := requestTestPiece(t, env.s, root, "UI")
 		dependent := requestTestPiece(t, env.s, root, "Integration tests", first.ID, second.ID)
 		// The real task_plan entry releases the safe plan itself: no owner Start and no POST /start.
-		plan := requestTestPlan(t, env.s, first, second, dependent)
+		plan := requestTestPlan(t, env.s, requestGateTask(first, ""), requestGateTask(second, ""), requestGateTask(dependent, ""))
 		if plan.State != planStarted {
 			t.Fatalf("a safe gated plan should auto-release, state=%s", plan.State)
 		}
@@ -141,7 +140,7 @@ func TestRequestPrerequisitesMissingAndCancelled(t *testing.T) {
 			if closed, err := env.s.reviewDoneTodo(ctx, second.ID, "Cancelled", false); err != nil || !closed {
 				t.Fatalf("cancel: %t, %v", closed, err)
 			}
-			plan := requestTestPlan(t, env.s, dependent)
+			plan := requestTestPlan(t, env.s, requestGateTask(dependent, ""))
 			if plan.State == planOpen {
 				requestTestApprove(t, env, plan)
 			}
@@ -167,7 +166,7 @@ func TestRequestPrerequisitesUnconfirmedStartNeverReplays(t *testing.T) {
 	env.must(http.MethodPatch, "/api/v1/todos/"+root.ID, `{"require_accepted_after":true}`)
 	first := requestTestPiece(t, env.s, root, "API")
 	dependent := requestTestPiece(t, env.s, root, "Integration tests", first.ID)
-	plan := requestTestPlan(t, env.s, dependent)
+	plan := requestTestPlan(t, env.s, requestGateTask(dependent, ""))
 	requestTestApprove(t, env, plan)
 	requestTestIdle(t, env.s)
 	env.f.mu.Lock()
@@ -198,7 +197,7 @@ func TestRequestPrerequisitesCancelledTargetDoesNotStart(t *testing.T) {
 	env.must(http.MethodPatch, "/api/v1/todos/"+root.ID, `{"require_accepted_after":true}`)
 	first := requestTestPiece(t, env.s, root, "API")
 	dependent := requestTestPiece(t, env.s, root, "Integration tests", first.ID)
-	plan := requestTestPlan(t, env.s, dependent)
+	plan := requestTestPlan(t, env.s, requestGateTask(dependent, ""))
 	requestTestApprove(t, env, plan)
 	requestTestIdle(t, env.s)
 	if closed, err := env.s.reviewDoneTodo(ctx, dependent.ID, "Cancelled", false); err != nil || !closed {
@@ -231,29 +230,6 @@ func TestRequestPrerequisitesStalePlanLinksRefused(t *testing.T) {
 	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), first.ID) || len(taskStartMachines(env.f)) != 0 {
 		t.Fatalf("stale inline links: response=%d %s, starts=%v", response.Code, response.Body, taskStartMachines(env.f))
 	}
-}
-
-func requestTestPlanTasks(t *testing.T, service *Service, tasks ...PlanTask) *TaskPlan {
-	t.Helper()
-	ctx := context.Background()
-	output, err := service.toolTaskPlan(ctx, "conv1", readonlyTaskArgs(t, tasks...))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if id := regexp.MustCompile(`plan_[0-9a-f]+`).FindString(output); id != "" {
-		plan, err := service.loadPlan(ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return plan
-	}
-	return readonlyFeedPlan(t, service, "conv1")
-}
-
-func requestGateTask(piece todobook.Todo, ownerStep string) PlanTask {
-	task := readonlyTestTask("")
-	task.Machine, task.Title, task.ReuseTodo, task.OwnerStep = "server", piece.Title, piece.ID, ownerStep
-	return task
 }
 
 // Spending, outbound confirmation, irreversible work and visitor or Inbox sources keep the plan on its Start card. The
@@ -293,44 +269,25 @@ func TestRequestPrerequisitesRiskGatesWaitForStart(t *testing.T) {
 				if tc.outbound {
 					// An unregistered space fails the tagging verdict closed, so applyPlanPrivacy marks the plan
 					// confirm_outbound before the owner-step gate is evaluated.
-					env.f.infoTagModel = true
-					env.f.infoTagFails = true
-					env.s.noInfoTag = false
+					env.f.infoTagModel, env.f.infoTagFails, env.s.noInfoTag = true, true, false
 					env.f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Space: "qa-unknown"})
 				}
 				task := requestGateTask(dependent, tc.step)
 				task.Readonly = !tc.writable
-				plan := requestTestPlanTasks(t, env.s, task)
-				if plan.State != planOpen {
-					t.Fatalf("risky plan must wait for Start, state=%s", plan.State)
-				}
-				if plan.Tasks[0].Queue != nil || len(taskStartMachines(env.f)) != 0 {
-					t.Fatalf("no task may launch before Start: queue=%+v starts=%v", plan.Tasks[0].Queue, taskStartMachines(env.f))
+				plan := requestTestPlan(t, env.s, task)
+				if plan.State != planOpen || plan.Tasks[0].Queue != nil || len(taskStartMachines(env.f)) != 0 {
+					t.Fatalf("risky plan must wait for Start: state=%s queue=%+v starts=%v", plan.State, plan.Tasks[0].Queue, taskStartMachines(env.f))
 				}
 				if tc.outbound && (plan.Tasks[0].ConfirmOutbound == nil || !*plan.Tasks[0].ConfirmOutbound) {
 					t.Fatalf("confirm_outbound verdict missing: %+v", plan.Tasks[0].ConfirmOutbound)
 				}
-				if tc.inbox || tc.guest {
-					origin, guest := env.s.taskOriginAndGuestFor(ctx, &PlanTask{}, "conv1")
-					if tc.inbox && origin != conversationhistory.OriginInbox {
-						t.Fatalf("inbox fixture not detected: origin=%q guest=%v", origin, guest)
-					}
-					if tc.guest && !guest {
-						t.Fatalf("visitor fixture not detected: origin=%q guest=%v", origin, guest)
-					}
+				if origin, guest := env.s.taskOriginAndGuestFor(ctx, &PlanTask{}, "conv1"); tc.inbox != (origin == conversationhistory.OriginInbox) || tc.guest != guest {
+					t.Fatalf("source fixture not detected: origin=%q guest=%v", origin, guest)
 				}
 				requestTestApprove(t, env, plan)
-				loaded, err := env.s.loadPlan(ctx, plan.ID)
-				if err != nil {
-					t.Fatal(err)
-				}
-				queue := loaded.Tasks[0].Queue
-				if queue == nil || queue.Key != requestGateKey || queue.Claimed ||
-					!slices.Equal(queue.Blockers, []string{first.ID}) {
-					t.Fatalf("owner Start must leave the dependent queued: %+v", queue)
-				}
-				if !loaded.Tasks[0].OwnerStarted {
-					t.Fatal("the owner POST must mark the task owner-started")
+				requestTestBlockers(t, env.s, plan.ID, 0, first.ID)
+				if loaded, _ := env.s.loadPlan(ctx, plan.ID); loaded.Tasks[0].Queue.Key != requestGateKey || !loaded.Tasks[0].OwnerStarted {
+					t.Fatalf("the owner POST must mark the gated task owner-started: %+v", loaded.Tasks[0])
 				}
 				requestTestIdle(t, env.s)
 				if starts := taskStartMachines(env.f); len(starts) != 0 {
@@ -353,12 +310,13 @@ func TestRequestPrerequisitesLegacyQueueRestart(t *testing.T) {
 			root := requestTestSetup(t, env)
 			env.must(http.MethodPatch, "/api/v1/todos/"+root.ID, `{"require_accepted_after":true}`)
 			first := requestTestPiece(t, env.s, root, "API "+name)
-			dependent := requestTestPiece(t, env.s, root, "Integration tests "+name, first.ID)
 			step := ""
 			if ownerStarted {
 				step = ownerStepOutward // keeps the owner Start card, which writes OwnerStarted=true
 			}
-			plan := requestTestPlanTasks(t, env.s, requestGateTask(first, step), requestGateTask(dependent, step))
+			gated := requestGateTask(todobook.Todo{Title: "Integration tests " + name}, step)
+			gated.PartOf, gated.After = root.ID, []string{first.ID}
+			plan := requestTestPlan(t, env.s, requestGateTask(first, step), gated)
 			if ownerStarted {
 				if plan.State != planOpen {
 					t.Fatalf("owner-step plan must wait, state=%s", plan.State)
@@ -370,13 +328,10 @@ func TestRequestPrerequisitesLegacyQueueRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			queue := loaded.Tasks[1].Queue
-			if queue == nil || queue.Key != requestGateKey || queue.Claimed ||
-				!slices.Equal(queue.Blockers, []string{first.ID}) {
-				t.Fatalf("bad persisted gate queue: %+v", queue)
-			}
-			if loaded.Tasks[1].OwnerStarted != ownerStarted {
-				t.Fatalf("OwnerStarted = %v, want %v", loaded.Tasks[1].OwnerStarted, ownerStarted)
+			dependent := todoNow(env.s, loaded.Tasks[1].TodoID)
+			requestTestBlockers(t, env.s, plan.ID, 1, first.ID)
+			if loaded.Tasks[1].Queue.Key != requestGateKey || loaded.Tasks[1].OwnerStarted != ownerStarted {
+				t.Fatalf("bad persisted gate task, want OwnerStarted=%v: %+v", ownerStarted, loaded.Tasks[1])
 			}
 			if starts := taskStartMachines(env.f); len(starts) != 1 {
 				t.Fatalf("the independent piece should be the only launch, got %v", starts)
@@ -392,13 +347,26 @@ func TestRequestPrerequisitesLegacyQueueRestart(t *testing.T) {
 			if starts := taskStartMachines(env.f); len(starts) != 1 {
 				t.Fatalf("dependent started early after restart: %v", starts)
 			}
-			loaded, err = env.s.loadPlan(ctx, plan.ID)
-			if err != nil {
-				t.Fatal(err)
+			requestTestBlockers(t, env.s, plan.ID, 1, first.ID) // unchanged before acceptance
+			// A blocker or a read error found after the claim puts the start back in its queue.
+			for _, blocked := range []*todoStartBlocked{{refs: []string{first.ID}, after: true}, {err: context.DeadlineExceeded}} {
+				if err := env.s.patchPlanTask(ctx, plan.ID, 1, func(task *PlanTask) { task.Queue.Claimed = true }); err != nil {
+					t.Fatal(err)
+				}
+				loaded, _ = env.s.loadPlan(ctx, plan.ID)
+				task := loaded.Tasks[1]
+				task.planID, task.planIndex = plan.ID, 1
+				env.s.deferBlockedTaskStart(ctx, task, blocked, false)
+				if loaded, _ = env.s.loadPlan(ctx, plan.ID); loaded.Tasks[1].Queue == nil || loaded.Tasks[1].Queue.Claimed {
+					t.Fatalf("the start stayed claimed after %+v: %+v", blocked, loaded.Tasks[1].Queue)
+				}
 			}
-			if queue := loaded.Tasks[1].Queue; queue == nil || queue.Claimed {
-				t.Fatalf("gate queue changed before acceptance: %+v", queue)
+			// The list names a reviewed prerequisite that an edit dropped, as the gate does.
+			env.must(http.MethodPatch, "/api/v1/todos/"+dependent.ID, `{"after":[]}`)
+			if list := env.must(http.MethodGet, "/api/v1/todos", "").Body.String(); !strings.Contains(list, `"prerequisite_blockers":["`+first.ID+`"]`) {
+				t.Fatalf("the list does not name %s as a blocker: %s", first.ID, list)
 			}
+			env.must(http.MethodPatch, "/api/v1/todos/"+dependent.ID, `{"after":["`+first.ID+`"]}`)
 
 			// Accept the prerequisite on the restarted service; the dependent claims and launches once.
 			reportCleanFindings(t, env.s, todoNow(env.s, first.ID))

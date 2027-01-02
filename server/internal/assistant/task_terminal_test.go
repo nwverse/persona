@@ -158,18 +158,8 @@ func TestTaskTerminalReviewOnlyAfterAcceptance(t *testing.T) {
 // gate evaluation and they must not hold an otherwise releasable plan at the owner Start card.
 func TestTaskTerminalCleanupFieldsDoNotHoldAutoStart(t *testing.T) {
 	s, f := newTaskService(t)
-	var in map[string]any
-	if err := json.Unmarshal(planArgs(true), &in); err != nil {
-		t.Fatal(err)
-	}
-	task := in["tasks"].([]any)[0].(map[string]any)
-	task["close_tab_on_accept"] = true
-	task["terminal_cleanup"] = "closed"
-	task["terminal_target"] = map[string]any{"machine": "claimed"}
-	raw, err := json.Marshal(in)
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := planArgsWithOverrides(t, map[string]any{"readonly": true, "permission": "plan",
+		"close_tab_on_accept": true, "terminal_cleanup": "closed", "terminal_target": map[string]any{"machine": "claimed"}})
 	res, err := s.toolTaskPlan(t.Context(), "conv1", raw)
 	if err != nil {
 		t.Fatal(err)
@@ -181,11 +171,8 @@ func TestTaskTerminalCleanupFieldsDoNotHoldAutoStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.State != planStarted {
-		t.Fatalf("plan state = %s, want started", p.State)
-	}
-	if p.Tasks[0].CloseTabOnAccept || p.Tasks[0].TerminalCleanup != "" || p.Tasks[0].TerminalTarget.Machine != "" {
-		t.Fatalf("cleanup fields must be stripped from plan input: %+v", p.Tasks[0])
+	if p.State != planStarted || p.Tasks[0].CloseTabOnAccept || p.Tasks[0].TerminalCleanup != "" || p.Tasks[0].TerminalTarget.Machine != "" {
+		t.Fatalf("plan state = %s, want started with the cleanup fields stripped: %+v", p.State, p.Tasks[0])
 	}
 }
 

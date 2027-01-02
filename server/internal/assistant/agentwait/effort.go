@@ -214,10 +214,10 @@ func EffortSetNote(effort string) string {
 
 // QueuedEffortResult decides the receipt note and effort state after waiting for a queued effort change to settle.
 // A wait error or a settlement failure clears the override so the message is sent without waiting; success keeps it.
-// The returned queued flag is always false after the wait.
+// After a wait error the change may still be queued, so queued stays true for a later restore.
 func QueuedEffortResult(effort string, waitErr error, settled proto.Session) (note string, queued, clearEffort bool) {
 	if waitErr != nil {
-		return EffortNotSettledNote(effort), false, true
+		return EffortNotSettledNote(effort), true, true
 	}
 	if err := CheckSettledEffort(settled, effort); err != nil {
 		return EffortNotSettledNote(effort), false, true

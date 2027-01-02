@@ -136,13 +136,16 @@ func (s *Service) claimRequestStart(ctx context.Context, task *PlanTask) bool {
 }
 
 func (s *Service) requeueRequestStart(ctx context.Context, task PlanTask, blockers []string) {
-	// Owner-started plans keep the owner-start CAS; an automatically admitted plan updates its waiting queue with
-	// the plain compare-and-set, since queueOwnerStart rejects a persisted OwnerStarted=false row.
-	policy := queueCAS
-	if task.OwnerStarted {
-		policy = queueOwnerStart
+	s.replaceTaskQueue(ctx, task, s.prerequisiteQueue(ctx, task, blockers), task.requestWaitPolicy())
+}
+
+// requestWaitPolicy is the policy that puts a request-gated start back in its queue: the owner-start one rejects a plan
+// that was released automatically.
+func (t *PlanTask) requestWaitPolicy() queueCASPolicy {
+	if t.OwnerStarted {
+		return queueOwnerStart
 	}
-	s.replaceTaskQueue(ctx, task, s.prerequisiteQueue(ctx, task, blockers), policy)
+	return queueCAS
 }
 
 type queueCASPolicy int

@@ -1301,7 +1301,7 @@ func (s *Service) deferBlockedTaskStart(ctx context.Context, t PlanTask, blocked
 	policy := queueCAS
 	switch {
 	case t.RequestGate != "" && t.Queue != nil:
-		policy = queueOwnerStart
+		policy = t.requestWaitPolicy()
 	case t.claimedGatewayStart():
 		policy = queueQuotaStart
 	}

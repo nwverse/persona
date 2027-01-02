@@ -159,6 +159,11 @@ func TestResolvedLaunchWireSwappedLauncher(t *testing.T) {
 			t.Errorf("SwappedLauncher(%q) = true, want false", kind)
 		}
 	}
+	for _, n := range []LaunchNoticeWire{{Kind: LaunchNoticeNote, Original: "default"}, {Kind: LaunchNoticeNote, DroppedEffort: "high"}} {
+		if (ResolvedLaunchWire{Notices: []LaunchNoticeWire{n}}).SwappedLauncher() {
+			t.Errorf("SwappedLauncher(dropped option %+v) = true, want false", n)
+		}
+	}
 	if (ResolvedLaunchWire{}).SwappedLauncher() {
 		t.Error("SwappedLauncher(empty) = true, want false")
 	}

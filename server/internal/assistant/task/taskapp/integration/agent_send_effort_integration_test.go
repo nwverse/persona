@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // effortIntegSessionHub is the fake hub surface the effort tests seed and hand to the service.
@@ -173,5 +175,45 @@ func TestEffortIntegRefusedEffortRechecksCustody(t *testing.T) {
 				t.Fatalf("kept send = %q, err = %v, sends = %d", res, err, len(hub.sends))
 			}
 		})
+	}
+}
+
+// effortIntegLateHub queues the effort, reports that the change failed although the session already runs it, and refuses
+// the message. It keeps the efforts it was asked for.
+type effortIntegLateHub struct {
+	*resumeFakeHub
+	session proto.Session
+	asked   []string
+}
+
+func (h *effortIntegLateHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	switch p.Method {
+	case assistantwire.DeviceSessionModes:
+		var in struct{ Effort string }
+		_ = json.Unmarshal(p.Params, &in)
+		h.asked = append(h.asked, in.Effort)
+		late := h.session
+		late.Effort, late.EffortChangeFailed = in.Effort, true
+		h.setSessions("box", late)
+		return json.RawMessage(`{"ok":true,"changed":true,"pending_effort":"` + in.Effort + `"}`), nil
+	case assistantwire.DeviceSessionSend:
+		return nil, &rpc.Error{Code: proto.CodeBotBlocked, Message: "refused"}
+	}
+	return h.resumeFakeHub.DeviceCall(ctx, p)
+}
+
+// A message refused after the effort wait failed gives the session its earlier effort back.
+func TestEffortIntegRestoresEffortAfterFailedWait(t *testing.T) {
+	sess := effortIntegSession("e00004", nil)
+	sess.Effort = "medium"
+	hub := &effortIntegLateHub{resumeFakeHub: newResumeFakeHub(), session: sess}
+	hub.setSessions("box", sess)
+	s := effortIntegService(t, hub)
+
+	res, err := runToolJSON(t, s, "conv1", "agent_send", map[string]any{
+		"machine": "box", "session_id": "e00004", "text": "hi", "effort": "high",
+	})
+	if err == nil || !strings.Contains(err.Error(), "medium") || !slices.Equal(hub.asked, []string{"high", "medium"}) {
+		t.Fatalf("send = %q, err = %v, efforts asked = %v, want high then medium", res, err, hub.asked)
 	}
 }

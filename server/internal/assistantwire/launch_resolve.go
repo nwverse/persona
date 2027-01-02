@@ -242,10 +242,15 @@ func (r ResolvedLaunchWire) TaskCardBody() TaskCardBody {
 	}
 }
 
+// DroppedOption reports whether n is the note of a requested permission mode or effort the launcher does not take.
+func (n LaunchNoticeWire) DroppedOption() bool {
+	return n.Kind == LaunchNoticeNote && (n.Original != "" || n.DroppedEffort != "")
+}
+
 // SwappedLauncher reports whether launch resolution replaced the requested or default launcher with another one.
 func (r ResolvedLaunchWire) SwappedLauncher() bool {
 	return slices.ContainsFunc(r.Notices, func(n LaunchNoticeWire) bool {
-		return n.Kind == LaunchNoticeLauncherSwapped || n.Kind == LaunchNoticeNote ||
+		return n.Kind == LaunchNoticeLauncherSwapped || n.Kind == LaunchNoticeNote && !n.DroppedOption() ||
 			n.Kind == LaunchNoticePairSwitchedReadonly || n.Kind == LaunchNoticePairSwitchedUnhealthy || n.Kind == LaunchNoticePairSwitchedSignedOut
 	})
 }

@@ -37,7 +37,7 @@ func KeepStartNotices(prev *assistantwire.ResolvedLaunchWire, next assistantwire
 		return out
 	}
 	for _, n := range prev.Notices {
-		if n.Kind == assistantwire.LaunchNoticeNote && (n.Original != "" || n.DroppedEffort != "") && !slices.Contains(out, n) {
+		if n.DroppedOption() && !slices.Contains(out, n) {
 			out = append(out, n)
 		}
 	}

@@ -1006,6 +1006,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			return checkRecipient(rctx)
 		}
+		requestedEffort := a.Effort // a.Effort is cleared once the send no longer waits for it
 		compensateEffort := func(sendErr error, unknown bool) error {
 			if !effortMutated || sendErr == nil {
 				return sendErr
@@ -1016,7 +1017,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			return agentwait.CompensateSendEffort(ctx, func(callCtx context.Context, p map[string]any, out any) error {
 				return s.call(callCtx, am.ID, DeviceSessionModes, p, out)
-			}, latest, priorEffort, priorPending, a.Effort, effortQueued, stoppedAgent(latest), sendErr, unknown)
+			}, latest, priorEffort, priorPending, requestedEffort, effortQueued, stoppedAgent(latest), sendErr, unknown)
 		}
 		if agentwait.NeedsEffortApply(c, a.Effort) {
 			mctx, mcancel := context.WithTimeout(ctx, agentModesWait)
