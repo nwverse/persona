@@ -31,7 +31,7 @@ func TestInlineTurnRegistersWithoutAnAppAndReadsFullText(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: conversation, Assistant: true}, proto.Session{SessionID: "ordinary"})
 	f.setItems(proto.Item{ID: "long#0", Role: "assistant", Kind: proto.KindText, Text: "A long conclusion before the card", FullSize: 100000})
 	h := inlineFullHub{nodeHostL5: &nodeHostL5{nodeHubL5: f, store: database}, full: proto.Item{ID: "long#0", Role: "assistant", Kind: proto.KindText, Text: "Conclusion\n```persona-view\n{\"fallback\":\"Finished\",\"sections\":[]}\n```\n"}}
-	s := New(h)
+	s := New(h, h.deliveryOption())
 	ref := assistantwire.SessionRef{MachineID: "server", SessionID: conversation}
 	s.RegisterInlineTurn(ctx, assistantwire.SessionRef{MachineID: "server", SessionID: "ordinary"})
 	keys, err := database.AssistantViewBlockKeys(ctx, "ordinary")

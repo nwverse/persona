@@ -109,24 +109,19 @@ func WithRuntimeConfig(
 	}
 }
 
-// Host is what the views take from the rest of the assistant: the platform's base, and what they ask of the other
-// parts, each the root Service's member or helper it names (docs/server/architecture.md "The assistant root
-// package"). The assembly package's viewsHost implements it from typed root function ports.
+// Host is what the views take from the rest of the assistant: the platform's base, and the required page-policy
+// authorization checks enforced at assembly construction time (docs/server/architecture.md "The assistant root
+// package"). The assembly package's viewsHost implements it from typed root function ports; other collaborators
+// (settings, conversation delivery/events, sidebar, caller space, routines, schedule, timeline, outbound gate) are
+// wired through construction options.
 type Host interface {
 	platform.Base
 	platform.Routes
 	platform.SessionLookup
 
-	AgentCallerSpace(ctx context.Context, machine string, self string) string
-	ConversationAvailable(ctx context.Context, machine string, id string) error
-	ConversationEvent(ctx context.Context, conversation string, ev any)
 	PageCallerBlock(ctx context.Context, machine string, session string, listing bool, full bool) PageCallerGuard
 	PageOwnerSpaceHidden(ctx context.Context, callerSpace string, ownerRef string) bool
-	PrepareOwnerSend(ctx context.Context, machine string, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error
 	RedactPageAlert(ctx context.Context, l i18n.Lang, ownerRef string, title string, body string) (string, string)
-	SendOnce(ctx context.Context, machine string, params map[string]any) error
-	ShowInSidebar(ctx context.Context, keys []string) error
-	ViewSettings(ctx context.Context) SettingsView
 }
 
 // Component is the assistant's conversation cards, pages and timeline highlights, with the state that was the
@@ -144,6 +139,13 @@ type Component struct {
 	pendingInteractionsFn     func(machine, session string) []proto.Interaction
 	openTaskPlansFn           func(ctx context.Context, session string) []time.Time
 	mainChatFn                func(ctx context.Context) (string, string)
+	viewSettingsFn            func(ctx context.Context) SettingsView
+	conversationAvailableFn   func(ctx context.Context, machine string, id string) error
+	conversationEventFn       func(ctx context.Context, conversation string, ev any)
+	prepareOwnerSendFn        func(ctx context.Context, machine string, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error
+	sendOnceFn                func(ctx context.Context, machine string, params map[string]any) error
+	showInSidebarFn           func(ctx context.Context, keys []string) error
+	agentCallerSpaceFn        func(ctx context.Context, machine string, self string) string
 	inlineFull                inlineFullBook              // views_inline.go: truncated replies whose full text was already scanned
 	inlineReconcile           inlineReconcileState        // views_inline.go: coalesced working-session inline-view reconciles and bounded retries
 	pages                     pagesRuntime                // pages_actions.go, pages_events.go: the pages' events, taps and turns (Dashboards)

@@ -109,6 +109,8 @@ func timelineProbe(t *testing.T, n int) (*Component, *timelineProbeHost, *timeli
 		WithTimelineHistory(func(context.Context) TimelineHistoryStore {
 			return &timelineHistoryFake{history: &h.history, items: &h.items}
 		}),
+		WithViewSettings(h.ViewSettings),
+		WithConversationDelivery(nil, h.ConversationEvent, nil, nil),
 	)
 	c.timelineImportanceChat = h
 	return c, h, s

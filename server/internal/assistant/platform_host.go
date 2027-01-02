@@ -372,7 +372,6 @@ func (s *Service) viewsComp() *views.Component {
 		return c
 	}
 	s.viewsComponent.CompareAndSwap(nil, assembly.NewViews(s, s, s, assembly.ViewsPorts{
-		AgentCallerSpace: s.agentCallerSpace, ConversationAvailable: s.conversationAvailable, ConversationEvent: s.conversationEvent,
 		PageCallerBlock: func(ctx context.Context, machine, session string, listing, full bool) views.PageCallerGuard {
 			if _, guest, err := s.guestOf(ctx, machine, session); err != nil || guest {
 				return views.PageCallerGuest
@@ -400,31 +399,11 @@ func (s *Service) viewsComp() *views.Component {
 			sp, known := s.conversationSpace(ctx, ownerRef)
 			return sp != "" && sp != callerSpace && (!known || s.trackPolicy(ctx, sp).DeniesMainRead())
 		},
-		PrepareOwnerSend: func(ctx context.Context, machine, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error {
-			if err := s.sendModel(ctx, machine, conversation, params, lang); err != nil {
-				return err
-			}
-			s.UserSpoke(ctx, assistantwire.SessionRef{MachineID: machine, SessionID: conversation})
-			if preempt {
-				s.ownerInterjects(conversation, params)
-			}
-			(approvaldurable.ClarifyFlow{}).OwnerSpoke(resolvePortFor(s), machine, conversation)
-			return nil
-		},
 		RedactPageAlert: func(ctx context.Context, l i18n.Lang, ownerRef, title, body string) (string, string) {
 			if sp, known := s.conversationSpace(ctx, ownerRef); sp != "" && (!known || s.exitRedacts(ctx, title+"\n"+body, ownerRef, sp)) {
 				return s.redactedNotice(ctx, l, sp)
 			}
 			return title, body
-		},
-		SendOnce: s.sendOnce, ShowInSidebar: s.showInSidebar,
-		ViewSettings: func(ctx context.Context) views.SettingsView {
-			v, ok := ctx.Value(&s.prefs.profile).(*Settings)
-			if !ok {
-				lg, _ := s.settingsLastGood(ctx)
-				v = &lg
-			}
-			return views.NewSettingsView(v.Pages.Dashboards(), v.Features.On(featurechannel.FeatureTimelineHighlights()), v.Zone.Name())
 		},
 	}, views.WithRuntimeConfig(
 		func() string { return s.id }, func() views.PageRoutines { return guardedPageRoutines{Component: s.pageRoutine(), s: s} },
@@ -442,10 +421,28 @@ func (s *Service) viewsComp() *views.Component {
 			return false
 		},
 	),
-		views.WithLogicalHistory(func() views.LogicalHistory { return s.logicalHistory() }),
-		views.WithOutboundGate(func() views.OutboundConfirmer { return s.outboundGate() }),
-		views.WithTimelineSignals(s.pendingInteractionsForSession, s.openTaskPlansForSession),
-		views.WithMainChat(s.mainChat),
+		views.WithLogicalHistory(func() views.LogicalHistory { return s.logicalHistory() }), views.WithOutboundGate(func() views.OutboundConfirmer { return s.outboundGate() }),
+		views.WithTimelineSignals(s.pendingInteractionsForSession, s.openTaskPlansForSession), views.WithMainChat(s.mainChat),
+		views.WithSidebar(s.showInSidebar), views.WithCallerSpace(s.agentCallerSpace),
+		views.WithViewSettings(func(ctx context.Context) views.SettingsView {
+			v, ok := ctx.Value(&s.prefs.profile).(*Settings)
+			if !ok {
+				lg, _ := s.settingsLastGood(ctx)
+				v = &lg
+			}
+			return views.NewSettingsView(v.Pages.Dashboards(), v.Features.On(featurechannel.FeatureTimelineHighlights()), v.Zone.Name())
+		}),
+		views.WithConversationDelivery(s.conversationAvailable, s.conversationEvent, func(ctx context.Context, machine, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error {
+			if err := s.sendModel(ctx, machine, conversation, params, lang); err != nil {
+				return err
+			}
+			s.UserSpoke(ctx, assistantwire.SessionRef{MachineID: machine, SessionID: conversation})
+			if preempt {
+				s.ownerInterjects(conversation, params)
+			}
+			(approvaldurable.ClarifyFlow{}).OwnerSpoke(resolvePortFor(s), machine, conversation)
+			return nil
+		}, s.sendOnce),
 	))
 	return s.viewsComponent.Load()
 }
