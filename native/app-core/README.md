@@ -2192,7 +2192,7 @@ see [Android comparisons and HarmonyOS consumers](#android-comparisons-and-harmo
 
 ## Release hot paths on a Linux host
 
-From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs fifteen ignored tests serially with
+From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs eighteen ignored tests serially with
 `cargo test --locked --offline --release`. Populate the pinned toolchain and Cargo cache first (on a fresh connected
 host, run `cargo fetch --locked` in `native/app-core`). No new crate, runtime instrumentation or CI time limit is
 required. Set `PERSONA_BENCH_RAW=1` for the per-iteration nanoseconds as well as the summary. Compare builds on the
@@ -2345,6 +2345,54 @@ Count hidden nodes on the unpruned adjacency before reusing it for layout. A his
 only the prefix index, before inserting the selected suffix. See the PR linked to #52970 for the fixed-CPU
 results, including earlier rows and the separate C11 runs through the dynamic libraries.
 
+### Native reader replays (#53046)
+
+For maintainers of the native clients. `reader_hotpaths` uses [the same 27 batches](tests/hotpath_readers.py)
+for direct Rust `project_json`, the UTF-8 byte codec, the string codec and a separately linked C11 client.
+The string codec and direct Rust intentionally measure the same work in different builds. They do not include
+NAPI, JNI or a device. The Rust test also measures `PixelScroll` on 256 binary records in each direction and
+`boundary_wait_ms` on nine scalar inputs. One sample is an entire named batch, including dropping results.
+
+- Session detail, HTTP errors, hub decisions and a wide pending switch; link parsing, copying and model fallback;
+  Inbox presence and ordered choices with 512 rows and 256 distinct keys.
+- Bot and plain rows (one call per session), 512 cards folded across 256 sessions with mutes, Markdown documents,
+  128 tool calls with results and Unicode text on both sides of the 4,000-scalar limit.
+- Local day boundaries and client lists, waits, a 512-item spring transition, policy decisions, 2,048 events
+  spanning both ends of the 30-day window, and scroll records including refusals, signed zero and reserved bytes.
+
+Use the Cargo executables below with `reader_hotpaths` in place of `hotpaths` (omit the runtime) for these
+84 Rust rows only. For first use, run each integration binary twice more in new processes, setting
+`PERSONA_BENCH_COLD=time` and then `PERSONA_BENCH_COLD=count`. This measures just the first request per
+reader, before preflight, not process start or cold disk. Keep these nine single observations per process
+separate from the warm distributions. Use Python 3.10+ and a time zone database. On Linux with glibc, from
+`native/app-core`, use a distinct absolute `CARGO_TARGET_DIR` per revision for the following additional runs:
+
+```sh
+cargo build --locked --offline --release -p persona-core-ffi
+cargo build --locked --offline --release -p persona-core-ohos --example host_replay
+lib="$CARGO_TARGET_DIR/release"
+python3 -I tests/hotpath_readers.py > "$lib/readers.tsv"
+for mode in time count; do
+    flag=
+    if [ "$mode" = count ]; then flag=-DCOUNT_ALLOC; fi
+    cc -O3 -std=c11 -Wall -Wextra -Werror -pedantic $flag -Icrates/persona-core-ffi/include \
+        tests/hotpath_readers.c -L"$lib" -Wl,-rpath,'$ORIGIN' -lpersona_core -o "$lib/c11-$mode" || exit 1
+done
+ldd "$lib/c11-time"
+# In each alternating run, pin both executables to the same CPU as Rust.
+for mode in time count; do taskset -c "$cpu" "$lib/c11-$mode" < "$lib/readers.tsv" || exit 1; done
+```
+
+C includes the exported call and `persona_core_bytes_free`. Only the separate counting executable interposes
+glibc `malloc`, `calloc`, `realloc` and `posix_memalign`; `alloc` reports totals divided by the sample count
+at analysis time. `cold_ns` and `cold_alloc` precede each reader's first warm-up. Compare identical input files,
+use all raw warm samples for nearest-rank p50 and p95, and average allocation passes separately. To check both
+Rust `host_replay` binaries and their C11 clients, pass the two trusted `release` directories to
+`python3 -I tests/hotpath_reader_diff.py "$before" "$after"`. The script compares bytes before parsing,
+checks all 262 expanded fixture answers, then the measured batches, 4,096 generated requests per reader
+(seed 53046) and mutations including duplicate keys and every single-byte scroll substitution. Keep all inputs
+synthetic. Do not capture or print real provider links.
+
 ### Reproducing the paired host measurements
 
 Use two clean trees with the same lockfile and features. The optional `--no-run` flag emits Cargo JSON so an
@@ -2366,7 +2414,7 @@ while IFS= read -r binary; do
 done < "$out/binaries"
 ```
 
-Collect all fifteen tests and 175 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
+Collect all eighteen tests and 259 rows per run. Alternate A/B and B/A three times; do not include initial profiling runs. Pool each case's
 nanoseconds across six runs per build and take rank `ceil(n * p / 100)` for p50 and p99, without trimming.
 Average the corresponding six allocation passes separately. Neither a CI timing gate nor a device latency estimate.
 
