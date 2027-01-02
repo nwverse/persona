@@ -199,26 +199,52 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 		}
 	}
 
-	option := func(identity connectorwire.OutboundIdentity, scope connectorwire.OutboundChatScope, label string) connectorwire.OutboundOption {
-		return connectorwire.OutboundOption{
-			OptionKey: string(identity), Label: label, Identity: identity, ChatScope: scope,
-			Detail: outboundScopeDetail(lang, scope, chatName), ResolvedTarget: target, ResolvedName: chatName,
+	hasSendAsUser := authErr == nil && auth.LoggedIn && !auth.Expired && adapter.HasSendAsUserScopes(auth.GrantedScopes)
+	botChatName := chatName
+	userChatName := chatName
+	if !excluded && chatName == "" && userScope == connectorwire.OutboundChatScopeOwnerDM &&
+		(hasSendAsUser || botErr == nil) &&
+		authErr == nil && auth.LoggedIn && !auth.Expired &&
+		cli.HasChatMembersReadScope(auth.GrantedScopes) {
+		ownerPeer, botPeer := c.resolveDirectChatPeerNames(ctx, auth, target, botScope == connectorwire.OutboundChatScopeBotDM)
+		// Re-check visibility after the external CLI call to close any TOCTOU window.
+		if c.Visibility().ChatExcluded(target, chatType, chatMode, adapter.ChatGroupUnspecified) {
+			excluded = true
+			chatName, botChatName, userChatName = "", "", ""
+			botScope = connectorwire.OutboundChatScopeUnknown
+			userScope = connectorwire.OutboundChatScopeUnknown
+		} else {
+			if ownerPeer != "" {
+				userChatName = ownerPeer
+				if botScope == connectorwire.OutboundChatScopeOwnerDM {
+					botChatName = ownerPeer
+				}
+			}
+			if botScope == connectorwire.OutboundChatScopeBotDM && botPeer != "" {
+				botChatName = botPeer
+			}
 		}
 	}
-	botOpt := option(connectorwire.OutboundIdentityBot, botScope, i18n.T(lang, "assistant-outbound.sender_bot_label"))
+
+	option := func(identity connectorwire.OutboundIdentity, scope connectorwire.OutboundChatScope, label, name string) connectorwire.OutboundOption {
+		return connectorwire.OutboundOption{
+			OptionKey: string(identity), Label: label, Identity: identity, ChatScope: scope,
+			Detail: outboundScopeDetail(lang, scope, name), ResolvedTarget: target, ResolvedName: name,
+		}
+	}
+	botOpt := option(connectorwire.OutboundIdentityBot, botScope, i18n.T(lang, "assistant-outbound.sender_bot_label"), botChatName)
 	if botErr != nil {
 		botOpt.Disabled = true
 		botOpt.UnavailableReason = outboundBotUnavailableReason(lang, botErr, botScope)
 	}
 	options := []connectorwire.OutboundOption{botOpt}
 	if offerBotInvite {
-		invite := option(connectorwire.OutboundIdentityBot, connectorwire.OutboundChatScopeGroup, i18n.T(lang, "assistant-outbound.sender_bot_invite_label"))
+		invite := option(connectorwire.OutboundIdentityBot, connectorwire.OutboundChatScopeGroup, i18n.T(lang, "assistant-outbound.sender_bot_invite_label"), chatName)
 		invite.OptionKey = "bot_invite"
 		invite.Hint = i18n.T(lang, "assistant-outbound.sender_bot_invite_hint")
 		options = append(options, invite)
 	}
 
-	hasSendAsUser := authErr == nil && auth.LoggedIn && !auth.Expired && adapter.HasSendAsUserScopes(auth.GrantedScopes)
 	if hasSendAsUser || defaultIsUser {
 		userLabel := i18n.T(lang, "assistant-outbound.sender_user_label")
 		if authErr == nil {
@@ -226,7 +252,7 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 				userLabel = i18n.T(lang, "assistant-outbound.sender_user_label_named", i18n.Args{"name": name})
 			}
 		}
-		userOpt := option(connectorwire.OutboundIdentityUser, userScope, userLabel)
+		userOpt := option(connectorwire.OutboundIdentityUser, userScope, userLabel, userChatName)
 		switch {
 		case authErr != nil:
 			userOpt.Disabled = true
@@ -567,6 +593,97 @@ func (c *Connector) confirmBotAbsentInChat(ctx context.Context, auth adapter.Aut
 		return false
 	}
 	return !slices.Contains(bots, botOpenID)
+}
+
+// resolveDirectChatPeerNames resolves the peer display name for a 1:1 direct
+// chat whose `im chats get` response has an empty name (the standard Lark Open
+// Platform behavior for chat_mode="p2p") when the larkcli inbox has no cached
+// title for it. It uses the cached read-only `im +chat-members-list --as user`
+// roster and fails closed to empty strings whenever the roster is incomplete,
+// ambiguous, or cannot uniquely identify the owner and peer.
+func (c *Connector) resolveDirectChatPeerNames(ctx context.Context, auth adapter.AuthStatus, target string, includeBotPeer bool) (ownerPeer, botPeer string) {
+	if c == nil || c.runner == nil {
+		return "", ""
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, prepareChatMembersTimeout)
+	defer cancel()
+
+	members, err := c.runner.ListChatMembersAs(lookupCtx, "user", target)
+	if err != nil || members.Incomplete {
+		return "", ""
+	}
+	ownerPeer = directChatPeerNameForOwner(members, auth.OpenID, target)
+	if includeBotPeer {
+		botPeer = directChatPeerNameForBot(members, auth.AppID, target)
+	}
+	return ownerPeer, botPeer
+}
+
+func directChatPeerNameForOwner(members adapter.ChatMembers, ownerOpenID, chatID string) string {
+	if members.Incomplete {
+		return ""
+	}
+	ownerOpenID = strings.TrimSpace(ownerOpenID)
+	if !adapter.ValidOpenID(ownerOpenID) {
+		return ""
+	}
+	if members.ChatID != "" && string(members.ChatID) != chatID {
+		return ""
+	}
+	var (
+		ownerUser  adapter.ChatMember
+		ownerSeen  int
+		otherPeers []adapter.ChatMember
+	)
+	for _, u := range members.Users {
+		if string(u.OpenID) == ownerOpenID {
+			ownerUser = u
+			ownerSeen++
+			continue
+		}
+		otherPeers = append(otherPeers, u)
+	}
+	otherPeers = append(otherPeers, members.Bots...)
+	if ownerSeen != 1 {
+		return ""
+	}
+	switch len(otherPeers) {
+	case 1:
+		return validDirectChatPeerName(otherPeers[0], chatID)
+	case 0:
+		// Self-chat (only the signed-in owner is present in the 1:1 DM).
+		return validDirectChatPeerName(ownerUser, chatID)
+	default:
+		return ""
+	}
+}
+
+func directChatPeerNameForBot(members adapter.ChatMembers, appID, chatID string) string {
+	if members.Incomplete || len(members.Users) != 1 || len(members.Bots) != 1 {
+		return ""
+	}
+	if members.ChatID != "" && string(members.ChatID) != chatID {
+		return ""
+	}
+	botAppID := strings.TrimSpace(string(members.Bots[0].AppID))
+	if cli.ValidAppID(appID) && botAppID != "" && !strings.EqualFold(botAppID, strings.TrimSpace(appID)) {
+		return ""
+	}
+	return validDirectChatPeerName(members.Users[0], chatID)
+}
+
+func validDirectChatPeerName(member adapter.ChatMember, chatID string) string {
+	name := strings.TrimSpace(member.Name)
+	if name == "" || strings.EqualFold(name, strings.TrimSpace(chatID)) {
+		return ""
+	}
+	if id := strings.TrimSpace(string(member.OpenID)); id != "" && strings.EqualFold(name, id) {
+		return ""
+	}
+	if id := strings.TrimSpace(string(member.AppID)); id != "" && strings.EqualFold(name, id) {
+		return ""
+	}
+	return name
 }
 
 func (c *Connector) outboundChatExcluded(ctx context.Context, identity, target string) bool {
