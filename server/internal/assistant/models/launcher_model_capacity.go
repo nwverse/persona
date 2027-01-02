@@ -500,8 +500,12 @@ func (c *Component) ActiveModelCapacityCooldowns(ctx context.Context, machine, c
 
 // LimitFallbackLauncherHealth checks a backup before a new conversation resolves its model.
 // Antigravity quotas apply to individual models and are checked separately.
-func (c *Component) LimitFallbackLauncherHealth(ctx context.Context, machine, launcher string) string {
-	if h, found := c.LauncherHealth(ctx, machine, launcher); found && h.Unusable() && !h.AgyQuota() {
+func (c *Component) LimitFallbackLauncherHealth(ctx context.Context, machine, launcher string, requested ...string) string {
+	model := ""
+	if len(requested) > 0 {
+		model = requested[0]
+	}
+	if h, bad := c.LauncherUnusableFor(ctx, machine, launcher, model); bad && !h.AgyQuota() {
 		return cmp.Or(h.Kind, h.State)
 	}
 	return ""
@@ -510,7 +514,7 @@ func (c *Component) LimitFallbackLauncherHealth(ctx context.Context, machine, la
 // CheckLimitFallbackTarget checks the same target at selection and when a queued switch resumes.
 // A cached default is evidence for this check only. The saved target still follows the launcher.
 func (c *Component) CheckLimitFallbackTarget(ctx context.Context, target ConversationExecution, now time.Time) error {
-	if why := c.LimitFallbackLauncherHealth(ctx, target.Machine, target.Launcher); why != "" {
+	if why := c.LimitFallbackLauncherHealth(ctx, target.Machine, target.Launcher, target.Model); why != "" {
 		return errors.New(why)
 	}
 	model := strings.TrimSpace(target.Model)

@@ -123,3 +123,31 @@ func TestScheduledFallbackFiltersMainChatOnlyLaunchers(t *testing.T) {
 		}
 	}
 }
+
+func TestScheduledFallbackFiltersFailedRouteModel(t *testing.T) {
+	f := newFakeHubST().withMachine()
+	f.launcherList = []proto.Launcher{
+		{Name: "cursor", Agent: "cursor", Source: "zshrc", Assistant: true},
+		{Name: "codex", Agent: "codex", Source: "zshrc"},
+	}
+	c := newTestServiceST(t, f)
+	setModel(t, c, "assistant", assistantwire.ModelBinding{Provider: "launcher.cursor"})
+	putTierProfiles(t, c, "economy", map[string]models.ModelTier{
+		"dev": {CandidatePolicy: models.CandidatePolicyOrdered, Candidates: []models.TierCandidate{
+			{Launcher: "codex", Model: "model-m"},
+			{Launcher: "codex", Model: "model-s"},
+		}},
+	}, nil)
+	c.host.Models().RecordHealth(t.Context(), "server", "codex", models.HealthResult{
+		Agent: "codex", Model: "model-m", Kind: models.ErrKindModelRoute,
+		Err: "Unknown model ID: model-m", Source: models.HealthSourceCheck,
+	})
+	got := c.FallbackLaunchers(t.Context(), "dev", "server")
+	var modelsFound []string
+	for _, b := range got {
+		modelsFound = append(modelsFound, b.Provider+"/"+b.Model)
+	}
+	if !slices.Equal(modelsFound, []string{"launcher.codex/model-s"}) {
+		t.Fatalf("scheduled fallbacks = %v, want only healthy sibling model-s", modelsFound)
+	}
+}

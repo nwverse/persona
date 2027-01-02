@@ -145,7 +145,7 @@ func (s *Service) machineFallbackReady(ctx context.Context, c *db.LogicalConvers
 	if err != nil || !target.SupervisionPolicy {
 		return false
 	}
-	_, bad := s.models().LauncherUnusable(ctx, p.MachineID, p.Launcher)
+	_, bad := s.models().LauncherUnusableFor(ctx, p.MachineID, p.Launcher, p.Model)
 	return !bad && !s.models().MachineFallbackAuthBlocked(ctx, p.MachineID, p.Launcher, time.Time{}) && s.machineFallbackValid(ctx, c.MachineID, c.SessionID, c, p)
 }
 

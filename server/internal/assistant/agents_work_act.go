@@ -59,7 +59,7 @@ func (s *Service) evalTransientStop(ctx context.Context, machine string, c proto
 		modelretry.AccountExhausted(fullErr), modelretry.AccountExhausted(c.TurnError), capacityUnavailableTurn(c),
 		modelretry.GatewayOrUpstreamFailure(c.TurnError), invalidArg, invalidArgGoOn, models.SessionTurnErrorCode(c), cfg.AccountExhaustionMaxRetries,
 		func() (string, bool) {
-			if h, unusable := s.models().LauncherUnusable(ctx, machine, c.Launcher); unusable {
+			if h, unusable := s.models().LauncherUnusableFor(ctx, machine, c.Launcher, c.Model); unusable {
 				return fmt.Sprintf("launcher %s unusable (%s)", c.Launcher, cmp.Or(h.Kind, h.State)), true
 			}
 			return "", false

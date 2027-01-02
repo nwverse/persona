@@ -624,7 +624,7 @@ func (c *Component) resolveFallbackLauncherBinding(ctx context.Context, purposeI
 		}
 		healthy := true
 		if machine != "" {
-			if _, bad := c.LauncherUnusable(ctx, machine, ln); bad {
+			if _, bad := c.LauncherUnusableFor(ctx, machine, ln, cmp.Or(t.Model, b.Model)); bad {
 				healthy = false
 				reason = "launcher_unhealthy"
 			}

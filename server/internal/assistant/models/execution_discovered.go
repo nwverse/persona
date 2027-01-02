@@ -388,6 +388,29 @@ func (s *Component) discoveredReferencesKnown(ctx context.Context) (map[string][
 			addRef(name, ref)
 		}
 	}
+	addFallbackRefs := func(raw json.RawMessage, ref string) {
+		var rec struct {
+			Fallbacks *[]assistantwire.PurposeFallbackBinding `json:"fallbacks"`
+			Role      *struct {
+				Fallbacks []TierCandidate `json:"fallbacks"`
+			} `json:"role"`
+		}
+		if json.Unmarshal(raw, &rec) != nil {
+			return
+		}
+		if rec.Fallbacks != nil {
+			for _, fb := range *rec.Fallbacks {
+				if name, ok := strings.CutPrefix(strings.TrimSpace(fb.Provider), "launcher."); ok && name != "" {
+					addRef(name, ref)
+				}
+			}
+		}
+		if rec.Role != nil {
+			for _, cand := range rec.Role.Fallbacks {
+				addTierCandidateRefs(cand, ref, addRef)
+			}
+		}
+	}
 
 	st := s.host.Store()
 	if pstore, ok := st.(SettingsPrefixStore); ok && st != nil {
@@ -400,7 +423,9 @@ func (s *Component) discoveredReferencesKnown(ctx context.Context) (map[string][
 					continue // skip retired dormant keys such as model_config.task.<id>
 				}
 				binding, recOK := decodeModelRecordBinding(raw[key])
-				addBinding(binding, modelRecordRefLabel(id))
+				label := modelRecordRefLabel(id)
+				addBinding(binding, label)
+				addFallbackRefs(raw[key], label)
 				known = known && recOK
 			}
 		}
@@ -417,6 +442,7 @@ func (s *Component) discoveredReferencesKnown(ctx context.Context) (map[string][
 			}
 			binding, recOK := decodeModelRecordBinding(raw)
 			addBinding(binding, label)
+			addFallbackRefs(raw, label)
 			known = known && recOK
 		}
 		for _, id := range ModelConfigIDs {

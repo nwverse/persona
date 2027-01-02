@@ -705,3 +705,104 @@ func TestChatAndFallbackGatesBlockMatchingRouteModel(t *testing.T) {
 		t.Fatal("FallbackRestoreBlocked blocked healthy sibling S")
 	}
 }
+
+func TestFallbackChainReferencesAdmitNativeAccount(t *testing.T) {
+	s, f := launcherHealthHub(t)
+	ctx := t.Context()
+	f.launcherList = []proto.Launcher{
+		{Name: "work"},
+		{Name: "codex", Source: "zshrc", Agent: "codex"},
+		{Name: "agy", Source: "antigravity", Agent: "agy"},
+	}
+	fallbacks := []assistantwire.PurposeFallbackBinding{{Provider: "launcher.codex"}}
+	if err := s.PutSetting(ctx, ModelRecordKey("assistant"), ModelRecord{
+		Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher.work"}, Fallbacks: &fallbacks,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	refs, known := s.healthReferences(ctx)
+	if !known || len(refs["codex"]) == 0 {
+		t.Fatalf("fallback-only reference missing: known=%v refs=%v", known, refs)
+	}
+	codexTarget := s.ResolveHealthTarget(ctx, "l4", "codex")
+	if !s.nativeAccountProbeAdmitted(ctx, "l4", "codex", codexTarget, proto.Launcher{Name: "codex"}) {
+		t.Fatal("fallback-referenced native account was not admitted")
+	}
+	agyTarget := s.ResolveHealthTarget(ctx, "l4", "agy")
+	if s.nativeAccountProbeAdmitted(ctx, "l4", "agy", agyTarget, proto.Launcher{Name: "agy"}) {
+		t.Fatal("unreferenced native account was admitted")
+	}
+
+	// Automatic recovery with health on probes the fallback-referenced account only.
+	var codexProbes atomic.Int32
+	f.answerNode(assistantwire.DeviceLaunchersCheck, func(machine string, raw json.RawMessage) (any, error) {
+		var p struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if machine == "l4" && p.Name == "codex" {
+			codexProbes.Add(1)
+		}
+		return proto.LauncherCheck{OK: true, Agent: "codex", Model: "m"}, nil
+	})
+	old := time.Now().Add(-HealthQuotaRecheck - time.Hour)
+	s.RecordHealth(ctx, "l4", "codex", HealthResult{Agent: "codex", Kind: ErrKindTimeout, Err: "timed out", Source: HealthSourceCheck, At: old})
+	s.HealthRound(ctx, true)
+	if codexProbes.Load() != 1 {
+		t.Fatalf("fallback-referenced account automatic probes = %d, want 1", codexProbes.Load())
+	}
+	// With health off no automatic probe runs.
+	f.hello.Agents.LauncherHealth.Enabled = new(false)
+	codexProbes.Store(0)
+	s.RecordHealth(ctx, "l4", "codex", HealthResult{Agent: "codex", Kind: ErrKindTimeout, Err: "timed out", Source: HealthSourceCheck, At: old})
+	s.HealthRound(ctx, true)
+	if codexProbes.Load() != 0 {
+		t.Fatalf("health-off automatic probes = %d, want 0", codexProbes.Load())
+	}
+	// On-demand probe admitted only while health is on.
+	s.RecordHealth(ctx, "l4", "codex", HealthResult{Agent: "codex", Kind: ErrKindAuth, Err: "API Error: 401 invalid api key", Source: HealthSourceCheck})
+	_, _ = s.LauncherUnusableNow(ctx, "l4", "codex")
+	if codexProbes.Load() != 0 {
+		t.Fatalf("health-off on-demand probes = %d, want 0", codexProbes.Load())
+	}
+	f.hello.Agents.LauncherHealth.Enabled = new(true)
+	_, _ = s.LauncherUnusableNow(ctx, "l4", "codex")
+	if codexProbes.Load() != 1 {
+		t.Fatalf("fallback-referenced on-demand probes = %d, want 1", codexProbes.Load())
+	}
+}
+
+func TestPurposeFallbackSelectorScopesRouteFailure(t *testing.T) {
+	r := newTriageRig(t)
+	ctx := t.Context()
+	machine := r.s.host.Settings(ctx).machineID
+	primary, err := r.s.ResolveModel(ctx, "inbox.triage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := r.s.ApiConfig(ctx, primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.s.RecordHealth(ctx, machine, "spare-conn", HealthResult{
+		Agent: "claude", Model: "model-m", Kind: ErrKindModelRoute,
+		Err: "Unknown model ID: model-m", Source: HealthSourceCheck,
+	})
+	setFallback := func(model string) {
+		t.Helper()
+		if err := r.s.PutSetting(ctx, PurposeFallbacksKey, map[string][]assistantwire.PurposeFallbackBinding{
+			"inbox.triage": {{Provider: "launcher.spare-conn", Model: model}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setFallback("model-m")
+	if provider, _, _, _, ok := r.s.resolveHealthyPurposeFallback(ctx, "inbox.triage", primary, cfg, false); ok {
+		t.Fatalf("failed route model selected fallback %q", provider)
+	}
+	setFallback("model-s")
+	provider, _, _, _, ok := r.s.resolveHealthyPurposeFallback(ctx, "inbox.triage", primary, cfg, false)
+	if !ok || provider != "launcher.spare-conn" {
+		t.Fatalf("healthy sibling fallback = %q ok=%v, want launcher.spare-conn", provider, ok)
+	}
+}

@@ -29,16 +29,19 @@ func (c *Component) inboxBackupReady(ctx context.Context, machine string) bool {
 	if !ok || name == "" {
 		return false
 	}
-	if health, found := c.launcherHealthWithSessionLimits(ctx, machine, name); found && health.Unusable() {
-		if !health.AgyQuota() {
-			return false
-		}
-		if binding.Model != "" {
-			if _, blocked := c.ModelQuotaUnavailable(ctx, machine, name, binding.Model); blocked {
+	if health, found := c.launcherHealthWithSessionLimits(ctx, machine, name); found {
+		routeBad := health.ModelRouteScoped() && !c.routeSpares(ctx, health, machine, name, binding.Model)
+		if health.Unusable() || routeBad {
+			if !health.AgyQuota() {
 				return false
 			}
-		} else if c.AgyDefaultModelExhausted(ctx, machine, name, health.Agent) {
-			return false
+			if binding.Model != "" {
+				if _, blocked := c.ModelQuotaUnavailable(ctx, machine, name, binding.Model); blocked {
+					return false
+				}
+			} else if c.AgyDefaultModelExhausted(ctx, machine, name, health.Agent) {
+				return false
+			}
 		}
 	}
 	picker, known, err := c.PickerLaunchersKnown(ctx, machine, "")
