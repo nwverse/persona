@@ -63,6 +63,8 @@ func NormalizeOptionalFollowUp(verdict, deferredScope, followUpID, rawMode strin
 	if id == "" && !FollowUpAllowsNoTodo(mode) {
 		if scope != "" {
 			notes = append(notes, " Note: deferred_scope was recorded without a linked follow_up_todo_id.")
+		} else if mode == FollowUpModeDecide {
+			notes = append(notes, " Note: follow_up_mode decide was not recorded without a follow_up_todo_id.")
 		} else if mode != "" {
 			notes = append(notes, fmt.Sprintf(" Note: follow_up_mode %q was recorded without a linked follow_up_todo_id.", mode))
 		}
@@ -102,7 +104,7 @@ func FollowUpLinkAdvisory(
 		if hasOpenDecision || hasAnsweredDecision {
 			return ""
 		}
-		return fmt.Sprintf(" Note: follow_up_todo_id %q has no needs_user decision yet.", followUpID)
+		return fmt.Sprintf(" Note: follow_up_todo_id %q has no needs_user decision, so follow_up_mode decide was not recorded.", followUpID)
 	case FollowUpModeFixNow:
 		if cancelled || failedStart {
 			return fmt.Sprintf(" Note: follow_up_todo_id %q is cancelled or failed to start.", followUpID)

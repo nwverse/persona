@@ -166,7 +166,7 @@ func TestFollowUpLinkAdvisory(t *testing.T) {
 			followUpID: "todo_child",
 			mode:       taskapp.FollowUpModeDecide,
 			s:          bareOpen,
-			wantNote:   "no needs_user decision yet",
+			wantNote:   "no needs_user decision, so follow_up_mode decide was not recorded",
 		},
 		{
 			name:       "decide_with_open_decision_clean",

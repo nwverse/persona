@@ -168,6 +168,45 @@ func TestAutoReviewAcceptGateFollowUpMustCoverReviewFindings(t *testing.T) {
 	}
 }
 
+// An ordinary accept only notes a bad follow-up. Accepting past a blocking auto-review still needs one that carries its
+// findings: linked, open and not the task itself.
+func TestAutoReviewAcceptGateNeedsALinkedFollowUp(t *testing.T) {
+	for name, tc := range map[string]struct {
+		followUp, partOf string
+		passes           bool
+	}{
+		"unlinked": {followUp: "todo_ar_carrier"},
+		"missing":  {followUp: "todo_ar_nowhere"},
+		"itself":   {followUp: arTodoID},
+		"linked":   {followUp: "todo_ar_carrier", partOf: arTodoID, passes: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now().UTC()
+			raw := autoReviewSeedFindings(t, "rv_follow_link", "blocking", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute),
+				assistantwire.AutoReviewOutcomeBlocking, "", "P1 auth token refresh race in auth.go", 0)
+			svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+			st.mu.Lock()
+			for i := range st.todos {
+				if st.todos[i].ID == arTodoID {
+					st.todos[i].Notes += "\nFix auth token refresh race in auth.go"
+				}
+			}
+			st.todos = append(st.todos, db.TodoRow{
+				ID: "todo_ar_carrier", Title: "Fix auth token refresh race in auth.go", Notes: "P1 auth token refresh race in auth.go",
+				PartOf: tc.partOf, Origin: arMainConv, CreatedAt: now, UpdatedAt: now,
+			})
+			st.mu.Unlock()
+			text, failed := acceptAutoReview(t, svc, map[string]any{
+				"todo_id": arTodoID, "verdict": "accepted", "note": "split to follow-up",
+				"deferred_scope": "P1 auth token refresh race in auth.go", "follow_up_todo_id": tc.followUp, "checks": autoReviewAcceptChecks(),
+			})
+			if failed == tc.passes || autoReviewTodoDone(st) != tc.passes {
+				t.Fatalf("isErr=%v done=%v, want passes=%v: %s", failed, autoReviewTodoDone(st), tc.passes, text)
+			}
+		})
+	}
+}
+
 func TestAutoReviewAcceptGateOtherSessionDoesNotClearReworkBlock(t *testing.T) {
 	now := time.Now().UTC()
 	doc := map[string]any{

@@ -297,8 +297,15 @@ func TestOptionalFollowUpCombinationsAcceptWithoutRefusal(t *testing.T) {
 					name:           "decide_mode_without_follow_up_id",
 					verdict:        "accepted",
 					args:           map[string]any{"follow_up_mode": taskapp.FollowUpModeDecide},
-					wantMode:       taskapp.FollowUpModeDecide,
-					wantReceiptSub: `follow_up_mode "decide" was recorded without a linked follow_up_todo_id`,
+					wantReceiptSub: "follow_up_mode decide was not recorded without a follow_up_todo_id",
+				},
+				{
+					name:           "decide_mode_without_a_decision_is_not_recorded",
+					verdict:        "accepted",
+					args:           map[string]any{"deferred_scope": "Ask about the rollout", "follow_up_todo_id": "todo_sibling", "follow_up_mode": taskapp.FollowUpModeDecide},
+					wantScope:      "Ask about the rollout",
+					wantFollowUpID: "todo_sibling",
+					wantReceiptSub: "follow_up_mode decide was not recorded",
 				},
 				{
 					name:           "missing_follow_up_id_reminds",

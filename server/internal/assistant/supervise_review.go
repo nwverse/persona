@@ -564,10 +564,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	acceptDisposition := func(ownerDecision string) codereview.AcceptDisposition {
-		d := codereview.NewAcceptDisposition(a.Outcome, a.FollowUpTodoID, a.DeferredScope, a.CoveredByTodoID, ownerDecision, codereview.WaiverReason(a.AutoReviewWaiver), a.UserCheck).
+		followUp, _, notice := inspectFollowUpDisposition(s, t, a.FollowUpTodoID, a.FollowUpMode)
+		if notice != "" {
+			followUp.ID = "" // a follow-up with something to note about it does not carry the review's findings
+		}
+		d := codereview.NewAcceptDisposition(a.Outcome, followUp.ID, a.DeferredScope, a.CoveredByTodoID, ownerDecision, codereview.WaiverReason(a.AutoReviewWaiver), a.UserCheck).
 			WithReviewTarget(autoTargetReviewID, autoTargetReviewRound, autoTargetTaskRound)
-		if a.FollowUpTodoID != "" {
-			followUp, _ := s.book().Now(a.FollowUpTodoID)
+		if followUp.ID != "" {
 			var criteria []string
 			if followUp.Supervision != nil {
 				criteria = followUp.Supervision.DoneWhen
