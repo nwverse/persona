@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::ids_wire::SessionID;
-use crate::projection_input::{Record, optional_word, web_whitespace, word};
+use crate::projection_input::{Record, Text, optional_word, web_whitespace, word};
 use crate::state::AgentState as ActivityState;
 
 const INVALID: &str = "rewind_edit: invalid input";
@@ -74,9 +74,9 @@ enum Attribution {
 
 impl<'de> Deserialize<'de> for Attribution {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        match Option::<String>::deserialize(d)?.as_deref() {
-            None | Some("") => Ok(Self::Absent),
-            Some(_) => Ok(Self::Marked),
+        match Option::<Text>::deserialize(d)? {
+            Some(v) if !v.0.is_empty() => Ok(Self::Marked),
+            _ => Ok(Self::Absent),
         }
     }
 }
@@ -136,15 +136,16 @@ enum RewindAlternative {
 
 #[derive(Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
-struct ItemId(String);
+struct ItemId<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Candidate {
+struct Candidate<'a> {
     #[serde(deserialize_with = "word")]
     viewer_role: ViewerRole,
     session: Record<Session>,
-    item: Record<Message>,
+    #[serde(borrow)]
+    item: Record<Message<'a>>,
 }
 
 // The envelope is closed; the hub may add fields to a session, capability set or item.
@@ -169,10 +170,8 @@ struct Behaviors {
 }
 
 fn activity<'de, D: Deserializer<'de>>(d: D) -> Result<ActivityState, D::Error> {
-    Ok(ActivityState::from_client(
-        Option::<String>::deserialize(d)?.as_deref(),
-        None,
-    ))
+    let state = Option::<Text>::deserialize(d)?;
+    Ok(ActivityState::from_client(state.as_ref().map(|s| s.0.as_ref()), None))
 }
 
 #[derive(Deserialize)]
@@ -261,13 +260,15 @@ impl Session {
 }
 
 #[derive(Deserialize)]
-struct Message {
-    id: ItemId,
+struct Message<'a> {
+    #[serde(borrow)]
+    id: ItemId<'a>,
     #[serde(deserialize_with = "word")]
     role: Role,
     #[serde(deserialize_with = "word")]
     kind: Kind,
-    text: Option<String>,
+    #[serde(borrow)]
+    text: Option<Text<'a>>,
     #[serde(default)]
     from: Attribution,
     #[serde(default)]
@@ -290,7 +291,7 @@ struct Message {
     before_compact: bool,
 }
 
-impl Message {
+impl Message<'_> {
     fn owned(&self) -> bool {
         self.role == Role::User
             && !self.withdrawn
@@ -345,7 +346,7 @@ impl Point {
     }
 }
 
-impl Candidate {
+impl Candidate<'_> {
     fn access_block(&self) -> Option<BlockReason> {
         let s = &self.session;
         if s.archived {
@@ -443,8 +444,8 @@ impl Candidate {
         let words = self
             .item
             .text
-            .as_deref()
-            .is_some_and(|t| !t.trim_matches(web_whitespace).is_empty());
+            .as_ref()
+            .is_some_and(|t| t.0.chars().any(|c| !web_whitespace(c)));
         Point::allowed(running, self.item.owned() && self.item.kind == Kind::Text && words)
     }
 }

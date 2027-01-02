@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,7 +32,7 @@ func (d *receiptRouteDeps) ProbeUnlistedSession(context.Context, string, string,
 
 func receiptTask(waitingSince time.Time) *a2aTask {
 	return &a2aTask{
-		A2ARow: db.A2ARow{ID: "receipt-task", State: Complete, SourceMachine: "mac", SourceSession: "segment-2",
+		A2ARow: assistantwire.A2ARow{ID: "receipt-task", State: Complete, SourceMachine: "mac", SourceSession: "segment-2",
 			TargetMachine: "box", TargetSession: "worker"},
 		TaskBody: a2aBody{Events: []a2aEvent{
 			{ID: "m1", Kind: "message", Seq: 1, Delivery: a2aDelivered},

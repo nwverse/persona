@@ -85,7 +85,13 @@ fn hint<'de, D: Deserializer<'de>, T: DeserializeOwned>(d: D) -> Result<Option<T
     if !raw.starts_with('"') {
         return Ok(None);
     }
-    serde_json::from_str(raw).map(Some).map_err(D::Error::custom)
+    // RawValue already validated the complete string. Decode escapes (including surrogate
+    // pairs) through serde_json, but do not tokenize ordinary tags a second time.
+    if raw.as_bytes().contains(&b'\\') {
+        serde_json::from_str(raw).map(Some).map_err(D::Error::custom)
+    } else {
+        T::deserialize(serde::de::value::BorrowedStrDeserializer::new(&raw[1..raw.len() - 1])).map(Some)
+    }
 }
 
 // Numeric strings, booleans and non-finite seconds are absent hints, not a failed snapshot.

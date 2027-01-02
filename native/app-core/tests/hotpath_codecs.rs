@@ -7,6 +7,8 @@
 mod batches;
 #[path = "hotpath_corpus.rs"]
 mod inputs;
+#[path = "hotpath_replays.rs"]
+mod replays;
 
 use std::hint::black_box;
 
@@ -34,6 +36,30 @@ fn corpus<T: AsRef<[u8]>>(
             }
         });
     });
+}
+
+pub(super) fn snapshots<T: AsRef<[u8]>>(prefix: &str, call: impl Fn(Project, &str) -> T) {
+    use domain::{agent_bots, attention, graph_layout, minutes_wait, prompt_cache, rewind_edit};
+    let measure =
+        |(name, requests): (&str, Vec<Value>), project: Project| corpus(prefix, &call, name, &requests, project);
+    for batch in replays::rewind() {
+        measure(batch, rewind_edit::project_json);
+    }
+    for batch in replays::graphs() {
+        measure(batch, graph_layout::project_json);
+    }
+    for batch in replays::minutes() {
+        measure(batch, minutes_wait::project_json);
+    }
+    for batch in replays::cache() {
+        measure(batch, prompt_cache::project_json);
+    }
+    for batch in replays::bots() {
+        measure(batch, agent_bots::project_json);
+    }
+    for batch in replays::attention() {
+        measure(batch, attention::project_json);
+    }
 }
 
 pub(super) fn message_and_list<T: AsRef<[u8]>>(prefix: &str, call: impl Fn(Project, &str) -> T) {

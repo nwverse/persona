@@ -21,20 +21,27 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/capabilitywire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/larkhost"
+	"github.com/nwverse/persona/server/internal/larksyncwire"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // These tests run the real manager on a real database. Only the open platform is made up: clients that note what they
 // send, and connections that can be told not to end.
 
-var botDeclaration = botport.ChannelHold("feishu", 1)
-var botCapability = botDeclaration.Capability
+// The composition root is not linked into this test package: register the reserved channel here before the
+// declaration is read in init below.
+var (
+	botDeclaration *capabilitywire.Hold
+	botCapability  string
+)
 
 const botSettingsKey = "bots.feishu"
 
@@ -54,6 +61,15 @@ type platform struct {
 var feishu = &platform{}
 
 func init() {
+	botport.ReserveChannel(capabilitywire.SuccessorDecl{
+		Capability:     larksyncwire.CapabilityBot,
+		Point:          "channel",
+		ExtensionID:    larkhost.ModuleID,
+		ContributionID: channel.Feishu,
+	})
+	botDeclaration = botport.ChannelHold(channel.Feishu, 1)
+	botCapability = botDeclaration.Capability
+
 	client := func(appID, domain string) botport.Client { return &platformClient{appID: appID, domain: domain} }
 	botport.Provide("lark", botport.Provider{
 		New: func(appID, _, domain string, _ *http.Client) botport.Client { return client(appID, domain) },

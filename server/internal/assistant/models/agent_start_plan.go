@@ -146,6 +146,11 @@ func StartPlan(p assistantwire.AgentStartParams, note string) assistantwire.Agen
 		}
 		plan.PermissionMode = proto.ModePlan
 	}
+	// The hub refuses a read-only start whose plan continues above workspace
+	// level, whatever the owner's default is.
+	if plan.PlanThen != "" && strings.EqualFold(strings.TrimSpace(in.Capability), "readonly") {
+		plan.PlanThen = dispatchcap.WorkspacePlanThen(plan.PlanThen)
+	}
 	if in.WorkSession {
 		if strings.TrimSpace(in.Model) == "" {
 			plan.Model, plan.ExplicitModel, plan.ModelFingerprint, plan.ProcFingerprint = "", "", "", ""

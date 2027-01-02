@@ -269,6 +269,37 @@ fn optional_packing_preserves_every_reading_position_and_centers_partial_columns
 }
 
 #[test]
+fn escaped_ids_keep_wire_key_order_and_independent_edge_and_reading_orders() {
+    let graph = r#"{"nodes":[{"id":"z"},{"id":"\u0062"},{"id":"a"}],
+        "edges":[{"from":"z","to":"b"},{"from":"z","to":"\u0061"}]}"#;
+    let raw = graph_layout::project_json(graph).unwrap();
+    assert!(raw.starts_with(r#"{"at":{"a":[1.0,1.0],"b":[1.0,0.0],"z":[0.0,0.5]}"#));
+    assert!(raw.contains(r#""depth":{"a":1,"b":1,"z":0}"#));
+    let result: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(result["order"], json!(["z", "b", "a"]));
+    assert_eq!(result["edges"], json!([["z", "b"], ["z", "a"]]));
+    let duplicate = r#"{"layout":"layered","nodes":[{"id":"a"},{"id":"b"},{"id":"c"}],"folded":["a"],
+        "edges":[{"from":"a","to":"b"},{"from":"a","to":"c"},{"from":"a","to":"\u0062"}]}"#;
+    assert!(graph_layout::project_json(duplicate).is_err());
+}
+
+#[test]
+fn escaped_and_future_progress_words_still_decode_as_json_strings() {
+    let raw = r#"{"minutes_state":"pend\u0069ng","has_minutes":false,
+        "transcription":{"mode":"h\u0075b","state":"finishing","final_done":60,"end":90}}"#;
+    assert_eq!(
+        minutes_wait::project_json(raw).unwrap(),
+        r#"{"line":"checking","done_minutes":1,"total_minutes":2}"#
+    );
+    assert!(minutes_wait::project_json(&raw.replace("finishing", r"\ud800")).is_err());
+    let retained = r#"{"hub":{"mode":"hub","state":"new\nphase"}}"#;
+    assert_eq!(
+        minutes_wait::project_json(retained).unwrap(),
+        r#"{"mode":"hub","state":"new\nphase"}"#
+    );
+}
+
+#[test]
 fn validate_before_applying_folds_and_stay_iterative_at_the_limit() {
     let nodes: Vec<_> = (0..300).map(|i| json!({"id":i.to_string()})).collect();
     let edges: Vec<_> = (1..300)

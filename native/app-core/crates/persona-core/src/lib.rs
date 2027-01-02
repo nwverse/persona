@@ -24,6 +24,7 @@ pub mod agent_names;
 pub mod agent_view_wire;
 pub mod answer;
 pub mod attention;
+pub mod attention_decay;
 pub mod background_fold;
 #[cfg(feature = "chat-replay")]
 pub mod bot_sessions;
@@ -39,6 +40,7 @@ pub mod chat_search;
 pub mod continuity;
 pub mod counts_views;
 pub mod deep_links;
+pub mod due_groups;
 pub mod entries;
 pub mod file_kinds;
 pub mod file_types;
@@ -71,6 +73,7 @@ pub mod provider_import_link;
 pub mod recents;
 pub mod reply_language;
 pub mod rewind_edit;
+pub mod screen_input;
 pub mod session_info;
 #[cfg(feature = "session-search")]
 pub mod session_search;

@@ -107,6 +107,7 @@ go server/internal/archguard/wirecount core
 go server/internal/assistant core
 go server/internal/assistant/a2adirectory core
 go server/internal/assistant/a2ahop core
+go server/internal/assistant/a2ahop/a2astore core
 go server/internal/assistant/acceptfeedback core
 go server/internal/assistant/acceptgap core
 go server/internal/assistant/acceptlanding core

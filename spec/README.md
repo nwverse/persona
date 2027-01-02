@@ -31,6 +31,9 @@ spec/
     graph-layout/     an extension graph's layout, reading order and folds, checked by the web, iOS, Android and the hub
     input-clip/       the whole-input bound after the hub and runtime SDK's two string passes
     attention/        Persona Link's "Needs you" summary against the web badge
+    attention-decay/  the rolling outcome statistics for fixed notification categories
+    attention-decay-policy/ when the statistics produce advice or a delivery decision
+    due-groups/       due buckets, order, counts, local dates and the next boundary
     link-routing/     cross-machine link routing: wire config samples and shared URL host classification
     permission-title/ permission card localization keys and first-line fallback values
     counts/           every place a count is drawn, the count it draws, and how the clients' replays agree
@@ -106,6 +109,9 @@ spec/
 | review | [README](fixtures/review/README.md): the node's real `git.review` answers, empty `header` and base `hash` left out, written by the node's test and decoded by iOS (#8733) |
 | comments | [README](fixtures/comments/README.md): the `> Comment N` / `Code comment N` / `Element comment N` blocks a message leads with, written and read back by the web app and the iOS app (#151) |
 | attention | [README](fixtures/attention/README.md): Persona Link's "Needs you" summary counts what the web app's badge counts, checked by Go and the web app. Rust, C11, host JNI and the ArkTS host compare all six ordered summaries. |
+| attention-decay / attention-decay-policy | [Four recording cases](fixtures/attention-decay/cases.json) and [11 decision cases](fixtures/attention-decay-policy/cases.json). Go and the native hosts compare complete counts, rates, actions and skipped reads. No live setting or delivery changes. |
+| due-groups | [Nine lists](fixtures/due-groups/cases.json) for both Go readers and the HarmonyOS calendar. Rust, C11, host JNI and the ArkTS host replay resolved days, boundary changes, visible joins and fallback order. |
+| screen-input | [Pixel scroll records](fixtures/screen-input/README.md). The node, Swift and [native hosts](../native/app-core/README.md#due-dates-attention-and-pixel-scrolling-52866) check the nine valid and six refused records. Encoding clears reserved bytes. |
 | link-routing | [50 URL classifications](fixtures/link-routing/url-classification.json) replayed by Go, Web and the [native core](../native/app-core/README.md#link-classification-and-permission-titles-52421) through Rust, C11, host JNI and the ArkTS host. The hub and Web still check the [wire samples](fixtures/link-routing/config.json). DNS and consent checks remain server-side. |
 | permission-title | [Title rules](fixtures/permission-title/README.md): all [16 cases](fixtures/permission-title/cases.json) replay through Rust, C11, host JNI and the ArkTS host, including empty keys and fallback values. The [native manifest](../native/app-core/tests/link_routing_permission_title_manifest.json) pins only names and order for both domains. No permission or UI change. |
 | counts | [README](fixtures/counts/README.md): the surface table, every place a count is drawn on each client, the count it draws and whether drawing the manager's view would show today's number, held to the code by `scripts/test/test_counts_surfaces.py`; and the agreement report, which compares what the iOS and Android needs-you replays count (`scripts/test/counts_agreement.py`, #11900) |

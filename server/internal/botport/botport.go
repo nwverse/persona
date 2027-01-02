@@ -5,14 +5,14 @@
 // The core declares it here in its own terms, with the pure types of internal/botcard; the composition root
 // (internal/modules/all) provides it in the init of the lark module's file, under the module's build constraint. With
 // the module left out of the build nothing is provided: Available reports false, the bot cannot be bound or started,
-// and everything else of the hub runs as before.
+// and everything else of the hub runs as before. The channel successor reservation is a fact in every build: the
+// composition root's untagged lark_channel.go registers it, so the reserved channel stays claimed without the bot.
 //
 // Everything is provided while the program initializes, before main runs, and only read afterwards.
 package botport
 
 import (
 	"context"
-	_ "embed"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -229,8 +229,8 @@ type MeetingService interface {
 
 // Provider is what the lark module provides.
 type Provider struct {
-	// New is a client of the app on domain ("", "feishu", "lark" or a URL); httpClient replaces its HTTP client when
-	// not nil (tests).
+	// New is a client of the app on the default cloud, one of the Feishu or Lark domains, or a URL; httpClient
+	// replaces its HTTP client when not nil (tests).
 	New func(appID, appSecret, domain string, httpClient *http.Client) Client
 	// NewWithTokens is a client of the app whose tokens come from tokens instead of an app secret
 	// (docs/extensions/lark-token-providers.md); httpClient as New's.
@@ -290,18 +290,23 @@ func SyncSuccessorDeclaration() (capabilitywire.SuccessorDecl, bool) {
 	return provided.SyncSuccessor, true
 }
 
-// The reservation outlives the optional client. It names who can apply,
-// while provenance and the saved tenure decide who can serve the channel.
-//
-//go:embed channel.json
-var channelReservation []byte
+// The channel reservations outlive the optional client. They name who can apply, while provenance and the saved
+// tenure decide who can serve the channel. The composition root registers them in init in every build, including one
+// that leaves the Lark module out.
+var channelReservations []capabilitywire.SuccessorDecl
 
-var reservation capabilitywire.SuccessorDecl
-
-func init() {
-	if err := json.Unmarshal(channelReservation, &reservation); err != nil {
-		panic(err)
+// ReserveChannel records the successor declaration of a reserved channel. It is called once per channel from the
+// composition root's init. Every id is required, and the same channel may not be reserved twice.
+func ReserveChannel(decl capabilitywire.SuccessorDecl) {
+	if decl.Capability == "" || decl.Point == "" || decl.ExtensionID == "" || decl.ContributionID == "" {
+		panic("botport: channel reservation requires capability, point, extension and contribution ids")
 	}
+	for _, existing := range channelReservations {
+		if existing.Point == decl.Point && existing.ContributionID == decl.ContributionID {
+			panic("botport: channel reserved twice: " + decl.Point + "/" + string(decl.ContributionID))
+		}
+	}
+	channelReservations = append(channelReservations, decl)
 }
 
 func SuccessorDeclarations() []capabilitywire.SuccessorDecl {
@@ -312,7 +317,7 @@ func SuccessorDeclarations() []capabilitywire.SuccessorDecl {
 	if provided != nil && provided.InboxSuccessor.ExtensionID != "" {
 		out = append(out, provided.InboxSuccessor)
 	}
-	return append(out, reservation)
+	return append(out, channelReservations...)
 }
 
 // ErrUnavailable: this build has no bot client (the lark module is left out).
