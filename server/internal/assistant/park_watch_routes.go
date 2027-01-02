@@ -2,9 +2,10 @@ package assistant
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"net/http"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/db"
@@ -24,20 +25,16 @@ func (a watchControlAdapter) Logf(f string, args ...any)          { a.s.logf(f, 
 func (a watchControlAdapter) StartSweep(c context.Context, t time.Time) {
 	a.s.startParkWatchSweep(c, t)
 }
-func (a watchControlAdapter) LockWrite() func() {
-	a.s.todos.writing.Lock()
-	return a.s.todos.writing.Unlock
-}
 func (a watchControlAdapter) LookupWatch(id string, parkAt time.Time) (string, *db.ParkWatchCondition, time.Time, bool) {
-	t, ok := a.s.todoNow(id)
-	p := t.Supervision.Parking()
-	if !ok || t.DoneAt != nil || p == nil || !p.At.Equal(parkAt) || p.WatchStopped || p.Evidence == nil || p.Evidence.Watch == nil {
+	t, ok := a.s.book().Now(id)
+	p := t.ActiveWatch(parkAt)
+	if !ok || p == nil {
 		return "", nil, time.Time{}, false
 	}
 	return t.ID, p.Evidence.Watch, p.Until, true
 }
 func (a watchControlAdapter) AuthorizeCheck(ctx context.Context, id string, parkAt time.Time, w *db.ParkWatchCondition) (bool, string, string, error) {
-	t, ok := a.s.todoNow(id)
+	t, ok := a.s.book().Now(id)
 	p := t.Supervision.Parking()
 	if !ok || p == nil || !p.At.Equal(parkAt) {
 		return false, "", "watch_inactive", nil
@@ -50,28 +47,23 @@ func (a watchControlAdapter) AuthorizeCheck(ctx context.Context, id string, park
 func (a watchControlAdapter) PutWatch(ctx context.Context, row db.ParkWatchRow) error {
 	return a.st.PutParkWatch(ctx, row)
 }
-func (a watchControlAdapter) StopLedger(ctx context.Context, id string, parkAt time.Time) error {
-	cancelledWait := false
-	_, changed, err := a.s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		held := v.Parking()
-		if held == nil || !held.At.Equal(parkAt) {
-			return false
-		}
-		held.WatchStopped = true
-		if held.AgentWait != nil && held.AgentWait.Outcome == "" {
-			held.AgentWait.Outcome = agentWaitOutcomeCancelled
-			held.ParkEndedAt = time.Now().UTC()
-			cancelledWait = true
-		}
-		return true
-	})
-	if err == nil && changed && cancelledWait {
+func (a watchControlAdapter) StopWatch(ctx context.Context, id string, parkAt, now time.Time) (bool, error) {
+	stop, err := a.s.book().StopWatch(ctx, id, parkAt, now, a.st, a.s.supervisionDB(), a.s.todoDB() != nil)
+	if err != nil {
+		return false, err
+	}
+	a.s.ledgerCommitEffects(ctx, id, stop.Ledger)
+	a.s.notifyLedgerProgress(stop.Ledger.Progress())
+	if stop.CancelledWait {
 		a.s.startAgentWaitSweep(ctx, time.Now())
 	}
-	return err
+	if stop.JobErr != nil {
+		a.s.logf("task %s: stop watch job: %v", id, stop.JobErr)
+	}
+	return stop.Active, nil
 }
-func (a watchControlAdapter) ControlWatch(ctx context.Context, id string, parkAt time.Time, stop bool, now time.Time) (bool, error) {
-	return a.st.ControlParkWatch(ctx, id, parkAt, stop, now)
+func (a watchControlAdapter) CheckWatch(ctx context.Context, id string, parkAt, now time.Time) (bool, error) {
+	return a.st.ControlParkWatch(ctx, id, parkAt, false, now)
 }
 
 func (s *Service) parkWatchRoutes() {

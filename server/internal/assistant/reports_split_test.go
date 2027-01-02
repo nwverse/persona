@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -36,14 +37,13 @@ func splitService(t *testing.T, failPart string) (*Service, *fakeHub, func() []p
 }
 
 // handTodos makes n todos and reports them done; rich ones also carry a PR stage, agent session and 300-rune text.
-func handTodos(s *Service, n int, rich bool) []Todo {
-	s.todos.mu.Lock()
-	ts := make([]Todo, n)
+func handTodos(s *Service, n int, rich bool) []todobook.Todo {
+	ts := make([]todobook.Todo, n)
 	for i := range ts {
-		td := Todo{ID: fmt.Sprintf("todo_split_%02d", i+1), Origin: "conv1", Title: fmt.Sprintf("第%02d件任务，一个足够长的标题用来超过旧的六十字兜底", i+1)}
-		s.todos.todos[td.ID], ts[i] = &td, td
+		td := todobook.Todo{ID: fmt.Sprintf("todo_split_%02d", i+1), Origin: "conv1", Title: fmt.Sprintf("第%02d件任务，一个足够长的标题用来超过旧的六十字兜底", i+1)}
+		ts[i] = td
+		putTodoAt(s, td.ID, td)
 	}
-	s.todos.mu.Unlock()
 	if rich {
 		for i, td := range ts {
 			setStage(s, td.ID, stages.TodoStage{Stage: "review", PR: fmt.Sprintf("https://git.example.com/team/repo/pull/%02d", i+1)})

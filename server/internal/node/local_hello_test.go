@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -38,7 +39,7 @@ func TestSourcePermissionDeliveryRequiresInitialManagerNegotiation(t *testing.T)
 			}
 			if !tc.want {
 				_, err := n.handle(t.Context(), nodeproto.SourceSend, json.RawMessage(`{}`))
-				if rpcCode(err) != "source_permissions_not_negotiated" {
+				if runtimeextras.RPCCode(err) != "source_permissions_not_negotiated" {
 					t.Fatalf("source delivery should be refused, got %v", err)
 				}
 			}

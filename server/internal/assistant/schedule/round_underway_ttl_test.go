@@ -36,7 +36,8 @@ func TestRoundUnderWayExpiresAfterRoundTTL(t *testing.T) {
 	})
 
 	t.Run("expired round past RoundTTL allows interactive owner turn and prunes stale entry", func(t *testing.T) {
-		c := New(newOwnerTurnHost(ownerItems...))
+		h := newOwnerTurnHost(ownerItems...)
+		c := wireOwnerTurnHost(New(h), h)
 		c.NoteRound("mac", "chat-1", "patrol", "", baseNow)
 		c.sched.now = func() time.Time { return baseNow.Add(RoundTTL + time.Second) }
 
@@ -114,7 +115,8 @@ func TestRoundUnderWayExpiresAfterRoundTTL(t *testing.T) {
 			t.Fatalf("HandoverSnapshot: %v", err)
 		}
 
-		dst := New(newOwnerTurnHost(ownerItems...))
+		dstHost := newOwnerTurnHost(ownerItems...)
+		dst := wireOwnerTurnHost(New(dstHost), dstHost)
 		curNow := baseNow.Add(10 * time.Minute)
 		dst.sched.now = func() time.Time { return curNow }
 		if err := dst.HandoverRestore(t.Context(), ver, payload); err != nil {
@@ -147,7 +149,8 @@ func TestRapidRoundUnderWayTTLProperty(t *testing.T) {
 		if transcriptScheduled {
 			items = []proto.Item{{ID: "u1", Role: "user", Kind: proto.KindText, Text: patrolText}}
 		}
-		c := New(newOwnerTurnHost(items...))
+		h := newOwnerTurnHost(items...)
+		c := wireOwnerTurnHost(New(h), h)
 		c.sched.now = func() time.Time { return baseNow }
 
 		var entries []schedRound

@@ -4,18 +4,18 @@ import { pendingPlanCounts } from "../../../lib/pending-plan-counts";
 import { useFeed } from "../../../lib/feed";
 import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowStyle, useAgentSort, useAgentsDisplay, useBotmuxHidden, useHideAgentIntroducedUnread, useSelectiveOnlyUnread, type AgentSort, type AgentsDisplay } from "../../../lib/agents-display";
 import { priorityOrder, priorityTrees, useActivityDates, useActivityPhases, useActivityRanks, useStabilizedActivityOrder } from "../../../lib/agent-sort";
-import { smartAgentOrder, smartPriorityTrees, useSmartFocusRevision } from "../../../lib/smart-agent-sort";
+import { useSmartFocusRevisionLazy as useSmartFocusRevision, useSmartSortModule } from "../../../lib/sidebar-lazy-helpers";
 import { endSplitDrag, startSplitDrag } from "../../../lib/split-drag";
 import { useChannels } from "../../../lib/channel-source";
 import { canMoveConversationToAgents, endPlacementDrag, readPlacementDrag, startPlacementDrag, useActivePlacementDrag } from "../../../lib/conversation-placement";
 import { useSpaceOrder } from "../../../lib/space-order";
-import { arrangePageList, SidebarPageList } from "../../SidebarPageList";
+import { arrangePageList, SidebarPageList } from "../../SidebarPageListLazy";
 import { SidebarRowDisplayButton } from "../../SidebarDisplayControls";
 import { keepAgentsSnapshot, useAgentsSnapshot, type AgentsSnapshot } from "../../../lib/agents-snapshot";
 import { useSidebarEngaged } from "../../../lib/sidebar-engaged";
 import { setChatList, useChatList } from "../../../lib/agent-chat-list";
-import { SectionAdd } from "../../SectionAdd";
-import { AgentsAdd } from "../../agents/AgentsAdd";
+import { SectionAdd } from "../../SectionAddLazy";
+import { AgentsAdd } from "../../agents/AgentsAddLazy";
 import { resolveBotLocateTarget, useHasOmittedBotHomes, useSidebarBotHomes } from "../../agents/bot-homes";
 import { isSidebarAgent } from "../../../lib/sidebar-agent";
 import { launchDisplayEngine } from "../../../lib/new-agent-open";
@@ -60,7 +60,7 @@ import { mergeLeaderCountsWithSubtasks } from "../../../lib/conversation-subtask
 import { useConversationSubtaskStatuses } from "../../use-conversation-subtask-status";
 import { directionExecuting, conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
-import { hasVisibleDirectionChildren, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirections";
+import { hasVisibleDirectionChildren, sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirectionsLazy";
 import { conversationPage } from "../../../lib/conversation-page";
 import { href, navigate, onLinkClick, routePath, showsSession, type Route } from "../../../lib/router";
 import { useScrollMemory } from "../../../lib/scroll-memory";
@@ -129,15 +129,14 @@ import { BADGE_CLASS, DOT_CLASS, type GoFn, GroupCount, HISTORY_ICON, holdsRow, 
 import { NavPageIcon } from "../../extensions/NavPageIcon";
 import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SidebarConversationsPlacementContext, SidebarFooterLink, SubHeading, UnreadTally, unreadShown, unreadShown as conversationUnread } from "./SidebarRows";
 import { SnapshotMenu, SnapshotNote } from "../../SidebarSnapshot";
-import { GROUP_FILL, groupFill } from "../../SidebarTree";
-import { GroupBranch, LooseSection, MachineSection, OtherConversationsSection, RepoMachineSection, SessionTally, ShellSpaceSection, type SpaceMenuFn, type WorkspaceTreeActions, SpaceSection, TodoTreeView } from "../../SidebarTree";
+import { GROUP_FILL, groupFill } from "../../SidebarTreeLazy";
+import { GroupBranch, LooseSection, MachineSection, OtherConversationsSection, RepoMachineSection, SessionTally, ShellSpaceSection, type SpaceMenuFn, type WorkspaceTreeActions, SpaceSection, TodoTreeView, useSidebarTreeModule } from "../../SidebarTreeLazy";
 import { CollapseButton, PagesTally } from "./SidebarRail";
-import { NavHistoryArrows } from "./NavHistoryArrows";
 import type { PageSection } from "../../../lib/sidebar-pages";
 import { WindowedRows } from "../../WindowedRows";
 import { scoped, useScope, useScoped, useScopedInteractions, useScopedMachines, useScopedTodos } from "../../../lib/current-assistant";
 import { useTodoRead } from "../../../lib/todo-owner-needs";
-import { AssistantSwitcher } from "../../AssistantSwitcher";
+import { AssistantSwitcher } from "../../AssistantSwitcherLazy";
 import { useSidebarTerminalGrace } from "../../sidebar-terminal-grace";
 import { sidebarPending } from "../../sidebar-pending";
 import { usePendingWorkSessions } from "../../sidebar-pending-sessions";
@@ -787,7 +786,6 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
       locate.contextValue.report(req.id, "missing");
     }
   }, [agentsBlockMounted, showPending, codeProjectsLabs, agentsPageInDrawer, agentsSectionShown, locate.request, locate.contextValue, botmuxHiddenForLocate]);
-  const wideHeader = !narrow && !hideCollapse;
   const headerLabeled = headerPlacement.barOrder.some((id) => headerPlacement.variants[id] === "icon-label");
   return (
     <LocateGeneration.Provider value={locate.locateGen}>
@@ -796,78 +794,70 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
     <InSidebarRoot.Provider value>
     <aside ref={sidebarRoot} data-sidebar-root data-sidebar-hover-card={convPlacement.showHoverCard ? undefined : "off"} className="@container flex h-full w-full flex-col bg-canvas">
       <div className="px-2.5 pt-2.5">
-        {/* the head: on a wide screen the history arrows and tools share the top row and the assistant gets the full
-            brand row below, so its name and status never truncate; the macOS desktop bay hosts the arrows and fold
-            instead, and a phone's drawer keeps the assistant, tools and main-chat icon in one row */}
-        <div className={cx(wideHeader ? "mb-2 flex flex-wrap items-center justify-between gap-x-1 gap-y-1.5" : cx("flex items-center gap-0.5", headerLabeled && "flex-wrap", hideCollapse ? "mb-1" : "mb-2"))}>
-          {wideHeader && <NavHistoryArrows />}
+        {/* the head: the assistant, then search (⌘K) as an icon beside it, then the fold to the rail; the main chat is
+            Persona chats' first row (a phone's drawer keeps its icon here, where the rows are further down) */}
+        <div className={cx("flex items-center gap-0.5", headerLabeled && "flex-wrap", hideCollapse ? "mb-1" : "mb-2")}>
+          <div className="min-w-0 flex-1" data-ui-placement="core/navigation.switch-assistant" data-ui-protected="true"><AssistantSwitcher phase={phase} online={online} total={total} route={route} settingsInSidebar={gridPages.some((p) => p.k === "settings")} /></div>
           {!hideCollapse && (
-            <div className={cx("flex items-center gap-0.5", !wideHeader && "order-2", wideHeader && headerLabeled && "flex-wrap justify-end")}>
+            <div className={cx("flex items-center gap-0.5", headerLabeled && "flex-wrap")}>
               {headerPlacement.barOrder.map((id) => {
                 if (id === NAV_SEARCH_CHATS) {
-                  const labeled = headerPlacement.variants[NAV_SEARCH_CHATS] === "icon-label";
-                  return (
-                    // projected sidebar search
-                    <button
-                      key={id}
-                      type="button"
-                      data-ui-placement={id}
-                      data-ui-variant={labeled ? "icon-label" : undefined}
-                      onClick={onSearch}
-                      aria-label={t("sidebar.search_sessions")}
-                      title={`${t("sidebar.search_sessions")} ${searchHint}`}
-                      className={cx(SIDEBAR_HEADER_BTN, "text-ink-2", labeled ? SIDEBAR_HEADER_LABELED : "size-7")}
-                    >
-                      <Icon name="search" size={labeled ? 14 : 16} stroke={1.8} className="shrink-0" />
-                      {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.search_sessions")}</span>}
-                    </button>
-                  );
-                }
-                if (id === NAV_OPEN_SPLIT) {
-                  const labeled = headerPlacement.variants[NAV_OPEN_SPLIT] === "icon-label";
-                  return (
-                    // projected split-view action
-                    <button
-                      key={id}
-                      type="button"
-                      data-sidebar-split-btn
-                      data-ui-placement={id}
-                      data-ui-variant={labeled ? "icon-label" : undefined}
-                      aria-label={t("sidebar.open_split")}
-                      aria-current={route.name === "split" ? "page" : undefined}
-                      title={t("sidebar.open_split")}
-                      onClick={() => {
-                        if (id) countUse(NAV_OPEN_SPLIT);
-                        navigate({ name: "split" });
-                        onNavigate?.();
-                      }}
-                      className={cx(SIDEBAR_HEADER_BTN, labeled ? SIDEBAR_HEADER_LABELED : "size-7", route.name === "split" ? "bg-hover text-ink" : "text-ink-2")}
-                    >
-                      <Icon name="grid" size={labeled ? 14 : 15} stroke={1.8} className="shrink-0" />
-                      {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.open_split")}</span>}
-                    </button>
-                  );
-                }
-                if (id === NAV_THEME) {
-                  return <SidebarThemeButton key={id} placementId={id} />;
-                }
-                if (id === NAV_FULLSCREEN) {
-                  return <SidebarFullscreenButton key={id} placementId={id} variant={headerPlacement.variants[NAV_FULLSCREEN]} />;
-                }
-                return null;
-              })}
-              {/* folds the column to the rail of icons (macOS desktop hosts it in MacBayTools; the drawer closes by its scrim) */}
-              {!narrow && !hideCollapse && <CollapseButton collapsed={false} chord={bindings["left-sidebar"]} />}
-            </div>
-          )}
-          <div className={wideHeader ? "flex w-full basis-full items-center gap-0.5" : "contents"}>
-            <div className={cx("min-w-0 flex-1", !wideHeader && "order-1")} data-ui-placement="core/navigation.switch-assistant" data-ui-protected="true"><AssistantSwitcher phase={phase} online={online} total={total} route={route} settingsInSidebar={gridPages.some((p) => p.k === "settings")} /></div>
-            {(narrow || !chats) && (
-              <span className={wideHeader ? "contents" : "order-3 flex items-center"}>
-                <PersonaRow {...mainChat} />
-              </span>
-            )}
+              const labeled = headerPlacement.variants[NAV_SEARCH_CHATS] === "icon-label";
+              return (
+                // projected sidebar search
+                <button
+                  key={id}
+                  type="button"
+                  data-ui-placement={id}
+                  data-ui-variant={labeled ? "icon-label" : undefined}
+                  onClick={onSearch}
+                  aria-label={t("sidebar.search_sessions")}
+                  title={`${t("sidebar.search_sessions")} ${searchHint}`}
+                  className={cx(SIDEBAR_HEADER_BTN, "text-ink-2", labeled ? SIDEBAR_HEADER_LABELED : "size-7")}
+                >
+                  <Icon name="search" size={labeled ? 14 : 16} stroke={1.8} className="shrink-0" />
+                  {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.search_sessions")}</span>}
+                </button>
+              );
+            }
+            if (id === NAV_OPEN_SPLIT) {
+              const labeled = headerPlacement.variants[NAV_OPEN_SPLIT] === "icon-label";
+              return (
+                // projected split-view action
+                <button
+                  key={id}
+                  type="button"
+                  data-sidebar-split-btn
+                  data-ui-placement={id}
+                  data-ui-variant={labeled ? "icon-label" : undefined}
+                  aria-label={t("sidebar.open_split")}
+                  aria-current={route.name === "split" ? "page" : undefined}
+                  title={t("sidebar.open_split")}
+                  onClick={() => {
+                    if (id) countUse(NAV_OPEN_SPLIT);
+                    navigate({ name: "split" });
+                    onNavigate?.();
+                  }}
+                  className={cx(SIDEBAR_HEADER_BTN, labeled ? SIDEBAR_HEADER_LABELED : "size-7", route.name === "split" ? "bg-hover text-ink" : "text-ink-2")}
+                >
+                  <Icon name="grid" size={labeled ? 14 : 15} stroke={1.8} className="shrink-0" />
+                  {labeled && <span data-sidebar-header-label className="max-w-16 truncate @max-[200px]:hidden">{t("sidebar.open_split")}</span>}
+                </button>
+              );
+            }
+            if (id === NAV_THEME) {
+              return <SidebarThemeButton key={id} placementId={id} />;
+            }
+            if (id === NAV_FULLSCREEN) {
+              return <SidebarFullscreenButton key={id} placementId={id} variant={headerPlacement.variants[NAV_FULLSCREEN]} />;
+            }
+            return null;
+          })}
+            {/* folds the column to the rail of icons (a wide screen; macOS desktop hosts it in MacBayTools; the drawer closes by its scrim) */}
+            {!narrow && !hideCollapse && <CollapseButton collapsed={false} chord={bindings["left-sidebar"]} />}
           </div>
+          )}
+          {(narrow || !chats) && <PersonaRow {...mainChat} />}
         </div>
       </div>
 
@@ -1988,15 +1978,16 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const machineOrder = useMemo(() => machines.map((m) => m.id), [machines]);
   // smart / priority ordering: keep comparator identity stable across session clicks so open GroupedSessions never
   // rebuild their SectionLists or discard loaded pages; smartAgentOrder reads live focus scores on mode/list updates.
+  const boundedSmartMod = useSmartSortModule(sort === "smart" && grouping !== "state");
   const rowOrder = useMemo(
     () => (
-      sort === "smart" && grouping !== "state"
-        ? { compare: smartAgentOrder({ pins, mutes }) }
+      sort === "smart" && grouping !== "state" && boundedSmartMod
+        ? { compare: boundedSmartMod.smartAgentOrder({ pins, mutes }) }
         : sort === "priority" && grouping !== "state"
           ? { compare: priorityOrder() }
           : machineSessionPresentation(machines)
     ),
-    [machines, sort, grouping, pins, mutes],
+    [machines, sort, grouping, pins, mutes, boundedSmartMod],
   );
   const rowNeedsYou = useCallback((s: Session) => s.view ? s.view.counted === true : runtimeNeedsYou(s) && !rowCards(getState().interactions, s.machine_id, s.session_id).heldOnly, []);
   const filterMenu = useAgentFilterMenu();
@@ -2432,6 +2423,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   // drawn as it is, with no word about them
   const todosFailed = !chatList && todosUnread && grouping === "todo" && todosSupported !== false;
   const shownGrouping = todosSupported === false && grouping === "todo" ? "machine" : todosFailed ? "state" : grouping;
+  useSidebarTreeModule(!folded || closing);
   const catalog = useWorkspaceCatalog(shownGrouping === "repo");
   const agentRepos = useAgentReposModule(shownGrouping === "repo");
   const byTodo = shownGrouping === "todo" && !chatList;
@@ -2485,15 +2477,16 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const priorityOn = sort === "priority" && shownGrouping !== "state";
   // the hub's order of the spaces, the iPhone's (#19150): By machine takes it where the hub sends one
   const spaceOrder = useSpaceOrder(priorityOn || smartOn);
+  const smartMod = useSmartSortModule(smartOn);
   const bySmart = useMemo(
-    () => (smartOn ? smartAgentOrder({ pins, mutes, rankOf: activityRanks, dateOf: activityDates }) : undefined),
+    () => (smartOn && smartMod ? smartMod.smartAgentOrder({ pins, mutes, rankOf: activityRanks, dateOf: activityDates }) : undefined),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- focusRev triggers smart comparator refresh when not hovered
-    [smartOn, pins, mutes, activityRanks, activityDates, focusRev],
+    [smartOn, smartMod, pins, mutes, activityRanks, activityDates, focusRev],
   );
   const smartTrees = useMemo(
-    () => (smartOn ? smartPriorityTrees({ pins, mutes, rankOf: activityRanks, dateOf: activityDates }, spaceOrder) : undefined),
+    () => (smartOn && smartMod ? smartMod.smartPriorityTrees({ pins, mutes, rankOf: activityRanks, dateOf: activityDates }, spaceOrder) : undefined),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- focusRev triggers smart tree refresh when not hovered
-    [smartOn, pins, mutes, activityRanks, activityDates, spaceOrder, focusRev],
+    [smartOn, smartMod, pins, mutes, activityRanks, activityDates, spaceOrder, focusRev],
   );
   const priority = useMemo(() => (priorityOn ? priorityTrees(activityRanks, activityDates, spaceOrder) : undefined), [priorityOn, activityRanks, activityDates, spaceOrder]);
   // the rule Forward to takes too while the sidebar has drawn nothing (lib/agent-row-order.ts)

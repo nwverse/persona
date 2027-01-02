@@ -10,12 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/browsercookieswire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestRemoteCookiesRejectsUnknownAndAssistantProfiles(t *testing.T) {
 	var h Hosts
-	for _, profile := range []string{"", "bogus", "strict", "remote_strict ", "REMOTE_STRICT"} {
+	for _, profile := range []proto.BrowserCookieProfile{"", "bogus", "strict", "remote_strict ", "REMOTE_STRICT"} {
 		params, _ := json.Marshal(proto.BrowserCookiesParams{Profile: profile})
 		if _, err := h.RemoteCookies(context.Background(), "browser.cookies.list", params, nil); err == nil {
 			t.Fatalf("profile %q was accepted", profile)
@@ -24,6 +25,28 @@ func TestRemoteCookiesRejectsUnknownAndAssistantProfiles(t *testing.T) {
 	args := strings.Join(browserArgs("/tmp/profile"), " ")
 	if !strings.Contains(args, "--remote-debugging-pipe") || strings.Contains(args, "--remote-debugging-port") {
 		t.Fatalf("browser args must use the pipe and no TCP debug port: %s", args)
+	}
+}
+
+func TestRemoteCookiesNullProfileFailsClosed(t *testing.T) {
+	var h Hosts
+	nullProfile := json.RawMessage(`{"profile":null}`)
+	if _, err := h.RemoteCookies(context.Background(), "browser.cookies.list", nullProfile, nil); err == nil {
+		t.Fatal("RemoteCookies accepted explicit null profile")
+	}
+	for _, method := range []string{"cookies.list", "cookies.import", "cookies.clear", "cookies.export"} {
+		out, handled, err := h.RemoteCookiesForCall(context.Background(), "ego", method, nullProfile, nil)
+		if !handled || err == nil || out != nil {
+			t.Fatalf("%s null profile: handled=%v out=%v err=%v, want fail-closed handled error", method, handled, out, err)
+		}
+	}
+	if out, handled, err := h.RemoteCookiesJSONForCall(context.Background(), "ego", "cookies.list", nullProfile); !handled || err == nil || out != nil {
+		t.Fatalf("JSON null profile: handled=%v out=%s err=%v, want fail-closed handled error", handled, out, err)
+	}
+	for _, raw := range []json.RawMessage{json.RawMessage(`{}`), json.RawMessage(`{"profile":""}`)} {
+		if out, handled, err := h.RemoteCookiesForCall(context.Background(), "ego", "cookies.list", raw, nil); handled || err != nil || out != nil {
+			t.Fatalf("assistant profile %s: handled=%v out=%v err=%v, want fallback to assistant path", raw, handled, out, err)
+		}
 	}
 }
 
@@ -98,6 +121,66 @@ func TestRemoteCookiesLiveIdlePipeAndIsolation(t *testing.T) {
 	}
 	if sites := stillPrivate.(*proto.BrowserCookies).Sites; len(sites) != 1 || sites[0].Domain != "example.org" {
 		t.Fatalf("strict clear touched private-allowed: %+v", sites)
+	}
+}
+
+func TestPersistRemoteSessionCookiesBoundsSessionOnly(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	got := []browsercookieswire.CDPCookie{{Name: "session", Expires: 0}, {Name: "persistent", Expires: 2_000_000_000}}
+	persistRemoteSessionCookies(got, now)
+	if want := float64(now.Add(remoteSessionCookieTTL).Unix()); got[0].Expires != want {
+		t.Fatalf("session cookie expires = %v, want bounded %v", got[0].Expires, want)
+	}
+	if got[1].Expires != 2_000_000_000 {
+		t.Fatalf("persistent cookie expires = %v, want unchanged", got[1].Expires)
+	}
+}
+
+// TestRemoteCookiesLiveSessionCookieSurvivesTransientClose imports a session cookie (Expires 0) into an idle remote
+// profile, lets the transient headless browser close, and reads it back in a fresh browser invocation.
+func TestRemoteCookiesSessionSurvivesClose(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a browser")
+	}
+	bin, err := findBrowser()
+	if err != nil {
+		t.Skipf("no browser here: %v", err)
+	}
+	t.Setenv(previewBrowserEnv, bin.path)
+	remoteStateEnv(t)
+	var h Hosts
+	t.Cleanup(h.Close)
+
+	session := proto.BrowserCookie{Name: "sess", Value: "session-s3cr3t", Domain: ".example.com", Path: "/", Expires: 0, Secure: true}
+	out, err := liveRemoteCookies(t, &h, "browser.cookies.import", proto.BrowserCookiesParams{Profile: proto.BrowserCookieProfileRemoteStrict, Cookies: []proto.BrowserCookie{session}})
+	if err != nil {
+		t.Fatalf("session import: %v", err)
+	}
+	if got := out.(*proto.BrowserCookies); got.Imported != 1 || got.Profile != proto.BrowserCookieProfileRemoteStrict {
+		t.Fatalf("session import response = %+v", got)
+	}
+	if h.remote.b != nil {
+		t.Fatal("idle session import left a browser running in the Host")
+	}
+
+	exported, err := liveRemoteCookies(t, &h, "browser.cookies.export", proto.BrowserCookiesParams{Profile: proto.BrowserCookieProfileRemoteStrict, Sites: []string{"example.com"}})
+	if err != nil {
+		t.Fatalf("session export after transient close: %v", err)
+	}
+	cs := exported.(*proto.BrowserCookieExport).Cookies
+	if len(cs) != 1 || cs[0].Name != "sess" || cs[0].Value != "session-s3cr3t" {
+		t.Fatalf("session cookie did not survive transient close: %+v", cs)
+	}
+	now := float64(time.Now().Unix())
+	if cs[0].Expires <= now || cs[0].Expires > float64(time.Now().Add(remoteSessionCookieTTL+time.Minute).Unix()) {
+		t.Fatalf("surviving session cookie expiry = %v, want bounded around %v", cs[0].Expires, now+remoteSessionCookieTTL.Seconds())
+	}
+	list, err := liveRemoteCookies(t, &h, "browser.cookies.list", proto.BrowserCookiesParams{Profile: proto.BrowserCookieProfileRemoteStrict})
+	if err != nil {
+		t.Fatalf("session list after transient close: %v", err)
+	}
+	if sites := list.(*proto.BrowserCookies).Sites; len(sites) != 1 || sites[0].Domain != "example.com" || sites[0].Count != 1 {
+		t.Fatalf("session list after transient close = %+v", sites)
 	}
 }
 

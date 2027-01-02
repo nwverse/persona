@@ -1,4 +1,5 @@
 import BeautifulUI
+import PersonaWire
 import SwiftUI
 
 /// Agent state dot (docs/protocol/agent-states.md): needs you breathes — the one dot that moves, and not with Reduce Motion;

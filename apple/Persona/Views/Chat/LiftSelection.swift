@@ -14,9 +14,9 @@ import UIKit.UIGestureRecognizerSubclass
 // spacing from `ReplyMetrics`) lies over them: its words are clear, only its highlight and handles show, and the words
 // on screen stay the chat's own, where they were (#3188; drawn by the text view instead, they moved: its layout is
 // close to the chat's, not the same). Lists keep their markers' room, tables are a picture's room that copies as its
-// Markdown. The bar steps aside for the edit menu; a tap beside the words, or one that clears the selection, brings it
-// back; Copy and Quote close the whole thing, as the bar's own buttons do. The Mac selects in the chat itself and
-// keeps its Select Text window.
+// Markdown. The bar steps aside for the edit menu; a tap inside the words clears the selection while keeping selection
+// mode open for double-tap or drag re-selection, a tap beside the words brings the bar back, and Copy / Quote close the
+// whole thing, as the bar's own buttons do. The Mac selects in the chat itself and keeps its Select Text window.
 
 /// The spacing of a reply's Markdown in the chat (`MarkdownUI.Theme.persona`), also used to lay out the same words for
 /// selecting (`ReplyText`). em values are times the text size.
@@ -178,10 +178,15 @@ extension LinkedMarkdown {
         return zip([0] + starts, starts + [lines.count]).map { from, to in
             let part = lines[from..<max(from, to)].joined(separator: "\n"), paths = Self.pathsMemo(part) { PathMarkdown($0) }
             let there = Self.linkable(paths, model: model, scope: scope)
-            guard !there.isEmpty else { return part }
+            let personCandidates = PersonRefs.extractMarkdownPersonCandidates(part)
+            let matchedPeople = personCandidates.isEmpty ? [:] : (model?.peopleLookup.resolvedMap(for: personCandidates) ?? [:])
+            guard !there.isEmpty || !matchedPeople.isEmpty else { return part }
             let drawn = Self.settled(there, model: model, scope: scope, pin: nil)
-            let names = Self.names(paths, among: all).filter { drawn.contains($0.key) && model?.filePresence.kind($0.key, in: scope) == .file }
-            return paths.linked(plainCode: true, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
+            let names = there.isEmpty ? [:] : Self.names(paths, among: all).filter { drawn.contains($0.key) && model?.filePresence.kind($0.key, in: scope) == .file }
+            let step1 = there.isEmpty
+                ? part
+                : paths.linked(plainCode: true, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
+            return matchedPeople.isEmpty ? step1 : PersonMarkdown.linked(step1, resolved: matchedPeople.mapValues(\.name)).markdown
         }
         .joined(separator: "\n")
     }
@@ -288,7 +293,6 @@ private struct LiftTextView: UIViewRepresentable {
         } else {
             v.quote = nil
         }
-        v.ended = { menu.endSelection() }
         v.copyWords = { picked in
             switch words {
             case .plain: menu.copy(ReplyText.copyText(picked), asMarkdown: false)
@@ -355,10 +359,9 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
     private var wordsHeld = false
     private var snapHeld = false
     private var begun: UUID?
-    /// Something is selected: when that goes, the selecting is over.
-    private var picked = false
+    /// Something is selected (`selectedRange.length > 0`).
+    private(set) var picked = false
     var quote: ((String) -> Void)?
-    var ended: () -> Void = {}
     var copyWords: ((NSAttributedString) -> Void)?
     /// A finger on the words (in the window), where it went down, the selection then, and which end of it the finger
     /// drags: the handle it went down on, or the end a change of the selection moved (a press's, word by word); held at
@@ -864,11 +867,12 @@ final class LiftUITextView: UITextView, UITextViewDelegate, UIEditMenuInteractio
         if let touched, draggedEnd == nil, selectedRange.length > 0, selectedRange != touched {
             draggedEnd = selectedRange.location != touched.location ? .start : .end
         }
-        if selectedRange.length > 0 {
-            picked = true
-        } else if picked {
-            picked = false
-            ended()
+        // Clearing the selection (for example a single tap after Select All) keeps the selection
+        // overlay alive so the user can double-tap, long-press, or drag to pick a new range;
+        // tapping outside on LiftBackdrop (or Copy / Quote) exits selection mode.
+        picked = selectedRange.length > 0
+        if !picked {
+            menuInteraction.dismissMenu()
         }
     }
 
@@ -1358,13 +1362,16 @@ enum ReplyText {
         }
     }
 
-    /// The places of the icons before linked files (`PathMarkdown.mark`) keep their room and copy as nothing.
+    /// The places of the icons before linked files (`PathMarkdown.mark`) and inline person avatars
+    /// (`PersonRefs.pillMark`) keep their room and copy as nothing.
     static func copyNoIcons(_ s: NSMutableAttributedString) {
         let text = s.mutableString
-        var r = text.range(of: PathMarkdown.mark)
-        while r.location != NSNotFound {
-            s.addAttribute(.replySource, value: "", range: r)
-            r = text.range(of: PathMarkdown.mark, range: NSRange(location: NSMaxRange(r), length: text.length - NSMaxRange(r)))
+        for mark in [PersonRefs.pillMark, PathMarkdown.mark] {
+            var r = text.range(of: mark)
+            while r.location != NSNotFound {
+                s.addAttribute(.replySource, value: "", range: r)
+                r = text.range(of: mark, range: NSRange(location: NSMaxRange(r), length: text.length - NSMaxRange(r)))
+            }
         }
     }
 

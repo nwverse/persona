@@ -63,6 +63,9 @@ func EvaluateTodoManage(caller TrustDecision, ix proto.Interaction, todoID strin
 	if !caller.Allowed() && !(caller.CanAudit() && plainReopen(ix)) && !taintedReversibleTodo {
 		return denyGate(caller.Reason())
 	}
+	if denied, ok := caller.untrustedToolDenial(ix); ok {
+		return denied
+	}
 	if ix.Kind != proto.IxPermission {
 		return denyGate("not_permission_card")
 	}

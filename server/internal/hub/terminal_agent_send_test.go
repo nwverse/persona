@@ -48,13 +48,13 @@ func TestTerminalAgentSendWithPersistedHubReceipt(t *testing.T) {
 		t.Cleanup(persisted.Close)
 		store = persisted
 	}
-	h := &Hub{store: store, byID: map[string]*Machine{}}
+	h := withHubRoster(&Hub{store: store}, map[string]*Machine{}, nil)
 	node := newMachine(h, MachineConfig{ID: "computer"})
 	node.sessions = []proto.Session{
 		{MachineID: "computer", SessionID: "conversation", Status: proto.StatusOffline},
 		{MachineID: "computer", SessionID: "persona", Assistant: true},
 	}
-	h.byID["computer"] = node
+	h.reg().PutMachine("computer", node)
 	var deliveries atomic.Int32
 	write := h.withClientOp("message", func(w http.ResponseWriter, r *http.Request) {
 		deliveries.Add(1)
@@ -193,14 +193,14 @@ func TestTerminalAgentSendWithPersistedHubReceipt(t *testing.T) {
 
 func TestTerminalAgentSendRejectsOtherActorsOrTargetsBeforeClaim(t *testing.T) {
 	store := &clientOpsStore{ops: map[string]db.ClientOp{}}
-	h := &Hub{store: store, byID: map[string]*Machine{}}
+	h := withHubRoster(&Hub{store: store}, map[string]*Machine{}, nil)
 	node := newMachine(h, MachineConfig{ID: "computer"})
 	node.sessions = []proto.Session{
 		{MachineID: "computer", SessionID: "agent", Status: proto.StatusOffline},
 		{MachineID: "computer", SessionID: "persona", Assistant: true},
 		{MachineID: "computer", SessionID: "archived", Archived: true},
 	}
-	h.byID["computer"] = node
+	h.reg().PutMachine("computer", node)
 	handler := h.withTerminalAgentTarget(h.withClientOp("message", func(w http.ResponseWriter, r *http.Request) {
 		t.Error("refused operation reached dispatch")
 	}))
@@ -250,10 +250,10 @@ func TestTerminalAgentSendRejectsTargetChangedAfterAdmission(t *testing.T) {
 	for _, scenario := range []string{"becomes Persona", "row removed"} {
 		t.Run(scenario, func(t *testing.T) {
 			store := &clientOpsStore{ops: map[string]db.ClientOp{}}
-			h := &Hub{store: store, byID: map[string]*Machine{}}
+			h := withHubRoster(&Hub{store: store}, map[string]*Machine{}, nil)
 			m := newMachine(h, MachineConfig{ID: "computer"})
 			m.sessions = []proto.Session{{MachineID: "computer", SessionID: "agent", Agent: "claude"}}
-			h.byID["computer"] = m
+			h.reg().PutMachine("computer", m)
 			var changed bool
 			h.logger = log.New(terminalSendLog(func(line string) {
 				if strings.Contains(line, "phase=hub_received ") && !changed {

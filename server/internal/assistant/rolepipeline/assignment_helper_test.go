@@ -30,7 +30,7 @@ func SubmitReceipt(ctx context.Context, h DeliveryHost, req assistantwire.RolePi
 		return p, CheckTurn(p, "")
 	}, func(p *assistantwire.RolePipeline, expected int64, at time.Time) (*assistantwire.RolePipeline, error) {
 		return h.Save(ctx, p, expected, at)
-	}, req.Receipt, req.ExpectedRevision, now)
+	}, cleanLook, req.Receipt, req.ExpectedRevision, now)
 	if err == nil {
 		if ledger, ok := h.(seatLedger); ok {
 			saved = releaseRetired(ctx, ledger, saved, now)

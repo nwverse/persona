@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -54,7 +55,7 @@ func (n *Node) guardAgentDirectory(ctx context.Context, cwd string) error {
 		}
 	}
 	if blocked {
-		return refusal("agent_assistant_workspace", i18n.T(i18n.From(ctx), "rpc-errors.agent_assistant_workspace"), nil)
+		return sessionexec.Refusal("agent_assistant_workspace", i18n.T(i18n.From(ctx), "rpc-errors.agent_assistant_workspace"), nil)
 	}
 	return nil
 }

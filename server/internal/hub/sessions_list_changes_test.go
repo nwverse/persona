@@ -12,7 +12,7 @@ import (
 func TestRuntimeListHintNamesTheChangedSessions(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	m.sessions = []proto.Session{{MachineID: "demo", SessionID: "a", State: "idle", Title: "A"}, {MachineID: "demo", SessionID: "b", State: "idle", Title: "B"}}
 	first := runtimePage(t, h, "summary=1")
 	asks := &client{hub: h, listMode: true, out: make(chan []byte, 4), role: roleFull, urlFeatures: map[string]bool{featureSessionsListChanges: true}}
@@ -82,7 +82,7 @@ func TestRuntimeListHintNamesTheChangedSessions(t *testing.T) {
 func TestRuntimeListHintLeavesOutTooManyChanges(t *testing.T) {
 	h := newTestHub(t)
 	m := newMachine(h, MachineConfig{ID: "demo"})
-	h.machines, h.byID["demo"] = []*Machine{m}, m
+	h.reg().SetRosterMachine("demo", m)
 	m.sessions = []proto.Session{{MachineID: "demo", SessionID: "seed", State: "idle"}}
 	runtimePage(t, h, "summary=1")
 	c := &client{hub: h, listMode: true, out: make(chan []byte, 4), role: roleFull, urlFeatures: map[string]bool{featureSessionsListChanges: true}}

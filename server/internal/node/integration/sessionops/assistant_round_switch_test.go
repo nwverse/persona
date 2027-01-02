@@ -24,11 +24,11 @@ import (
 // roundThenIdle runs a round from the first turn and ends its turn: the conversation's process is the round's.
 func roundThenIdle(t *testing.T, n *testNode) *nodeassistant.Process {
 	t.Helper()
-	if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.W123RoundFresh {
+	if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.RoundFresh {
 		t.Fatalf("the round: %v", out)
 	}
 	p := idleRound(n)
-	if p == nil || !p.StartedWith().Round || p.StartedWith().ToolSet != nodeassistant.W123RoundToolSet {
+	if p == nil || !p.StartedWith().Round || p.StartedWith().ToolSet != nodeassistant.RoundToolSet {
 		t.Fatalf("the round's process: %+v", p)
 	}
 	return p
@@ -308,7 +308,7 @@ func TestRoundProcessWorkingKeepsSupervisionQueued(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			n, argv, input, hub := roundTestHub(t, roundStarted("2.1.322", 1), false)
-			if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.W123RoundFresh {
+			if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.RoundFresh {
 				t.Fatalf("the round: %v", out)
 			}
 			round := roundProc(n)
@@ -369,13 +369,13 @@ func TestAStartedTurnIsNotCut(t *testing.T) {
 	}
 	t.Run("a round's, then the switch", func(t *testing.T) {
 		n, argv, input, hub := roundTestHub(t, roundStarted("2.1.322", 1), false)
-		if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.W123RoundFresh {
+		if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.RoundFresh {
 			t.Fatalf("the round: %v", out)
 		}
 		round := roundProc(n)
 		begun(n, round)
 		startedIn(t, n, round, func() { // a round while the round answers goes in as before, the round's own
-			if out := sendRound(t, n, "once-kept"); out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyBusy {
+			if out := sendRound(t, n, "once-kept"); out["context"] != nodeassistant.RoundKept || out["why"] != nodeassistant.RoundWhyBusy {
 				t.Fatalf("the round kept: %v", out)
 			}
 		})
@@ -393,12 +393,12 @@ func TestAStartedTurnIsNotCut(t *testing.T) {
 		// Claude Code takes a message queued mid-turn into that turn at its next step: started while busy, and the
 		// turn's one result ends both. Nothing of it is left to keep the process working afterwards.
 		n, argv, input, hub := roundTestHub(t, roundStarted("2.1.322", 1), false)
-		if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.W123RoundFresh {
+		if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.RoundFresh {
 			t.Fatalf("the round: %v", out)
 		}
 		round := roundProc(n)
 		begun(n, round)
-		if out := sendRound(t, n, "once-kept"); out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyBusy {
+		if out := sendRound(t, n, "once-kept"); out["context"] != nodeassistant.RoundKept || out["why"] != nodeassistant.RoundWhyBusy {
 			t.Fatalf("the round kept: %v", out)
 		}
 		id := lastUnanswered(round)
@@ -418,7 +418,7 @@ func TestAStartedTurnIsNotCut(t *testing.T) {
 		begun(n, p)
 		startedIn(t, n, p, func() { ownerSends(t, n, "the owner's second") })
 		// A round now would resume at the first turn and leave the owner's second message off the chain it goes on.
-		if out := sendRound(t, n, "once-gap"); out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyBusy {
+		if out := sendRound(t, n, "once-gap"); out["context"] != nodeassistant.RoundKept || out["why"] != nodeassistant.RoundWhyBusy {
 			t.Fatalf("the round in the gap: %v", out)
 		}
 		stillRound(t, n, p, argv, 1)
@@ -427,7 +427,7 @@ func TestAStartedTurnIsNotCut(t *testing.T) {
 		// Queued behind the owner's second, started once that ended.
 		feedAssistant(n, p, fmt.Sprintf(lifecycleShape, gap, "queued"), turnInitLine, messageStartLine, turnResult,
 			fmt.Sprintf(lifecycleShape, gap, "started"), turnInitLine, messageStartLine, turnResult)
-		if out := sendRound(t, n, "once-next"); out["context"] != nodeassistant.W123RoundFresh {
+		if out := sendRound(t, n, "once-next"); out["context"] != nodeassistant.RoundFresh {
 			t.Fatalf("the round once idle: %v", out)
 		}
 		if msgs := roundRead(t, input, 4); len(msgs) != 4 || !strings.Contains(msgs[0], "the owner's first") || !strings.Contains(msgs[1], "the owner's second") {
@@ -445,7 +445,7 @@ func TestRoundProcessIsNotReplacedWhileTheUserCompacts(t *testing.T) {
 	if err := compactConversation(n); err != nil {
 		t.Fatal(err)
 	}
-	if out := sendRound(t, n, "once-during"); out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyBusy {
+	if out := sendRound(t, n, "once-during"); out["context"] != nodeassistant.RoundKept || out["why"] != nodeassistant.RoundWhyBusy {
 		t.Fatalf("the round during the compaction: %v", out)
 	}
 	stillRound(t, n, round, argv, 1)
@@ -520,7 +520,7 @@ func TestAMessageThatJoinsARoundProcessRetiresIt(t *testing.T) {
 		{"a round, as Claude Code starts a turn of its own", func(t *testing.T, n *testNode, round *nodeassistant.Process) (string, bool) {
 			feedAssistant(n, round, turnResult)
 			if out := sendWhileItSettles(t, n, round, map[string]any{"session_id": roundConversation, "text": "📋 督办 once-gap",
-				"resume_only": true, "once_id": "once-gap", "supervise_round": true}); out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyBusy {
+				"resume_only": true, "once_id": "once-gap", "supervise_round": true}); out["context"] != nodeassistant.RoundKept || out["why"] != nodeassistant.RoundWhyBusy {
 				t.Fatalf("the round's answer: %v", out)
 			}
 			return "once-gap", false
@@ -528,7 +528,7 @@ func TestAMessageThatJoinsARoundProcessRetiresIt(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			n, argv, input := roundTestNode(t, roundStarted("2.1.322", 1), false)
-			if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.W123RoundFresh {
+			if out := sendRound(t, n, "once-round"); out["context"] != nodeassistant.RoundFresh {
 				t.Fatalf("the round: %v", out)
 			}
 			round := roundProc(n)
@@ -584,7 +584,7 @@ func TestLaterInitIsATurn(t *testing.T) {
 	if working, status := workingNow(n, p); !working || status != "working" {
 		t.Fatalf("a turn of its own: working %v, status %q", working, status)
 	}
-	if out := sendRound(t, n, "once-own-turn"); out["context"] != nodeassistant.W123RoundKept || out["why"] != nodeassistant.W123RoundWhyBusy {
+	if out := sendRound(t, n, "once-own-turn"); out["context"] != nodeassistant.RoundKept || out["why"] != nodeassistant.RoundWhyBusy {
 		t.Fatalf("a round during that turn: %v", out)
 	}
 	if got := len(roundStarts(t, argv)); got != 1 || !p.Alive() {

@@ -169,6 +169,7 @@ internal class FeedPages(
     val views = LinkedHashMap<String, JsonElement>()
     val viewActions = LinkedHashMap<String, JsonElement>()
     val viewBlocks = LinkedHashSet<String>()
+    val timelineEntries = ArrayList<persona.core.contracts.generated.TimelineEntryMeta>()
     var tray: ConversationTray? = null
         private set
 
@@ -211,6 +212,9 @@ internal class FeedPages(
         views += page.views
         viewActions += page.viewActions
         viewBlocks += page.viewBlocks
+        if (page.timelineEntries.isNotEmpty()) {
+            timelineEntries += page.timelineEntries
+        }
         page.tray?.let { if (newerTray(tray, it)) tray = it }
         page.watermark?.takeIf { it.isNotEmpty() }?.let { watermark = it }
         for (item in page.items) put(item)

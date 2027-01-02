@@ -7,6 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"path"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
@@ -50,13 +58,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/visualevidence"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/recordingwire"
-	"net/http"
-	"path"
-	"slices"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/admissionapi"
@@ -1042,9 +1043,6 @@ func (s *Service) MigrateRoutineRelayPushQuiet(ctx context.Context) {
 		func(v *Settings, quiet bool) { v.RoutineRelayPushQuiet = new(quiet) }, errAssistantSettingsUnread, s.logf)
 }
 
-// kbTopicsNow is kbTopics for the knowledge base loop: topic curation is always on.
-func (s *Service) kbTopicsNow() bool { return true }
-
 // launcherNow is the launcher new conversations start with: Model configuration › Main chat's, else the assistant's own.
 func (s *Service) launcherNow(ctx context.Context) string {
 	if rec, err := s.models().ModelRecord(ctx, "assistant"); err == nil && rec.Binding.Provider != "" {
@@ -1152,7 +1150,7 @@ func (s *Service) settingsChanged(ctx context.Context) {
 	s.ProfileChanged(ctx)
 	s.syncAgyIdleCompactionToNodes(ctx)
 	s.revalidateFailedStartDeferrals(ctx)
-	s.todos.workCache.Invalidate() // the Can wait SLA may have changed how long held decisions stay held (#39237)
+	s.book().InvalidateWork() // the Can wait SLA may have changed how long held decisions stay held (#39237)
 	s.syncInboxMainHandoff(ctx)
 	s.ruleCardsChanged(ctx) // pending cards lose their suggested rule once the owner switches suggestions off
 	s.fleetLive().LiveChanged(false)
@@ -1223,7 +1221,6 @@ type assistantView struct {
 	HerdrTerminalGraceMinutes int    `json:"herdr_terminal_grace_minutes"`
 	TaskWorkspacePreference   string `json:"task_workspace_preference"`
 	AgentReplyWakeDefault     string `json:"agent_reply_wake_default"`
-	ReadonlyMode              string `json:"readonly_mode"`
 	ExtensionInstructionsMode string `json:"extension_instructions_mode"`
 	PermissionTier            string `json:"permission_tier"`
 	assistantwire.PermissionStateView
@@ -1497,7 +1494,6 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		WorkspaceCleanupRetention:       retention,
 		WorkspaceReclaimOnPRMerged:      reclaimOnPRMerged,
 		WorkspaceReclaimOnArchive:       reclaimOnArchive,
-		ReadonlyMode:                    v.Permissions.Readonly(),
 		ExtensionInstructionsMode:       v.Instructions.Mode(),
 		PermissionTier:                  v.Permissions.Tier(),
 		PermissionStateView:             v.Permissions.StateView(s.lang(ctx), v.ParkWatchAutoApprove),
@@ -1880,7 +1876,7 @@ func (s *Service) profileRoutes() {
 	}))
 }
 
-// warm gets a process ready (node assistant.warm) for the launcher on the assistant's machine; "" is what the main
+// warm gets a process ready (node assistant.Warm) for the launcher on the assistant's machine; "" is what the main
 // conversation's next message runs on: its pick (model_pick.go) on the main conversation's machine, else the one new
 // conversations start with.
 func (s *Service) warm(launcher string) {

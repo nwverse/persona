@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 /// Centralized UI navigation router for Assistant task sheets, pushed task/agent detail routes, task board transitions,
 /// and conversation action-bar tray requests.

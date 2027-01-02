@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	wire "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -39,9 +40,9 @@ func TestReportTaskRuntimeSurvivesReloadWithSavedLabsPreferences(test *testing.T
 		mustSeedSetting(test, store.PutSetting(ctx, "assistant", map[string]any{"machine_id": "dev-box", "todos_v2": on, "delivery_gate": gate}))
 		return newService(assistant.Options{Hub: hub, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return store }})
 	}
-	read := func(service *assistant.Service) assistant.Todo {
+	read := func(service *assistant.Service) todobook.Todo {
 		return request[struct {
-			Todos []assistant.Todo `json:"todos"`
+			Todos []todobook.Todo `json:"todos"`
 		}](test, service, "GET", "/api/v1/todos", "full", nil, 200).Todos[0]
 	}
 	service := restart(true, "live")
@@ -108,11 +109,11 @@ func TestRuntimeDeploymentRecoveryRealPG(test *testing.T) {
 		mustSeedSetting(test, store.PutSetting(ctx, "assistant", map[string]any{"delivery_gate": floor}))
 		mustSeedSetting(test, store.PutSetting(ctx, db.TodoStagesKey, saved))
 		svc := newService(assistant.Options{Hub: inboxHub{}, Store: func() assistant.Store { return store }})
-		read := func() map[string]assistant.Todo {
+		read := func() map[string]todobook.Todo {
 			rows := request[struct {
-				Todos []assistant.Todo `json:"todos"`
+				Todos []todobook.Todo `json:"todos"`
 			}](test, svc, "GET", "/api/v1/todos", "full", nil, 200)
-			out := map[string]assistant.Todo{}
+			out := map[string]todobook.Todo{}
 			for _, row := range rows.Todos {
 				out[row.ID] = row
 			}

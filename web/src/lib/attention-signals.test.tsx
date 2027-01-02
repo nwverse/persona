@@ -501,6 +501,40 @@ describe("已在需要你时又来一张卡（#4058）", () => {
       }
     });
 
+    it("declaring an outbound review state turns Allow into open, even for a complete external operation without requires_review", async () => {
+      const key = "persona.confirmOutwardActions";
+      const previous = localStorage.getItem(key);
+      localStorage.setItem(key, "0");
+      setConfirmationEnabled(false);
+      try {
+        const plain = { ...perm, id: "p_external_plain", tool_name: "monday_create_item", summary: "Create item in board 7\nTitle: Ship the release" };
+        await show([session("a", "working")]);
+        await show([session("a", "needs_you")], [plain]);
+        await act(async () => {});
+        expect(shown).toHaveLength(1);
+        expect(shown[0]?.ix).toBe(plain.id);
+        expect(shown[0]?.actions?.map((a) => a.action)).toEqual(["allow", "deny"]);
+
+        for (const outbound_review_state of [
+          "external_operation_complete", "external_operation_incomplete", "opaque_agent_proxy", "unknown", "vendor_future", null,
+        ] as Array<Interaction["outbound_review_state"]>) {
+          shown.length = 0;
+          const declared = { ...plain, id: `p_external_${String(outbound_review_state)}`, outbound_review_state };
+          await show([session("a", "working")], []);
+          await show([session("a", "needs_you")], [declared]);
+          await act(async () => {});
+          expect(shown).toHaveLength(1);
+          expect(shown[0]?.ix).toBe(declared.id);
+          expect(shown[0]?.actions?.map((a) => a.action)).toEqual(["open", "deny"]);
+        }
+        expect(posted).toEqual([]);
+      } finally {
+        setConfirmationEnabled(previous !== "0");
+        if (previous === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, previous);
+      }
+    });
+
     it("非消息外发写入（被污染的 Bash 命令）：Allow 仍变「打开审阅」，保留 Deny 快捷动作", async () => {
       const key = "persona.confirmOutwardActions";
       const previous = localStorage.getItem(key);

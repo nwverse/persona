@@ -49,7 +49,7 @@ func (m *Machine) rememberCodexInventory(raw json.RawMessage) {
 // codexSave adapts the hub's settings store, write gate and local-machine home lookup to the inventory owner.
 func (h *Hub) codexSave() codexinventory.Save {
 	return codexinventory.NewSave(h.store, codexWriteGate{q: &h.quiesce}, h.logf, func(mid string) string {
-		if m := h.localMachine(mid); m != nil {
+		if m := h.reg().MachineByID(mid); m != nil {
 			return m.nodeHome()
 		}
 		return ""
@@ -120,7 +120,7 @@ type codexDirsState struct {
 
 func (m *Machine) codexDirsState(ctx context.Context) codexDirsState {
 	var st codexDirsState
-	if err := m.hub.managerHTTP(ctx, m.hub.machineOwner(m.cfg.ID), http.MethodGet, "/api/v1/machines/"+m.cfg.ID+"/codex-dirs", nil, &st); err != nil {
+	if err := m.hub.managerHTTP(ctx, m.hub.reg().MachineOwner(m.cfg.ID), http.MethodGet, "/api/v1/machines/"+m.cfg.ID+"/codex-dirs", nil, &st); err != nil {
 		m.hub.logf("[%s] codex dirs: %v", m.cfg.ID, err)
 	}
 	return st
@@ -130,13 +130,13 @@ func (m *Machine) codexDirsState(ctx context.Context) codexDirsState {
 // blocked", or the PUT that follows would replace every pattern with just the one changed.
 func (m *Machine) readBlockedCodexDirs(ctx context.Context) ([]string, error) {
 	var st codexDirsState
-	if err := m.hub.managerHTTP(ctx, m.hub.machineOwner(m.cfg.ID), http.MethodGet, "/api/v1/machines/"+m.cfg.ID+"/codex-dirs", nil, &st); err != nil {
+	if err := m.hub.managerHTTP(ctx, m.hub.reg().MachineOwner(m.cfg.ID), http.MethodGet, "/api/v1/machines/"+m.cfg.ID+"/codex-dirs", nil, &st); err != nil {
 		return nil, fmt.Errorf("read blocked codex dirs: %w", err)
 	}
 	return st.Blocked, nil
 }
 
 func (m *Machine) setBlockedCodexDirs(ctx context.Context, patterns []string) error {
-	return m.hub.managerHTTP(ctx, m.hub.machineOwner(m.cfg.ID), http.MethodPut, "/api/v1/machines/"+m.cfg.ID+"/codex-dirs/blocked",
+	return m.hub.managerHTTP(ctx, m.hub.reg().MachineOwner(m.cfg.ID), http.MethodPut, "/api/v1/machines/"+m.cfg.ID+"/codex-dirs/blocked",
 		map[string]any{"blocked": patterns}, nil)
 }

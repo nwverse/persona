@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/extmgr/owneraction"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1000,7 +1001,7 @@ func TestBotReplyDetoursIntoTheCallsChat(t *testing.T) {
 	w.pair(t)
 	w.api.rejectReply = 230011
 	api, _ := w.h.botAPI()
-	if _, rerouted, err := w.h.replyOrSend(context.Background(), api, "oc_test", "om_gone", botcard.TypeText, botcard.TextContent("detour text"), "k1", true); err != nil || !rerouted {
+	if _, rerouted, err := botguard.ReplyOrSend(context.Background(), api, "oc_test", "om_gone", botcard.TypeText, botcard.TextContent("detour text"), "k1", true, false, w.h.logf); err != nil || !rerouted {
 		t.Fatalf("replyOrSend: rerouted %v, err %v", rerouted, err)
 	}
 	w.api.find(t, "/messages/om_gone/reply", "detour text", `"reply_in_thread":true`) // the threaded reply was tried first

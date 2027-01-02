@@ -178,7 +178,7 @@ func (h *Hub) serveLinkStream(w http.ResponseWriter, r *http.Request) {
 // (Persona Link tries again).
 func (h *Hub) relayLinkConn(w http.ResponseWriter, r *http.Request, a devicewire.Accept, opts *websocket.AcceptOptions, limit int64) {
 	// A promoted slot also needs the replacement's inventory after the first warm start.
-	owner := h.machineOwner(a.MachineID)
+	owner := h.reg().MachineOwner(a.MachineID)
 	if !h.waitHandoverHoldHTTP(w, r, owner) {
 		return
 	}
@@ -248,7 +248,7 @@ func (h *Hub) relayLinkConn(w http.ResponseWriter, r *http.Request, a devicewire
 		return
 	}
 	// Cut or moved meanwhile (before outside was set): to the new manager, from the start.
-	if wasCut || h.machineOwner(a.MachineID) != taken.handed.manager {
+	if wasCut || h.reg().MachineOwner(a.MachineID) != taken.handed.manager {
 		_ = conn.Close(websocket.StatusTryAgainLater, relayMoved)
 		_ = taken.conn.Close(websocket.StatusTryAgainLater, relayMoved)
 		return
@@ -296,7 +296,7 @@ func (h *Hub) spliceLink(conn *websocket.Conn, taken *relayTaken, stream bool) {
 // handToManager has the manager take a connection the hub holds: it dials the relay with the id and the hub waits
 // for it.
 func (h *Hub) handToManager(ctx context.Context, a devicewire.Accept) (*relayTaken, error) {
-	to := h.machineOwner(a.MachineID)
+	to := h.reg().MachineOwner(a.MachineID)
 	return h.handToManagerVia(ctx, relayFor{manager: to, machine: a.MachineID}, func(ctx context.Context, id string) error {
 		a.ID = id
 		_, err := buswire.Call(ctx, h.managerCaller(to), devicewire.AcceptMethod, a)
@@ -396,7 +396,7 @@ func (h *Hub) serveRelay(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, errors.New("no such relay"))
 		return
 	}
-	if f.machine != "" && (ident.Role == bus.RoleComponent || h.machineOwner(f.machine) != ident.ID) {
+	if f.machine != "" && (ident.Role == bus.RoleComponent || h.reg().MachineOwner(f.machine) != ident.ID) {
 		writeErr(w, http.StatusForbidden, errors.New("the machine is another manager's now"))
 		return
 	}
@@ -411,7 +411,7 @@ func (h *Hub) serveRelay(w http.ResponseWriter, r *http.Request) {
 	// Still the machine's manager's and not cut since authentication, checked with the relay registered (cutRelays takes
 	// rs.mu after a move changed the owner or a manager hung up): a move or hangup either finds it here or is seen by
 	// this check.
-	delivered := rs.pending[id] == ch && rs.lastCut[f.manager] <= beforeAuth && (f.machine == "" || h.machineOwner(f.machine) == f.manager)
+	delivered := rs.pending[id] == ch && rs.lastCut[f.manager] <= beforeAuth && (f.machine == "" || h.reg().MachineOwner(f.machine) == f.manager)
 	if delivered {
 		delete(rs.pending, id)
 		delete(rs.owner, id)
@@ -435,7 +435,7 @@ func (h *Hub) serveRelay(w http.ResponseWriter, r *http.Request) {
 // id it does not know: it answers 404).
 func (h *Hub) relayOwner(q url.Values) string {
 	if q.Get("hub") != "" {
-		return h.machineOwner(q.Get("machine"))
+		return h.reg().MachineOwner(q.Get("machine"))
 	}
 	rs := &h.relay
 	rs.mu.Lock()
@@ -510,7 +510,7 @@ func (h *Hub) holdRelay(t *relayTaken, beforeAuth uint64) bool {
 	if mid != "" && h.trust.revocations.IsRevoked(mid, uid) {
 		return false
 	}
-	if t.handed.machine != "" && h.machineOwner(t.handed.machine) != t.handed.manager {
+	if t.handed.machine != "" && h.reg().MachineOwner(t.handed.machine) != t.handed.manager {
 		return false
 	}
 	if rs.taken == nil {
@@ -534,7 +534,7 @@ func (h *Hub) letRelayGo(t *relayTaken) {
 func (h *Hub) cutRelays(gone, mid string) {
 	owner := ""
 	if mid != "" {
-		owner = h.machineOwner(mid)
+		owner = h.reg().MachineOwner(mid)
 	}
 	rs := &h.relay
 	rs.mu.Lock()

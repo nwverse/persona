@@ -55,6 +55,8 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 	defer e.Store.bumpMutationVersion()
 	defer e.Store.bumpCountsVersion()
 	defer e.Store.SearchIndexPurge() // what is forgotten leaves the search index at its next update
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	e.Store.ingestMu.Lock()
@@ -291,13 +293,19 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 		}
 	}
 	var forgottenChats, forgottenPeople []string
+	var forgottenItems []EntityRef
 	var syncIndex bool
 	defer func() {
 		for _, id := range forgottenChats {
 			e.Store.noteCommunicationStyle(KindChat, id, false)
+			e.Store.notifyContextDelete(KindChat, id)
 		}
 		for _, id := range forgottenPeople {
 			e.Store.noteCommunicationStyle(KindPerson, id, false)
+			e.Store.notifyContextDelete(KindPerson, id)
+		}
+		for _, ref := range forgottenItems {
+			e.Store.notifyContextDelete(string(ref.Kind), string(ref.ID))
 		}
 		if syncIndex {
 			e.Store.syncIndexIfExists()
@@ -343,6 +351,7 @@ func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, u
 					return out, err
 				}
 			}
+			forgottenItems = append(forgottenItems, EntityRef{Kind: ContextEntityKind(kind), ID: ContextEntityID(id)})
 		}
 	}
 	for _, id := range out.Posts {
@@ -520,6 +529,8 @@ func (s *Store) dropLogLines(slug string, names map[string]bool) (err error) {
 	if !validProjectSlug(slug) {
 		return fmt.Errorf("invalid project slug %q", slug)
 	}
+	s.enterContextDefer()
+	defer s.leaveContextDefer()
 	s.lockArchive()
 	defer func() {
 		s.unlockArchive()

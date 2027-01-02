@@ -20,24 +20,46 @@ const PreviewRTCSignalVersion = 1
 // and preview.open.
 const PreviewRTCBindingMaxBytes = 128
 
-// ValidatePreviewRTCBinding validates one preview signaling binding (session or tab): non-empty, at most 128 bytes
-// and limited to ASCII letters, digits, '-', '_', '.' and ':'. The returned error names the field and never echoes
-// the raw value, so callers can return it without leaking an untrusted binding.
-func ValidatePreviewRTCBinding(name, value string) error {
+// PreviewSessionID is a preview signaling session binding. It is distinct from PreviewTabID so a session id and a
+// tab id cannot be swapped at compile time; its JSON representation stays the plain wire string.
+type PreviewSessionID string
+
+// PreviewTabID is a preview signaling tab binding, distinct from PreviewSessionID.
+type PreviewTabID string
+
+// Validate checks one preview session binding: non-empty, at most 128 bytes and limited to ASCII letters, digits,
+// '-', '_', '.' and ':'. The returned error names the field and never echoes the raw value.
+func (id PreviewSessionID) Validate() error {
+	if problem := previewRTCBindingProblem(string(id)); problem != "" {
+		return previewRTCBindingError{message: "session " + problem}
+	}
+	return nil
+}
+
+// Validate checks one preview tab binding with the same rules as PreviewSessionID.Validate. The returned error names
+// the field and never echoes the raw value.
+func (id PreviewTabID) Validate() error {
+	if problem := previewRTCBindingProblem(string(id)); problem != "" {
+		return previewRTCBindingError{message: "tab " + problem}
+	}
+	return nil
+}
+
+func previewRTCBindingProblem(value string) string {
 	if value == "" {
-		return previewRTCBindingError{message: name + " is required"}
+		return "is required"
 	}
 	if len(value) > PreviewRTCBindingMaxBytes {
-		return previewRTCBindingError{message: name + " is too long"}
+		return "is too long"
 	}
 	for i := 0; i < len(value); i++ {
 		c := value[i]
 		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == ':' {
 			continue
 		}
-		return previewRTCBindingError{message: name + " contains an invalid character"}
+		return "contains an invalid character"
 	}
-	return nil
+	return ""
 }
 
 // previewRTCBindingError keeps the node contract package free of imports while returning static messages.
@@ -63,21 +85,64 @@ var PreviewRTCSignalKinds = []PreviewRTCSignalKind{
 // Valid reports whether k is a known signaling envelope kind.
 func (k PreviewRTCSignalKind) Valid() bool { return oneOf(k, PreviewRTCSignalKinds) }
 
-// Preview transport fallback reasons shared by signaling and the node fallback state machine.
+// PreviewRTCFallbackReason is the closed set of transport fallback reasons shared by signaling and the node
+// fallback state machine.
+type PreviewRTCFallbackReason string
+
 const (
-	PreviewRTCFallbackCapabilityAbsent = "capability_absent"
-	PreviewRTCFallbackICETimeout       = "ice_timeout"
-	PreviewRTCFallbackError            = "error"
-	PreviewRTCFallbackUnsupported      = "unsupported"
-	PreviewRTCFallbackHubLegacy        = "hub_legacy"
+	PreviewRTCFallbackCapabilityAbsent PreviewRTCFallbackReason = "capability_absent"
+	PreviewRTCFallbackICETimeout       PreviewRTCFallbackReason = "ice_timeout"
+	PreviewRTCFallbackError            PreviewRTCFallbackReason = "error"
+	PreviewRTCFallbackUnsupported      PreviewRTCFallbackReason = "unsupported"
+	PreviewRTCFallbackHubLegacy        PreviewRTCFallbackReason = "hub_legacy"
 )
 
-// Preview transport names. States are a closed set ordered only forward:
-// idle < connecting < webrtc < degraded_cdp < closed.
+// PreviewRTCFallbackReasons are the values PreviewRTCFallbackReason may take.
+var PreviewRTCFallbackReasons = []PreviewRTCFallbackReason{
+	PreviewRTCFallbackCapabilityAbsent, PreviewRTCFallbackICETimeout, PreviewRTCFallbackError,
+	PreviewRTCFallbackUnsupported, PreviewRTCFallbackHubLegacy,
+}
+
+// Valid reports whether r is a known transport fallback reason.
+func (r PreviewRTCFallbackReason) Valid() bool { return oneOf(r, PreviewRTCFallbackReasons) }
+
+// PreviewRTCDegradeReason is the closed set of explicit degrade reasons accepted in signaling degrade payloads and
+// DataChannel degrade events.
+type PreviewRTCDegradeReason string
+
 const (
-	PreviewRTCTransportWebRTC = "webrtc"
-	PreviewRTCTransportCDP    = "cdp"
+	PreviewRTCDegradeCapabilityAbsent PreviewRTCDegradeReason = "capability_absent"
+	PreviewRTCDegradeICETimeout       PreviewRTCDegradeReason = "ice_timeout"
+	PreviewRTCDegradeError            PreviewRTCDegradeReason = "error"
+	PreviewRTCDegradeUnsupported      PreviewRTCDegradeReason = "unsupported"
 )
+
+// PreviewRTCDegradeReasons are the values PreviewRTCDegradeReason may take.
+var PreviewRTCDegradeReasons = []PreviewRTCDegradeReason{
+	PreviewRTCDegradeCapabilityAbsent, PreviewRTCDegradeICETimeout, PreviewRTCDegradeError, PreviewRTCDegradeUnsupported,
+}
+
+// Valid reports whether r is a known explicit degrade reason.
+func (r PreviewRTCDegradeReason) Valid() bool { return oneOf(r, PreviewRTCDegradeReasons) }
+
+// FallbackReason returns the fallback reason with the same wire value as r.
+func (r PreviewRTCDegradeReason) FallbackReason() PreviewRTCFallbackReason {
+	return PreviewRTCFallbackReason(r)
+}
+
+// PreviewRTCTransport is the closed set of preview transports.
+type PreviewRTCTransport string
+
+const (
+	PreviewRTCTransportWebRTC PreviewRTCTransport = "webrtc"
+	PreviewRTCTransportCDP    PreviewRTCTransport = "cdp"
+)
+
+// PreviewRTCTransports are the values PreviewRTCTransport may take.
+var PreviewRTCTransports = []PreviewRTCTransport{PreviewRTCTransportWebRTC, PreviewRTCTransportCDP}
+
+// Valid reports whether t is a known preview transport.
+func (t PreviewRTCTransport) Valid() bool { return oneOf(t, PreviewRTCTransports) }
 
 // PreviewRTCState is the closed set of preview transport states.
 type PreviewRTCState string
@@ -110,8 +175,8 @@ type PreviewRTCICECandidate struct {
 
 // PreviewRTCDegrade is the explicit fallback instruction to the Phase 1 CDP stream.
 type PreviewRTCDegrade struct {
-	Reason string `json:"reason"`
-	Detail string `json:"detail,omitempty"`
+	Reason PreviewRTCDegradeReason `json:"reason"`
+	Detail string                  `json:"detail,omitempty"`
 }
 
 // PreviewRTCSignal is one versioned WebRTC signaling envelope bound to a preview session and tab. Epoch and
@@ -121,8 +186,8 @@ type PreviewRTCDegrade struct {
 type PreviewRTCSignal struct {
 	Version    int                     `json:"version"`
 	Kind       PreviewRTCSignalKind    `json:"kind"`
-	Session    string                  `json:"session"`
-	Tab        string                  `json:"tab"`
+	Session    PreviewSessionID        `json:"session"`
+	Tab        PreviewTabID            `json:"tab"`
 	Epoch      uint64                  `json:"epoch"`
 	Generation uint64                  `json:"generation"`
 	SDP        string                  `json:"sdp,omitempty"`
@@ -137,12 +202,21 @@ type PreviewRTCSignalResult struct {
 	OK         bool                     `json:"ok"`
 	Accepted   bool                     `json:"accepted"`
 	State      PreviewRTCState          `json:"state"`
-	Transport  string                   `json:"transport"`
-	Fallback   string                   `json:"fallback,omitempty"`
+	Transport  PreviewRTCTransport      `json:"transport"`
+	Fallback   PreviewRTCFallbackReason `json:"fallback,omitempty"`
 	Epoch      uint64                   `json:"epoch"`
 	Generation uint64                   `json:"generation"`
 	AnswerSDP  string                   `json:"answer_sdp,omitempty"`
 	Candidates []PreviewRTCICECandidate `json:"candidates,omitempty"`
+}
+
+// PreviewVideoFrame is one JPEG-encoded preview picture and the CSS pixel size it shows, delivered from the node
+// core's active preview tab to the screen-share module's WebRTC video track. JPEG owns its bytes and is never
+// mutated after delivery.
+type PreviewVideoFrame struct {
+	JPEG   []byte
+	Width  int
+	Height int
 }
 
 // PreviewInputEvent is one validated preview input or control event carried by the WebRTC DataChannel. Its JSON
@@ -200,36 +274,36 @@ var PreviewInputEventTypes = []PreviewInputEventType{
 func (t PreviewInputEventType) Valid() bool { return oneOf(t, PreviewInputEventTypes) }
 
 type PreviewInputEvent struct {
-	Kind     PreviewInputEventKind `json:"t"`
-	Type     PreviewInputEventType `json:"type,omitempty"`
-	X        float64               `json:"x,omitempty"`
-	Y        float64               `json:"y,omitempty"`
-	Button   string                `json:"button,omitempty"`
-	Buttons  int                   `json:"buttons,omitempty"`
-	Clicks   int                   `json:"clicks,omitempty"`
-	Mods     int                   `json:"mods,omitempty"`
-	DX       float64               `json:"dx,omitempty"`
-	DY       float64               `json:"dy,omitempty"`
-	Key      string                `json:"key,omitempty"`
-	Code     string                `json:"code,omitempty"`
-	KeyCode  int                   `json:"key_code,omitempty"`
-	Location int                   `json:"location,omitempty"`
-	Repeat   bool                  `json:"repeat,omitempty"`
-	Text     string                `json:"text,omitempty"`
-	URL      string                `json:"url,omitempty"`
-	W        int                   `json:"w,omitempty"`
-	H        int                   `json:"h,omitempty"`
-	DPR      float64               `json:"dpr,omitempty"`
-	Mobile   bool                  `json:"mobile,omitempty"`
-	Seq      uint32                `json:"seq,omitempty"`
-	ID       uint32                `json:"id,omitempty"`
-	Full     bool                  `json:"full,omitempty"`
-	On       bool                  `json:"on,omitempty"`
-	Accept   bool                  `json:"accept,omitempty"`
-	Name     string                `json:"name,omitempty"`
-	Select   bool                  `json:"select,omitempty"`
-	PNG      bool                  `json:"png,omitempty"`
-	Index    *int                  `json:"index,omitempty"`
-	Reason   string                `json:"reason,omitempty"`
-	Detail   string                `json:"detail,omitempty"`
+	Kind     PreviewInputEventKind   `json:"t"`
+	Type     PreviewInputEventType   `json:"type,omitempty"`
+	X        float64                 `json:"x,omitempty"`
+	Y        float64                 `json:"y,omitempty"`
+	Button   string                  `json:"button,omitempty"`
+	Buttons  int                     `json:"buttons,omitempty"`
+	Clicks   int                     `json:"clicks,omitempty"`
+	Mods     int                     `json:"mods,omitempty"`
+	DX       float64                 `json:"dx,omitempty"`
+	DY       float64                 `json:"dy,omitempty"`
+	Key      string                  `json:"key,omitempty"`
+	Code     string                  `json:"code,omitempty"`
+	KeyCode  int                     `json:"key_code,omitempty"`
+	Location int                     `json:"location,omitempty"`
+	Repeat   bool                    `json:"repeat,omitempty"`
+	Text     string                  `json:"text,omitempty"`
+	URL      string                  `json:"url,omitempty"`
+	W        int                     `json:"w,omitempty"`
+	H        int                     `json:"h,omitempty"`
+	DPR      float64                 `json:"dpr,omitempty"`
+	Mobile   bool                    `json:"mobile,omitempty"`
+	Seq      uint32                  `json:"seq,omitempty"`
+	ID       uint32                  `json:"id,omitempty"`
+	Full     bool                    `json:"full,omitempty"`
+	On       bool                    `json:"on,omitempty"`
+	Accept   bool                    `json:"accept,omitempty"`
+	Name     string                  `json:"name,omitempty"`
+	Select   bool                    `json:"select,omitempty"`
+	PNG      bool                    `json:"png,omitempty"`
+	Index    *int                    `json:"index,omitempty"`
+	Reason   PreviewRTCDegradeReason `json:"reason,omitempty"`
+	Detail   string                  `json:"detail,omitempty"`
 }

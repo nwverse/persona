@@ -1,5 +1,6 @@
 import Foundation
 import PersonaAssistant
+import PersonaWire
 import SwiftUI
 
 nonisolated extension ConversationOrder {

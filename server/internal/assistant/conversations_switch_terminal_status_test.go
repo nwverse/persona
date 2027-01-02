@@ -6,6 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
@@ -15,10 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"net/http"
-	"strings"
-	"testing"
-	"time"
 )
 
 func newMemConvSwitchTerminalStore(base *memStore) *memConvSwitchTerminalStore {

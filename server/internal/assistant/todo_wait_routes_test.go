@@ -31,23 +31,23 @@ func TestTodosRoutesEmitTypedWait(t *testing.T) {
 		parkedID := e.create("Confirm venue booking").ID
 		agentWaitID := e.create("Connect login UI").ID
 
-		_, _, err := e.s.updateSupervision(ctx, parkedID, func(v *Supervision) bool {
+		_, _, err := e.s.updateSupervision(ctx, parkedID, func(v *todobook.Supervision) bool {
 			v.Supervisor = "conv_main"
 			v.State = todobook.ReviewParked
 			v.UpdatedAt = now.Add(-15 * time.Minute)
-			v.Reviews = []TaskReview{{
+			v.Reviews = []todobook.TaskReview{{
 				At:        now.Add(-15 * time.Minute),
 				Verdict:   todobook.ReviewParked,
 				Reason:    "Waiting for Alex to confirm the room quote",
 				Until:     until,
 				WaitingOn: todobook.ParkSomeoneElse,
 				Parks:     1,
-				Evidence: &ParkEvidence{
+				Evidence: &todobook.ParkEvidence{
 					Kind:      "person_reply",
 					Target:    "Alex",
 					Wake:      "Alex replies in the email thread",
-					NextActor: nextActorExternal,
-					Contact: &ParkContact{
+					NextActor: todobook.NextActorExternal,
+					Contact: &todobook.ParkContact{
 						Channel: "email",
 						Sender:  "Persona",
 						SentAt:  sentAt,
@@ -141,13 +141,13 @@ func TestTodosRoutesEmitTypedWait(t *testing.T) {
 func TestActiveBlockerWaitEmitsTypedTodoWait(t *testing.T) {
 	list := []listedTodo{
 		{
-			Todo: Todo{ID: "t1", Title: "Deploy release"},
+			Todo: todobook.Todo{ID: "t1", Title: "Deploy release"},
 			ActiveBlockers: []assistantwire.TodoActiveBlocker{
 				{ID: "b1", Kind: assistantwire.TodoActiveBlockerKindExternalPr, TargetRef: "https://github.com/example/app/pull/77", State: assistantwire.TodoBlockerStateActive},
 			},
 		},
 		{
-			Todo: Todo{ID: "t2", Title: "Publish docs"},
+			Todo: todobook.Todo{ID: "t2", Title: "Publish docs"},
 			ActiveBlockers: []assistantwire.TodoActiveBlocker{
 				{ID: "b2", Kind: "external_target", TargetRef: "Upstream CDN rollout", State: assistantwire.TodoBlockerStateActive},
 				{ID: "b3", Kind: "external_target", TargetRef: "DNS propagation", State: assistantwire.TodoBlockerStateActive},

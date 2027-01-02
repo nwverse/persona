@@ -33,8 +33,7 @@ type machineNodeCall func(
 type MachineOpsDeps = machineOpsDeps
 
 type machineOpsDeps struct {
-	// FullDevice reports whether the request principal is a signed-in full device (roleFull).
-	FullDevice func(r *http.Request) bool
+	Role func(r *http.Request) string
 	// Actor is the credential id the audit log line records (an empty principal id for the master token).
 	Actor func(r *http.Request) string
 	// WithMachine runs fn after the root's unknown-machine, conversation-deleted and response-writer
@@ -63,3 +62,5 @@ func writeRawJSON(w http.ResponseWriter, out json.RawMessage) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write(out)
 }
+
+func (d machineOpsDeps) FullDevice(r *http.Request) bool { return d.Role(r) == RoleFull }

@@ -251,7 +251,7 @@ func TestUserCheckRecoversEveryPersistedPassStep(t *testing.T) {
 				}
 			}
 			if tc.ledgerDone {
-				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 					v.State = todobook.ReviewAccepted
 					return true
 				}); err != nil {

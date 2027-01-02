@@ -121,6 +121,8 @@ TABLE = (
         (("server/*",), ("server-build",)),
         # sdk/go is its own module: its tests run there, not server's build.
         (("sdk/go/*",), ("sdk-go",)),
+        # extensions/imessage is replaced into server/go.mod (rollback reader): rebuild server and run its guards/vet.
+        (("extensions/imessage/*",), ("server-build",)),
         (("android/*",), ("android",)),
         ((".github/*",), ("pr-needs-issue",)),
         # CI's extension-schema job: the conformance test, the sdk bundle test and the Go wire round trip.
@@ -144,7 +146,7 @@ TABLE = (
     # and, for Windows, the changed group (#12894). Each is a job of its own: a vet that runs past its timeout on a cold
     # build cache then cannot turn a contract test's FAIL into the guard job's TIMEOUT.
     (
-        (("server/*", "sdk/go/*"), ("go-guards", "go-vet")),
+        (("server/*", "sdk/go/*", "extensions/imessage/*"), ("go-guards", "go-vet")),
     ),
     # gofmt reads only the changed Go files of the trees CI's Go formatting step covers (#12894).
     (
@@ -247,9 +249,13 @@ TABLE = (
     ),
     # test_gen_tokens.py checks the token sources against the iOS values and the committed Android Tokens.kt (#4209).
     (
-        (("spec/tokens/*", "apple/Shared/Design/*",
+        (("spec/tokens/*", "apple/Shared/Design/*", "apple/Packages/PersonaDesign/*",
           "android/core/designsystem/src/main/kotlin/persona/core/designsystem/Tokens.kt"),
          ("scripts/assets/test_gen_tokens.py",)),
+    ),
+    # A change confined to the design package still needs the app's style rules (#50991).
+    (
+        (("apple/Shared/Design/*", "apple/Packages/PersonaDesign/*"), ("scripts/test/test_apple_design_rules.py",)),
     ),
     # test_gen_icon_meanings.py checks spec/icons against Theme.Icon and the Phosphor glyphs, and PersonaIcons.kt.
     (

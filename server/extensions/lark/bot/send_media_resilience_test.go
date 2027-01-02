@@ -412,3 +412,94 @@ func TestSafeUploadFileNameProperty(t *testing.T) {
 		}
 	})
 }
+
+func TestSendTenantTokenRetryAndPermanentFailFast(t *testing.T) {
+	t.Run("recovers_from_transient_502_99991500_token_error", func(t *testing.T) {
+		var tokenHits, sendHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/open-apis/auth/v3/tenant_access_token/internal":
+				if tokenHits.Add(1) == 1 {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = io.WriteString(w, `{"code":99991500,"msg":"internal error"}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"code":0,"tenant_access_token":"tenant-token","expire":7200}`)
+			case "/open-apis/im/v1/messages":
+				sendHits.Add(1)
+				_, _ = io.WriteString(w, `{"code":0,"data":{"message_id":"om_tok_recovered"}}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		recs := newFakeRecords()
+		client := larkauth.NewClient(srv.Client(), time.Now, larkauth.App{
+			AppID: testAppID, AppSecret: "secret", Open: srv.URL,
+		}, nil)
+		id := &fakeIdentity{owner: testOwnerOpenID, ownerChat: "oc_dm"}
+		s := newService(config{
+			appID: testAppID, domain: srv.URL, contribution: "feishu",
+			platform: client, host: &fakeHost{}, identity: id.read,
+			httpClient: srv.Client(), records: recs, now: time.Now,
+			wait: func(context.Context, time.Duration) error { return nil },
+			logf: func(string, ...any) {},
+		})
+
+		res, err := s.send(context.Background(), sendParams("ref-tok-transient", "hello", ""))
+		if err != nil || res.MessageID != "om_tok_recovered" {
+			t.Fatalf("send = (%+v, %v), want om_tok_recovered", res, err)
+		}
+		if tokenHits.Load() != 2 || sendHits.Load() != 1 {
+			t.Fatalf("tokenHits=%d sendHits=%d, want 2/1", tokenHits.Load(), sendHits.Load())
+		}
+	})
+
+	t.Run("fails_fast_on_permanent_10014_even_on_http_500", func(t *testing.T) {
+		var tokenHits, sendHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/open-apis/auth/v3/tenant_access_token/internal":
+				tokenHits.Add(1)
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, `{"code":10014,"msg":"invalid app secret"}`)
+			case "/open-apis/im/v1/messages":
+				sendHits.Add(1)
+				_, _ = io.WriteString(w, `{"code":0,"data":{"message_id":"om_unexpected"}}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		recs := newFakeRecords()
+		client := larkauth.NewClient(srv.Client(), time.Now, larkauth.App{
+			AppID: testAppID, AppSecret: "secret", Open: srv.URL,
+		}, nil)
+		id := &fakeIdentity{owner: testOwnerOpenID, ownerChat: "oc_dm"}
+		s := newService(config{
+			appID: testAppID, domain: srv.URL, contribution: "feishu",
+			platform: client, host: &fakeHost{}, identity: id.read,
+			httpClient: srv.Client(), records: recs, now: time.Now,
+			wait: func(context.Context, time.Duration) error { return nil },
+			logf: func(string, ...any) {},
+		})
+
+		if _, err := s.send(context.Background(), sendParams("ref-tok-perm", "hello", "")); err == nil {
+			t.Fatal("expected error for permanent 10014 token error")
+		}
+		if tokenHits.Load() != 1 || sendHits.Load() != 0 {
+			t.Fatalf("tokenHits=%d sendHits=%d, want 1/0", tokenHits.Load(), sendHits.Load())
+		}
+		var doc receiptDoc
+		if err := jsonUnmarshal(recs.get(receiptCollection, receiptKeyOf("ref-tok-perm")), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if doc.State != segFailed {
+			t.Fatalf("receipt state = %q, want %q", doc.State, segFailed)
+		}
+	})
+}

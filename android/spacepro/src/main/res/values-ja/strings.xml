@@ -1826,8 +1826,6 @@
     <string name="spacepro_routines_skip_next">次回スキップ</string>
     <string name="spacepro_routines_undo_skip">スキップ解除</string>
     <string name="spacepro_routines_fresh_next">次回は新規会話</string>
-    <string name="spacepro_routines_revoke_grant">事前許可を取消</string>
-    <string name="spacepro_routines_start_grant_badge">事前許可済</string>
     <string name="spacepro_routines_open_run_chat">会話を開く</string>
     <string name="spacepro_routines_next_run_fmt">次回: %1$s</string>
     <string name="spacepro_routines_skip_pending_fmt">スキップ予定: %1$s</string>
@@ -1857,8 +1855,6 @@
     <string name="spacepro_routines_fresh_each_off">毎回新規会話: オフ</string>
     <string name="spacepro_routines_delete_confirm">このルーチンを完全に削除しますか？</string>
     <string name="spacepro_routines_delete_confirm_cta">削除する</string>
-    <string name="spacepro_routines_revoke_grant_confirm">このルーチンの自動開始事前許可を取り消しますか？</string>
-    <string name="spacepro_routines_revoke_grant_confirm_cta">許可を取り消す</string>
     <string name="spacepro_routines_watch_filter_all">すべて (%1$d)</string>
     <string name="spacepro_routines_watch_filter_active">監視中 (%1$d)</string>
     <string name="spacepro_routines_watch_filter_paused">一時停止 (%1$d)</string>
@@ -1888,7 +1884,6 @@
     <string name="spacepro_routines_notice_fresh_armed">次回実行時は新しい会話で開始します。</string>
     <string name="spacepro_routines_notice_skip_set">次回の予定実行をスキップ設定しました。</string>
     <string name="spacepro_routines_notice_skip_cleared">スキップ設定を解除しました。</string>
-    <string name="spacepro_routines_notice_grant_revoked">事前開始許可を取り消しました。</string>
     <string name="spacepro_routines_notice_watch_paused">監視ルールを一時停止しました。</string>
     <string name="spacepro_routines_notice_watch_resumed">監視ルールを再開しました。</string>
     <string name="spacepro_routines_notice_watch_deleted">監視ルールを削除しました。</string>

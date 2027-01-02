@@ -9,9 +9,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -216,143 +218,20 @@ func agyPresenceHeldWith(dir, conversation string, companionOwns func(writtenAt,
 }
 
 // agyWorkEntryLocked returns the registry's turn entry for conversation, creating it. Callers hold b.mu.
-func (b *runtimeRegistry) agyWorkEntryLocked(conversation string) *agy.WorkTurn {
-	if b.agyWork == nil {
-		b.agyWork = map[string]*agy.WorkTurn{}
-	}
-	e := b.agyWork[conversation]
-	if e == nil {
-		e = &agy.WorkTurn{}
-		b.agyWork[conversation] = e
-	}
-	return e
-}
-
-// runtimeSessionWorkingLocked reports whether h currently lists id as working or blocked. Callers hold b.mu (never h.mu).
-func runtimeSessionWorkingLocked(h *runtimeConn, id string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, s := range h.sessions {
-		if s.SessionID == id {
-			return s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked
-		}
-	}
-	return false
-}
 
 // agyWorkBegin records an in-flight driving call to the Antigravity companion for session id; the returned finish func
 // must be called with the call's error (and for session.interrupt, whether the companion reported settled: true).
-func (b *runtimeRegistry) agyWorkBegin(h *runtimeConn, method, id string) func(err error, settled bool) {
-	if b == nil || h == nil || (!agy.MethodWritesTranscript(method) && method != "session.close") {
-		return func(error, bool) {}
-	}
-	if h.agent() != agyAgent {
-		return func(error, bool) {}
-	}
-	conversation, ok := agyConversationID(id)
-	if !ok {
-		return func(error, bool) {}
-	}
-	b.mu.Lock()
-	e := b.agyWorkEntryLocked(conversation)
-	callSeq := e.BeginCall(method)
-	b.mu.Unlock()
-
-	return func(err error, settled bool) {
-		now := agyPresenceNow()
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		e := b.agyWork[conversation]
-		if e == nil {
-			return
-		}
-		e.Finish(method, callSeq, err, settled, h.serial, runtimeSessionWorkingLocked(h, id), now)
-		b.pruneAgyWorkLocked(now)
-	}
-}
 
 // agyWorkDelta records live streaming output from the Antigravity companion's own turn.
-func (b *runtimeRegistry) agyWorkDelta(h *runtimeConn, id string) {
-	if b == nil || h == nil || h.agent() != agyAgent {
-		return
-	}
-	conversation, ok := agyConversationID(id)
-	if !ok {
-		return
-	}
-	now := agyPresenceNow()
-	b.mu.Lock()
-	e := b.agyWorkEntryLocked(conversation)
-	e.MarkDelta(now)
-	b.pruneAgyWorkLocked(now)
-	b.mu.Unlock()
-}
 
 // agyWorkObserveSessionsLocked updates active companion turns from a runtime.sessions list. Callers hold b.mu.
-func (b *runtimeRegistry) agyWorkObserveSessionsLocked(h *runtimeConn, agent string, list []proto.Session, now time.Time) {
-	if agent != agyAgent || len(b.agyWork) == 0 {
-		return
-	}
-	statusByConv := make(map[string]string, len(list))
-	for _, s := range list {
-		if conv, ok := agyConversationID(s.SessionID); ok {
-			statusByConv[conv] = s.Status
-		}
-	}
-	for conv, e := range b.agyWork {
-		if !e.Active || e.OwnerSerial != h.serial {
-			continue
-		}
-		status, listed := statusByConv[conv]
-		e.Observe(status, listed, now, panebind.ExportSettleWindow)
-	}
-	b.pruneAgyWorkLocked(now)
-}
 
 // agyWorkRemoveConnLocked clears active turns owned by a disconnecting companion connection. Callers hold b.mu.
-func (b *runtimeRegistry) agyWorkRemoveConnLocked(h *runtimeConn, now time.Time) {
-	for _, e := range b.agyWork {
-		e.DisconnectOwner(h.serial, now)
-	}
-}
-
-func (b *runtimeRegistry) pruneAgyWorkLocked(now time.Time) {
-	agy.PruneWork(b.agyWork, now, panebind.PresenceActiveWindow, panebind.ExportSettleWindow, maxStarted)
-}
 
 // agyCompanionOwnsWrite reports whether a transcript write at writtenAt is attributable to the companion's own active
 // turn or its settling export window.
-func (b *runtimeRegistry) agyCompanionOwnsWrite(conversation string, writtenAt, now time.Time) bool {
-	if b == nil {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	e := b.agyWork[conversation]
-	if e == nil {
-		return false
-	}
-	return e.OwnsWrite(writtenAt, now, panebind.ExportSettleWindow)
-}
 
 // agyTurnActive reports whether the node currently has an in-flight or unsettled companion driving call for id.
-func (b *runtimeRegistry) agyTurnActive(h *runtimeConn, id string) bool {
-	if b == nil || h == nil || h.agent() != agyAgent {
-		return false
-	}
-	conversation, ok := agyConversationID(id)
-	if !ok {
-		return false
-	}
-	now := agyPresenceNow()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	e := b.agyWork[conversation]
-	if e == nil {
-		return false
-	}
-	return e.IsActive(h.serial, now, panebind.ExportSettleWindow)
-}
 
 // codeAgyInTerminal refuses a call that would drive a conversation an agy in a terminal has open.
 const codeAgyInTerminal = "agy_in_terminal"
@@ -360,10 +239,8 @@ const codeAgyInTerminal = "agy_in_terminal"
 // agyOpenCall is agyOpenIn for a call that drives the session, with open files read afresh.
 func (n *Node) agyOpenCall(method, id string) (pane string, a host.Agent, held bool) {
 	if !panebind.OpenCallNeedsPresence(method, awayReads[method], func() bool {
-		if h, _, _, _ := n.runtimes.belongsGen(id); h != nil {
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			return h.hello.Caps.Archive
+		if h, _, _, _ := n.runtimes.BelongsGen(id); h != nil {
+			return h.Facts().Hello().Caps.Archive
 		}
 		return false
 	}) {
@@ -378,7 +255,7 @@ func (n *Node) agyOpenCall(method, id string) (pane string, a host.Agent, held b
 // agyHeldCall drives the companion's agy-<conversation> while an agy in a terminal has it open (agyOpenIn, #13603): a
 // message or an interrupt goes to the pane running it, or to an agy in a terminal no engine runs that was started with
 // a token the node can read (agyoutside.go); nothing else may drive it from the companion, so the rest is refused.
-func (n *Node) agyHeldCall(ctx context.Context, method, id, pane string, a host.Agent, params json.RawMessage, msg paneMessage) (any, error) {
+func (n *Node) agyHeldCall(ctx context.Context, method, id, pane string, a host.Agent, params json.RawMessage, msg inputwire.Message) (any, error) {
 	if method == "session.send" {
 		if isGuest, isRoom, _, _, _ := n.guests(nil).Resolve(id, ""); isGuest {
 			if isRoom {
@@ -398,7 +275,7 @@ func (n *Node) agyHeldCall(ctx context.Context, method, id, pane string, a host.
 			return res, err
 		}
 	}
-	return nil, refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
+	return nil, sessionexec.Refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
 }
 
 // agyLivePane is a live pane running agy: its session id and agent.
@@ -435,6 +312,6 @@ func (n *Node) agyOpenIn(id string) (pane string, a host.Agent, held bool) {
 		return p.id, p.agent, true
 	}
 	return "", host.Agent{}, agyPresenceHeldWith(n.agyRootFor(conversation), conversation, func(writtenAt, now time.Time) bool {
-		return n.runtimes.agyCompanionOwnsWrite(conversation, writtenAt, now)
+		return n.runtimes.AgyCompanionOwnsWrite(conversation, writtenAt, now)
 	})
 }

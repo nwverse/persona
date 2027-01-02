@@ -1,6 +1,6 @@
 Start a dev Agent (cwd, prompt); returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling/runtime limit permissions; presets only pick launcher/model/effort/speed.
 
-Reuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.
+Reuse the Agent or replace via task_plan `continues`. Similar matches are hints only. Link supervised work by todo_id or one accessible todo_… in the prompt.
 
 {{if .CollaborationRoles}}Choose a worker role handle in `tier`, or omit it to use the default role. Persona tries its ordered fallbacks on the selected computer. Set `model`, `effort` or `speed` only for an explicit user request.{{else}}Pick `runtime`/`channel` (optional model/effort/speed/capability or `tier`); resolves via computer's catalog, refuses mismatches with alternatives.{{end}}
 

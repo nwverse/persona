@@ -325,6 +325,14 @@ func numbered(lines []string) *Dialog {
 		o.Detail = joinWrapped(detail)
 		d.Options = append(d.Options, o)
 	}
+	if question := codexAsyncQuestion(lines); question != nil {
+		describe(d, lines, block[0].i)
+		d.Question, d.Detail = question.Question, ""
+		last := len(d.Options) - 1
+		options := append(d.Options[:last:last], Option{Key: d.Options[last].Key, Label: "Other"})
+		d.Rev = revisionHash(&Dialog{Options: options}, d.Question, "")
+		return d
+	}
 	freeText(d, lines, block[0].i, block[len(block)-1].i)
 	describe(d, lines, block[0].i)
 	return d

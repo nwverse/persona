@@ -3,11 +3,12 @@ package logicalhistory
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
-	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestSubagentWatchClonesParamsPayload(t *testing.T) {

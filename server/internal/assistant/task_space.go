@@ -179,7 +179,7 @@ func (s *Service) withTaskSpaceStart(ctx context.Context, t PlanTask, m Device, 
 	if t.Parent != "" && host == proto.EngineOrca && space.ID == "" {
 		// A lost start reply can be adopted before a session-list notification fills the record.
 		// Only the linked leader's node receipt can establish placement for the first worker.
-		worker, _ := s.todoNow(t.TodoID)
+		worker, _ := s.book().Now(t.TodoID)
 		if leader, _, ok := s.leaderSupervisor(worker); ok && s.canonical(leader.MachineID) == space.Machine {
 			space.ID = s.recordedTaskWorkspace(ctx, space.Machine, leader.SessionID, root)
 		}
@@ -246,13 +246,7 @@ func (s *Service) sessionTaskSpaceRoot(machine, only string) *fleetinventory.Tas
 	if !s.todosLoaded() {
 		return fleetinventory.NewTaskSpaceRoots(s.canonical(machine), only)
 	}
-	return s.todos.spaceRoots(s.canonical(machine), only)
-}
-
-func (b *todoBook) spaceRoots(machine, only string) *fleetinventory.TaskSpaceRoots {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.SpaceRoots(b.todos, machine, only)
+	return s.book().SpaceRoots(s.canonical(machine), only)
 }
 
 // attachTaskSpaceResume carries the recorded placement through the shared call path used by rework and explicit
@@ -371,16 +365,10 @@ func (s *Service) taskSpaceTried(root string) time.Time {
 // taskSpaceMachines are all computers with an Agent under root, including workers on other machines.
 func (s *Service) taskSpaceMachines(root string) map[string]bool {
 	out := map[string]bool{}
-	for _, agent := range s.todos.spaceAgents(root) {
+	for _, agent := range s.book().SpaceAgents(root) {
 		out[s.canonical(agent[0])] = true
 	}
 	return out
-}
-
-func (b *todoBook) spaceAgents(root string) [][2]string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.SpaceAgents(b.todos, root)
 }
 
 // taskSpaceBusy requires every Agent under the top-level task, and anything else live in that workspace, to be gone
@@ -393,7 +381,7 @@ func (s *Service) taskSpaceBusy(root, workspace string, lists map[string][]proto
 			stoppedAt[key] = agent.lastStop
 		}
 	}
-	return todobook.SpaceBusy(s.todos.spaceAgents(root), workspace, lists, stoppedAt, s.canonical)
+	return todobook.SpaceBusy(s.book().SpaceAgents(root), workspace, lists, stoppedAt, s.canonical)
 }
 
 // closeDoneTaskSpaces runs in the same pass that retires done tasks' Agents, so accepted and cancelled tasks share
@@ -420,7 +408,7 @@ nextTask:
 			continue
 		}
 		unlock := s.lockTaskSpace(root)
-		todo, known := s.todoNow(root)
+		todo, known := s.book().Now(root)
 		space, ok := s.taskSpaceOf(ctx, root)
 		if !known || todo.DoneAt == nil || !ok || space.ID == "" || space.ID != recorded.ID {
 			unlock()

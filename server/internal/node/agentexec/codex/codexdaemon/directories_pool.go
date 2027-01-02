@@ -1,7 +1,10 @@
 package codexdaemon
 
 import (
+	"errors"
+	"os"
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -111,5 +114,56 @@ func (n *Registry) removeHomesLocked(shouldRemove func(string) bool) ([]string, 
 		r.retryBook.Forget(id)
 		delete(r.remoteDiags, c.spec.Endpoint)
 	}
+	now := time.Now()
+	for _, h := range homes {
+		r.rememberPrunedHomeLocked(h, now)
+	}
 	return homes, closed
+}
+
+func (r *Registry) rememberPrunedHomeLocked(home string, now time.Time) {
+	if home == "" || home == r.config.LegacyHome {
+		return
+	}
+	if r.prunedHomes == nil {
+		r.prunedHomes = map[string]time.Time{}
+	}
+	r.prunedHomes[home] = now
+}
+
+// pruneGonePrunedHomes drops stale prunedHomes entries above 512 only when their
+// directory is confirmed absent on disk (os.ErrNotExist), so retired homes that still
+// hold rollouts or writer locks on disk are never forgotten.
+func (r *Registry) pruneGonePrunedHomes(now time.Time) {
+	r.mu.Lock()
+	if len(r.prunedHomes) <= 512 {
+		r.mu.Unlock()
+		return
+	}
+	var stale []string
+	for h, at := range r.prunedHomes {
+		if now.Sub(at) > 8*24*time.Hour {
+			stale = append(stale, h)
+		}
+	}
+	r.mu.Unlock()
+	if len(stale) == 0 {
+		return
+	}
+	var gone []string
+	for _, h := range stale {
+		if _, err := os.Stat(h); errors.Is(err, os.ErrNotExist) {
+			gone = append(gone, h)
+		}
+	}
+	if len(gone) == 0 {
+		return
+	}
+	r.mu.Lock()
+	for _, h := range gone {
+		if at, ok := r.prunedHomes[h]; ok && now.Sub(at) > 8*24*time.Hour {
+			delete(r.prunedHomes, h)
+		}
+	}
+	r.mu.Unlock()
 }

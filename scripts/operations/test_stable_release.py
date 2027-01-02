@@ -188,6 +188,27 @@ class StableReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(tag_release.ConfigError, "did not become"):
             self.promote()
 
+    def test_promote_rejects_manifest_missing_plan_supersedes_and_accepts_match(self):
+        pin_sha = "d" * 40
+        pin = f"0.2.0={pin_sha}"
+        self.refs[self.tag] = self.commit
+        self.body = self.notes + "\n\nrelease-pr: 7"
+        self.plan["supersedes"] = [pin]
+        self.plan_path.write_text(json.dumps(self.plan))
+        with self.assertRaisesRegex(release_pr.ReleaseError, "missing required supersedes"):
+            self.promote()
+        self.assertEqual(self.edits, [])
+
+        # Once latest.json carries the plan's supersedes pin, promotion succeeds.
+        manifest_obj = json.loads(self.fixed)
+        manifest_obj["supersedes"] = [{"version": "0.2.0", "commit": pin_sha}]
+        self.manifest.write_text(json.dumps(manifest_obj))
+        self.fixed = self.manifest.read_bytes()
+        self.plan["artifacts"] = [dict(name="latest.json", sha256=hashlib.sha256(self.fixed).hexdigest())]
+        self.plan_path.write_text(json.dumps(self.plan))
+        self.assertTrue(self.promote())
+        self.assertEqual(self.latest, self.tag)
+
 
 if __name__ == "__main__":
     unittest.main()

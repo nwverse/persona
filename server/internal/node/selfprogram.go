@@ -15,14 +15,6 @@ func agentProgram(exe, home, dir string) string {
 	return localpath.AgentProgram(exe, home, dir)
 }
 
-func homeSpelling(p, home string) string {
-	return localpath.HomeSpelling(p, home)
-}
-
-func (n *Node) visiblePath(p string) string {
-	return localpath.VisiblePath(p, n.home)
-}
-
 // selfProgram is this program's file, links followed (exe), and agentProgram's spelling of it (bin) for the data
 // directory dir of home. Tests replace it.
 var selfProgram = func(home, dir string) (exe, bin string, err error) {

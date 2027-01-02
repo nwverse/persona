@@ -28,7 +28,7 @@ func TestRegisteredBotEndpointKeepsAgentScopesAndDeviceRoles(t *testing.T) {
 		{http.MethodPost, extwire.ScopeAgentsControl},
 	} {
 		r := httptest.NewRequest(tc.method, messages, nil)
-		if got := h.scopedDeviceRoute(r); got != tc.scope {
+		if got := httpauth.ScopedDeviceRoute(h.apiMux, r); got != tc.scope {
 			t.Errorf("%s scope %q, want %q", tc.method, got, tc.scope)
 		}
 		if httpauth.Allowed(roleAnswer, tc.method, messages) {

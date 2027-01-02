@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-
 	"context"
 	"encoding/json"
 	"os"
@@ -13,6 +11,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,7 +20,7 @@ import (
 )
 
 func (n *Node) claudeAssistantMCPAndTools(id, cwd string) []string {
-	flags, _ := n.claudeAssistantMCPFlags(id, cwd, "", n.assistantOrigin(id) == originInbox, n.assistantState.mcpMounts.Get(cwd), false)
+	flags, _ := n.claudeAssistantMCPFlags(id, cwd, "", n.assistantOrigin(id) == originInbox, n.processes.MCPMounts(cwd), false)
 	return flags
 }
 
@@ -225,7 +225,7 @@ func TestHerdrResumeCommandUsesSingleMCPRegistration(t *testing.T) {
 	n.dir = filepath.Join(home, ".persona")
 	n.bin = filepath.Join(home, "personad")
 
-	argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude"}, sidA)
+	argv, ok := n.claudeResumeArgv(termherdr.Launch{Launcher: "claude"}, sidA)
 	if !ok {
 		t.Fatal("claudeResumeArgv refused the resume command")
 	}

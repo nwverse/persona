@@ -87,13 +87,7 @@ func (s *uploadService) beginIntoWithPolicy(dir, cwd, name, conflict string, siz
 	if err := ValidateUploadConflict(conflict); err != nil {
 		return "", err
 	}
-	var shown, real string
-	var err error
-	dirCheck := s.host.Writable
-	if allowMigration {
-		dirCheck = s.host.AssistantMigrationWritable
-	}
-	shown, real, err = s.host.UploadWritableDir(dir, cwd, dirCheck)
+	shown, real, err := s.host.UploadDir(dir, cwd, allowMigration)
 	if err != nil {
 		return "", err
 	}
@@ -182,7 +176,7 @@ var agentStartupPaths = []string{
 
 // agentWritable refuses an Agent's transfer target (absolute, clean) that is, is in or holds one of
 // agentStartupPaths.
-func AgentStartupWritable(target, home string, host UploadHost) error {
+func AgentStartupWritable(target, home string, host uploadResolver) error {
 	target = AbsLocal(target)
 	real, err := host.RealPath(target)
 	if err != nil && (!errors.Is(err, fs.ErrNotExist) || real == "") {

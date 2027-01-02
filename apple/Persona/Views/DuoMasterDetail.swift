@@ -94,7 +94,7 @@ struct DuoSplitRowLink<Split: View, Compact: View>: View {
 struct DuoMasterDetail<Selection: Hashable, Master: View, Detail: View, Placeholder: View>: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Binding var selection: Selection?
-    var minSplitWidth: CGFloat = 580
+    var minSplitWidth: CGFloat = DuoSplitChromeLogic.defaultMinSplitWidth
     /// When true (default for top-level split roots), hides the cross-column outer navigation bar while split under
     /// horizontal bars (`!sideBars`) so master chrome stays scoped to the left column. Set false when embedded inside
     /// a pushed Settings detail stack (`IntegrationsView`) that retains its parent navigation bar.
@@ -105,6 +105,9 @@ struct DuoMasterDetail<Selection: Hashable, Master: View, Detail: View, Placehol
     /// Optional handler invoked when a split detail requests dismissal (e.g., item deleted or marked done). Defaults
     /// to clearing `selection`.
     var onDismissDetail: (() -> Void)? = nil
+    /// Optional callback reporting whether master and detail are currently rendered side-by-side (`true`) or collapsed
+    /// into single-stack `.navigationDestination` push navigation (`false`).
+    var onSplitChange: ((Bool) -> Void)? = nil
     @ViewBuilder var master: () -> Master
     @ViewBuilder var detail: (Selection) -> Detail
     @ViewBuilder var placeholder: () -> Placeholder
@@ -114,7 +117,11 @@ struct DuoMasterDetail<Selection: Hashable, Master: View, Detail: View, Placehol
 
     var body: some View {
         WithVerticalBars { sideBars in
-            let isSplit = sizeClass == .regular && containerWidth >= minSplitWidth
+            let isSplit = DuoSplitChromeLogic.isSideBySideSplit(
+                sizeClass: sizeClass,
+                width: containerWidth,
+                minSplitWidth: minSplitWidth
+            )
             let chromeActive = isSplit && ownsSplitChrome && !sideBars
             Group {
                 if isSplit {
@@ -172,6 +179,7 @@ struct DuoMasterDetail<Selection: Hashable, Master: View, Detail: View, Placehol
                 if abs(w - containerWidth) >= 1 { containerWidth = w }
             }
             .onChange(of: isSplit, initial: true) { oldSplit, split in
+                onSplitChange?(split)
                 if split {
                     if selection == nil, let first = firstSelection {
                         autoSelected = first
@@ -393,6 +401,19 @@ struct DuoSplitChromeReader<Content: View>: View {
 
 /// Pure testable state machine for column-scoped split search expansion and detail top-inset reservation.
 nonisolated enum DuoSplitChromeLogic {
+    /// Minimum container width required for `DuoMasterDetail` to render master and detail side-by-side.
+    static let defaultMinSplitWidth: CGFloat = 580
+
+    /// True when `DuoMasterDetail` renders master and detail side-by-side instead of falling back to
+    /// single-stack `.navigationDestination` push navigation.
+    static func isSideBySideSplit(
+        sizeClass: UserInterfaceSizeClass?,
+        width: CGFloat,
+        minSplitWidth: CGFloat = defaultMinSplitWidth
+    ) -> Bool {
+        sizeClass == .regular && width >= minSplitWidth
+    }
+
     /// Toggles the column-scoped search field open/closed, clearing the query when closing.
     static func toggleSearch(isOpen: inout Bool, query: inout String) {
         isOpen.toggle()

@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -38,7 +39,7 @@ type successorRuntimeKey struct{}
 
 // startTaskSuccessor starts a new agent for task t after its stopped agent last, with the user's text as its first
 // message, and links it to t.
-func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Session, text string) (proto.Session, error) {
+func (s *Service) startTaskSuccessor(ctx context.Context, t todobook.Todo, last proto.Session, text string) (proto.Session, error) {
 	m, lookupErr := s.taskDevice(ctx, last.MachineID)
 	if lookupErr != nil {
 		return proto.Session{}, lookupErr
@@ -61,7 +62,7 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 	if err != nil {
 		return proto.Session{}, err
 	}
-	resolved = resolved.FollowReadonlyMode(prev, s.followupReadonlyMode(sctx, t))
+	resolved = resolved.FollowReadonlyMode(prev, "")
 	if err := s.checkReplacement(sctx, confirmed, m, resolved, fit, last.Cwd); err != nil {
 		return proto.Session{}, err
 	}
@@ -70,7 +71,7 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 	ownerOK := s.todoAllowsOwnerContext(sctx, t, planTask)
 	successor := prompts.TaskSuccessor{Previous: agentLabel(last), PreviousID: last.SessionID,
 		LastReply: clip(last.LastText, 2000), Files: prompts.RenderTaskFiles(lang)}
-	prompt := agentdelivery.RenderSuccessorPrompt(agent, text, lang, successor, resolved.PromptOnlyReadonly(), ownerOK, func() string {
+	prompt := agentdelivery.RenderSuccessorPrompt(agent, text, lang, successor, resolved.Capability == "readonly", ownerOK, func() string {
 		return s.todoHandoffDecisionsContext(sctx, t.ID)
 	})
 	prompt = s.withRoleInstruction(sctx, agent, prompt, pick)
@@ -87,7 +88,7 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 		dispatchAllowAll(sctx, s, m, cmp.Or(resolved.LegacyLauncher, last.Launcher), params)
 	})
 	c, err := s.startResolved(agentdelivery.ForSuccessor(sctx), resolved, params, launchCustodyMeta{
-		ParentKind: db.CustodyParentConversation, ParentSession: supervisorOf(t), Origin: "task_successor", TodoID: t.ID, confirmed: confirmed,
+		ParentKind: db.CustodyParentConversation, ParentSession: todobook.SupervisorOf(t), Origin: "task_successor", TodoID: t.ID, confirmed: confirmed,
 	})
 	if err != nil {
 		if agentdelivery.StartUnsure(sctx, err, sendUnknown(err)) {

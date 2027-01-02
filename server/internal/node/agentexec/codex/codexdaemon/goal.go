@@ -8,16 +8,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/transcript"
-
-	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-
 	"github.com/nwverse/persona/server/internal/node/sessionexec/goalpause"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Goal parking used to infer waiting from rollout reports and poll the manager every few seconds.
@@ -123,7 +120,7 @@ func (n goalAttempt) checkCodexGoalWakeInput(ctx context.Context, id string) err
 // the typed Codex error and the shared goal-pause text rules.
 func (r *Registry) codexGoalErrorCode(err error) assistantwire.GoalSyncErrorCode {
 	return codexhome.GoalErrorCode(err, codexhome.NewGoalErrorPorts(
-		func(e error) bool { return errors.Is(e, termherdr.ErrTerminalFinished) },
+		func(e error) bool { return errors.Is(e, host.ErrTerminalFinished) },
 		r.wireFactory.Rejection,
 		goalpause.TextCode,
 	))

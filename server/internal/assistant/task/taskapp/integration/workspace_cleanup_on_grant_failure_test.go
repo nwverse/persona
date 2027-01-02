@@ -14,7 +14,12 @@ import (
 
 func newGrantScopeEnv(t *testing.T, title string) (*readonlyGrantEnv, string, *assistantwire.TodoExecutionPermission, *db.TodoDecisionRow) {
 	t.Helper()
-	e := newReadonlyGrantEnv(t)
+	return newGrantScopeEnvWith(t, title, nil)
+}
+
+func newGrantScopeEnvWith(t *testing.T, title string, configure func(*noReportChannelDevices, *readonlyFollowupHub)) (*readonlyGrantEnv, string, *assistantwire.TodoExecutionPermission, *db.TodoDecisionRow) {
+	t.Helper()
+	e := newReadonlyGrantEnvWith(t, configure)
 	e.setRoles(t)
 	todoID, sessionID := dispatchReadonlyTask(t, e.svc, e.hub.noReportChannelHub, title, "", map[string]any{"tier": "@review"})
 	e.markReadonlyAgentDone(t, sessionID)
@@ -66,6 +71,11 @@ func makeLegacyGrant(e *readonlyGrantEnv, t *testing.T, todoID, resetMode string
 
 func startLegacyNewWorkspaceContinuation(t *testing.T, e *readonlyGrantEnv, todoID, grantID string, hook func()) string {
 	t.Helper()
+	return startNewWorkspaceContinuationOn(t, e, todoID, grantID, "box", hook)
+}
+
+func startNewWorkspaceContinuationOn(t *testing.T, e *readonlyGrantEnv, todoID, grantID, machine string, hook func()) string {
+	t.Helper()
 	if _, err := runToolJSON(t, e.svc, "conv1", "task_scope", map[string]any{
 		"todo_id": todoID, "work_mode": "execute", "decision_id": grantID,
 		"change": "Apply the approved fix.", "why": "Owner authorized the repair.",
@@ -74,7 +84,7 @@ func startLegacyNewWorkspaceContinuation(t *testing.T, e *readonlyGrantEnv, todo
 	}
 	planOut, err := runToolJSON(t, e.svc, "conv1", "task_plan", map[string]any{"tasks": []map[string]any{{
 		"title": "Apply approved worktree fix", "prompt": "Apply the approved fix and verify it.", "role": "worker",
-		"tier": "dev", "machine": "box", "cwd": "/code/app", "workspace": map[string]any{"new": map[string]string{"branch": "fix/cleanup"}},
+		"tier": "dev", "machine": machine, "cwd": "/code/app", "workspace": map[string]any{"new": map[string]string{"branch": "fix/cleanup"}},
 		"continues": todoID, "continues_why": "Owner approved writable execution after the review.",
 		"done_when": []string{"Fix verified"}, "user_requested": false, "owner_step": "irreversible",
 	}}})

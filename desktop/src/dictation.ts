@@ -100,6 +100,12 @@ export class DesktopDictation {
         this.send({ type: "error", code: "failed" });
       }
     };
+    const failOnError = () => {
+      if (this.child !== child) return;
+      this.clear(child);
+      this.killNow(child, exited);
+      this.send({ type: "error", code: "failed" });
+    };
     rl.on("line", line => {
       if (this.child !== child || line.length > 100_000) return;
       const event = parseEvent(line);
@@ -113,16 +119,12 @@ export class DesktopDictation {
       }
       this.send(event);
     });
+    rl.on("error", failOnError);
     rl.on("close", () => {
       stdoutClosed = true;
       if (exited) finishOnExit();
     });
-    child.on("error", () => {
-      if (this.child !== child) return;
-      this.clear(child);
-      this.killNow(child, exited);
-      this.send({ type: "error", code: "failed" });
-    });
+    child.on("error", failOnError);
     child.on("close", code => {
       if (this.child !== child) return;
       exited = true;

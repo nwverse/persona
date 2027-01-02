@@ -51,6 +51,7 @@ type RecentWorkerCandidate struct {
 }
 
 type ParentPreview struct {
+	LaunchHint       string                  `json:"launch_hint,omitempty"`
 	TaskNumber       int                     `json:"task_number"`
 	PartOf           wireids.TodoID          `json:"part_of,omitempty"`
 	ConfirmParent    bool                    `json:"confirm_parent"`

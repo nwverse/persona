@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -462,15 +463,12 @@ func TestSameOwnerInternalAgentSendStillGatesIsolatedAndExternalBoundaries(t *te
 		worker := proto.Session{SessionID: "worker-health-origin", Cwd: "/code/app", Status: proto.StatusIdle, StartedByPersona: true}
 		e.sessions("mac", worker)
 		e.f.setSessions("mac", worker)
-		e.s.todos.mu.Lock()
-		e.s.todos.loaded = true
-		e.s.todos.todos["todo_from_health"] = &Todo{
+		seedTodoMap(e.s, map[string]*todobook.Todo{"todo_from_health": &todobook.Todo{
 			ID: "todo_from_health", Title: "Health data script", Origin: "health-origin",
-			Supervision: &Supervision{Supervisor: "lead1"},
-			Agents:      []TodoAgent{{MachineID: "mac", SessionID: worker.SessionID}},
-		}
-		e.s.todos.activeBySession[[2]string{"mac", worker.SessionID}] = "todo_from_health"
-		e.s.todos.mu.Unlock()
+			Supervision: &todobook.Supervision{Supervisor: "lead1"},
+			Agents:      []todobook.TodoAgent{{MachineID: "mac", SessionID: worker.SessionID}},
+		}})
+		bookSetActiveSession(e.s, "mac", worker.SessionID, "todo_from_health")
 
 		if e.s.outboundGate().WorkspaceSend(t.Context(), "server", "lead1", "mac", worker.SessionID) {
 			t.Fatal("worker linked to Health-originated task must not bypass the outbound gate via WorkspaceSend")

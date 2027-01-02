@@ -67,14 +67,20 @@ class WebFile:
 
     def __init__(self, path, text):
         self.path = path
+        self._text = text
         self.test = bool(_WEB_TEST.search(path))
         refs = [match.group(0) for match in _RELATIVE.finditer(text)
-                if match.start() and text[match.start() - 1] in "\"'`"]
-        refs += ["/".join(_ELEMENT.findall(match.group(0))) for match in _JOINED.finditer(text)]
+                if match.start() and text[match.start() - 1] in "\"'`"] if "./" in text else []
+        if '".."' in text or "'..'" in text:
+            refs += ["/".join(_ELEMENT.findall(match.group(0))) for match in _JOINED.finditer(text)]
         self.fs = "readFileSync" in text or (any(end in text for end in _FS_ENDINGS) and bool(_FS_IMPORT.search(text)))
         self.vite = "import.meta.glob" in text or any("?" in ref for ref in refs)
         self.build = any(f"{quote}{name}{quote}" in text for name in _VITE_API for quote in "\"'")
-        base = posixpath.dirname(path)
+        self._base = posixpath.dirname(path)
+        self.named = self._resolve_refs(refs)
+
+    def _resolve_refs(self, refs):
+        base = self._base
         named = set()
         for ref in refs:
             ref = ref.split("?")[0]  # a Vite query (?raw) is not part of the file
@@ -82,23 +88,20 @@ class WebFile:
             if target in (".", "..") or target.startswith("../"):
                 continue  # the repository root, or outside the repository
             named.add(target + "/" if ref.endswith("/") else target)
-        self.named = sorted(named)
+        return sorted(named)
+
+    @cached_property
+    def value_named(self):
         # Value-only references (excluding erased TypeScript `import type` / `export type` statements), used by _setup_reach.
-        if _TYPE_ONLY_IMPORT.search(text):
-            value_text = _TYPE_ONLY_IMPORT.sub("", text)
-            value_refs = [match.group(0) for match in _RELATIVE.finditer(value_text)
-                          if match.start() and value_text[match.start() - 1] in "\"'`"]
+        text = self._text
+        if "type" not in text or not _TYPE_ONLY_IMPORT.search(text):
+            return self.named
+        value_text = _TYPE_ONLY_IMPORT.sub("", text)
+        value_refs = [match.group(0) for match in _RELATIVE.finditer(value_text)
+                      if match.start() and value_text[match.start() - 1] in "\"'`"] if "./" in value_text else []
+        if '".."' in value_text or "'..'" in value_text:
             value_refs += ["/".join(_ELEMENT.findall(match.group(0))) for match in _JOINED.finditer(value_text)]
-            value_named = set()
-            for ref in value_refs:
-                ref = ref.split("?")[0]
-                target = posixpath.normpath(posixpath.join(base, ref))
-                if target in (".", "..") or target.startswith("../"):
-                    continue
-                value_named.add(target + "/" if ref.endswith("/") else target)
-            self.value_named = sorted(value_named)
-        else:
-            self.value_named = self.named
+        return self._resolve_refs(value_refs)
 
 
 def _web_files(root):
@@ -363,14 +366,14 @@ def mock_domain_inputs(root=ROOT):
 
 
 _BASE_FILTERS = {
-    "server": ["server/**", "sdk/go/**", "sdk/ts/src/**", "schema/**", "spec/**", "integrations/**", "docs/assistant/prompts.md", "docs/protocol/**", "scripts/test/server_test_env.py", "scripts/test/go_trimpath.sh", "scripts/ci/*server*", "scripts/ci/postgres.py", "scripts/ci/gofmt.py", ".github/workflows/server-test.yml"] + SERVER_CLIENT_INPUTS,
+    "server": ["server/**", "extensions/imessage/**", "sdk/go/**", "sdk/ts/src/**", "schema/**", "spec/**", "integrations/**", "docs/assistant/prompts.md", "docs/protocol/**", "scripts/test/server_test_env.py", "scripts/test/go_trimpath.sh", "scripts/ci/*server*", "scripts/ci/postgres.py", "scripts/ci/gofmt.py", ".github/workflows/server-test.yml"] + SERVER_CLIENT_INPUTS,
     # The files outside web/ that web/src and its tests read are derived lazily via web_inputs().
     "web": ["web/**", "scripts/ci/web.sh", ".github/workflows/web-test.yml"],
     "android": ["android/**", "native/app-core/**", "schema/**", "spec/**", "scripts/app/*android*", "scripts/ci/*android*", ".github/workflows/android-test.yml"],
     "apple": ["apple/**", "native/app-core/**", "schema/**", "spec/**", "scripts/app/sim-boot.sh", "scripts/i18n/**", "scripts/ci/apple*", "scripts/test/isolation-lint*", "scripts/test/isolation-lint/**", "scripts/test/apple_isolation_baseline.json", "scripts/test/test_apple_no_callkit.py", "scripts/release/check_no_callkit.py", ".github/workflows/apple-test.yml"],
     "core": ["native/app-core/**", "spec/fixtures/continuity/**", "spec/fixtures/sync-driver/**", "android/core/rustcore/src/main/kotlin/**", "apple/Packages/PersonaCore/**", "harmony/entry/src/main/ets/core/rustcore/**", "harmony/entry/src/main/ets/core/PersonaCore.ts",
                    "harmony/entry/src/main/cpp/types/libpersona_core/**", "harmony/tests/rustcore-*.test.mjs", "harmony/tests/core-host/**",
-                   "scripts/ci/core.sh", ".github/workflows/core-test.yml"],
+                   "scripts/ci/core.sh", "scripts/ci/trim-cargo-cache.py", ".github/workflows/core-test.yml"],
     "runtimes": ["integrations/**", "sdk/ts/**", "schema/**", "spec/**", "scripts/ci/runtimes.sh", "scripts/ci/opencode-contract.mjs", "scripts/ci/node-test-shard-hook.mjs", ".github/workflows/runtimes-test.yml"],
     # The lane builds and loads the web client, drives the synthetic hub and compiles the shared bridge type. The hub
     # loads every module of mock_domains.DOMAINS as it starts.
@@ -379,7 +382,7 @@ _BASE_FILTERS = {
                   # web/scripts/build-pake.mjs compiles these Go sources into the sign-in WebAssembly.
                   "server/cmd/password-wasm/**", "server/internal/passwordpake/**", "server/go.mod", "server/go.sum", "scripts/ci/desktop*.sh", ".github/workflows/desktop-test.yml"],
     "scripts": ["**"],
-    "image": ["Dockerfile", ".dockerignore", "deploy/docker/**", "server/**", "sdk/go/**", "web/**", "integrations/**", "schema/extension/**", "spec/fixtures/**", "scripts/ci/hub-image.sh", ".github/workflows/release.yml", ".github/workflows/hub-image.yml"],
+    "image": ["Dockerfile", ".dockerignore", "deploy/docker/**", "server/**", "extensions/imessage/**", "sdk/go/**", "web/**", "integrations/**", "schema/extension/**", "spec/fixtures/**", "scripts/ci/hub-image.sh", ".github/workflows/release.yml", ".github/workflows/hub-image.yml"],
 }
 
 

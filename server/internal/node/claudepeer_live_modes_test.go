@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/tmux"
 )
 
@@ -80,7 +82,7 @@ func sendLivePeer(t *testing.T, c livePeerCase) (string, error) {
 		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		n.hosts.Set(append(n.hosts.All(), newTmuxHostWithClient(tmux.Client{Bin: bin}))...)
+		n.hosts.Set(append(n.hosts.All(), termhost.NewTmuxHost(tmux.Client{Bin: bin}))...)
 		entrypoint = "cli"
 		extra = map[string]any{"tmux": "orc:@11.%11"}
 	}
@@ -136,7 +138,7 @@ func checkLivePeer(t *testing.T, head string, err error, wantHead, wantCode stri
 		if err != nil {
 			t.Errorf("receiver did not take the message: %v (code %q)", err, refusalCode(err))
 		}
-	} else if err == nil || refusalCode(err) != wantCode || !maybeDelivered(err) {
+	} else if err == nil || refusalCode(err) != wantCode || !sessionexec.MaybeDelivered(err) {
 		t.Errorf("send outcome = %v (code %q), want delivered-unknown %q", err, refusalCode(err), wantCode)
 	}
 }

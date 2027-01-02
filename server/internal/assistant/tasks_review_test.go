@@ -52,7 +52,7 @@ func TestTaskReceiptReview(t *testing.T) {
 			}
 			agentTurn(s, f, proto.StatusWorking, "", 0)
 			if !c.ordinary {
-				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 					v.State = c.state
 					return true
 				}); err != nil {
@@ -150,14 +150,12 @@ func TestTaskReceiptReviewUsesLatestTodo(t *testing.T) {
 					return
 				}
 				// The task changes while its receipt summary is being read, before any judgment.
-				s.todos.mu.Lock()
 				if state == "completed" {
 					now := time.Now()
-					s.todos.todos[todo.ID].DoneAt = &now
+					bookEditRow(s, todo.ID, func(t *todobook.Todo) { t.DoneAt = &now })
 				} else {
-					s.todos.todos[todo.ID].Supervision.State = state
+					bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.State = state })
 				}
-				s.todos.mu.Unlock()
 				changed = true
 			}})
 			agentTurn(s, f, proto.StatusDone, "Work checked.", 0)

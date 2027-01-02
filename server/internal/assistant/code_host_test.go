@@ -18,7 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
 
-func codeHostReviewService(t *testing.T, p *mergeRequestProvider, pr string) (*Service, Todo) {
+func codeHostReviewService(t *testing.T, p *mergeRequestProvider, pr string) (*Service, todobook.Todo) {
 	t.Helper()
 	s, _, todo := newSupervisedService(t)
 	s.deploy.forge = &fakeForge{} // GitHub must not be asked about another host
@@ -208,7 +208,7 @@ func TestAcceptedReadsNodeAdapterDelivery(t *testing.T) {
 
 			reply, err := acceptReview(s, todo.ID, map[string]any{
 				"note":   "Review the delivery.",
-				"checks": []ReviewCheck{{Criterion: "The fix is merged and running.", Met: true, Evidence: "Checked the review."}},
+				"checks": []todobook.ReviewCheck{{Criterion: "The fix is merged and running.", Met: true, Evidence: "Checked the review."}},
 			})
 			if tc.blocked {
 				if err == nil || !strings.Contains(err.Error(), adapterTaskLink) || todoNow(s, todo.ID).DoneAt != nil {

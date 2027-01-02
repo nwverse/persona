@@ -59,7 +59,7 @@ func bootPGUrgent(t *testing.T, database *db.DB, loc *time.Location) (*Component
 	_, inner := newProactiveTestEnv(t)
 	inner.FakeBase.SetLocation(loc)
 	h := &pgTestHost{proactiveTestHost: inner, database: database}
-	return New(h), h
+	return New(h, WithRinger(func() CallRinger { return h.ringer })), h
 }
 
 func seedUrgentPGSettings(t *testing.T, database *db.DB, mut func(*CallSettings)) {
@@ -371,7 +371,7 @@ func bootPGFlaky(t *testing.T, database *db.DB) (*Component, *pgFlakyHost) {
 	t.Helper()
 	_, inner := newProactiveTestEnv(t)
 	h := &pgFlakyHost{proactiveTestHost: inner, store: &pgFlakyStore{DB: database}}
-	return New(h), h
+	return New(h, WithRinger(func() CallRinger { return h.ringer })), h
 }
 
 func pendingKeys(t *testing.T, c *Component) []string {
@@ -937,7 +937,7 @@ func TestPGOwnerPutReplacesInvalidStoredSettings(t *testing.T) {
 			}
 			_, inner := newProactiveTestEnv(t)
 			store := &pgRacingStore{DB: database, raced: tc.stored}
-			c := New(&pgRacingHost{proactiveTestHost: inner, store: store})
+			c := New(&pgRacingHost{proactiveTestHost: inner, store: store}, WithRinger(func() CallRinger { return inner.ringer }))
 			if c.On(ctx) {
 				t.Fatal("setup: invalid stored settings should read as off")
 			}

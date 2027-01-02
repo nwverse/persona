@@ -370,6 +370,8 @@
   "kanban_nesting_switch_to_auto": "親タスク別に集約中。クリックして単一の親タスク列を自動展開",
   "kanban_umbrella_open_label": "親タスク「{title}」を開く（{done}/{total}）",
   "okr_section_heading": "方向の目標",
+  "okr_overview_heading": "方向全体の目標",
+  "okr_overview_legacy_hint": "この方向の旧データに変更がありました。",
   "okr_not_enabled": "この方向の OKR はまだ有効になっていません。",
   "okr_closed": "この方向の OKR はオフになっています。",
   "okr_load_error": "方向の目標を読み込めませんでした。",

@@ -63,19 +63,31 @@ func (o *Outcome) Logf(logf func(string, ...any)) {
 		o.recordingID, o.fromSample, o.bodyBytes, o.heldSpans, o.status, o.code, until)
 }
 
-// WriteJSON writes the unchanged held spans plus the authoritative staging deadline.
+// WriteJSON writes the unchanged held spans plus the authoritative staging deadline when the host supplied one.
 func (o *Outcome) WriteJSON(w http.ResponseWriter, held [][2]float64) {
 	o.heldSpans = len(held)
+	body := map[string]any{"held": held}
+	if !o.until.IsZero() {
+		body["audio_until"] = o.until.UTC().Format(time.RFC3339Nano)
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"held":        held,
-		"audio_until": o.until.UTC().Format(time.RFC3339Nano),
-	})
+	_ = json.NewEncoder(w).Encode(body)
 }
 
 type statusWriter struct {
 	http.ResponseWriter
 	outcome *Outcome
+}
+
+func (w *statusWriter) WriteHeader(status int) {
+	w.outcome.status = status
+	w.ResponseWriter.WriteHeader(status)
+}
+
+// NoteErrorCode records the stable API error code without inspecting or logging the response message.
+func (w *statusWriter) NoteErrorCode(status int, code string) {
+	w.outcome.status = status
+	w.outcome.code = code
 }
 
 func (w *statusWriter) NoteError(status int, body map[string]any) {

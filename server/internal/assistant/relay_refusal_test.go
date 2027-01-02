@@ -7,14 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/testkit"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/testkit"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
@@ -439,7 +440,7 @@ func TestDirectRefusalForGoodEndsByKind(t *testing.T) {
 		f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, side1)
 		refuseSendsTo(f, "side1", refusal)
 		tries, main := relayTries(f, "side1"), f.sentTo("conv1")
-		if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+		if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 			v.State = todobook.ReviewPending
 			return true
 		}); err != nil {

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Edges of the Inbox Back rules beyond `InboxBackNavigationTests`: an unpaired app (no current hub) and an unknown main
 /// conversation must both keep the old destinations. A waiting card pushes only onto its own hub's stack, unchanged.

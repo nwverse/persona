@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"io"
 	"log"
 	"os"
@@ -19,8 +18,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -289,7 +291,7 @@ func daemonNode(t *testing.T, c *herdr.Client, d *liveDaemon) (*Node, *liveHub) 
 			}
 		}
 	}()
-	go n.watchCodexCards(ctx)
+	go n.codexQuestions().Watch(ctx)
 	return n, hub
 }
 
@@ -339,7 +341,7 @@ func (dc *daemonCases) approval(n int, host string) (proto.Interaction, error) {
 // overlayGone: the TUI no longer shows an approval or a question overlay (it got serverRequest/resolved).
 func (dc *daemonCases) overlayGone(d time.Duration) error {
 	return dc.lc.until(d, "the TUI's dialog to close", func() bool {
-		s, _ := dc.lc.n.codexScreen(bg, dc.lc.pane)
+		s, _ := dc.lc.n.composer().Screen(bg, dc.lc.pane)
 		return s.Approval == nil && s.Question == nil
 	})
 }
@@ -357,7 +359,7 @@ func (dc *daemonCases) caseAsync(n int) error {
 		return err
 	}
 	off := lc.size()
-	if err := lc.n.codexAnswer(bg, lc.id, c.ix.ID, answer(c, "Plum")); err != nil {
+	if err := lc.n.codexAnswer(bg, lc.id, c.Interaction.ID, answer(c, "Plum")); err != nil {
 		return fmt.Errorf("answer: %w", err)
 	}
 	if err := lc.rolloutAfter(off, 20*time.Second, "send_user_message_question_reply", "Plum"); err != nil {
@@ -371,7 +373,7 @@ func (dc *daemonCases) caseSend(n int) error {
 	lc := dc.lc
 	off := lc.size()
 	word := fmt.Sprintf("pong%d", n)
-	if err := lc.n.send(bg, lc.id, "Reply with the single word: "+word, nil, sendOpts{}); err != nil {
+	if err := lc.n.sender().Send(bg, lc.id, "Reply with the single word: "+word, nil, inputwire.SendOptions{}); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
 	if err := lc.rolloutAfter(off, 20*time.Second, "UserMessage", word); err != nil {
@@ -394,7 +396,7 @@ func (dc *daemonCases) caseDraft(n int) error {
 	time.Sleep(500 * time.Millisecond)
 	off := lc.size()
 	word := fmt.Sprintf("draftpong%d", n)
-	if err := lc.n.send(bg, lc.id, "Reply with the single word: "+word, nil, sendOpts{}); err != nil {
+	if err := lc.n.sender().Send(bg, lc.id, "Reply with the single word: "+word, nil, inputwire.SendOptions{}); err != nil {
 		return fmt.Errorf("send: %w", err)
 	}
 	if err := lc.rolloutAfter(off, 20*time.Second, "UserMessage", word); err != nil {
@@ -403,7 +405,7 @@ func (dc *daemonCases) caseDraft(n int) error {
 	if err := lc.idle(90 * time.Second); err != nil {
 		return err
 	}
-	if s, _ := lc.n.codexScreen(bg, lc.pane); s.Draft != draft {
+	if s, _ := lc.n.composer().Screen(bg, lc.pane); s.Draft != draft {
 		return fmt.Errorf("the draft became %q", s.Draft)
 	}
 	if err := lc.rolloutAfter(off, time.Second, "UserMessage", draft); err == nil {
@@ -558,7 +560,7 @@ func (dc *daemonCases) caseComputerFirst(n int) error {
 		return err
 	}
 	if err := lc.until(10*time.Second, "the TUI's approval", func() bool {
-		s, _ := lc.n.codexScreen(bg, lc.pane)
+		s, _ := lc.n.composer().Screen(bg, lc.pane)
 		return s.Approval != nil
 	}); err != nil {
 		return err
@@ -583,7 +585,7 @@ func (dc *daemonCases) casePhoneFirst(n int) error {
 		return err
 	}
 	if err := lc.until(10*time.Second, "the TUI's approval", func() bool {
-		s, _ := lc.n.codexScreen(bg, lc.pane)
+		s, _ := lc.n.composer().Screen(bg, lc.pane)
 		return s.Approval != nil
 	}); err != nil {
 		return err
@@ -608,7 +610,7 @@ func (dc *daemonCases) caseBoth(n int) error {
 		return err
 	}
 	if err := lc.until(10*time.Second, "the TUI's approval", func() bool {
-		s, _ := lc.n.codexScreen(bg, lc.pane)
+		s, _ := lc.n.composer().Screen(bg, lc.pane)
 		return s.Approval != nil
 	}); err != nil {
 		return err
@@ -631,7 +633,7 @@ func (dc *daemonCases) caseBoth(n int) error {
 // ranOnce: the approved command's output (a tool call's output line with the HTTP status) is in the rollout after
 // off exactly once.
 func (dc *daemonCases) ranOnce(off int64, host string) error {
-	b, err := os.ReadFile(dc.lc.n.codexPath(dc.lc.id))
+	b, err := os.ReadFile(dc.lc.n.identityReader().Path(dc.lc.id))
 	if err != nil || int64(len(b)) < off {
 		return fmt.Errorf("rollout: %v", err)
 	}

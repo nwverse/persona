@@ -51,6 +51,9 @@ func HandleReport(ctx context.Context, h PersonalHost, machine, session, kind, h
 		}
 		return ReportOutcome{}
 	}
+	if kind == upReportDone && !parallelStageOf(p) && len(withheldPasses(p)) > 0 || kind == upReportDone && passWithheld(p) {
+		return ReportOutcome{Handled: true, Refused: true, Note: "Collaboration pipeline: this stage already has a pass that does not count, and the supervisor has it. Your opinion is kept; do not send it again, and leave the checkout as it is."}
+	}
 	receiptEscalated := p.State == assistantwire.RolePipelineNeedsUser && p.ReceiptNudge != nil && p.ReceiptNudge.Escalated &&
 		p.ReceiptNudge.StageIndex == p.Current && p.ReceiptNudge.Round == p.ReworkRounds+1
 	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework && !receiptEscalated {
@@ -95,6 +98,9 @@ func HandleReport(ctx context.Context, h PersonalHost, machine, session, kind, h
 		},
 		func(p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error) {
 			return h.Save(ctx, p, expected, now)
+		},
+		func(p *assistantwire.RolePipeline) *assistantwire.RolePipelineCheckout {
+			return readCheckout(ctx, h, p, now)
 		}, in, expected, now)
 	if err != nil {
 		return ReportOutcome{Note: "Collaboration pipeline: receipt not accepted: " + err.Error(), Handled: true, Refused: true}

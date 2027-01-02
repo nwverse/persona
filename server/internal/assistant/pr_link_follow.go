@@ -24,7 +24,7 @@ func (s *Service) followLinkedDeliveryPRs(ctx context.Context, now time.Time) {
 	if _, ok := s.store().(todoRepositoryStore); !ok {
 		return
 	}
-	for _, t := range s.todos.linkedPRTasks(now) {
+	for _, t := range s.book().LinkedPRTasks(now) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -72,7 +72,7 @@ func (s *Service) linkReadDue(id string, now time.Time) bool {
 // status sweep reads them.
 func (s *Service) followStagePRs(ctx context.Context, id string, urls []string) {
 	s.stages().FollowPRs(ctx, id, urls, func(st stages.TodoStage) {
-		s.todos.setFollowedPRs(id, st)
+		s.book().SetFollowedPRs(id, st)
 		s.todosChanged(ctx)
 	})
 }
@@ -80,7 +80,7 @@ func (s *Service) followStagePRs(ctx context.Context, id string, urls []string) 
 // closedPRSuccessors names the other PRs in task t's repository links, whatever their role, when its PR closed
 // unmerged: one of them may continue it (a maintainer's follow-up PR), which the supervisor tells apart from abandoned
 // work. Merged ones come first, marked so. "" when there are none or the links cannot be read.
-func (s *Service) closedPRSuccessors(ctx context.Context, t Todo, closed string) string {
+func (s *Service) closedPRSuccessors(ctx context.Context, t todobook.Todo, closed string) string {
 	if _, ok := s.store().(todoRepositoryStore); !ok {
 		return ""
 	}
@@ -113,7 +113,7 @@ func (s *Service) closedPRSuccessors(ctx context.Context, t Todo, closed string)
 
 // mergedDeliveryPR is a delivery PR of task id observed merged, "" when none is.
 func (s *Service) mergedDeliveryPR(ctx context.Context, id string) string {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok {
 		return ""
 	}

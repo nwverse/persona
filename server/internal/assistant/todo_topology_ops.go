@@ -145,13 +145,13 @@ func (s *Service) splitTodo(ctx context.Context, sourceID string, in todoSplitRe
 		MovedBlockers: len(blockerMoves),
 	}
 	_, err = s.writeTodoTopology(ctx, reads, nil, func(w *todoTopologyWrite) error {
-		source, ok := s.todos.resident(sourceID)
+		source, ok := s.book().Resident(sourceID)
 		if !ok {
 			return db.ErrTodoNotFound
 		}
 		found := 0
 		for i, id := range childIDs {
-			if cur, ok := s.todos.resident(id); ok {
+			if cur, ok := s.book().Resident(id); ok {
 				if cur.PartOf != sourceID || cur.SplitFrom != "" && cur.SplitFrom != sourceID {
 					return topology.NewConflict(i18n.Err("assistant-todos.split_children_changed"))
 				}
@@ -176,7 +176,7 @@ func (s *Service) splitTodo(ctx context.Context, sourceID string, in todoSplitRe
 		rows := make([]db.TodoRow, len(children))
 		for i, c := range children {
 			for _, depID := range c.After {
-				dep, exists := s.todos.resident(depID)
+				dep, exists := s.book().Resident(depID)
 				if !exists || dep.PartOf != source.ID {
 					return topologyBadRequestError{err: fmt.Errorf("child %d: after todo %q must be a sibling child of %q", i, depID, source.ID)}
 				}
@@ -289,20 +289,20 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 
 	s.fleet.list.LoadSeen(ctx, activityHost{s})
 	_ = s.loadTaskActivity(ctx)
-	var cancelChecked, staleChecked []TodoAgent
+	var cancelChecked, staleChecked []todobook.TodoAgent
 	var cancelGone, staleGone bool
-	if pre, ok := s.todoNow(sourceID); ok && pre.DoneAt == nil {
+	if pre, ok := s.book().Now(sourceID); ok && pre.DoneAt == nil {
 		cancelChecked, cancelGone = s.checkStaleInvestigationCancelWorkers(ctx, pre)
 		staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, pre)
 	}
-	var source, target Todo
+	var source, target todobook.Todo
 	var replay bool
 	result := empty
 	result.TargetID, result.SourceID = assistantwire.TaskID(targetID), assistantwire.TaskID(sourceID)
 	prepare := func() error {
 		var haveSource, haveTarget bool
-		source, haveSource = s.todos.resident(sourceID)
-		target, haveTarget = s.todos.resident(targetID)
+		source, haveSource = s.book().Resident(sourceID)
+		target, haveTarget = s.book().Resident(targetID)
 		if !haveSource || !haveTarget {
 			return db.ErrTodoNotFound
 		}
@@ -377,8 +377,8 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 		var command topology.RelationCommand
 		command.Merge(sourceID, targetID)
 		for _, id := range children {
-			cur, _ := s.todos.resident(id)
-			command.Edit(todoRowOf(cur), db.TodoEdit{PartOf: &targetID})
+			cur, _ := s.book().Resident(id)
+			command.Edit(todobook.RowFromTodo(cur), db.TodoEdit{PartOf: &targetID})
 		}
 		result.TransferredBlockers, err = command.PlanMergeEdges(ctx, w.blockers(), incoming)
 		if err != nil {
@@ -400,14 +400,8 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 }
 
 func (s *Service) todoHierarchy() topology.Hierarchy {
-	parents := s.todos.partOfParents()
+	parents := s.book().PartOfParents()
 	return topology.NewHierarchy(parents)
-}
-
-func (b *todoBook) partOfParents() map[string]string {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.PartOfParents(b.todos)
 }
 
 func (w *todoTopologyWrite) incoming(ctx context.Context, source string) ([]db.TodoBlockerRow, error) {

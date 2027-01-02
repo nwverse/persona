@@ -79,7 +79,7 @@ func listedDecorated(t *testing.T, s *Service, f *fakeHub, row proto.Session) pr
 // Working and the task waits, as before. Once the node marks it stalled, the row is no longer Working and the
 // supervision sweep settles the closed turn: one receipt, one judgment, one supervision message, pending review.
 func TestStalledBackgroundShellLetsTheSweepSettleTheTurn(t *testing.T) { turnBubble(t, stalledShell) }
-func stalledShell(t *testing.T, s *Service, f *fakeHub, todo Todo) {
+func stalledShell(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo) {
 	sweeps(t, s, todo.ID, 1) // the manager's sweep has run: the turns' ledger is kept from here on
 	shell := proto.BackgroundTask{ID: "b1", Kind: "shell", Description: "cmp only.json | head -2", MovedFromForeground: true,
 		StartedAt: time.Now().Add(-10 * time.Minute)}

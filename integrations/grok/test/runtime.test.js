@@ -1389,6 +1389,10 @@ test('listHistory preserves fresher live updated_at over stale disk active_at an
   f.acp.prompts[0].resolve({ stopReason: 'end_turn' })
   await f.runtime.sessions.get(idA).tail
 
+  // Force the session refresh that can run after a turn while its summary is still stale.
+  await f.runtime.driver.listSessions()
+  assert.equal(f.runtime.sessions.get(idB).updated, tenDaysAgo)
+
   // Advance assistantB on disk more recently than the in-memory copy without re-scanning.
   await writeHistorySession(f, { raw: HISTORY_UUIDS.assistantB, cwd: f.cwd, updatedAt: fiveMinAgo, title: 'Disk-advanced chat' })
 
@@ -1409,6 +1413,9 @@ test('listHistory preserves fresher live updated_at over stale disk active_at an
   const rowB = recent.rows[1]
   assert.equal(rowB.active_at, fiveMinAgo)
   assert.equal(rowB.updated_at, fiveMinAgo, 'fresher disk summary timestamp must also advance merged updated_at')
+
+  await f.runtime.driver.listSessions()
+  assert.equal(f.runtime.sessions.get(idB).updated, fiveMinAgo)
 })
 
 test('stop() aborts active turns, drops queued turns, and drains metadata writes without persisting synthetic failures', async (t) => {

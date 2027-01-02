@@ -18,7 +18,7 @@ type starHost struct{ onStore }
 func (starHost) PendingInteractionsForSession(string, string) []proto.Interaction { return nil }
 func (starHost) OpenTaskPlansForSession(context.Context, string) []time.Time      { return nil }
 
-func (starHost) TimelineHistory(context.Context) TimelineHistoryStore {
+func (starHost) timelineHistory(context.Context) TimelineHistoryStore {
 	history := "h"
 	return &timelineHistoryFake{
 		history: &history,
@@ -32,7 +32,8 @@ func (starHost) TimelineHistory(context.Context) TimelineHistoryStore {
 func TestPositionalStarsStayInTheOverlayForFingerprintChecks(t *testing.T) {
 	ctx := t.Context()
 	store := &platformtest.MemStore{}
-	c := New(starHost{onStore{fakeHub: newFakeHub(), store: store}})
+	h := starHost{onStore{fakeHub: newFakeHub(), store: store}}
+	c := New(h, WithTimelineHistory(h.timelineHistory))
 	star := func(id, fingerprint string, seq int) saved.Star {
 		return saved.Star{StarInput: saved.StarInput{
 			StarSource: saved.StarSource{Machine: "server", Session: "chat", Item: id, SourceFingerprint: fingerprint},

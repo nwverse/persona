@@ -303,10 +303,11 @@ type Config struct {
 	// NodePackagesURL is where the manager fetches the node builds the hub has none of (docs/operations/node-update.md "Node
 	// packages"): a release's dl/ (hub.json's node_packages.url, else the hub build's update URL; "" none), through
 	// NodePackagesProxy (an http:// proxy, internal/netproxy; "" direct).
-	NodePackagesURL   string             `json:"node_packages_url,omitempty"`
-	NodePackagesProxy string             `json:"node_packages_proxy,omitempty"`
-	DevelopmentTarget *DevelopmentTarget `json:"development_target,omitempty"`
-	PublishedTarget   *DevelopmentTarget `json:"published_target,omitempty"`
+	NodePackagesURL     string             `json:"node_packages_url,omitempty"`
+	NodePackagesProxy   string             `json:"node_packages_proxy,omitempty"`
+	NodePackagesPullURL *string            `json:"node_packages_pull_url,omitempty"`
+	DevelopmentTarget   *DevelopmentTarget `json:"development_target,omitempty"`
+	PublishedTarget     *DevelopmentTarget `json:"published_target,omitempty"`
 	// ManagerFromGeneration asks independent Managers to follow a verified package for this Hub build.
 	ManagerFromGeneration int64 `json:"manager_from_generation,omitempty"`
 	DevelopmentHold       bool  `json:"development_hold,omitempty"`
@@ -487,6 +488,10 @@ type NodeCall struct {
 	// messages (no Hold) is refused, nothing written, while older ones of its session are held, instead of overtaking
 	// them (codeHeldAhead, delivered none). Nil from an older hub; an older manager ignores it.
 	Ordered bool `json:"ordered,omitempty"`
+	// Backfill (session.items only): explicitly marks a low-priority background history backfill read forwarded from
+	// the hub so the owning manager yields it to interactive foreground reads on the same target machine. Omitted
+	// (false) defaults to foreground for rolling-upgrade compatibility with older hubs and interactive reads.
+	Backfill bool `json:"backfill,omitempty"`
 }
 
 const (

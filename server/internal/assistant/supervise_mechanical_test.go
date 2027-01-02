@@ -12,21 +12,19 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func setMechanicalTodo(s *Service, todo Todo) {
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
+func setMechanicalTodo(s *Service, todo todobook.Todo) {
 	copy := copyTodoLocked(&todo)
-	s.todos.todos[todo.ID] = &copy
+	putTodoAt(s, todo.ID, copy)
 }
 
 func TestMechanicalSignalTable(t *testing.T) {
@@ -36,21 +34,21 @@ func TestMechanicalSignalTable(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name         string
-		setup        func(*testing.T, *Service, *fakeHub, *Todo, *proto.Session, time.Time)
+		setup        func(*testing.T, *Service, *fakeHub, *todobook.Todo, *proto.Session, time.Time)
 		wantDelivery string
 	}{
 		{name: "open upstream review stays for supervisor"},
-		{name: "merged and passing advances delivery without acceptance", setup: func(_ *testing.T, _ *Service, f *fakeHub, todo *Todo, _ *proto.Session, _ time.Time) {
+		{name: "merged and passing advances delivery without acceptance", setup: func(_ *testing.T, _ *Service, f *fakeHub, todo *todobook.Todo, _ *proto.Session, _ time.Time) {
 			mechanicalPR(f, todo.PRURL, "MERGED", "passing", true, true, true, []any{})
 		}, wantDelivery: stages.DeliveryMerged},
-		{name: "merged delivery gate stays for supervisor", setup: func(_ *testing.T, _ *Service, f *fakeHub, todo *Todo, _ *proto.Session, _ time.Time) {
+		{name: "merged delivery gate stays for supervisor", setup: func(_ *testing.T, _ *Service, f *fakeHub, todo *todobook.Todo, _ *proto.Session, _ time.Time) {
 			todo.Delivery.State = stages.DeliveryMerged
 			mechanicalPR(f, todo.PRURL, "MERGED", "passing", true, true, true, []any{})
 		}},
-		{name: "current future wake defers", setup: func(t *testing.T, s *Service, _ *fakeHub, _ *Todo, c *proto.Session, now time.Time) {
+		{name: "current future wake defers", setup: func(t *testing.T, s *Service, _ *fakeHub, _ *todobook.Todo, c *proto.Session, now time.Time) {
 			putWake(s, c, c.UpdatedAt, now.Add(time.Hour))
 		}},
-		{name: "native scheduled wake defers with triage wake disabled", setup: func(_ *testing.T, s *Service, f *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
+		{name: "native scheduled wake defers with triage wake disabled", setup: func(_ *testing.T, s *Service, f *fakeHub, todo *todobook.Todo, c *proto.Session, now time.Time) {
 			todo.Delivery = nil
 			c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}
 			f.setSessions("box", *c)
@@ -58,15 +56,15 @@ func TestMechanicalSignalTable(t *testing.T) {
 			s.work.switches = &TriageSwitches{Enabled: true, Wake: false}
 			s.work.mu.Unlock()
 		}},
-		{name: "expired wake does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
+		{name: "expired wake does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *todobook.Todo, c *proto.Session, now time.Time) {
 			putWake(s, c, c.UpdatedAt, now.Add(-time.Minute))
 			todo.Delivery = nil
 		}},
-		{name: "stale wake does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
+		{name: "stale wake does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *todobook.Todo, c *proto.Session, now time.Time) {
 			putWake(s, c, c.UpdatedAt.Add(-time.Hour), now.Add(time.Hour))
 			todo.Delivery = nil
 		}},
-		{name: "wake disabled does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
+		{name: "wake disabled does not defer", setup: func(t *testing.T, s *Service, _ *fakeHub, todo *todobook.Todo, c *proto.Session, now time.Time) {
 			putWake(s, c, c.UpdatedAt, now.Add(time.Hour))
 			s.work.mu.Lock()
 			s.work.switches = &TriageSwitches{Enabled: true, Wake: false}
@@ -104,94 +102,94 @@ func TestMechanicalSignalFailsOpen(t *testing.T) {
 	cases := []struct {
 		name   string
 		signal supervisequeue.Signal
-		mutate func(*testing.T, *Service, *fakeHub, *Todo, *proto.Session, time.Time)
+		mutate func(*testing.T, *Service, *fakeHub, *todobook.Todo, *proto.Session, time.Time)
 	}{
 		{"review signal", supervisequeue.Signal{Kind: supervisequeue.SigReview}, nil}, {"failed signal", supervisequeue.Signal{Kind: supervisequeue.SigFailed}, nil},
 		{"needs you", supervisequeue.Signal{Kind: supervisequeue.SigNeedsYou}, nil}, {"interrupted", supervisequeue.Signal{Kind: supervisequeue.SigInterrupted}, nil},
 		{"all agents stopped needs judgment", supervisequeue.Signal{Kind: supervisequeue.SigAllStopped}, nil},
 		{"owner ended parking with a decision", supervisequeue.Signal{Kind: supervisequeue.SigParkDecided}, nil},
 		{"unjudged", supervisequeue.Signal{Kind: supervisequeue.SigUnjudged}, nil}, {"question report", supervisequeue.Signal{Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion}, nil},
-		{"rework", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, _ *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
+		{"rework", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, _ *fakeHub, t *todobook.Todo, _ *proto.Session, _ time.Time) {
 			t.Supervision.State = todobook.ReviewRework
 		}},
-		{"pending review", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, _ *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
+		{"pending review", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, _ *fakeHub, t *todobook.Todo, _ *proto.Session, _ time.Time) {
 			t.Supervision.State = todobook.ReviewPending
 		}},
-		{"owner wait", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, _ *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
-			t.Supervision.Waits = &OwnerWait{Reason: "choose"}
+		{"owner wait", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, _ *fakeHub, t *todobook.Todo, _ *proto.Session, _ time.Time) {
+			t.Supervision.Waits = &todobook.OwnerWait{Reason: "choose"}
 		}},
-		{"durable same-turn user wait without interaction", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(t *testing.T, s *Service, _ *fakeHub, _ *Todo, c *proto.Session, now time.Time) {
+		{"durable same-turn user wait without interaction", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(t *testing.T, s *Service, _ *fakeHub, _ *todobook.Todo, c *proto.Session, now time.Time) {
 			s.putWork(context.Background(), db.SessionWork{MachineID: c.MachineID, SessionID: c.SessionID, TurnAt: c.UpdatedAt,
 				Work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, Wait: "answer needed"}})
 		}},
-		{"expired native wake does not defer", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, todo *Todo, c *proto.Session, now time.Time) {
+		{"expired native wake does not defer", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, todo *todobook.Todo, c *proto.Session, now time.Time) {
 			todo.Delivery = nil
 			c.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(-time.Minute)}
 			f.setSessions("box", *c)
 		}},
-		{"active agent", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *Todo, c *proto.Session, _ time.Time) {
+		{"active agent", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *todobook.Todo, c *proto.Session, _ time.Time) {
 			c.Status, c.State = proto.StatusWorking, proto.StateWorking
 			f.setSessions("box", *c)
 		}},
-		{"pending interaction", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *Todo, c *proto.Session, _ time.Time) {
+		{"pending interaction", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *todobook.Todo, c *proto.Session, _ time.Time) {
 			c.PendingInteractions = 1
 			f.setSessions("box", *c)
 		}},
-		{"queued input", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *Todo, c *proto.Session, _ time.Time) {
+		{"queued input", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *todobook.Todo, c *proto.Session, _ time.Time) {
 			c.Queued = []string{"next"}
 			f.setSessions("box", *c)
 		}},
-		{"turn error", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *Todo, c *proto.Session, _ time.Time) {
+		{"turn error", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *todobook.Todo, c *proto.Session, _ time.Time) {
 			c.TurnError = "failed"
 			f.setSessions("box", *c)
 		}},
-		{"PR unknown", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *Todo, _ *proto.Session, _ time.Time) {
+		{"PR unknown", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *todobook.Todo, _ *proto.Session, _ time.Time) {
 			f.answerNode("git.pr", func(string, json.RawMessage) (any, error) { return map[string]any{"pr": nil}, nil })
 		}},
-		{"PR closed", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
+		{"PR closed", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *todobook.Todo, _ *proto.Session, _ time.Time) {
 			mechanicalPR(f, t.PRURL, "CLOSED", "passing", true, true, true, nil)
 		}},
-		{"PR conflict status", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
+		{"PR conflict status", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *todobook.Todo, _ *proto.Session, _ time.Time) {
 			mechanicalPR(f, t.PRURL, "pr_conflict", "pending", true, true, true, nil)
 		}},
-		{"URL mismatch", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *Todo, _ *proto.Session, _ time.Time) {
+		{"URL mismatch", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *todobook.Todo, _ *proto.Session, _ time.Time) {
 			mechanicalPR(f, "https://github.com/example/repo/pull/13", "OPEN", "pending", true, true, true, nil)
 		}},
-		{"draft", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, s *Service, f *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
+		{"draft", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, s *Service, f *fakeHub, t *todobook.Todo, _ *proto.Session, _ time.Time) {
 			mechanicalPR(f, t.PRURL, "OPEN", "pending", true, true, true, nil)
 			mechanicalPRSet(f, map[string]any{"url": t.PRURL, "state": "OPEN", "head_oid": "h", "draft": true, "checks_complete": true, "reviews_complete": true, "threads_complete": true, "threads": []any{}})
 		}},
-		{"conflict", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
+		{"conflict", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *todobook.Todo, _ *proto.Session, _ time.Time) {
 			mechanicalPRSet(f, map[string]any{"url": t.PRURL, "state": "OPEN", "head_oid": "h", "mergeable": "CONFLICTING", "checks_complete": true, "reviews_complete": true, "threads_complete": true, "threads": []any{}})
 		}},
-		{"dirty merge state", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
+		{"dirty merge state", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *todobook.Todo, _ *proto.Session, _ time.Time) {
 			mechanicalPRSet(f, map[string]any{"url": t.PRURL, "state": "OPEN", "head_oid": "h", "mergeable": "MERGEABLE", "merge_state": "DIRTY", "checks_complete": true, "reviews_complete": true, "threads_complete": true, "threads": []any{}})
 		}},
-		{"unknown mergeability", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
+		{"unknown mergeability", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *todobook.Todo, _ *proto.Session, _ time.Time) {
 			mechanicalPRSet(f, map[string]any{"url": t.PRURL, "state": "OPEN", "head_oid": "h", "mergeable": "UNKNOWN", "checks_complete": true, "reviews_complete": true, "threads_complete": true, "threads": []any{}})
 		}},
-		{"failing checks", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
+		{"failing checks", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *todobook.Todo, _ *proto.Session, _ time.Time) {
 			mechanicalPR(f, t.PRURL, "OPEN", "failing", true, true, true, nil)
 		}},
-		{"incomplete checks", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
+		{"incomplete checks", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *todobook.Todo, _ *proto.Session, _ time.Time) {
 			mechanicalPR(f, t.PRURL, "OPEN", "pending", false, true, true, nil)
 		}},
-		{"new review after delivery", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *Todo, _ *proto.Session, now time.Time) {
+		{"new review after delivery", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *todobook.Todo, _ *proto.Session, now time.Time) {
 			at := now
 			at = t.Delivery.At.Add(time.Minute)
 			mechanicalPRSet(f, map[string]any{"url": t.PRURL, "state": "OPEN", "head_oid": "h", "checks_complete": true, "reviews_complete": true, "threads_complete": true, "last_review_at": at, "threads": []any{}})
 		}},
-		{"delivery predates stopped turn", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *Todo, c *proto.Session, _ time.Time) {
+		{"delivery predates stopped turn", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *todobook.Todo, c *proto.Session, _ time.Time) {
 			t.Delivery.At = c.UpdatedAt.Add(-time.Minute)
 			mechanicalPR(f, t.PRURL, "OPEN", "pending", true, true, true, nil)
 		}},
-		{"unresolved thread", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
+		{"unresolved thread", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *todobook.Todo, _ *proto.Session, _ time.Time) {
 			mechanicalPR(f, t.PRURL, "OPEN", "pending", true, true, true, []any{map[string]any{"body": "please fix"}})
 		}},
-		{"missing completeness marker", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *Todo, _ *proto.Session, _ time.Time) {
+		{"missing completeness marker", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, t *todobook.Todo, _ *proto.Session, _ time.Time) {
 			mechanicalPRSet(f, map[string]any{"url": t.PRURL, "state": "OPEN", "head_oid": "h", "checks_complete": true, "reviews_complete": true, "threads": []any{}})
 		}},
-		{"PR read error", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *Todo, _ *proto.Session, _ time.Time) {
+		{"PR read error", supervisequeue.Signal{Kind: supervisequeue.SigIdle}, func(_ *testing.T, _ *Service, f *fakeHub, _ *todobook.Todo, _ *proto.Session, _ time.Time) {
 			f.answerNode("git.pr", func(string, json.RawMessage) (any, error) { return nil, errors.New("read failed") })
 		}},
 	}
@@ -281,8 +279,8 @@ func TestScreenMechanicalSignalsDeferredIdleLeavesDigestBatch(t *testing.T) {
 	sess := proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
 		State: proto.StateUnread, LastText: "waiting for the scheduled wakeup", UpdatedAt: now.Add(-time.Minute),
 		Loop: &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(10 * time.Minute)}}
-	other := Todo{ID: "todo-other", Title: "other work", Agents: []TodoAgent{{MachineID: "box", SessionID: "other-session", Source: "leader"}},
-		Supervision: &Supervision{Supervisor: "conv1", DoneWhen: []string{"finished"}, UpdatedAt: now.Add(-time.Hour)}}
+	other := todobook.Todo{ID: "todo-other", Title: "other work", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "other-session", Source: "leader"}},
+		Supervision: &todobook.Supervision{Supervisor: "conv1", DoneWhen: []string{"finished"}, UpdatedAt: now.Add(-time.Hour)}}
 	setMechanicalTodo(s, other)
 	f.setSessions("box", sess, proto.Session{SessionID: "other-session", MachineID: "box", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: now})
 	idle := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "turn-wake", Detail: "waiting for the scheduled wakeup",
@@ -377,7 +375,7 @@ func TestMechanicalDeliveryPersistenceFailureFailsOpen(t *testing.T) {
 }
 
 func TestSupervisionIdleShell(t *testing.T) {
-	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo Todo) {
+	supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo) {
 		setSettings(t, s, func(v *Settings) { v.AutoSupervisionMode = supervisionModeOutcomes })
 		todo.Supervision.State, todo.Supervision.Round = todobook.ReviewRework, 1
 		setMechanicalTodo(s, todo)
@@ -424,9 +422,9 @@ func TestAskingAnswersWhatRaisingDoes(t *testing.T) {
 	s, _, todo := newSupervisedServiceOn(t, planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}})
 	stopSupervisionTimers(s)
 	s.tasks.turns.Lookup(t.Context(), todo.ID) // reads the ledger, which a turn's signal is written to
-	todo.Supervision.Waits = &OwnerWait{At: time.Now()}
-	kinds := map[string]string{"sigStalled": supervisequeue.SigStalled, "sigForegroundStalled": supervisequeue.SigForegroundStalled, "sigNoProgress": supervisequeue.SigNoProgress, "sigOrphaned": supervisequeue.SigOrphaned,
-		"sigEstimateDue": supervisequeue.SigEstimateDue, "sigNeedsYou": supervisequeue.SigNeedsYou, "supervisequeue.SigReview": supervisequeue.SigReview, "sigTimedOut": supervisequeue.SigTimedOut, "sigAllStopped": supervisequeue.SigAllStopped}
+	todo.Supervision.Waits = &todobook.OwnerWait{At: time.Now()}
+	kinds := map[string]string{"supervisequeue.SigStalled": supervisequeue.SigStalled, "supervisequeue.SigForegroundStalled": supervisequeue.SigForegroundStalled, "supervisequeue.SigNoProgress": supervisequeue.SigNoProgress, "supervisequeue.SigOrphaned": supervisequeue.SigOrphaned,
+		"supervisequeue.SigEstimateDue": supervisequeue.SigEstimateDue, "supervisequeue.SigNeedsYou": supervisequeue.SigNeedsYou, "supervisequeue.SigReview": supervisequeue.SigReview, "supervisequeue.SigTimedOut": supervisequeue.SigTimedOut, "supervisequeue.SigAllStopped": supervisequeue.SigAllStopped}
 	src, err := os.ReadFile("supervise_signals.go")
 	mustDo(t, err)
 	_, watch, _ := strings.Cut(string(src), "\nfunc watchSignals(")

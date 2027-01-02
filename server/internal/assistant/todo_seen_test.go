@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -75,8 +76,8 @@ func TestTriageSeenConcernStaysOpen(t *testing.T) {
 	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
 	moved, seen := now.Add(-time.Hour), now.Add(-30*time.Minute)
 	sess := proto.Session{MachineID: "m", SessionID: "s", State: proto.StateUnread, UpdatedAt: moved}
-	td := listedTodo{Todo: Todo{ID: "c", Title: "c", CreatedAt: moved, UpdatedAt: moved, Kind: db.KindConcern, SeenAt: &seen,
-		Agents: []TodoAgent{{MachineID: "m", SessionID: "s", LinkedAt: moved}}}}
+	td := listedTodo{Todo: todobook.Todo{ID: "c", Title: "c", CreatedAt: moved, UpdatedAt: moved, Kind: db.KindConcern, SeenAt: &seen,
+		Agents: []todobook.TodoAgent{{MachineID: "m", SessionID: "s", LinkedAt: moved}}}}
 	if tr := triageTodo(td, lookupOf([]proto.Session{sess}), now, time.Time{}, time.UTC, false); tr.Section != triageOther || tr.Rule != ruleRest {
 		t.Fatalf("a seen concern is %s / %s", tr.Section, tr.Rule)
 	}
@@ -94,9 +95,9 @@ func TestTriageSeenUnclosedCountsOpen(t *testing.T) {
 	moved, seen := now.Add(-time.Hour), now.Add(-30*time.Minute)
 	sess := proto.Session{MachineID: "m", SessionID: "s", State: proto.StateUnread, UpdatedAt: moved}
 	look := lookupOf([]proto.Session{sess})
-	seenTodo := listedTodo{Todo: Todo{ID: "seen", Title: "Draft the release note", Origin: "conv", CreatedAt: moved, UpdatedAt: moved,
-		SeenAt: &seen, Agents: []TodoAgent{{MachineID: "m", SessionID: "s", LinkedAt: moved}}}}
-	closed := listedTodo{Todo: Todo{ID: "closed", Title: "Rotate the logs", Origin: "conv", CreatedAt: moved, UpdatedAt: moved, DoneAt: &moved}}
+	seenTodo := listedTodo{Todo: todobook.Todo{ID: "seen", Title: "Draft the release note", Origin: "conv", CreatedAt: moved, UpdatedAt: moved,
+		SeenAt: &seen, Agents: []todobook.TodoAgent{{MachineID: "m", SessionID: "s", LinkedAt: moved}}}}
+	closed := listedTodo{Todo: todobook.Todo{ID: "closed", Title: "Rotate the logs", Origin: "conv", CreatedAt: moved, UpdatedAt: moved, DoneAt: &moved}}
 
 	tr := triageTodo(seenTodo, look, now, time.Time{}, time.UTC, false)
 	if tr.Section != triageCheck || !triageCountsAsOpen(seenTodo.Todo, tr) {
@@ -120,7 +121,7 @@ func TestTriageSeenUnclosedCountsOpen(t *testing.T) {
 // and never Done (#19378); with the Inactive mark it is shelved, and accepted work stays Done.
 func TestProjectionFinishedSeenIsCheckAndClose(t *testing.T) {
 	now := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
-	td := listedTodo{Todo: Todo{ID: "t", Title: "t", CreatedAt: now.Add(-72 * time.Hour), UpdatedAt: now.Add(-30 * time.Hour)}}
+	td := listedTodo{Todo: todobook.Todo{ID: "t", Title: "t", CreatedAt: now.Add(-72 * time.Hour), UpdatedAt: now.Add(-30 * time.Hour)}}
 	seen := assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseTodo, Section: assistantwire.TodoListSectionTodo,
 		Reason: assistantwire.TodoReasonFinishedSeen, Line: &assistantwire.TodoLine{Key: string(assistantwire.TodoLineKeyFinishedSeen)}}
 	if tr := todoTriageFromProjectionView(td, seen, nil); tr.Section != triageCheck || tr.Rule != ruleSeen || !triageCountsAsOpen(td.Todo, tr) {

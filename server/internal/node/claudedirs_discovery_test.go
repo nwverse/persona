@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -122,7 +123,7 @@ func TestClaudeDiscoveryResolvesParentAfterSymlink(t *testing.T) {
 					t.Skipf("symlinks unavailable: %v", err)
 				}
 				got := liveSessionID(t, n, pid)
-				byPID := readClaudeSessionID(n.claudeDirsOwner().SessionFile(pid))
+				byPID := nodeclient.ReadClaudeSessionID(n.claudeDirsOwner().SessionFile(pid))
 				if err := os.Remove(link); err != nil {
 					t.Fatal(err)
 				}
@@ -172,7 +173,7 @@ func TestClaudeDiscoveryMissingDefaultWithParent(t *testing.T) {
 	if got := n.claudeDirsOwner().ConfigDirs(); !slices.Equal(got, []string{dir}) {
 		t.Fatalf("missing default fallback = %v, want %q", got, dir)
 	}
-	if got, byPID := liveSessionID(t, n, pid), readClaudeSessionID(n.claudeDirsOwner().SessionFile(pid)); got != "" || byPID != "" {
+	if got, byPID := liveSessionID(t, n, pid), nodeclient.ReadClaudeSessionID(n.claudeDirsOwner().SessionFile(pid)); got != "" || byPID != "" {
 		t.Fatalf("missing default: live list returned %q and PID lookup returned %q", got, byPID)
 	}
 }

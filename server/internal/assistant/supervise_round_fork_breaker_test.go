@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
 	"github.com/nwverse/persona/server/internal/assistant/task/background/backgroundtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -35,10 +36,10 @@ func TestBackgroundForkedRoundInheritsAuthAndSupervisionTools(t *testing.T) {
 	s.setStore(func() Store { return st })
 	ctx := t.Context()
 	setRoundSupervisor(t, s, "other")
-	todo := Todo{
+	todo := todobook.Todo{
 		ID: "todo-fork-1", Title: "Investigate flaky check", Origin: "conv1",
-		Agents:      []TodoAgent{{MachineID: "twin", SessionID: "agent1"}},
-		Supervision: &Supervision{Supervisor: "conv1", State: "running", DoneWhen: []string{"Root cause documented"}},
+		Agents:      []todobook.TodoAgent{{MachineID: "twin", SessionID: "agent1"}},
+		Supervision: &todobook.Supervision{Supervisor: "conv1", State: "running", DoneWhen: []string{"Root cause documented"}},
 	}
 	requireSupervisionOK(t, s.ensureTodosLoaded(ctx))
 	putTodo(s, todo)
@@ -170,7 +171,7 @@ func TestBackgroundForkedRoundsExcludedFromAgentsList(t *testing.T) {
 }
 
 // Advance the stop timestamp each step to give checkedAllStopped a fresh valid signal key.
-func setupAllStoppedBackground(t *testing.T) (*Service, *fakeHub, Todo, string, func(step int) supervisequeue.Signal) {
+func setupAllStoppedBackground(t *testing.T) (*Service, *fakeHub, todobook.Todo, string, func(step int) supervisequeue.Signal) {
 	t.Helper()
 	s, f, todo, _ := newRoundService(t)
 	presenceTimes(t, 0, 0)
@@ -292,7 +293,7 @@ func pauseBackgroundProgress(t *testing.T, s *Service, call ToolCall) func() {
 			<-release
 			return res, err
 		})
-		checkSupervisionIf(t, err != nil || !supervisepure.BackgroundToolProgress(call.Name, result), "%s receipt: %s, err=%v", call.Name, result, err)
+		checkSupervisionIf(t, err != nil || !backgroundToolProgress(call, result), "%s receipt: %s, err=%v", call.Name, result, err)
 	}()
 	<-returned
 	return resume
@@ -345,7 +346,7 @@ func TestBackgroundBreakerFinishTarget(t *testing.T) {
 	wakeRound(s, next(1))
 	checkBackgroundRound(t, s, todo.ID, 1, false, 1)
 	result, failed := toolFrom(t, s, bg, "supervision_finish", map[string]string{"visibility": "silent", "summary": "Checked.", "todo_id": other.ID})
-	failSupervisionIf(t, failed || !supervisepure.BackgroundToolProgress("supervision_finish", result), "finish: %s", result)
+	failSupervisionIf(t, failed || !backgroundToolProgress(ToolCall{Name: "supervision_finish"}, result), "finish: %s", result)
 	checkBackgroundRound(t, s, todo.ID, 1, true, 0)
 	checkBackgroundRound(t, s, other.ID, 1, true, 1)
 	s.backgroundRoundTurnEnded(t.Context(), bg, time.Now())

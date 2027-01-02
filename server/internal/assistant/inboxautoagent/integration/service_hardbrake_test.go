@@ -472,7 +472,7 @@ func TestServiceActiveChatCooldownAndManualBypass(t *testing.T) {
 		// Seed newer open item :1 (settled by DoneReplied to arm 180s cooldown) and older failed item :2 on chat:cool-retry.
 		seedGenericDMItem(t, st, "example:chat:cool-retry:1", "chat:cool-retry", "Initial retry DM", now, nil)
 		seedGenericDMItem(t, st, "example:chat:cool-retry:2", "chat:cool-retry", "Retry me now", now.Add(-time.Minute), func(row map[string]any) {
-			row["handling"] = map[string]any{"owner": "manager", "state": assistant.HandlingFailed, "error": "previous error"}
+			row["handling"] = map[string]any{"owner": "manager", "state": record.HandlingFailed, "error": "previous error"}
 			row["agent"] = map[string]any{"state": assistant.AgentFailed, "of": "m1", "debounce_until": now.Add(2 * time.Minute)}
 		})
 		hub := newAutoAgentHub(assistantwire.InboxConfig{
@@ -617,10 +617,10 @@ func TestServiceHardBrakeOnRepliedAndMarkedDone(t *testing.T) {
 			}
 			row["chain"] = []map[string]any{{
 				"id":   "c1",
-				"kind": assistant.ChainAgent,
+				"kind": record.ChainAgent,
 				"at":   now,
 				"text": "Started sub-session",
-				"link": map[string]any{"type": assistant.LinkSession, "machine_id": "server", "session_id": "auto-sub-1"},
+				"link": map[string]any{"type": record.LinkSession, "machine_id": "server", "session_id": "auto-sub-1"},
 			}}
 		})
 		hub := newAutoAgentHub(assistantwire.InboxConfig{
@@ -667,7 +667,7 @@ func TestServiceHardBrakeOnRepliedAndMarkedDone(t *testing.T) {
 			chain, _ := row["chain"].([]any)
 			for _, rawEntry := range chain {
 				e, _ := rawEntry.(map[string]any)
-				if e["kind"] == assistant.ChainAgentStopped {
+				if e["kind"] == record.ChainAgentStopped {
 					if link, _ := e["link"].(map[string]any); link != nil && link["session_id"] == "auto-sub-1" {
 						return true
 					}
@@ -720,10 +720,10 @@ func TestServiceHardBrakeOnRepliedAndMarkedDone(t *testing.T) {
 			}
 			row["chain"] = []map[string]any{{
 				"id":   "c-heavy",
-				"kind": assistant.ChainAgent,
+				"kind": record.ChainAgent,
 				"at":   now,
 				"text": "User confirmed heavy Agent",
-				"link": map[string]any{"type": assistant.LinkSession, "machine_id": "server", "session_id": "manual-heavy-agent"},
+				"link": map[string]any{"type": record.LinkSession, "machine_id": "server", "session_id": "manual-heavy-agent"},
 			}}
 		})
 		hub := newAutoAgentHub(assistantwire.InboxConfig{

@@ -4,7 +4,7 @@
 import { act } from "react";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { setAgentDetails } from "../lib/context-usage";
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -25,6 +25,9 @@ vi.mock("../lib/drafts", async (load) => {
 import { getState, refresh, reset, upsertSession } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { preloadSidebarTree } from "./SidebarTreeLazy";
+
+beforeAll(() => preloadSidebarTree());
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

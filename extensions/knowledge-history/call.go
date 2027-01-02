@@ -53,11 +53,15 @@ func (d *historyDriver) gate(ctx context.Context) (retErr error) {
 		pc.pace.PageLimit = historyLimit(src.PageLimit, defaults.PageLimit)
 		pc.pace.SlowFloor = historyThreshold(src.SlowFloorMS, defaults.SlowFloor)
 		pc.pace.VerySlow = historyThreshold(src.VerySlowMS, defaults.VerySlow)
+		pc.pace.VerySlowRest = historyRestLimit(src.VerySlowRestSeconds, defaults.VerySlowRest)
+		pc.pace.RestCeiling = historyRestCeiling(src.VerySlowRestSeconds)
 	}
 	if pc := d.localPacer; pc != nil {
 		local := localPaceFor(src)
 		pc.pace.PageLimit = local.PageLimit
 		pc.pace.SlowFloor, pc.pace.VerySlow = local.SlowFloor, local.VerySlow
+		pc.pace.VerySlowRest = local.VerySlowRest
+		pc.pace.RestCeiling = local.RestCeiling
 	}
 	p, ok, err := e.LoadPlan(d.source)
 	if err != nil || !ok {

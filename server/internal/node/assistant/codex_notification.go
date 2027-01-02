@@ -12,9 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-// W123CodexNotification is the subset of an app-server notification params
+// CodexNotification is the subset of an app-server notification params
 // the assistant connection reads.
-type W123CodexNotification struct {
+type CodexNotification struct {
 	threadID      string
 	settings      codex.SettingsEvent
 	turnID        string
@@ -34,9 +34,9 @@ type W123CodexNotification struct {
 	contextWindow int64
 }
 
-// ParseW123CodexNotification decodes one notification. It returns false when
+// ParseCodexNotification decodes one notification. It returns false when
 // the frame is not a shape the connection handles.
-func ParseW123CodexNotification(params json.RawMessage) (W123CodexNotification, bool) {
+func ParseCodexNotification(params json.RawMessage) (CodexNotification, bool) {
 	var ev struct {
 		ThreadID string              `json:"threadId"`
 		Settings codex.SettingsEvent `json:"threadSettings"`
@@ -71,13 +71,13 @@ func ParseW123CodexNotification(params json.RawMessage) (W123CodexNotification, 
 		} `json:"tokenUsage"`
 	}
 	if json.Unmarshal(params, &ev) != nil {
-		return W123CodexNotification{}, false
+		return CodexNotification{}, false
 	}
 	changes := make([]string, 0, len(ev.Item.Changes))
 	for _, ch := range ev.Item.Changes {
 		changes = append(changes, ch.Path)
 	}
-	return W123CodexNotification{
+	return CodexNotification{
 		threadID: ev.ThreadID, settings: ev.Settings, turnID: ev.TurnID, delta: ev.Delta,
 		turnIDObj: ev.Turn.ID, turnStatus: ev.Turn.Status, turnError: ev.Turn.Error,
 		itemType: ev.Item.Type, itemID: cmp.Or(ev.Item.ID, ev.ItemID), itemPhase: ev.Item.Phase, itemText: ev.Item.Text, itemChanges: changes,
@@ -87,59 +87,59 @@ func ParseW123CodexNotification(params json.RawMessage) (W123CodexNotification, 
 }
 
 // ThreadID returns the notification's thread id.
-func (e W123CodexNotification) ThreadID() string { return e.threadID }
+func (e CodexNotification) ThreadID() string { return e.threadID }
 
 // Settings returns the thread settings event.
-func (e W123CodexNotification) Settings() codex.SettingsEvent { return e.settings }
+func (e CodexNotification) Settings() codex.SettingsEvent { return e.settings }
 
 // TurnID returns the top-level turnId field.
-func (e W123CodexNotification) TurnID() string { return e.turnID }
+func (e CodexNotification) TurnID() string { return e.turnID }
 
 // Delta returns the streaming text delta.
-func (e W123CodexNotification) Delta() string { return e.delta }
+func (e CodexNotification) Delta() string { return e.delta }
 
 // TurnObjectID returns the nested turn.id field.
-func (e W123CodexNotification) TurnObjectID() string { return e.turnIDObj }
+func (e CodexNotification) TurnObjectID() string { return e.turnIDObj }
 
 // TurnStatus returns the nested turn.status field.
-func (e W123CodexNotification) TurnStatus() string { return e.turnStatus }
+func (e CodexNotification) TurnStatus() string { return e.turnStatus }
 
 // TurnError returns the nested turn.error raw JSON.
-func (e W123CodexNotification) TurnError() json.RawMessage { return e.turnError }
+func (e CodexNotification) TurnError() json.RawMessage { return e.turnError }
 
 // ItemType returns the item type.
-func (e W123CodexNotification) ItemType() string { return e.itemType }
+func (e CodexNotification) ItemType() string { return e.itemType }
 
 // ItemID returns the item id.
-func (e W123CodexNotification) ItemID() string { return e.itemID }
+func (e CodexNotification) ItemID() string { return e.itemID }
 
 // ItemPhase returns the item phase (e.g. "commentary" or "final_answer").
-func (e W123CodexNotification) ItemPhase() string { return e.itemPhase }
+func (e CodexNotification) ItemPhase() string { return e.itemPhase }
 
 // ItemText returns the item text.
-func (e W123CodexNotification) ItemText() string { return e.itemText }
+func (e CodexNotification) ItemText() string { return e.itemText }
 
 // ItemChangePaths returns the file paths in a fileChange item.
-func (e W123CodexNotification) ItemChangePaths() []string { return e.itemChanges }
+func (e CodexNotification) ItemChangePaths() []string { return e.itemChanges }
 
 // ErrorMessage returns the error notification message.
-func (e W123CodexNotification) ErrorMessage() string { return e.errorMsg }
+func (e CodexNotification) ErrorMessage() string { return e.errorMsg }
 
 // WillRetry reports whether the error notification says it will retry.
-func (e W123CodexNotification) WillRetry() bool { return e.willRetry }
+func (e CodexNotification) WillRetry() bool { return e.willRetry }
 
 // RequestID returns the serverRequest/resolved request id raw JSON.
-func (e W123CodexNotification) RequestID() json.RawMessage { return e.requestID }
+func (e CodexNotification) RequestID() json.RawMessage { return e.requestID }
 
 // InputTokens returns the last request's input token count.
-func (e W123CodexNotification) InputTokens() int64 { return e.inputTokens }
+func (e CodexNotification) InputTokens() int64 { return e.inputTokens }
 
 // ContextWindow returns the model context window.
-func (e W123CodexNotification) ContextWindow() int64 { return e.contextWindow }
+func (e CodexNotification) ContextWindow() int64 { return e.contextWindow }
 
-// W123CodexTurnFailure classifies a turn/completed failure from its status
+// CodexTurnFailure classifies a turn/completed failure from its status
 // and error payload. Interrupted turns are not failures.
-func W123CodexTurnFailure(status string, turnError json.RawMessage) (failure, failureKind string, modelServiceFailure bool) {
+func CodexTurnFailure(status string, turnError json.RawMessage) (failure, failureKind string, modelServiceFailure bool) {
 	if status == "interrupted" {
 		return "", "", false
 	}
@@ -152,10 +152,10 @@ func W123CodexTurnFailure(status string, turnError json.RawMessage) (failure, fa
 	return failure, failureKind, modelServiceFailure
 }
 
-// W123CodexFailureKinds builds the error-kind list, adding the model service
+// CodexFailureKinds builds the error-kind list, adding the model service
 // failure kind and downgrading the effective kind to transient except user
 // and usage-limit kinds.
-func W123CodexFailureKinds(failureKind string, modelServiceFailure bool, serviceFailureKind string) (kinds []string, effectiveKind string) {
+func CodexFailureKinds(failureKind string, modelServiceFailure bool, serviceFailureKind string) (kinds []string, effectiveKind string) {
 	kinds = []string{failureKind}
 	effectiveKind = failureKind
 	if modelServiceFailure {

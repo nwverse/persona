@@ -3,10 +3,11 @@
 package integration_test
 
 import (
-	"github.com/nwverse/persona/server/internal/extension"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/extension"
 
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/settings"

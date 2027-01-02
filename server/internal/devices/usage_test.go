@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/usagestore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -129,10 +130,10 @@ func (s *usageMemStore) AddUsage(_ context.Context, machine string, buckets []pr
 }
 func (s *usageMemStore) RollupUsage(context.Context, time.Time) (int64, error) { return 0, nil }
 func (s *usageMemStore) PruneUsage(context.Context, time.Time) (int64, error)  { return 0, nil }
-func (s *usageMemStore) UsageSeries(_ context.Context, machine string, from, to time.Time, step int) ([]db.UsageRow, error) {
+func (s *usageMemStore) UsageSeries(_ context.Context, machine string, from, to time.Time, step int) ([]usagestore.UsageRow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []db.UsageRow
+	var out []usagestore.UsageRow
 	for _, w := range s.writes {
 		for _, b := range w.buckets {
 			if w.machine == machine && b.Minute >= from.Unix() && b.Minute < to.Unix() {
@@ -150,12 +151,12 @@ type usageBatchMemStore struct {
 	calls []int
 }
 
-func (s *usageBatchMemStore) PutUsages(ctx context.Context, writes []db.UsageWrite) ([]error, error) {
+func (s *usageBatchMemStore) PutUsages(ctx context.Context, writes []usagestore.UsageWrite) ([]error, error) {
 	s.mu.Lock()
 	s.calls = append(s.calls, len(writes))
 	s.mu.Unlock()
 	for _, w := range writes {
-		_ = s.PutUsage(ctx, w.Machine, w.Buckets, w.ReplaceFrom)
+		_ = s.PutUsage(ctx, string(w.Machine), w.Buckets, w.ReplaceFrom)
 	}
 	return nil, nil
 }
@@ -166,54 +167,56 @@ func (s *usageBatchMemStore) PutUsages(ctx context.Context, writes []db.UsageWri
 func TestUsageIsStoredInOrder(t *testing.T) {
 	for _, batched := range []bool{false, true} {
 		t.Run(fmt.Sprint("batched=", batched), func(t *testing.T) {
-			mem := &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 8)}
-			var st Store = mem
-			batch := &usageBatchMemStore{usageMemStore: mem}
-			if batched {
-				st = batch
-			}
-			d := New(Options{Hub: &fakeHost{}, Store: st})
-			d.usageWait = time.Second
-			ctx, cancel := context.WithCancel(context.Background())
-			t.Cleanup(cancel)
-			go d.usageLoop(ctx)
-			now := time.Now()
-			minute := now.Unix() / 60 * 60
-			send := func(machine string, full bool, out int64) {
-				b, _ := json.Marshal(map[string]any{"full": full, "launchers": true,
-					"buckets": []proto.UsageBucket{{Minute: minute, Model: "m", Launcher: "claude", Output: out, Requests: 1}}})
-				d.onUsage(machine, b, now)
-			}
-			stored := func(n int) {
-				t.Helper()
-				for range n {
-					select {
-					case <-mem.done:
-					case <-time.After(5 * time.Second):
-						t.Fatal("usage not written")
+			synctest.Test(t, func(t *testing.T) {
+				mem := &usageMemStore{memStore: newMemStore(), done: make(chan struct{}, 8)}
+				var st Store = mem
+				batch := &usageBatchMemStore{usageMemStore: mem}
+				if batched {
+					st = batch
+				}
+				d := New(Options{Hub: &fakeHost{}, Store: st})
+				d.usageWait = time.Second
+				ctx, cancel := context.WithCancel(context.Background())
+				t.Cleanup(cancel)
+				go d.usageLoop(ctx)
+				now := time.Now()
+				minute := now.Unix() / 60 * 60
+				send := func(machine string, full bool, out int64) {
+					b, _ := json.Marshal(map[string]any{"full": full, "launchers": true,
+						"buckets": []proto.UsageBucket{{Minute: minute, Model: "m", Launcher: "claude", Output: out, Requests: 1}}})
+					d.onUsage(machine, b, now)
+				}
+				stored := func(n int) {
+					t.Helper()
+					for range n {
+						select {
+						case <-mem.done:
+						case <-time.After(5 * time.Second):
+							t.Fatal("usage not written")
+						}
 					}
 				}
-			}
-			send("b", false, 5) // another machine that writes
-			stored(1)
-			send("a", true, 10)
-			send("a", false, 30)
-			stored(2)
-			mem.mu.Lock()
-			defer mem.mu.Unlock()
-			if len(mem.writes) != 3 || mem.writes[0].machine != "b" {
-				t.Fatalf("writes = %+v", mem.writes)
-			}
-			if a := mem.writes[1:]; a[0].machine != "a" || a[1].machine != "a" || a[0].replaceFrom.IsZero() ||
-				!a[1].replaceFrom.IsZero() || a[1].buckets[0].Output != 30 {
-				t.Fatalf("writes = %+v", mem.writes)
-			}
-			if from := mem.writes[1].replaceFrom; now.Sub(from) > usageNodeWindow || now.Sub(from) < usageNodeWindow-2*time.Minute {
-				t.Fatalf("a full window replaces from %v (%v ago), want the node's window", from, now.Sub(from))
-			}
-			if batched && !slices.Equal(batch.calls, []int{1, 2}) {
-				t.Fatalf("PutUsages calls = %v, want b's write alone, then a's two in one", batch.calls)
-			}
+				send("b", false, 5) // another machine that writes
+				stored(1)
+				send("a", true, 10)
+				send("a", false, 30)
+				stored(2)
+				mem.mu.Lock()
+				defer mem.mu.Unlock()
+				if len(mem.writes) != 3 || mem.writes[0].machine != "b" {
+					t.Fatalf("writes = %+v", mem.writes)
+				}
+				if a := mem.writes[1:]; a[0].machine != "a" || a[1].machine != "a" || a[0].replaceFrom.IsZero() ||
+					!a[1].replaceFrom.IsZero() || a[1].buckets[0].Output != 30 {
+					t.Fatalf("writes = %+v", mem.writes)
+				}
+				if from := mem.writes[1].replaceFrom; now.Sub(from) > usageNodeWindow || now.Sub(from) < usageNodeWindow-2*time.Minute {
+					t.Fatalf("a full window replaces from %v (%v ago), want the node's window", from, now.Sub(from))
+				}
+				if batched && !slices.Equal(batch.calls, []int{1, 2}) {
+					t.Fatalf("PutUsages calls = %v, want b's write alone, then a's two in one", batch.calls)
+				}
+			})
 		})
 	}
 }
@@ -306,5 +309,41 @@ func TestUsageRoute(t *testing.T) {
 	}
 	if code, _ = get("/api/v1/machines/nope/usage"); code != http.StatusNotFound {
 		t.Fatalf("unknown machine: %d", code)
+	}
+}
+
+// A raw *db.DB passed via Options.Store (as assistant/main.go and carrier/carrier.go do in production)
+// must resolve every usage store capability without silently degrading to memory-only behavior.
+func TestResolveUsageStoreFromRawDB(t *testing.T) {
+	d := New(Options{Store: &db.DB{}})
+	if d.usageStore() == nil {
+		t.Fatal("usageStore() returned nil for *db.DB")
+	}
+	if _, ok := d.usageStore().(usageBatchStore); !ok {
+		t.Fatal("usageStore() for *db.DB does not implement usageBatchStore")
+	}
+	if _, ok := d.usageStore().(additiveUsageStore); !ok {
+		t.Fatal("usageStore() for *db.DB does not implement additiveUsageStore")
+	}
+	if _, ok := d.usageHistoryStore(); !ok {
+		t.Fatal("usageHistoryStore() returned false for *db.DB")
+	}
+	if _, ok := d.usageProjectStore(); !ok {
+		t.Fatal("usageProjectStore() returned false for *db.DB")
+	}
+	if _, ok := d.usageDirStore(); !ok {
+		t.Fatal("usageDirStore() returned false for *db.DB")
+	}
+	if _, ok := d.usageBackfillStore(); !ok {
+		t.Fatal("usageBackfillStore() returned false for *db.DB")
+	}
+	if _, ok := d.usageBackfillZstStore(); !ok {
+		t.Fatal("usageBackfillZstStore() returned false for *db.DB")
+	}
+	if _, ok := d.usageDirectionStore(); !ok {
+		t.Fatal("usageDirectionStore() returned false for *db.DB")
+	}
+	if _, ok := d.usageTaskStore(); !ok {
+		t.Fatal("usageTaskStore() returned false for *db.DB")
 	}
 }

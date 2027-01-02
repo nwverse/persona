@@ -19,7 +19,7 @@ func TestTaskViewerReportsRetryAfterAllManagersFail(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newTestHub(t)
 			owners := []string{"manager-a", "manager-b"}
-			h.devices.kept = map[string]string{"box": owners[0]}
+			h.restoreKeepers(map[string]string{"box": owners[0]})
 			view := []assistantwire.SessionRef{{MachineID: "box", SessionID: "agent"}}
 			addTestClient(h, &client{role: roleFull, subs: map[[2]string]bool{{"box", "agent"}: true}})
 			failing := true
@@ -52,7 +52,7 @@ func TestTaskViewerReportsRetryAfterAllManagersFail(t *testing.T) {
 			}
 			failing = false
 			if forced {
-				h.devices.kept["box"] = owners[1]
+				h.restoreKeepers(map[string]string{"box": owners[1]})
 				h.fleetClientsRefresh()
 			} else {
 				h.fleetClientsChanged()
@@ -72,7 +72,7 @@ func TestTaskViewerReportsRetryAfterAllManagersFail(t *testing.T) {
 			}
 			if forced {
 				// Once delivery succeeded, an ownership-only move still needs a forced report of the same global set.
-				h.devices.kept["box"] = owners[0]
+				h.restoreKeepers(map[string]string{"box": owners[0]})
 				h.fleetClientsRefresh()
 				if attempts != 3*len(owners) || !reflect.DeepEqual(reports[owners[0]].Viewing, view) ||
 					len(reports[owners[1]].Viewing) != 0 {
@@ -92,7 +92,7 @@ func TestTaskViewerReportsRetryOnlyTheFailedManager(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				h := newTestHub(t)
-				h.devices.kept = map[string]string{"box": failed}
+				h.restoreKeepers(map[string]string{"box": failed})
 				page := &client{role: roleFull, subs: map[[2]string]bool{}}
 				if leaving {
 					page.subs[[2]string{"box", "agent"}] = true
@@ -168,7 +168,7 @@ func TestTaskViewerReportsRetryOnlyTheFailedManager(t *testing.T) {
 
 func TestTaskViewerReportReachesReconnectedManager(t *testing.T) {
 	h := newTestHub(t)
-	h.devices.kept = map[string]string{"box": "manager"}
+	h.restoreKeepers(map[string]string{"box": "manager"})
 	addTestClient(h, &client{role: roleFull, subs: map[[2]string]bool{{"box", "agent"}: true}})
 	reports := 0
 	write := writerFunc(func(raw []byte) (int, error) {

@@ -1,10 +1,13 @@
 package book
 
 import (
+	"context"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // DispatchCandidates returns open reusable rows owned by self, excluding a plan and cancelled/failed rows.
@@ -66,7 +69,7 @@ func OpenDuplicates(rows map[string]*Todo, own map[string]bool) []duphints.Todo 
 	return out
 }
 
-// ReuseCandidate is an active agent session on a row the caller opened or supervises.
+// ReuseCandidate is an active agent session on a row the caller opened or Supervises.
 type ReuseCandidate struct {
 	todoID, todoTitle, machineID, sessionID, cwd string
 }
@@ -77,7 +80,7 @@ func (c ReuseCandidate) MachineID() string { return c.machineID }
 func (c ReuseCandidate) SessionID() string { return c.sessionID }
 func (c ReuseCandidate) Cwd() string       { return c.cwd }
 
-// ReuseCandidates returns the active agents of open rows self opened or supervises, each session once: those whose
+// ReuseCandidates returns the active agents of open rows self opened or Supervises, each session once: those whose
 // working directory overlaps cwd, or all of them when cwd is "".
 func ReuseCandidates(rows map[string]*Todo, self, cwd string) []ReuseCandidate {
 	var out []ReuseCandidate
@@ -162,4 +165,27 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// ParentPreviewRecords projects scoped links and recent workers from PlanParentCandidates.
+func ParentPreviewRecords(ctx context.Context, book map[string]Todo, recentTodos []Todo, load func(context.Context) map[string]stages.TodoStage) (map[string]string, []dispatchmatch.RecentTodoRecord) {
+	parents := make(map[string]string, len(book))
+	for id, t := range book {
+		parents[id] = t.PartOf
+	}
+	if len(recentTodos) == 0 {
+		return parents, nil
+	}
+	stage := load(ctx)
+	var recList []dispatchmatch.RecentTodoRecord
+	for _, todo := range recentTodos {
+		var links []dispatchmatch.RecentAgentLink
+		for _, a := range todo.Agents {
+			if a.DismissedAt == nil && a.StartError == "" {
+				links = append(links, dispatchmatch.NewRecentAgentLink(a.MachineID, a.SessionID, a.Cwd, a.LinkedAt))
+			}
+		}
+		recList = append(recList, dispatchmatch.NewRecentTodoRecord(wireids.TodoID(todo.ID), todo.Title, *todo.DoneAt, stage[todo.ID].Readonly, links))
+	}
+	return parents, recList
 }

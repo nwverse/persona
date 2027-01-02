@@ -57,3 +57,38 @@ func PreserveReauthError(prevErr, nextErr string, runErr error) string {
 	}
 	return nextErr
 }
+
+// PermanentTenantTokenCode reports whether code is a permanent tenant-token credential or
+// app-status error (10003, 10014, 20001, 99991660, 99991665) that must fail fast without
+// retrying. Refreshable token codes (99991661, 99991663, 99991664) are intentionally excluded.
+// Apply only in the tenant-token fetch path so non-token API codes such as VC 20001 stay isolated.
+func PermanentTenantTokenCode(code int) bool {
+	switch code {
+	case 10003, 10014, 20001, 99991660, 99991665:
+		return true
+	}
+	return false
+}
+
+// RetryableTenantTokenFailure reports whether a tenant-token fetch failure with the given HTTP status
+// and platform business code is transient and safe to retry. Permanent credential/app-status codes
+// and monthly quota exhaustion (99991403) always fail fast, even when wrapped in HTTP 429/5xx.
+// When hasAPI is true, code is the structured Feishu business code (0 means no code / empty token);
+// when hasAPI is false, transport failures (httpStatus == 0) and HTTP 429/5xx non-JSON responses
+// remain retryable while non-429 4xx non-JSON responses fail fast.
+func RetryableTenantTokenFailure(httpStatus, code int, hasAPI bool) bool {
+	if hasAPI {
+		if PermanentTenantTokenCode(code) || code == codeMonthlyQuotaExceeded {
+			return false
+		}
+		if code == 0 || code == codeRateLimited || code == codeOpRateLimited || code == codePlatformInternalError ||
+			code == 429 || (code >= 500 && code < 600) {
+			return true
+		}
+		return httpStatus == 429 || httpStatus >= 500
+	}
+	if httpStatus > 0 {
+		return httpStatus == 429 || httpStatus >= 500
+	}
+	return true
+}

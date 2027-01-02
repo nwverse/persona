@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
@@ -19,7 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -337,11 +337,11 @@ func ageDecision(t *testing.T, s *Service, id string, by time.Duration) {
 	acceptancetest.Edit(s.accept, id, func(a *acceptance.Ask) {
 		age(&a.AskedAt, &a.Deadline, &a.DueAt, &a.PushedAt, &a.RecheckAt, &a.RaisedAt)
 	})
-	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
-	reviews := s.todos.todos[id].Supervision.Reviews
-	r := &reviews[len(reviews)-1]
-	age(&r.At, &r.RecheckAt)
+	bookEditFull(s, id, func(cur *todobook.Todo) {
+		reviews := cur.Supervision.Reviews
+		r := &reviews[len(reviews)-1]
+		age(&r.At, &r.RecheckAt)
+	})
 }
 
 // Until the owner answers it, a decision is in Needs you or a push or a briefing brought it to them, whatever its deadline and recommendation, held or not, with the briefing on, off or switched, with pushes the hub does not take, and with immersive mode, which holds a push back for good. It goes to its supervisor only after the owner was told of it, with WaitNotice to answer one that waited; let lie there, it is back in Needs you a day later, without a default, and pushed, at most once in RemindEvery until it is answered.
@@ -465,7 +465,7 @@ func TestHeldDecisionAnsweredInNeedsYouIsNotPushed(t *testing.T) {
 // A run that was only sent has not reached the owner: the hold stays, through a turn that failed, and the decision is pushed after all. The run's finished push (with the `brief` item listing every row) ends it, and so does the briefing's Lark card for the rows it shows.
 func TestOnlyABriefingThatReachedTheOwnerEndsTheWait(t *testing.T) {
 	needsBriefingModule(t)
-	start := func(t *testing.T) (*Service, *fakeHub, Todo, *briefRun) {
+	start := func(t *testing.T) (*Service, *fakeHub, todobook.Todo, *briefRun) {
 		s, f, todo, _, _ := conclusionService(t, false)
 		briefingOn(s, true)
 		waitsForReview(t, s, f, todo.ID, "两种走法。")
@@ -614,7 +614,7 @@ func TestUSM03Immediate(t *testing.T) {
 
 // #33596: A fires only when the reviewed task was the direction's only work; B tells main once after 2h with no briefing.
 func TestHeldMainNoticeWiring(t *testing.T) {
-	newAsk := func(t *testing.T, briefed bool, setup func(*Service, *fakeHub)) (*Service, *fakeHub, Todo) {
+	newAsk := func(t *testing.T, briefed bool, setup func(*Service, *fakeHub)) (*Service, *fakeHub, todobook.Todo) {
 		s, f, todo := newLeaderService(t)
 		briefingOn(s, briefed)
 		waitsForReview(t, s, f, todo.ID, "两种走法。")
@@ -626,7 +626,7 @@ func TestHeldMainNoticeWiring(t *testing.T) {
 	setAsked := func(s *Service, id string, at time.Time) {
 		acceptancetest.Edit(s.accept, id, func(a *acceptance.Ask) { a.AskedAt = at })
 	}
-	review := func(t *testing.T, s *Service, f *fakeHub, todo Todo) string {
+	review := func(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo) string {
 		args := waitingDecision()
 		args["todo_id"] = todo.ID
 		res, err := runJSON(t, s, "lead1", "task_review", args)
@@ -638,10 +638,8 @@ func TestHeldMainNoticeWiring(t *testing.T) {
 	sibling := func(s *Service, f *fakeHub, status, state string) {
 		f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusDone},
 			proto.Session{SessionID: "sib001", MachineID: "box", Status: status})
-		s.todos.mu.Lock()
-		s.todos.todos["todo_sib"] = &Todo{ID: "todo_sib", Title: "sib", Origin: "lead1", Agents: []TodoAgent{{MachineID: "box", SessionID: "sib001"}},
-			Supervision: &Supervision{Supervisor: "lead1", State: state}}
-		s.todos.mu.Unlock()
+		putTodoAt(s, "todo_sib", todobook.Todo{ID: "todo_sib", Title: "sib", Origin: "lead1", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "sib001"}},
+			Supervision: &todobook.Supervision{Supervisor: "lead1", State: state}})
 	}
 	t.Run("A blockers: another working task or follow-up blocks; stopped sibling does not", func(t *testing.T) {
 		for _, tc := range []struct {

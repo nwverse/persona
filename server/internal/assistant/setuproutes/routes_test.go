@@ -212,7 +212,7 @@ func TestPresetApplyPreservesUnrelatedProfileValues(t *testing.T) {
 		t.Fatalf("read profile: found=%v err=%v", found, err)
 	}
 	for field, want := range map[string]string{
-		"notes": `"keep me"`, "modules": `["unchanged"]`, "readonly_mode": `"sandbox"`,
+		"notes": `"keep me"`, "modules": `["unchanged"]`, "readonly_mode": `"prompt"`,
 		"task_workspace_preference": `"prefer-existing"`, "auto_supervision_mode": `"off"`, "autopull_idle_directions": `false`,
 	} {
 		if got := string(profile[field]); got != want {

@@ -35,7 +35,7 @@ func (p *Process) CompactionView() compactbeforeinput.View {
 func (p *Process) compactionIsOf(startedAt time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return W122CompactGenerationMatches(startedAt, p.compactionStartedAt)
+	return CompactGenerationMatches(startedAt, p.compactionStartedAt)
 }
 
 // CompactionAsked marks p as running a compaction someone asked for, whose end is reported in lang.

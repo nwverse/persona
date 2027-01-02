@@ -33,7 +33,9 @@ func TestParkWatchPatternAdmissionThroughTools(t *testing.T) {
 				setSettings(t, s, func(v *Settings) { v.Main = "conv1"; v.MainMachineID = "box" })
 				condition := map[string]any{"machine": "box", "command": "gh run list", "trigger": trigger, trigger: pattern}
 				if tool == "task_review" {
-					s.todos.todos[task.ID].Supervision.Investigation = &investigationFindings{Version: 1, Items: []recordedFinding{{InvestigationFinding: investigateLogs}}}
+					bookEditFull(s, task.ID, func(t *todobook.Todo) {
+						t.Supervision.Investigation = &todobook.InvestigationFindings{Version: 1, Items: []todobook.RecordedFinding{{InvestigationFinding: investigateLogs}}}
+					})
 					a := parkEvidenceArgs("watch")
 					a["waiting_on"] = todobook.ParkExternalEvent
 					a["evidence"].(map[string]any)["watch"] = condition
@@ -62,36 +64,34 @@ func TestParkWatchWakeIsRoundScopedAndDoesNotComplete(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	holdDigest(s)
 	now := time.Now().UTC()
-	_, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(t.Context(), task.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), WaitingOn: todobook.ParkExternalEvent, Reason: "Wait for build"})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), WaitingOn: todobook.ParkExternalEvent, Reason: "Wait for build"})
 		return true
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	row := db.ParkWatchRow{TodoID: task.ID, ParkAt: now.Add(-time.Hour)}
-	s.wakeParkWatch(t.Context(), row, parkWatchObservation{Hit: true})
+	s.wakeParkWatch(t.Context(), row, todobook.ParkWatchObservation{Hit: true})
 	if todoNow(s, task.ID).Supervision.State != todobook.ReviewParked {
 		t.Fatal("old round woke current park")
 	}
 	row.ParkAt = now.Truncate(time.Microsecond)
-	s.wakeParkWatch(t.Context(), row, parkWatchObservation{Hit: true})
+	s.wakeParkWatch(t.Context(), row, todobook.ParkWatchObservation{Hit: true})
 	got := todoNow(s, task.ID)
 	if got.Supervision.State != todobook.ReviewPending || got.DoneAt != nil || !pendingReviewSignal(s, task.ID) {
 		t.Fatal("hit must request review without completion")
 	}
-	s.wakeParkWatch(t.Context(), row, parkWatchObservation{Hit: true})
+	s.wakeParkWatch(t.Context(), row, todobook.ParkWatchObservation{Hit: true})
 	got = todoNow(s, task.ID)
 	if len(got.Supervision.Reviews) != 1 {
 		t.Fatal("duplicate observation wrote another review")
 	}
 	// A completion racing an in-flight command also revokes its wake authority.
-	s.todos.mu.Lock()
-	s.todos.todos[task.ID].DoneAt = &now
-	s.todos.todos[task.ID].Supervision.State = todobook.ReviewParked
-	s.todos.mu.Unlock()
-	s.wakeParkWatch(t.Context(), row, parkWatchObservation{Hit: true})
+	bookEditRow(s, task.ID, func(t *todobook.Todo) { t.DoneAt = &now })
+	bookEditFull(s, task.ID, func(t *todobook.Todo) { t.Supervision.State = todobook.ReviewParked })
+	s.wakeParkWatch(t.Context(), row, todobook.ParkWatchObservation{Hit: true})
 	if todoNow(s, task.ID).Supervision.State != todobook.ReviewParked {
 		t.Fatal("closed task accepted a late watch wake")
 	}
@@ -134,7 +134,7 @@ func TestParkWatchAgentCanParkOnlyItsOwnTaskWithoutOwnerDecision(t *testing.T) {
 	st := &parkWatchTestStore{memStore: &memStore{}}
 	s, _, task := newSupervisedService(t)
 	holdDigest(s)
-	request := agentParkWatchRequest{Condition: parkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}, Until: "1h", Target: "Build", Wake: "New result"}
+	request := agentParkWatchRequest{Condition: todobook.ParkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}, Until: "1h", Target: "Build", Wake: "New result"}
 	reviewTask(t, s, task.ID, rolloutDecision())
 	s.superviseJudged(t.Context(), task, time.Now(), turns.TaskDoneCheck{Verdict: verdictDone}, nil)
 	if cur := todoNow(s, task.ID); cur.Supervision.StateOf(cur) != todobook.ReviewNeedsUser {
@@ -167,9 +167,9 @@ func TestParkWatchControlsRejectStaleRound(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	holdDigest(s)
 	now := time.Now().UTC()
-	_, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(t.Context(), task.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Watch: &parkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}}})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: &todobook.ParkEvidence{Kind: "watch", Watch: &todobook.ParkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}}})
 		return true
 	})
 	if err != nil {
@@ -194,10 +194,10 @@ func TestParkWatchUnsupportedNodeFailsThreeTimesWithoutExecution(t *testing.T) {
 	st := &parkWatchTestStore{memStore: &memStore{}}
 	s.setStore(func() Store { return st })
 	now := time.Now().UTC()
-	spec := &parkWatch{Machine: "box", Command: "gh run list", Trigger: "changed", Interval: 60, Timeout: 30}
-	_, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
+	spec := &todobook.ParkWatch{Machine: "box", Command: "gh run list", Trigger: "changed", Interval: 60, Timeout: 30}
+	_, _, err := s.updateSupervision(t.Context(), task.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Watch: spec}})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: &todobook.ParkEvidence{Kind: "watch", Watch: spec}})
 		return true
 	})
 	if err != nil {
@@ -232,11 +232,11 @@ func TestAgentWaitWatchFailureEndsAndWakesOriginalWorker(t *testing.T) {
 	st := &parkWatchTestStore{memStore: &memStore{}}
 	s.setStore(func() Store { return st })
 	now := time.Now().UTC()
-	spec := &parkWatch{Machine: "box", Command: "test -e /tmp/marker", Trigger: "exit_code", Interval: 60, Timeout: 15}
-	if _, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
+	spec := &todobook.ParkWatch{Machine: "box", Command: "test -e /tmp/marker", Trigger: "exit_code", Interval: 60, Timeout: 15}
+	if _, _, err := s.updateSupervision(t.Context(), task.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Watch: spec},
-			AgentWait: &agentWaitState{ID: "s1@1", Machine: "box", Session: "s1"}})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: &todobook.ParkEvidence{Kind: "watch", Watch: spec},
+			AgentWait: &todobook.AgentWaitState{ID: "s1@1", Machine: "box", Session: "s1"}})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -249,7 +249,7 @@ func TestAgentWaitWatchFailureEndsAndWakesOriginalWorker(t *testing.T) {
 	}
 	got := todoNow(s, task.ID)
 	r := got.Supervision.Reviews[len(got.Supervision.Reviews)-1]
-	if r.AgentWait.Outcome != agentWaitOutcomeFailed || r.AgentWait.Failure == "" || !r.WatchStopped || row.WakeKey != "" || !row.Stopped {
+	if r.AgentWait.Outcome != todobook.AgentWaitFailed || r.AgentWait.Failure == "" || !r.WatchStopped || row.WakeKey != "" || !row.Stopped {
 		t.Fatalf("third failure did not durably stop AgentWait: wait=%+v row=%+v", r.AgentWait, row)
 	}
 	s.sweepAgentWaits(t.Context(), time.Now())
@@ -285,9 +285,9 @@ func TestParkWatchStopRevokesLateWakeEvenWhenJobUpdateFails(t *testing.T) {
 	st := &parkWatchTestStore{memStore: &memStore{}, controlErr: errors.New("job row unavailable")}
 	s.setStore(func() Store { return st })
 	now := time.Now().UTC()
-	_, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(t.Context(), task.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch", Watch: &parkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}}})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour), Evidence: &todobook.ParkEvidence{Kind: "watch", Watch: &todobook.ParkWatch{Machine: "box", Command: "gh run list", Trigger: "changed"}}})
 		return true
 	})
 	if err != nil {
@@ -298,7 +298,7 @@ func TestParkWatchStopRevokesLateWakeEvenWhenJobUpdateFails(t *testing.T) {
 	if response.Code != 204 {
 		t.Fatalf("stop: %d %s", response.Code, response.Body.String())
 	}
-	s.wakeParkWatch(t.Context(), db.ParkWatchRow{TodoID: task.ID, ParkAt: now}, parkWatchObservation{Hit: true})
+	s.wakeParkWatch(t.Context(), db.ParkWatchRow{TodoID: task.ID, ParkAt: now}, todobook.ParkWatchObservation{Hit: true})
 	got := todoNow(s, task.ID)
 	if got.Supervision.State != todobook.ReviewParked || !got.Supervision.Parking().WatchStopped {
 		t.Fatal("stopped watch woke supervisor")
@@ -309,13 +309,12 @@ func TestParkWatchClosedTaskDropsLateWake(t *testing.T) {
 	s, _, task := newSupervisedService(t)
 	holdDigest(s)
 	now := time.Now().UTC()
-	s.todos.mu.Lock()
-	current := s.todos.todos[task.ID]
-	current.DoneAt = &now
-	current.Supervision.State = todobook.ReviewParked
-	current.Supervision.Reviews = append(current.Supervision.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour)})
-	s.todos.mu.Unlock()
-	s.wakeParkWatch(t.Context(), db.ParkWatchRow{TodoID: task.ID, ParkAt: now}, parkWatchObservation{Hit: true})
+	bookEditFull(s, task.ID, func(current *todobook.Todo) {
+		current.DoneAt = &now
+		current.Supervision.State = todobook.ReviewParked
+		current.Supervision.Reviews = append(current.Supervision.Reviews, todobook.TaskReview{At: now, Verdict: todobook.ReviewParked, Until: now.Add(time.Hour)})
+	})
+	s.wakeParkWatch(t.Context(), db.ParkWatchRow{TodoID: task.ID, ParkAt: now}, todobook.ParkWatchObservation{Hit: true})
 	if todoNow(s, task.ID).Supervision.State != todobook.ReviewParked {
 		t.Fatal("late watch result revived a closed task")
 	}
@@ -368,7 +367,7 @@ func parkWatchRouteEnv(t *testing.T) (*routeEnv, *parkWatchGrantStore) {
 }
 
 func agentWatch(command string) agentParkWatchRequest {
-	return agentParkWatchRequest{Condition: parkWatch{Machine: "mac", Command: command, Trigger: "changed"}, Until: "1h",
+	return agentParkWatchRequest{Condition: todobook.ParkWatch{Machine: "mac", Command: command, Trigger: "changed"}, Until: "1h",
 		Target: "CI run of the login fix", Wake: "the run finishes"}
 }
 
@@ -581,7 +580,7 @@ func TestParkWatchWithoutAnyReviewerKeepsTheOwnerCard(t *testing.T) {
 	e, _ := parkWatchRouteEnv(t)
 	setSettings(t, e.s, func(v *Settings) { v.Main, v.Leaders = "", nil })
 	err := e.s.approveParkWatch(t.Context(), parkWatchAsk{Todo: e.todo, Machine: "server", Session: "side-conv"},
-		&parkWatch{Machine: "mac", Command: "custom-cli jobs get 3", Trigger: "changed"})
+		&todobook.ParkWatch{Machine: "mac", Command: "custom-cli jobs get 3", Trigger: "changed"})
 	if err == nil || !strings.Contains(err.Error(), "pending approval") {
 		t.Fatalf("unapproved watch: %v", err)
 	}
@@ -595,7 +594,7 @@ func TestParkWatchWithoutAnyReviewerKeepsTheOwnerCard(t *testing.T) {
 		t.Fatalf("owner card = %+v", ix)
 	}
 	if !strings.Contains(ix.Summary, "custom-cli jobs get 3") || ix.Summary != e.s.parkWatchSummary(t.Context(),
-		parkWatchAsk{Todo: e.todo}, &parkWatch{Machine: "mac", Command: "custom-cli jobs get 3"}, "") {
+		parkWatchAsk{Todo: e.todo}, &todobook.ParkWatch{Machine: "mac", Command: "custom-cli jobs get 3"}, "") {
 		t.Fatalf("owner card says a reviewer checks it first:\n%s", ix.Summary)
 	}
 	if _, reviewed := parkWatchReviewInput(ix); reviewed {
@@ -611,19 +610,19 @@ func TestParkWakesTagTheirReview(t *testing.T) {
 	wakeOn := &schedule.TaskWakeOn{Source: "larkx", Chat: "c1", Since: parkAt.Add(-time.Hour)}
 	replies := &schedule.TaskWakeReplies{At: time.Now(), IDs: []string{"m1"}, Text: "done"}
 	for _, tc := range []struct {
-		park TaskReview
+		park todobook.TaskReview
 		wake func(s *Service, id string)
 	}{
-		{TaskReview{At: parkAt, Verdict: todobook.ReviewParked, Until: parkAt.Add(time.Hour), Evidence: &ParkEvidence{Kind: "watch",
-			Watch: &parkWatch{Machine: "box", Command: "x", Trigger: "changed"}}}, func(s *Service, id string) {
-			s.wakeParkWatch(t.Context(), db.ParkWatchRow{TodoID: id, ParkAt: parkAt}, parkWatchObservation{Hit: true})
+		{todobook.TaskReview{At: parkAt, Verdict: todobook.ReviewParked, Until: parkAt.Add(time.Hour), Evidence: &todobook.ParkEvidence{Kind: "watch",
+			Watch: &todobook.ParkWatch{Machine: "box", Command: "x", Trigger: "changed"}}}, func(s *Service, id string) {
+			s.wakeParkWatch(t.Context(), db.ParkWatchRow{TodoID: id, ParkAt: parkAt}, todobook.ParkWatchObservation{Hit: true})
 		}},
-		{TaskReview{At: parkAt, Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkSomeoneElse, Evidence: &ParkEvidence{Kind: "wake_on",
+		{todobook.TaskReview{At: parkAt, Verdict: todobook.ReviewParked, WaitingOn: todobook.ParkSomeoneElse, Evidence: &todobook.ParkEvidence{Kind: "wake_on",
 			WakeOn: wakeOn}}, func(s *Service, id string) { s.applyParkWakeOn(t.Context(), id, parkAt, wakeOn, replies, time.Now()) }},
 	} {
 		s, _, task := newSupervisedService(t)
 		holdDigest(s)
-		if _, _, err := s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool {
+		if _, _, err := s.updateSupervision(t.Context(), task.ID, func(v *todobook.Supervision) bool {
 			v.State, v.Reviews = todobook.ReviewParked, append(v.Reviews, tc.park)
 			return true
 		}); err != nil {

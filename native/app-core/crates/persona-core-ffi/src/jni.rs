@@ -316,6 +316,56 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectEntries<'a
     .unwrap_or_default()
 }
 
+/// To-do list SOP replay only. No Release Android export or production count consumer.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectTriage<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let projection = persona_core_domain::triage::project(&serde_json::from_str(&input).ok()?).ok()?;
+        env.new_string(serde_json::to_string(&projection).ok()?).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+/// Complete sidebar sections for host/debug replay only. No Release Android entry point.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectSidebarChats<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let snapshot = serde_json::from_str(&input).ok()?;
+        let sections = persona_core_domain::sidebar_chats::project(&snapshot).ok()?;
+        env.new_string(serde_json::to_string(&sections).ok()?).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+/// A rejected round returns no decision. Only the host and Android Debug export this replay.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectBackgroundFold<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::background_fold::project_json)
+}
+
 /// Ranked runtime session hits. Host/debug only; `[]` is a successful empty search, not a refusal.
 #[cfg(all(feature = "session-search", not(feature = "release-android")))]
 #[unsafe(no_mangle)]
@@ -335,6 +385,63 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectSessionSea
     .unwrap_or_default()
 }
 
+/// One hub item, never a transcript or a fixture case. Host/debug only; failures return an empty string.
+#[cfg(all(feature = "chat-search", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectChatSearch<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let projection = persona_core_domain::chat_search::project(&serde_json::from_str(&input).ok()?).ok()?;
+        env.new_string(serde_json::to_string(&projection).ok()?).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+#[cfg(not(feature = "release-android"))]
+fn fold_summary<'a, T: serde::Serialize>(
+    mut env: JNIEnv<'a>,
+    input: JString<'a>,
+    project: fn(&persona_core_domain::fold_changes::Input) -> T,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let run = serde_json::from_str(&input).ok()?;
+        env.new_string(serde_json::to_string(&project(&run)).ok()?).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+/// Off-thread host/debug replay only. An empty string means the run was rejected.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectFoldChanges<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    fold_summary(env, input, persona_core_domain::fold_changes::project)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectFoldSources<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    fold_summary(env, input, persona_core_domain::fold_sources::project)
+}
+
 /// Inbox replay only. A rejected operation is not a successful empty snapshot.
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]
@@ -352,6 +459,395 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectInbox<'a>(
     .flatten()
     .or_else(|| env.new_string("").ok())
     .unwrap_or_default()
+}
+
+/// Host/debug replay only. Refusals are JSON, malformed requests return an empty string.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectDeepLinks<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let output = persona_core_domain::deep_links::project_json(&input).unwrap_or_default();
+        env.new_string(output).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+/// Side-session replay only. An empty string is a refusal, not a valid empty inventory.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectSideFold<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let output = persona_core_domain::side_fold::project_json(&input).unwrap_or_default();
+        env.new_string(output).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+/// Host/debug only. A valid request with no card returns `{}`, not the failure sentinel.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectCardActions<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let output = persona_core_domain::card_actions::project_json(&input).unwrap_or_default();
+        env.new_string(output).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+#[cfg(not(feature = "release-android"))]
+fn replay_value(run: impl FnOnce() -> Option<String>) -> String {
+    catch_unwind(AssertUnwindSafe(run)).ok().flatten().unwrap_or_default()
+}
+
+#[cfg(all(test, not(feature = "release-android")))]
+#[test]
+fn replay_failure_keeps_the_empty_string_sentinel() {
+    assert_eq!(replay_value(|| panic!("projection failed")), "");
+    assert_eq!(replay_value(|| None), "");
+    assert_eq!(replay_value(|| Some("false".into())), "false");
+}
+
+#[cfg(not(feature = "release-android"))]
+fn replay_json<'a>(
+    env: JNIEnv<'a>,
+    input: JString<'a>,
+    project: fn(&str) -> Result<String, &'static str>,
+) -> JString<'a> {
+    replay_string(env, |env| {
+        if input.is_null() {
+            return None;
+        }
+        let chars = env.get_string(&input).ok()?;
+        // JavaStr's String conversion replaces unpaired surrogates. Reject them rather
+        // than recognizing or returning a different message from the one supplied.
+        let input = cesu8::from_java_cesu8(chars.to_bytes()).ok()?;
+        project(&input).ok()
+    })
+}
+
+#[cfg(not(feature = "release-android"))]
+fn replay_string<'a>(mut env: JNIEnv<'a>, project: impl FnOnce(&mut JNIEnv<'a>) -> Option<String>) -> JString<'a> {
+    let output = replay_value(|| {
+        if env.exception_check().ok()? {
+            return None;
+        }
+        project(&mut env)
+    });
+    // Conversion or projection may have failed without a JVM exception. In that
+    // case Kotlin still needs a real empty string. Never allocate with an exception
+    // pending, and never retry a failed NewStringUTF.
+    catch_unwind(AssertUnwindSafe(|| {
+        if env.exception_check().ok()? {
+            return None;
+        }
+        env.new_string(output).ok()
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+#[cfg(all(feature = "link-routing", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectLinkRouting<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::link_routing::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectPermissionTitle<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::permission_title::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectInjected<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::injected::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectStarPrompt<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::star_prompt::project_json)
+}
+
+/// Host/debug only. Successful false and empty labels are JSON, not the failure sentinel.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectModelNames<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::model_names::project_json)
+}
+
+/// Host/debug only. An unknown extension still returns a complete JSON result.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectFileKinds<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::file_kinds::project_json)
+}
+
+/// Host/debug only. Replay a single event without touching any stored views.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectCountsViews<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::counts_views::project_json)
+}
+
+/// Host/debug only. Carry the signed count as JSON, never a floating-point JNI argument.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectTokenCount<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::token_count::project_json)
+}
+
+/// Off-thread tool display replay. The empty string signals failure, not JSON null or an empty subject.
+#[cfg(all(feature = "tool-names", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectToolNames<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::tool_names::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectReplyLanguage<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::reply_language::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectLookColors<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    rgba: JByteArray<'a>,
+) -> JString<'a> {
+    use persona_core_domain::look_colors;
+    replay_string(env, |env| {
+        let length = usize::try_from(env.get_array_length(&rgba).ok()?).ok()?;
+        if !look_colors::valid_length(length) {
+            return None;
+        }
+        look_colors::project_json(&env.convert_byte_array(&rgba).ok()?).ok()
+    })
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectNavigation<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::navigation::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectUsageWindows<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::usage_windows::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectAgentNames<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::agent_names::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectForward<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::forward::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectTimeRule<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::time_rule::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectInputClip<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::input_clip::project_json)
+}
+
+macro_rules! export_replay {
+    ($entry:ident, $domain:ident) => {
+        #[cfg(not(feature = "release-android"))]
+        #[unsafe(no_mangle)]
+        pub extern "system" fn $entry<'a>(env: JNIEnv<'a>, _class: JClass<'a>, input: JString<'a>) -> JString<'a> {
+            replay_json(env, input, persona_core_domain::$domain::project_json)
+        }
+    };
+}
+
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectRewindEdit, rewind_edit);
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectSessionInfo, session_info);
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectProviderImportLink,
+    provider_import_link
+);
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectInboxSources,
+    inbox_sources
+);
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectGraphLayout<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::graph_layout::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectMinutesWait<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::minutes_wait::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectPromptCache<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::prompt_cache::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectTodoCounts<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::todo_counts::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectPrefScope<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::pref_scope::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectFileTypesExt<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::file_types::project_ext_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectFileTypes<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    head: JByteArray<'a>,
+) -> JString<'a> {
+    use persona_core_domain::file_types;
+    replay_string(env, |env| {
+        if head.is_null() || usize::try_from(env.get_array_length(&head).ok()?).ok()? > file_types::MAX_REPLAY_BYTES {
+            return None;
+        }
+        file_types::project_json(&env.convert_byte_array(&head).ok()?).ok()
+    })
 }
 
 /// Projects a session_state or hub_state fixture through the same pure host adapter as ArkTS. Debug/test only: no
@@ -590,4 +1086,25 @@ pub extern "system" fn Java_persona_core_rustcore_NativeDiagnostics_diagnostics(
             Ok(array.into_raw())
         })
         .unwrap_or(std::ptr::null_mut())
+}
+
+/// Only the host and Android Debug export these replays. Empty means no decision.
+#[cfg(all(feature = "agent-bots", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectAgentBots<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::agent_bots::project_json)
+}
+
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectAttention<'a>(
+    env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    replay_json(env, input, persona_core_domain::attention::project_json)
 }

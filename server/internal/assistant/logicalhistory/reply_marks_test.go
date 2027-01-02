@@ -3,15 +3,16 @@ package logicalhistory
 import (
 	"context"
 	"encoding/json"
+	"slices"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"slices"
-	"testing"
-	"time"
 )
 
 // toldHub keeps the live events told to the apps.

@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 
 /// The agents of one herdr tab as one group (#2320, docs/protocol/agent-states.md「Several panes in one tab」): an agent splits its
 /// tab and starts more agents in the new panes to work on the same thing. They sit in the order of their panes, the

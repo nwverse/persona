@@ -57,7 +57,7 @@ func TestLarkGateATSReadLoops(t *testing.T) {
 			}
 
 			n, fh := readCardBypassNode(t, cfg)
-			decision, reason, err := n.larkCheck(t.Context(), testThread, cwd, tc.command,
+			decision, reason, err := n.commandGate().Check(t.Context(), testThread, cwd, tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if cards := fh.interactions(); err != nil || decision != "allow" || len(cards) != 0 {
 				t.Errorf("bypass decision = %q (%s), err = %v, cards = %+v; want allow without a card", decision, reason, err, cards)
@@ -81,7 +81,7 @@ func TestLarkGateATSCompoundProxyWritesStillRequireStandaloneCalls(t *testing.T)
 			n, fh := readCardBypassNode(t, cfg)
 			command := `timeout 20 zsh -o pipefail -c 'for id in task_97 task_99; do ats GET "/tasks/$id" | jq -c .data || exit; ` +
 				`timeout 20 ats ` + tc.args + `; done'`
-			decision, reason, err := n.larkCheck(t.Context(), testThread, t.TempDir(), command,
+			decision, reason, err := n.commandGate().Check(t.Context(), testThread, t.TempDir(), command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil || decision != "deny" || !strings.Contains(reason, "standalone") || len(fh.interactions()) != 0 {
 				t.Fatalf("proxy write decision = %q (%s), err = %v, cards = %d; want standalone refusal", decision, reason, err, len(fh.interactions()))
@@ -110,7 +110,7 @@ func TestLarkGateATSCompoundCommandsKeepApprovalBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n, fh := readCardBypassNode(t, cfg)
 			n.writeModes(testThread, "", proto.ModeDefault, "", false, false) // the card is the point: Full access lets it through (#25228)
-			decision, reason, err := n.larkCheck(t.Context(), testThread, t.TempDir(), tc.command,
+			decision, reason, err := n.commandGate().Check(t.Context(), testThread, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			cards := fh.interactions()
 			if err != nil || decision != "deny" || len(cards) != 1 || cards[0].WriteOperation != tc.write {
@@ -125,7 +125,7 @@ func TestLarkGateATSReadLoopChecksEveryRoute(t *testing.T) {
 	gate.Command, gate.Title = "ats", "ATS"
 	n, fh := readCardBypassNode(t, proto.AssistantLark{Gates: []proto.CommandGate{gate}})
 	command := `set -o pipefail; for n in 94 95; do timeout 20 ats GET "/tasks/task_$n" | jq -ce '.data' || exit $?; done`
-	decision, reason, err := n.larkCheck(t.Context(), testThread, t.TempDir(), command,
+	decision, reason, err := n.commandGate().Check(t.Context(), testThread, t.TempDir(), command,
 		proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 	if err != nil || decision != "deny" || !strings.Contains(reason, "GET /tasks/task_95") || len(fh.interactions()) != 0 {
 		t.Fatalf("read rule decision = %q (%s), err = %v, cards = %d; want denial for the second route", decision, reason, err, len(fh.interactions()))

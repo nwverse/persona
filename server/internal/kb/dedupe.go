@@ -262,6 +262,8 @@ func hedged(reason string) bool {
 // that named drop name keep. drop stays on disk as merged (merged_into), hidden from lists, with what keep gained
 // (merge), so unmergeProject can undo it. keep is marked dirty: its profile is rewritten from both.
 func (e *Engine) MergeProjects(keepSlug, dropSlug, why string) error {
+	e.Store.enterContextDefer()
+	defer e.Store.leaveContextDefer()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	return e.mergeProjects(keepSlug, dropSlug, why, false, false)
@@ -533,6 +535,7 @@ func (e *Engine) relinkRefs(p *Project, manual bool, f func(ref string, projects
 			continue
 		case KindRecording:
 			// Under recMu, like every other read-compare-write of a recording: an upload or a trim meanwhile stays.
+			e.Store.enterContextDefer()
 			e.Store.recMu.Lock()
 			var err error
 			if r, ok := e.Store.Recording(id); ok {
@@ -542,6 +545,7 @@ func (e *Engine) relinkRefs(p *Project, manual bool, f func(ref string, projects
 				}
 			}
 			e.Store.recMu.Unlock()
+			e.Store.leaveContextDefer()
 			if err != nil {
 				return err
 			}

@@ -157,7 +157,7 @@ func TestInboxModelReadOnlyInvestigationAndSuggestion(t *testing.T) {
 		"phone_photos_recent", "phone_photo_get", "phone_photos_albums",
 		"phone_photos_contact_sheet", "phone_photos_review_status", "phone_medications",
 	} {
-		if _, refused := h.Service.inboxModelRefusal(t.Context(), "server", "s1", conversationhistory.OriginInbox, name); refused {
+		if _, refused := h.Service.inboxAccess().ModelRefusal(t.Context(), "server", "s1", conversationhistory.OriginInbox, name); refused {
 			t.Fatalf("read-only %s investigation was refused", name)
 		}
 	}
@@ -196,7 +196,7 @@ func TestSourceOnlyInboxToolPolicy(t *testing.T) {
 		t.Fatalf("refused source_only connector calls executed: %v", ext.calls)
 	}
 	for _, name := range []string{"inbox_suggest", "inbox_draft"} {
-		if _, refused := h.Service.inboxModelRefusal(t.Context(), "server", "s1", conversationhistory.OriginInbox, name); refused {
+		if _, refused := h.Service.inboxAccess().ModelRefusal(t.Context(), "server", "s1", conversationhistory.OriginInbox, name); refused {
 			t.Errorf("source_only refused the suggestion tool %s", name)
 		}
 	}
@@ -237,7 +237,7 @@ func TestUnknownInboxReadProfileFailsClosed(t *testing.T) {
 	})
 	h.Service.originSet(t.Context(), "server", "s1", conversationhistory.OriginInbox, it.ID, "")
 	for _, name := range []string{"lark_messages", "kb_search", "inbox_folders"} {
-		if _, refused := h.Service.inboxModelRefusal(t.Context(), "server", "s1", conversationhistory.OriginInbox, name); !refused {
+		if _, refused := h.Service.inboxAccess().ModelRefusal(t.Context(), "server", "s1", conversationhistory.OriginInbox, name); !refused {
 			t.Errorf("an unknown read profile allowed %s", name)
 		}
 	}
@@ -510,7 +510,7 @@ func TestInboxOwnerConfirmedAgentRuns(t *testing.T) {
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.Agent.Enabled = true })
 		it := disabledTwinItem(h, "item", record.HandlingDone, record.AgentSkipped, "parent-session")
 		h.Service.originSet(t.Context(), "server", "parent-session", conversationhistory.OriginInbox, it.ID, "")
-		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestAgent, Text: "Inspect the request", At: time.Now(), MachineID: "server", Cwd: "/work"}
+		it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestAgent, Text: "Inspect the request", At: time.Now(), MachineID: "server", Cwd: "/work"}
 		if _, err := h.Service.actOnSuggestion(t.Context(), it.ID, suggestionReq{Version: 1, Action: suggestConfirm}, true); err != nil {
 			t.Fatal(err)
 		}
@@ -531,7 +531,7 @@ func TestInboxOwnerConfirmedTodoRuns(t *testing.T) {
 	it := h.Service.inbox.look().Items()["b"]
 	it.Agent = &record.InboxAgent{State: record.AgentDrafted, MachineID: "server", SessionID: "s1"}
 	h.Service.originSet(t.Context(), "server", "s1", conversationhistory.OriginInbox, it.ID, "")
-	it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: SuggestTodo, Text: "Send Ana the numbers", At: time.Now()}
+	it.Suggestion = &record.InboxSuggestion{Version: 1, Kind: record.SuggestTodo, Text: "Send Ana the numbers", At: time.Now()}
 	out, err := h.Service.actOnSuggestion(t.Context(), it.ID, suggestionReq{Version: 1, Action: suggestConfirm}, true)
 	if err != nil || out.DoneBy != doneByTodo {
 		t.Fatalf("confirmTodo: %v %+v", err, out)
@@ -540,7 +540,7 @@ func TestInboxOwnerConfirmedTodoRuns(t *testing.T) {
 	if last.Link == nil {
 		t.Fatal("confirmTodo did not link the new to-do")
 	}
-	if todo, ok := h.Service.todoNow(last.Link.ID); !ok || todo.Title != "Send Ana the numbers" {
+	if todo, ok := h.Service.book().Now(last.Link.ID); !ok || todo.Title != "Send Ana the numbers" {
 		t.Fatalf("confirmTodo todo=%+v present=%v", todo, ok)
 	}
 }
@@ -567,7 +567,7 @@ func TestAgyInboxSessionPersonaMCPPolicyEnforcement(t *testing.T) {
 		t.Fatalf("agy inbox read-only lark_messages refused: %+v", res)
 	}
 	for _, readTool := range []string{"kb_get", "task_list", "task_get", "todo_get", "inbox_suggest", "inbox_draft"} {
-		if _, refused := h.Service.inboxModelRefusal(t.Context(), "server", agySid, conversationhistory.OriginInbox, readTool); refused {
+		if _, refused := h.Service.inboxAccess().ModelRefusal(t.Context(), "server", agySid, conversationhistory.OriginInbox, readTool); refused {
 			t.Fatalf("agy inbox refused allowed tool %s", readTool)
 		}
 	}

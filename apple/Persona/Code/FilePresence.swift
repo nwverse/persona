@@ -1,4 +1,5 @@
 import Foundation
+import PersonaWire
 import SwiftUI
 
 /// Where the paths of a conversation are looked up: its machine and working directory (relative paths are in it).

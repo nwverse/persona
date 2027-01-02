@@ -37,7 +37,7 @@ func TestDirectPromptProfileMainSupervisionFlow(t *testing.T) {
 	if pointer != prompts.RenderSupervisionPointer(cfg.supervisionParts(supervisionrole.RoleMain())) || len(pointer) > 600 || leader.Direct {
 		t.Fatalf("direct main policy = %q, leader direct %v", pointer, leader.Direct)
 	}
-	_, _, _ = s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })
+	_, _, _ = s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewPending; return true })
 	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "review-" + todo.ID, Detail: "Needs supervisor review", To: "conv1", At: time.Now().UTC()}
 	keepPending(s, g)
 	if !s.deliverDigest(ctx, cfg, "conv1", []supervisequeue.Signal{g}, "", time.Now(), time.Time{}) || f.lastSend(t)["supervision_instructions"] != pointer {

@@ -32,7 +32,9 @@ type recoveryCase struct {
 func modelCase(t *testing.T, id string, main, leader bool) *recoveryCase {
 	t.Helper()
 	rows := recordtest.New(map[string]recordtest.Row{id: {Launcher: "claude", Cwd: t.TempDir(), Model: "primary-model", IsMain: main, FollowsSetting: leader}})
-	return &recoveryCase{records: NewModelRecords(rows, func() {}), chains: NewRecoveries(), probe: func(context.Context, string, string) bool { return false }}
+	c := &recoveryCase{records: NewModelRecords(rows, func() {}), probe: func(context.Context, string, string) bool { return false }}
+	c.chains = c.owner.Recoveries()
+	return c
 }
 
 // Recreate a switch saved by a previous release.
@@ -62,8 +64,8 @@ func (c *recoveryCase) release(id, model string) {
 		c.owner.RecordMark(c.records, id)
 	}
 }
-func (c *recoveryCase) W122Protected(id string) bool { return c.records.Protected(id) }
-func (c *recoveryCase) W122NoteToolSearchRefused(string, string, string) bool {
+func (c *recoveryCase) Protected(id string) bool { return c.records.Protected(id) }
+func (c *recoveryCase) NoteToolSearchRefused(string, string, string) bool {
 	panic("unexpected tool search failure")
 }
 
@@ -71,7 +73,7 @@ func (c *recoveryCase) failure(p *Process, text string, kinds ...string) (*Attem
 	start := p.StartedWith()
 	asked, e, _ := p.TurnAsked()
 	unavailable := assistantrecovery.ModelRouteUnavailable(text) && c.chains.Switched(p.ID(), nil)
-	v, stop, _ := W122FailureVerdict(c, p.ID(), start.Launcher, p.RunningModel(), start.Endpoint, text, true, unavailable, ProtectedExecution(e), e.Strict, start.ToolSearchOff, start.Agent, asked.ReplyModel, asked.RepliedAt, kinds)
+	v, stop, _ := FailureVerdict(c, p.ID(), start.Launcher, p.RunningModel(), start.Endpoint, text, true, unavailable, ProtectedExecution(e), e.Strict, start.ToolSearchOff, start.Agent, asked.ReplyModel, asked.RepliedAt, kinds)
 	if stop {
 		return nil, false
 	}
@@ -82,11 +84,7 @@ func (c *recoveryCase) holdsTurn(p *Process, text string, kinds ...string) bool 
 	return held
 }
 func (c *recoveryCase) finish(p *Process, answered bool) {
-	r, save := c.chains.FinishModel(&c.owner, c.records, p, answered)
-	p.LeaveRecovery(r)
-	if save {
-		c.owner.RecordMark(c.records, p.ID())
-	}
+	(Seat{owner: &c.owner}).FinishRecovery(c.records, p, answered)
 }
 func (c *recoveryCase) kinds(t *testing.T, id, path string) []string {
 	t.Helper()

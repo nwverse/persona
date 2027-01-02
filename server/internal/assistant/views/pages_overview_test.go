@@ -27,9 +27,10 @@ func TestMain(m *testing.M) { os.Exit(dbtest.Main(m)) }
 
 type overviewHost struct{ *fakeHub }
 
-func (h *overviewHost) AssistantID() string                    { return assistantwire.AssistantID }
-func (h *overviewHost) DashboardsSetting(context.Context) bool { return true }
-func (h *overviewHost) SameMachine(a, b string) bool           { return a == b }
+func (h *overviewHost) ViewSettings(context.Context) SettingsView {
+	return NewSettingsView(true, false, "UTC")
+}
+func (h *overviewHost) SameMachine(a, b string) bool { return a == b }
 func (h *overviewHost) ShowInSidebar(context.Context, []string) error {
 	return nil
 }
@@ -39,8 +40,6 @@ type overviewPageRoutines struct{ PageRoutines }
 func (overviewPageRoutines) Removed(context.Context, string, string)  {}
 func (overviewPageRoutines) Restored(context.Context, string, string) {}
 func (overviewPageRoutines) Deleted(context.Context, string, string)  {}
-
-func (h *overviewHost) PageRoutines() PageRoutines { return overviewPageRoutines{} }
 
 type overviewStore struct {
 	*overviewHost
@@ -73,7 +72,10 @@ func newOverviewFixture(t *testing.T) *overviewFixture {
 	fh := &fakeHub{base: platformtest.NewBase(t)}
 	fh.withMachine()
 	h := &overviewHost{fakeHub: fh}
-	c := New(overviewStore{overviewHost: h, store: repositorystore.New(database)})
+	c := New(overviewStore{overviewHost: h, store: repositorystore.New(database)},
+		WithAssistantID(func() string { return assistantwire.AssistantID }),
+		WithPageRoutines(func() PageRoutines { return overviewPageRoutines{} }),
+	)
 	st, ok := c.PageStore()
 	if !ok {
 		t.Fatal("Dashboard store unavailable")

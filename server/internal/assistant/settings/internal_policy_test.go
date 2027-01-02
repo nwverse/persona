@@ -128,7 +128,6 @@ func TestInternalFleetAllowlistAndHardLocks(t *testing.T) {
 		"assistant.rulebooks",
 		"assistant.factbooks",
 		"tasks.trust",
-		"assistant.readonly_mode",
 		"assistant.tool_folding_sensitive",
 		"urgent_call.rules",
 		"assistant.start_requested_tasks",

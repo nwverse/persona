@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -23,12 +23,10 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
-
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
-	"math/rand/v2"
 )
 
 // Use the member's real reverse proxy and the primary's peer ingress without
@@ -158,7 +156,7 @@ func TestPeerHistory(t *testing.T) {
 	})
 	t.Run("HUB-PEER-DOUBLE-COUNT", func(t *testing.T) { // #19625 4bf438d2
 		primary := historyHub("primary", newMeshStore())
-		primary.mesh.centerAPI.Store(primary.auth(http.NotFoundHandler()))
+		primary.mesh.centerAPI.Store(primary.requestAuth().Wrap(http.NotFoundHandler()))
 		member := historyMember(primary)
 		primary.cfg.Security.AuthFailures, member.cfg.Security.AuthFailures = 100, 100
 		rng := rand.New(rand.NewPCG(0x6e400fcfd2c5093d, 1))
@@ -189,7 +187,7 @@ func TestPeerHistory(t *testing.T) {
 		direct := httptest.NewRequest(http.MethodPost, "/api/v1/auth/tokens", nil)
 		direct.RemoteAddr = "198.51.100.23:1234"
 		w := httptest.NewRecorder()
-		primary.auth(http.NotFoundHandler()).ServeHTTP(w, direct)
+		primary.requestAuth().Wrap(http.NotFoundHandler()).ServeHTTP(w, direct)
 		if w.Code != http.StatusUnauthorized || primary.devtok.failures.buckets["198.51.100.23"].failures != 1 {
 			t.Fatal("direct attempt was not charged at the primary")
 		}

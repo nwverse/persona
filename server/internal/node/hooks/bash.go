@@ -2,7 +2,6 @@ package hooks
 
 import (
 	"context"
-	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -41,14 +40,12 @@ type BashChecks interface {
 // caller tells a hook that can ask again to do so (ErrDisconnected) or prints the refusal. A failed taint check gives
 // the error alone.
 func DecideBash(ctx context.Context, s BashSession, c BashChecks, in hookwire.Input, ix proto.Interaction, writeBoundary bool) (Decision, error) {
-	var call struct {
-		Command string `json:"command"`
-	}
-	if json.Unmarshal(in.ToolInput, &call) == nil {
-		if why := c.ComputerUse(ctx, in, call.Command); why != "" {
+	command, parsed := parseBashCommand(in.ToolInput)
+	if parsed {
+		if why := c.ComputerUse(ctx, in, command); why != "" {
 			return Deny(why), nil
 		}
-		if why := c.OnePassword(in, call.Command); why != "" {
+		if why := c.OnePassword(in, command); why != "" {
 			return Deny(why), nil
 		}
 	}
@@ -61,7 +58,7 @@ func DecideBash(ctx context.Context, s BashSession, c BashChecks, in hookwire.In
 	if s.IsAssistant(in) {
 		return c.AssistantBash(ctx, in, ix)
 	}
-	taint, err := c.Taint(ctx, in, call.Command, ix)
+	taint, err := c.Taint(ctx, in, command, ix)
 	if err != nil {
 		return Decision{}, err
 	}
@@ -70,7 +67,7 @@ func DecideBash(ctx context.Context, s BashSession, c BashChecks, in hookwire.In
 	if taint.verdict == verdictDeny || (taint.verdict == verdictAllow && !writeBoundary) {
 		return taint, nil
 	}
-	if why, refused := c.DocumentRedirect(ctx, in, call.Command); refused {
+	if why, refused := c.DocumentRedirect(ctx, in, command); refused {
 		return Deny(why), nil
 	}
 	if writeBoundary {

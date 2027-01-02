@@ -5,6 +5,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/memorybridge"
@@ -20,6 +23,10 @@ type bridgeConfig struct {
 	spaceHidden     func(context.Context, string) bool
 	spaceDomain     func(context.Context, string) string
 	outwardReader   func(context.Context, string, string) bool
+	logicalOf       func() *logicalhistory.Component
+	modelsOf        func() *models.Component
+	guestsOf        func() *meetingbook.Port
+	assistantID     func() string
 }
 
 // BridgeOption supplies the lazy extension manager and the authoritative
@@ -61,8 +68,8 @@ func (c *Component) resolvedGuest(ctx context.Context, resolved ConversationTopi
 	if resolved.Logical == nil {
 		return true
 	}
-	return c.host.IsGuest(ctx, resolved.Key.MachineID, resolved.Key.LogicalConversationID) ||
-		c.host.IsGuest(ctx, resolved.Logical.MachineID, resolved.Logical.SessionID)
+	return c.isGuest(ctx, resolved.Key.MachineID, resolved.Key.LogicalConversationID) ||
+		c.isGuest(ctx, resolved.Logical.MachineID, resolved.Logical.SessionID)
 }
 
 func (c *Component) resolvedBackground(ctx context.Context, resolved ConversationTopicResolved) bool {

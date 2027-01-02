@@ -565,7 +565,7 @@ func (w *itemWorld) nodeRuns(on bool) {
 			w.takenDown(p.ID)
 		}
 	}
-	b := NewBridge(&orcart.Client{MetaPath: w.orca.Fake.MetaPath}, bridgeEnd, w.local, func(string, ...any) {})
+	b := NewBridge(&orcart.Client{MetaPath: w.orca.Fake.MetaPath}, bridgeEnd, testBridgeDeps(w.local, w.local), func(string, ...any) {})
 	b.now, b.tabsPoll, b.peer = w.now, time.Hour, rpc.New("o", bridgeEnd)
 	var served sync.WaitGroup
 	served.Go(func() { _ = hub.Serve(ctx, hubEnd) })

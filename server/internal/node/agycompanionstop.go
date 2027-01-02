@@ -5,7 +5,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,10 +29,10 @@ import (
 //   - another refusal (never not_found) for every uncertain or live case: several panes attribute it,
 //     an unplaced raw pane or a just-reported hook names it, an active runtime/assistant owns the id, a
 //     start is in flight, or an unseen terminal may hold its presence lock. Those stay fail-closed in the hub.
-func (n *Node) resolveAgyCompanionStop(id string, retire bool) (stopID string, err error) {
+func (n *Node) ResolveStopID(id string, retire bool) (stopID string, err error) {
 	verdict := agy.CompanionStopResolve(n.agyCompanionStopDeps(), id, retire)
 	if verdict.Refuse {
-		return "", refusal(verdict.Code, verdict.Message, nil)
+		return "", sessionexec.Refusal(verdict.Code, verdict.Message, nil)
 	}
 	return verdict.StopID, nil
 }
@@ -45,7 +47,7 @@ func (n *Node) resolveAgyCompanionStop(id string, retire bool) (stopID string, e
 func (n *Node) agyCompanionStopRecheck(conversation, routedRow string) error {
 	verdict := agy.CompanionStopRecheck(n.agyCompanionStopDeps(), conversation, routedRow)
 	if verdict.Refuse {
-		return refusal(verdict.Code, verdict.Message, nil)
+		return sessionexec.Refusal(verdict.Code, verdict.Message, nil)
 	}
 	return nil
 }
@@ -57,7 +59,7 @@ func (n *Node) agyCompanionStopRecheck(conversation, routedRow string) error {
 func (n *Node) agyCompanionStopPostQuit(conversation string) error {
 	verdict := agy.CompanionStopPostQuit(n.agyCompanionStopDeps(), conversation)
 	if verdict.Refuse {
-		return refusal(verdict.Code, verdict.Message, nil)
+		return sessionexec.Refusal(verdict.Code, verdict.Message, nil)
 	}
 	return nil
 }
@@ -68,7 +70,7 @@ func (n *Node) agyCompanionStopPostQuit(conversation string) error {
 func (n *Node) agyCompanionStopIfAnyLive(conversation string) error {
 	verdict := agy.CompanionStopIfAnyLive(n.agyCompanionStopDeps(), conversation)
 	if verdict.Refuse {
-		return refusal(verdict.Code, verdict.Message, nil)
+		return sessionexec.Refusal(verdict.Code, verdict.Message, nil)
 	}
 	return nil
 }
@@ -76,10 +78,10 @@ func (n *Node) agyCompanionStopIfAnyLive(conversation string) error {
 // agyStopAbsentVerdict is stopWithCause's decision when stoppable reports the resolved row not running.
 // For a companion uuid that resolved to a pane row, a refresh may have moved the conversation elsewhere,
 // so re-check raw attribution; every other id keeps the old idempotent (false,nil) answer.
-func (n *Node) agyStopAbsentVerdict(origID, resolvedID string) error {
+func (n *Node) AbsentVerdict(origID, resolvedID string) error {
 	verdict := agy.CompanionStopAbsentVerdict(n.agyCompanionStopDeps(), origID, resolvedID)
 	if verdict.Refuse {
-		return refusal(verdict.Code, verdict.Message, nil)
+		return sessionexec.Refusal(verdict.Code, verdict.Message, nil)
 	}
 	return nil
 }
@@ -89,7 +91,7 @@ func (n *Node) agyStopAbsentVerdict(origID, resolvedID string) error {
 func (n *Node) agyCompanionPresenceVeto(conversation string) error {
 	verdict := agy.CompanionPresenceVeto(n.agyCompanionStopDeps(), conversation)
 	if verdict.Refuse {
-		return refusal(verdict.Code, verdict.Message, nil)
+		return sessionexec.Refusal(verdict.Code, verdict.Message, nil)
 	}
 	return nil
 }
@@ -187,11 +189,11 @@ func (n *Node) agyCompanionStopDeps() agy.CompanionStopDeps {
 		RuntimeAssistant:   n.runtimeAssistant,
 		ExternalCodex:      n.externalCodex,
 		RuntimeBelongs: func(id string) bool {
-			h, _, known := n.runtimes.belongs(id)
+			h, _, known := n.runtimes.Belongs(id)
 			return h != nil || known
 		},
 		RuntimeRow: func(id string) (proto.Session, bool) {
-			row, _, ok := n.runtimes.rowOf(id)
+			row, _, ok := n.runtimes.RowOf(id)
 			return row, ok
 		},
 		Restarting: n.switching().UnderWay,
@@ -205,7 +207,7 @@ func (n *Node) agyCompanionStopDeps() agy.CompanionStopDeps {
 
 		CodeAgyInTerminal: codeAgyInTerminal,
 		CodeNotFound:      codeNotFound,
-		NoTerminal:        noTerminal,
-		NotRetirable:      notRetirable,
+		NoTerminal:        termflow.NoTerminal,
+		NotRetirable:      termflow.NotRetirable,
 	}
 }

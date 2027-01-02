@@ -1,6 +1,7 @@
 #if os(iOS)
 import Foundation
 import Observation
+import PersonaWire
 import UserNotifications
 
 /// Talk about this meeting (#3862 phase 6, docs/assistant/meeting-minutes.md「Phase 6: talk about this meeting」): any

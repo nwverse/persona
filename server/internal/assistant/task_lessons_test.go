@@ -23,7 +23,7 @@ const lessonsAnswer = `{"lessons":[
 	{"kind":"rule","text":"不是四种之一的不记。","same_as":""}]}`
 
 // lessonsEnv is outcomeEnv with lessons on (unless off) and the task supervised from conv1 with one criterion.
-func lessonsEnv(t *testing.T, on bool) (*Service, *fakeHub, Todo) {
+func lessonsEnv(t *testing.T, on bool) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f, todo := outcomeEnv(t, nil, outcomeReply)
 	// The agent's session names its computer and finished its turn, so a rework reaches it.
@@ -49,14 +49,14 @@ func lessonsAsked(f *fakeHub) []modelCall {
 
 // acceptAfterRework records that the task was sent back once with a criterion not met (as task_review's rework writes
 // its ledger; this store keeps no feed for the rework's message to the agent), then accepts it with task_review.
-func acceptAfterRework(t *testing.T, s *Service, todo Todo) {
+func acceptAfterRework(t *testing.T, s *Service, todo todobook.Todo) {
 	t.Helper()
-	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 		v.Round++
 		v.State = todobook.ReviewRework
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewRework, Round: v.Round,
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewRework, Round: v.Round,
 			Note:   "横屏还会崩，先在原版模拟器上复现",
-			Checks: []ReviewCheck{{Criterion: "横屏不再崩溃", Met: false, Evidence: "瘦身模拟器上看不出问题"}}})
+			Checks: []todobook.ReviewCheck{{Criterion: "横屏不再崩溃", Met: false, Evidence: "瘦身模拟器上看不出问题"}}})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -259,7 +259,7 @@ func TestTidyLessons(t *testing.T) {
 // The lessons of a continued to-do's stretch of work start after its earlier acceptance; friction is read from them.
 func TestLessonReviewsAndFriction(t *testing.T) {
 	t0 := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
-	v := Supervision{Reviews: []TaskReview{
+	v := todobook.Supervision{Reviews: []todobook.TaskReview{
 		{At: t0, Verdict: todobook.ReviewRework, Round: 1},
 		{At: t0.Add(time.Hour), Verdict: todobook.ReviewAccepted},
 		{At: t0.Add(2 * time.Hour), Verdict: todobook.ReviewAccepted},
@@ -286,7 +286,7 @@ func TestLessonReviewsAndFriction(t *testing.T) {
 	if !lessonFriction(list, nil, since, 1) {
 		t.Fatal("an answer of the owner is friction")
 	}
-	if !lessonFriction([]TaskReview{{Verdict: todobook.ReviewAccepted, Checks: []ReviewCheck{{Criterion: "x", Met: false}}}}, nil, time.Time{}, 0) {
+	if !lessonFriction([]todobook.TaskReview{{Verdict: todobook.ReviewAccepted, Checks: []todobook.ReviewCheck{{Criterion: "x", Met: false}}}}, nil, time.Time{}, 0) {
 		t.Fatal("a criterion not met is friction")
 	}
 }

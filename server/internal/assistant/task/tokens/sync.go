@@ -71,11 +71,11 @@ func New(
 	send func(context.Context, string, map[string]map[string]string) error,
 	logf func(string, ...any),
 	start func(func()),
-) Sync {
+) *Sync {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	return Sync{
+	return &Sync{
 		tokens:   map[string]*machine{},
 		linked:   map[[2]string]string{},
 		runCtx:   run,

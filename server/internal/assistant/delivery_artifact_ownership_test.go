@@ -21,7 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/testkit"
 )
 
-func researchDeliveryTask(t *testing.T) (*Service, *fakeHub, Todo, string) {
+func researchDeliveryTask(t *testing.T) (*Service, *fakeHub, todobook.Todo, string) {
 	t.Helper()
 	st := todoTestDB(t)
 	s, f := newQuietServiceOn(t, st)
@@ -107,7 +107,7 @@ func TestAcceptedResearchDropsUnownedPRReferences(t *testing.T) {
 			s.deploy.listPaths = []string{}
 			_, err := acceptReview(s, todo.ID, map[string]any{
 				"link":   "https://github.com/o/r/issues/4",
-				"checks": []ReviewCheck{{Criterion: criterion, Met: true, Evidence: "The research document was reviewed"}},
+				"checks": []todobook.ReviewCheck{{Criterion: criterion, Met: true, Evidence: "The research document was reviewed"}},
 			})
 			if err != nil {
 				t.Fatalf("unowned PR references blocked research acceptance: %v", err)

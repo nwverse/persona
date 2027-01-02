@@ -99,7 +99,7 @@ func TestPlannedTaskOnAnAutoAcceptProviderAllowsAll(t *testing.T) {
 // tasks"): Allow all, held to reading by its first message. It used to stay in plan, which only Claude Code holds on
 // Paseo, so the bridge refused it. Codex and pi keep plan.
 func TestReadonlyTaskOnAnAutoAcceptProviderAllowsAll(t *testing.T) {
-	want := map[string]string{"grok": "bypassPermissions", "my-codex": "plan", "pi": "plan"}
+	want := map[string]string{"grok": "bypassPermissions", "my-codex": "default", "pi": "default"}
 	for _, launcher := range []string{"grok", "my-codex", "pi"} {
 		t.Run(launcher, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

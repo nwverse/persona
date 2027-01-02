@@ -216,11 +216,12 @@ func (s core) forgetProgressCard(r *channel.Run, prog *runLive) {
 // kitCallSeq sends one sequence-bearing CardKit RPC; on a sequence conflict (200810/300317)
 // while ctx is still active, it advances the monotonic sequence and retries once.
 func (s core) kitCallSeq(ctx context.Context, k *cardKit, method string, params func(int64) map[string]any) error {
-	err := s.appCall(ctx, method, params(k.next(s.chansNow())), nil)
-	if err == nil || ctx.Err() != nil || !botcodec.CardKitSequenceCode(kitErrCode(err)) {
-		return err
-	}
-	return s.appCall(ctx, method, params(k.next(s.chansNow())), nil)
+	return botcodec.CardKitCallWithSeqRetry(
+		ctx,
+		func() int64 { return k.next(s.chansNow()) },
+		func(seq int64) error { return s.appCall(ctx, method, params(seq), nil) },
+		kitErrCode,
+	)
 }
 
 // kitWrite makes one write into the entity; on a sequence conflict (200810/300317) it steps the sequence

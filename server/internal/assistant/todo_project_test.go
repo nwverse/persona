@@ -26,7 +26,7 @@ import (
 // without one has no project field at all, so older apps read the same JSON.
 func TestTodoProjectAPI(t *testing.T) {
 	projectStores(t, func(t *testing.T, e *todoEnv) {
-		var res struct{ Todo Todo }
+		var res struct{ Todo todobook.Todo }
 		_ = json.Unmarshal(e.must("POST", "/api/v1/todos", `{"title":"Weekly digest","project":"社群运营"}`).Body.Bytes(), &res)
 		id := res.Todo.ID
 		if res.Todo.Project != "社群运营" {
@@ -180,7 +180,7 @@ func TestAcceptedOutcomeDirectionOwnershipSettlementAndPrivacy(t *testing.T) {
 	editDirections(t, s, func(m map[string]*directionowner.Direction) {
 		m["lead_dir"] = &directionowner.Direction{MachineID: "server", Project: "社群运营", By: directionowner.ByUser}
 	})
-	todo.Project, todo.Agents, todo.Supervision = "", []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/scratch/unrelated"}}, &Supervision{Supervisor: "lead_dir", Reviews: []TaskReview{{At: doneAt, Verdict: todobook.ReviewAccepted, Note: "Verified with tests"}}}
+	todo.Project, todo.Agents, todo.Supervision = "", []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/scratch/unrelated"}}, &todobook.Supervision{Supervisor: "lead_dir", Reviews: []todobook.TaskReview{{At: doneAt, Verdict: todobook.ReviewAccepted, Note: "Verified with tests"}}}
 	putTodo(s, todo)
 	_ = e.AppendProjectMemoryBatch("社群运营", []kb.ProjectMemoryRecord{
 		{ID: todo.ID + "/s1/1/0/decision/1", TodoID: todo.ID, Agent: "s1", Type: kb.ProjectMemoryDecision, Question: "Retry mode", Decision: "Bounded backoff", Reason: "Prevent storms", Verification: kb.ProjectMemoryAgentReported, RecordedAt: "2026-12-08T03:00:00Z"},
@@ -191,7 +191,7 @@ func TestAcceptedOutcomeDirectionOwnershipSettlementAndPrivacy(t *testing.T) {
 	if log := e.Store.Log("社群运营", 10); len(log) != 1 || !strings.Contains(log[0], "Verified cache fix") || len(e.Store.Log("天气-app", 10)) != 0 {
 		t.Fatalf("logs: dir=%v other=%v", log, e.Store.Log("天气-app", 10))
 	}
-	block, _ := s.projectContextForTodoSlugs(ctx, "box", "/scratch/unrelated", Todo{Supervision: &Supervision{Supervisor: "lead_dir"}})
+	block, _ := s.projectContextForTodoSlugs(ctx, "box", "/scratch/unrelated", todobook.Todo{Supervision: &todobook.Supervision{Supervisor: "lead_dir"}})
 	if !strings.Contains(block, "Verified cache fix") || !strings.Contains(block, "Bounded backoff") || !strings.Contains(block, "Check nil store") || !strings.Contains(block, "accepted") || strings.Contains(block, " · agent_reported") {
 		t.Fatalf("dispatch block after acceptance:\n%s", block)
 	}
@@ -201,7 +201,7 @@ func TestAcceptedOutcomeDirectionOwnershipSettlementAndPrivacy(t *testing.T) {
 	s.recordTaskOutcome(todo, doneAt)
 	// Health space and NoKBWrite-only track still read their own outcome (one model call each), but write no log.md or memory.jsonl.
 	privTodo, _ := s.createTodo(ctx, "Secret lab audit", "", "conv_health", "")
-	privTodo.Agents, privTodo.Supervision = []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/weather/ios"}}, &Supervision{Supervisor: "lead_dir", Reviews: []TaskReview{{At: doneAt, Verdict: todobook.ReviewAccepted}}}
+	privTodo.Agents, privTodo.Supervision = []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/weather/ios"}}, &todobook.Supervision{Supervisor: "lead_dir", Reviews: []todobook.TaskReview{{At: doneAt, Verdict: todobook.ReviewAccepted}}}
 	putTodo(s, privTodo)
 	s.recordTaskOutcome(privTodo, doneAt)
 	if len(f.outcomeAsked) != 2 || len(e.Store.Log("天气-app", 10)) != 0 {
@@ -214,7 +214,7 @@ func TestAcceptedOutcomeDirectionOwnershipSettlementAndPrivacy(t *testing.T) {
 	e2 := kbEng(t, s2)
 	_, _ = e2.Apply(kb.KindProject, "天气-app", kb.Update{Dirs: []string{"box:/code/weather"}})
 	t2, _ := s2.createTodo(ctx, "NoKB track task", "", "conv_nokb", "")
-	t2.Agents, t2.Supervision = []TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/weather/ios"}}, &Supervision{Supervisor: "conv_nokb", Reviews: []TaskReview{{At: doneAt, Verdict: todobook.ReviewAccepted}}}
+	t2.Agents, t2.Supervision = []todobook.TodoAgent{{MachineID: "box", SessionID: "s1", Cwd: "/code/weather/ios"}}, &todobook.Supervision{Supervisor: "conv_nokb", Reviews: []todobook.TaskReview{{At: doneAt, Verdict: todobook.ReviewAccepted}}}
 	putTodo(s2, t2)
 	s2.recordTaskOutcome(t2, doneAt)
 	if len(f2.outcomeAsked) != 1 || len(e2.Store.Log("天气-app", 10)) != 0 || len(e2.ProjectMemory("天气-app", 10)) != 0 {
@@ -233,12 +233,12 @@ func TestDirectionForTodoAndProjectPrecedence(t *testing.T) {
 		m["lead"] = &directionowner.Direction{Project: "社群运营", By: directionowner.ByUser}
 	})
 
-	worker := Todo{ID: "worker", Supervision: &Supervision{Supervisor: "lead"}}
+	worker := todobook.Todo{ID: "worker", Supervision: &todobook.Supervision{Supervisor: "lead"}}
 	if id, d, ok := s.directionForTodo(ctx, worker); !ok || id != "lead" || d.Project != "社群运营" {
 		t.Fatalf("direct direction = %q, %+v, %v", id, d, ok)
 	}
-	leader := Todo{ID: "leader-task", Supervision: &Supervision{Supervisor: "lead"},
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "leader1", Source: sourceLeader}}}
+	leader := todobook.Todo{ID: "leader-task", Supervision: &todobook.Supervision{Supervisor: "lead"},
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "leader1", Source: sourceLeader}}}
 	putTodo(s, leader)
 	worker.Supervision.Supervisor = leaderRef("box", "leader1")
 	putTodo(s, worker)
@@ -264,7 +264,7 @@ func TestDirectionForTodoAndProjectPrecedence(t *testing.T) {
 
 func TestPlanContextUsesCurrentTodoProject(t *testing.T) {
 	env := projectEnv(t, nil)
-	putTodo(env.s, Todo{ID: "worker", Project: "诊断能力", Supervision: &Supervision{Supervisor: "lead"}})
+	putTodo(env.s, todobook.Todo{ID: "worker", Project: "诊断能力", Supervision: &todobook.Supervision{Supervisor: "lead"}})
 	got := env.s.todoForPlanContext(&PlanTask{TodoID: "worker", Project: "社群运营"})
 	if got.Project != "诊断能力" {
 		t.Fatalf("a stale plan project overrode the live todo: %+v", got)
@@ -287,11 +287,11 @@ func TestDirectionForTodoRejectsAmbiguousLeaderHistory(t *testing.T) {
 		m["lead-b"] = &directionowner.Direction{Project: "诊断能力", By: directionowner.ByUser}
 	})
 	released := time.Now()
-	putTodo(s, Todo{ID: "old-leader", Supervision: &Supervision{Supervisor: "lead-a"},
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "leader1", Source: sourceLeader, ReleasedAt: &released}}})
-	putTodo(s, Todo{ID: "current-leader", Supervision: &Supervision{Supervisor: "lead-b"},
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "leader1", Source: sourceLeader}}})
-	worker := Todo{ID: "worker", Supervision: &Supervision{Supervisor: leaderRef("box", "leader1")}}
+	putTodo(s, todobook.Todo{ID: "old-leader", Supervision: &todobook.Supervision{Supervisor: "lead-a"},
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "leader1", Source: sourceLeader, ReleasedAt: &released}}})
+	putTodo(s, todobook.Todo{ID: "current-leader", Supervision: &todobook.Supervision{Supervisor: "lead-b"},
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "leader1", Source: sourceLeader}}})
+	worker := todobook.Todo{ID: "worker", Supervision: &todobook.Supervision{Supervisor: leaderRef("box", "leader1")}}
 	if _, _, ok := s.directionForTodo(ctx, worker); ok {
 		t.Fatal("two different leader directions must not be chosen by map order")
 	}

@@ -1554,3 +1554,10 @@ func (s *Service) SetAttendance(ctx context.Context, recordingID, attendance str
 		Card:  card.Raw(),
 	}, nil
 }
+
+// InMeeting excludes pending invitations, which stay with the meeting service.
+func InMeeting(s *Service) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.byMeetingID) > 0 || len(s.byMeetingNo) > 0
+}

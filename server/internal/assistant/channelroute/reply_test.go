@@ -15,7 +15,7 @@ import (
 func TestChannelAnchorKeepsNewerAdmissionAcrossRoutes(t *testing.T) {
 	first := assistantwire.ChannelAnchor{Contribution: "example", ReplyTo: "first", TopicID: "topic-1", Sequence: 1}
 	latest := assistantwire.ChannelAnchor{Contribution: "another", ReplyTo: "latest", TopicID: "topic-2", Sequence: 2}
-	var anchors Anchors
+	var anchors channel.Anchors
 	anchors = anchors.With("machine", "session", latest)
 	anchors = anchors.With("machine", "session", first)
 	if got, ok := anchors.Lookup("machine", "session"); !ok || got != latest {
@@ -59,7 +59,7 @@ func TestChannelReplyScopesExplicitRefsToTheirAnchor(t *testing.T) {
 }
 
 func TestChannelReplySendsUniqueAndRepeatableRefs(t *testing.T) {
-	var anchors Anchors
+	var anchors channel.Anchors
 	anchors = anchors.With("machine", "session", assistantwire.ChannelAnchor{Contribution: "example", ReplyTo: "latest", Sequence: 2})
 	var refs []string
 	send := func(anchor assistantwire.ChannelAnchor, id string, reply channel.SendParams) error {
@@ -72,7 +72,7 @@ func TestChannelReplySendsUniqueAndRepeatableRefs(t *testing.T) {
 	for _, args := range []string{
 		`{"text":"Result"}`, `{"text":"Result"}`, `{"text":"Result","ref":"final"}`, `{"text":"Result","ref":"final"}`,
 	} {
-		if _, err := anchors.SendReply("machine", "session", []byte(args), send); err != nil {
+		if _, err := SendReply(anchors, "machine", "session", []byte(args), send); err != nil {
 			t.Fatal(err)
 		}
 	}

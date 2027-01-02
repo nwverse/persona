@@ -4,12 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"slices"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-	"slices"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -57,7 +58,7 @@ func (s *Service) assistantTurnSettled(ctx context.Context, machine, sid string)
 	reply.RecoverSettled(ctx, machine, sess) // queued relay input takes precedence
 	s.drainIfIdle(ctx, machine, sess.SessionID)
 	if !failed {
-		s.inboxPostEvery(ctx, machine, sid) // a task set to put every run in the Inbox (inbox_post.go)
+		s.inboxPosts().Every(ctx, machine, sid) // a task set to put every run in the Inbox (inbox_post.go)
 	}
 }
 
@@ -137,8 +138,8 @@ func (s *Service) relayOrQueueOn(ctx context.Context, machine, to string, msg re
 }
 
 // taskEndedNotice records another conversation's review in the planning chat without a push or relay hop (#4669).
-func (s *Service) taskEndedNotice(ctx context.Context, t Todo, accepted bool, note string) {
-	id, verdict, by := supervisorOf(t), todobook.ReviewCancelled, ""
+func (s *Service) taskEndedNotice(ctx context.Context, t todobook.Todo, accepted bool, note string) {
+	id, verdict, by := todobook.SupervisorOf(t), todobook.ReviewCancelled, ""
 	if t.Origin == "" || id == "" || id == t.Origin || s.isMain(ctx, t.Origin) {
 		return
 	}

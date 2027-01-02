@@ -74,8 +74,24 @@ jobs:
           path: web/dist
           if-no-files-found: error
           retention-days: 1
+      # desktop.sh runs `npm ci --ignore-scripts`, so restore the Electron download cache (zip verified against
+      # electron's bundled checksums.json) and extract locally without network requests on cache hit. Only main writes
+      # this entry; PR branches restore read-only.
+      - name: Restore Electron binary cache
+        id: electron-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/electron
+          key: desktop-electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/package-lock.json') }}
       - name: Linux Electron acceptance smoke (headless)
+        id: desktop-smoke
         run: scripts/ci/desktop-smoke.sh
+      - name: Save Electron binary cache
+        if: success() && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.electron-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/electron
+          key: ${{ steps.electron-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -101,6 +117,12 @@ jobs:
           node-version-file: web/.nvmrc
           cache: npm
           cache-dependency-path: desktop/package-lock.json
+      - name: Restore Electron binary cache
+        id: electron-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/electron
+          key: desktop-electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/package-lock.json') }}
       - name: Desktop checks
         run: scripts/ci/desktop.sh
       - uses: actions/download-artifact@v4
@@ -108,12 +130,20 @@ jobs:
           name: persona-desktop-web-dist
           path: web/dist
       - name: macOS Electron acceptance smoke
+        id: desktop-smoke
         run: scripts/ci/desktop-smoke.sh
       - name: Build universal macOS packages
+        id: desktop-package
         if: ${{ !cancelled() }} # the package and the smoke report separately
         env:
           PERSONA_DESKTOP_APP_ID: com.example.persona.desktop
         run: scripts/ci/desktop-package.sh mac
+      - name: Save Electron binary cache
+        if: always() && !cancelled() && steps.desktop-package.outcome == 'success' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.electron-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/electron
+          key: ${{ steps.electron-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -147,6 +177,12 @@ jobs:
           node-version-file: web/.nvmrc
           cache: npm
           cache-dependency-path: desktop/package-lock.json
+      - name: Restore Electron binary cache
+        id: electron-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/AppData/Local/electron/Cache
+          key: desktop-electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/package-lock.json') }}
       - name: Desktop checks
         shell: bash
         run: scripts/ci/desktop.sh
@@ -155,14 +191,22 @@ jobs:
           name: persona-desktop-web-dist
           path: web/dist
       - name: Windows Electron acceptance smoke
+        id: desktop-smoke
         shell: bash
         run: scripts/ci/desktop-smoke.sh
       - name: Build Windows NSIS
+        id: desktop-package
         if: ${{ !cancelled() }}
         shell: bash
         env:
           PERSONA_DESKTOP_APP_ID: com.example.persona.desktop
         run: scripts/ci/desktop-package.sh win
+      - name: Save Electron binary cache
+        if: always() && !cancelled() && (steps.desktop-smoke.outcome == 'success' || steps.desktop-package.outcome == 'success') && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.electron-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/AppData/Local/electron/Cache
+          key: ${{ steps.electron-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -191,10 +235,13 @@ jobs:
         include:
           - name: Windows
             os: windows-latest
+            electron_cache: ~/AppData/Local/electron/Cache
           - name: macOS
             os: macos-latest
+            electron_cache: ~/Library/Caches/electron
           - name: Linux
             os: persona-linux-heavy
+            electron_cache: ~/.cache/electron
     runs-on: ${{ matrix.os }}
     timeout-minutes: 80
     steps:
@@ -206,6 +253,11 @@ jobs:
           node-version-file: web/.nvmrc
           cache: npm
           cache-dependency-path: desktop/package-lock.json
+      - name: Restore Electron binary cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ matrix.electron_cache }}
+          key: desktop-electron-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/package-lock.json') }}
       - name: Install desktop dependencies
         shell: bash
         run: npm --prefix desktop ci --ignore-scripts
