@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_schedule
-
-package assistant
+package integration_test
 
 import (
 	"context"
@@ -12,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -69,11 +68,11 @@ func checkRecorded(t *testing.T, s lastRunShown, begin time.Time) {
 }
 
 // snapshotShown is the live snapshot's line for the task, as the assistant's conversations read it.
-func snapshotShown(t *testing.T, h *Service, loc *time.Location, now time.Time) (lastRunShown, string) {
+func snapshotShown(t *testing.T, h *assistant.Service, loc *time.Location, now time.Time) (lastRunShown, string) {
 	t.Helper()
-	h.schedule().LoadSchedule(t.Context())
+	h.ScheduleComponent().LoadSchedule(t.Context())
 	snap := prompts.Snapshot{Now: now.In(loc), Zone: loc.String()}
-	h.schedule().FillSnapshot(t.Context(), "", &snap)
+	h.ScheduleComponent().FillSnapshot(t.Context(), "", &snap)
 	text := prompts.RenderSnapshot(snap)
 	for _, r := range snap.Routines {
 		if r.Label == "早报" {
@@ -86,7 +85,7 @@ func snapshotShown(t *testing.T, h *Service, loc *time.Location, now time.Time) 
 
 // appShown is the task's last_run / last_status / last_error as the apps get them (GET /api/v1/assistant/tasks), and
 // all its fields.
-func appShown(t *testing.T, h *Service, view string) (lastRunShown, map[string]any) {
+func appShown(t *testing.T, h *assistant.Service, view string) (lastRunShown, map[string]any) {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/assistant/tasks", nil))
@@ -125,13 +124,13 @@ func TestARunInProgressDoesNotShowTheLastRunsFailure(t *testing.T) {
 	prev := time.Date(2026, 11, 15, 8, 45, 4, 0, loc)
 	for _, tc := range []struct {
 		name string
-		run  func(h *Service, start time.Time)
+		run  func(h *assistant.Service, start time.Time)
 	}{
-		{"scheduled", func(h *Service, start time.Time) {
-			h.schedule().RunDue(context.Background(), start)
-			h.schedule().SchedState().Inflight.Wait()
+		{"scheduled", func(h *assistant.Service, start time.Time) {
+			h.ScheduleComponent().RunDue(context.Background(), start)
+			h.ScheduleComponent().SchedState().Inflight.Wait()
 		}},
-		{"run now", func(h *Service, _ time.Time) {
+		{"run now", func(h *assistant.Service, _ time.Time) {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/assistant/tasks/brief/run", nil))
 			if rec.Code != http.StatusOK {
@@ -140,11 +139,11 @@ func TestARunInProgressDoesNotShowTheLastRunsFailure(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := readyHub()
-			f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
-			h := newStorelessService(t, f)
+			f := readySchedHub()
+			f.settings = &assistant.Settings{Zone: timezone.Named("Asia/Shanghai")}
+			h := newSchedStorelessService(t, f)
 			setTasks(h, inProgressTask(prev))
-			h.schedule().RecordRun(schedule.ScheduleRun{RefID: "brief", SpaceAtRun: new(""), Of: prev, At: prev, Status: schedule.RunFailed, Error: inProgressPrevErr})
+			h.ScheduleComponent().RecordRun(schedule.ScheduleRun{RefID: "brief", SpaceAtRun: new(""), Of: prev, At: prev, Status: schedule.RunFailed, Error: inProgressPrevErr})
 			start := time.Date(2026, 11, 16, 8, 45, 5, 0, loc)
 			begin := start
 			if tc.name == "run now" {
@@ -156,7 +155,7 @@ func TestARunInProgressDoesNotShowTheLastRunsFailure(t *testing.T) {
 				snap, app  lastRunShown
 				text, desc string
 			)
-			f.onAssistantSend = func(f *fakeHub, p map[string]any) {
+			f.onAssistantSend = func(f *schedFakeHub, p map[string]any) {
 				if s, _ := p["text"].(string); !strings.Contains(s, "整理今天的日程和待办") {
 					return
 				}
@@ -167,7 +166,7 @@ func TestARunInProgressDoesNotShowTheLastRunsFailure(t *testing.T) {
 					seen = true
 					snap, text = snapshotShown(t, h, loc, begin)
 					app, _ = appShown(t, h, "GET /api/v1/assistant/tasks")
-					desc = h.schedule().DescribeSchedule(context.Background(), "")
+					desc = h.ScheduleComponent().DescribeSchedule(context.Background(), "")
 				})
 			}
 			tc.run(h, start)
@@ -204,32 +203,32 @@ func TestARunCutShortByARestartDoesNotShowTheLastRunsFailure(t *testing.T) {
 	loc := mustZone(t, "Asia/Shanghai")
 	prev := time.Date(2026, 11, 15, 8, 45, 4, 0, loc)
 	start := time.Date(2026, 11, 16, 8, 45, 5, 0, loc)
-	store := &flakyScheduleStore{data: map[string][]byte{}}
-	f1 := readyHub()
-	f1.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
-	h1 := newServiceOn(t, f1, store)
-	sc := h1.schedule().LoadSchedule(context.Background())
+	store := newFlakyScheduleStore()
+	f1 := readySchedHub()
+	f1.settings = &assistant.Settings{Zone: timezone.Named("Asia/Shanghai")}
+	h1 := newSchedServiceOn(t, f1, store)
+	sc := h1.ScheduleComponent().LoadSchedule(context.Background())
 	sc.Mu.Lock()
-	if err := h1.schedule().SaveLocked(sc, []schedule.Task{inProgressTask(prev)}); err != nil {
+	if err := h1.ScheduleComponent().SaveLocked(sc, []schedule.Task{inProgressTask(prev)}); err != nil {
 		sc.Mu.Unlock()
 		t.Fatal(err)
 	}
 	sc.Mu.Unlock()
-	h1.schedule().RecordRun(schedule.ScheduleRun{RefID: "brief", SpaceAtRun: new(""), Of: prev, At: prev, Status: schedule.RunFailed, Error: inProgressPrevErr})
+	h1.ScheduleComponent().RecordRun(schedule.ScheduleRun{RefID: "brief", SpaceAtRun: new(""), Of: prev, At: prev, Status: schedule.RunFailed, Error: inProgressPrevErr})
 
 	// The first hub holds the run inside assistant.send; the second one comes up on the same database meanwhile.
 	sending, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	f1.onAssistantSend = func(_ *fakeHub, p map[string]any) {
+	f1.onAssistantSend = func(_ *schedFakeHub, p map[string]any) {
 		if s, _ := p["text"].(string); strings.Contains(s, "整理今天的日程和待办") {
 			once.Do(func() { close(sending) })
 			<-release
 		}
 	}
-	go h1.schedule().RunDue(context.Background(), start)
+	go h1.ScheduleComponent().RunDue(context.Background(), start)
 	t.Cleanup(func() {
 		close(release)
-		h1.schedule().SchedState().Inflight.Wait()
+		h1.ScheduleComponent().SchedState().Inflight.Wait()
 	})
 	select {
 	case <-sending:
@@ -237,9 +236,9 @@ func TestARunCutShortByARestartDoesNotShowTheLastRunsFailure(t *testing.T) {
 		t.Fatal("the run never reached assistant.send")
 	}
 
-	f2 := newFakeHub()
-	f2.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
-	h2 := newServiceOn(t, f2, store)
+	f2 := newSchedFakeHub()
+	f2.settings = &assistant.Settings{Zone: timezone.Named("Asia/Shanghai")}
+	h2 := newSchedServiceOn(t, f2, store)
 	later := start.Add(time.Hour)
 	snap, text := snapshotShown(t, h2, loc, later)
 	checkLastRunShown(t, snap, prev, start)
@@ -264,7 +263,7 @@ func TestARunCutShortByARestartDoesNotShowTheLastRunsFailure(t *testing.T) {
 		t.Errorf("status_run is the hub's own, never sent: %v", fields)
 	}
 
-	if d := h2.schedule().DescribeSchedule(context.Background(), ""); strings.Contains(d, "last run 11-16 08:45 failed") {
+	if d := h2.ScheduleComponent().DescribeSchedule(context.Background(), ""); strings.Contains(d, "last run 11-16 08:45 failed") {
 		t.Errorf("list_followups pairs the lost run with the earlier failure: %s", d)
 	}
 }

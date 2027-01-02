@@ -4,6 +4,15 @@
 mod codecs;
 use persona_core as domain;
 
+#[path = "../../../tests/hotpath_readers.rs"]
+mod readers;
+
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn reader_hotpaths() {
+    readers::measure("ohos_codec", |project, input| project(input).unwrap());
+}
+
 #[test]
 #[ignore = "host-only release benchmark; see native/app-core/README.md"]
 fn string_codec_hotpaths() {

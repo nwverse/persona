@@ -15,14 +15,22 @@ fn letter(c: char) -> bool {
 }
 
 fn sentences(text: &str) -> VecDeque<String> {
-    let prose = pattern!(r"(?s)```.*?```|~~~.*?~~~").replace_all(text, "\n");
-    let prose = prose.split("```").next().unwrap_or_default();
+    let fenced = if text.contains("```") || text.contains("~~~") {
+        pattern!(r"(?s)```.*?```|~~~.*?~~~").replace_all(text, "\n")
+    } else {
+        text.into()
+    };
+    let prose = fenced.split("```").next().unwrap_or_default();
     // Keep words in inline code and links but shield punctuation from the sentence scanner.
-    let prose = pattern!(r"`[^`\n]*`|https?://\S+").replace_all(prose, |m: &Captures<'_>| {
-        m[0].replace('?', "\u{e000}")
-            .replace('.', "\u{e001}")
-            .replace('!', "\u{e002}")
-    });
+    let prose = if prose.contains('`') || prose.contains("http") {
+        pattern!(r"`[^`\n]*`|https?://\S+").replace_all(prose, |m: &Captures<'_>| {
+            m[0].replace('?', "\u{e000}")
+                .replace('.', "\u{e001}")
+                .replace('!', "\u{e002}")
+        })
+    } else {
+        prose.into()
+    };
     let mut tail = VecDeque::with_capacity(3);
     let mut keep = |s: &str| {
         let s = s.trim();
@@ -34,11 +42,21 @@ fn sentences(text: &str) -> VecDeque<String> {
         }
     };
     for line in prose.split('\n') {
-        if pattern!(r"^\s*(?:[>|]|#{1,6}(?:[ \t]|$))").is_match(line) {
+        // Only a marker or a decimal list number can follow the leading whitespace.
+        let prefix = line.trim_start().as_bytes().first().copied();
+        if matches!(prefix, Some(b'>' | b'|' | b'#')) && pattern!(r"^\s*(?:[>|]|#{1,6}(?:[ \t]|$))").is_match(line) {
             continue;
         }
-        let line = pattern!(r"^\s*(?:[-*+>#]+|\d+[.)、])\s*").replace(line, "");
-        let line = pattern!(r"\*\*|__|`|~~").replace_all(&line, "");
+        let line = if matches!(prefix, Some(b'-' | b'*' | b'+' | b'>' | b'#' | b'0'..=b'9')) {
+            pattern!(r"^\s*(?:[-*+>#]+|\d+[.)、])\s*").replace(line, "")
+        } else {
+            line.into()
+        };
+        let line = if line.contains(['*', '_', '`', '~']) {
+            pattern!(r"\*\*|__|`|~~").replace_all(&line, "")
+        } else {
+            line.as_ref().into()
+        };
         let line = line.trim();
         if line.trim_matches(|c| "-=*_|: ".contains(c)).is_empty() {
             continue;
@@ -142,16 +160,23 @@ fn left_to_others(s: &str) -> bool {
 }
 
 fn clip(s: &str) -> String {
-    let mut line = s
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('\u{e000}', "?")
-        .replace('\u{e001}', ".")
-        .replace('\u{e002}', "!");
-    if let Some((end, _)) = line.char_indices().nth(120) {
-        line.truncate(end);
-        line.push('…');
+    let mut line = String::with_capacity(s.len().min(120 * 4));
+    let mut count = 0;
+    for word in s.split_whitespace() {
+        let space = (!line.is_empty()).then_some(' ');
+        for c in space.into_iter().chain(word.chars()) {
+            if count == 120 {
+                line.push('…');
+                return line;
+            }
+            line.push(match c {
+                '\u{e000}' => '?',
+                '\u{e001}' => '.',
+                '\u{e002}' => '!',
+                _ => c,
+            });
+            count += 1;
+        }
     }
     line
 }
@@ -164,19 +189,27 @@ pub(super) fn extract(text: &str) -> String {
     let mut fallback = None;
     let mut offer = true;
     for (i, s) in tail.iter().rev().enumerate() {
+        // Every ASCII no-decision, courtesy or handover phrase contains a space.
+        // Even a one-word question must still pass the closeout check below.
+        if s.is_ascii() && !s.contains(' ') {
+            if ends_asking(s) {
+                fallback = Some(s);
+                break;
+            }
+            continue;
+        }
         let lower = s.to_lowercase();
         if no_decision(&lower) {
             if i == 0 {
                 offer = false;
             }
-        } else if !courtesy(&lower) {
-            if ends_asking(s) {
+        } else if ends_asking(s) {
+            if !courtesy(&lower) {
                 fallback = Some(s);
                 break;
             }
-            if offer && fallback.is_none() && handover(&lower) {
-                fallback = Some(s);
-            }
+        } else if offer && fallback.is_none() && handover(&lower) && !courtesy(&lower) {
+            fallback = Some(s);
         }
     }
     match fallback {

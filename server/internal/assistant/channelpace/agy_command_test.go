@@ -263,6 +263,92 @@ func TestReceiveAgyRejectedForCustomPluginGroupAndTopic(t *testing.T) {
 	}
 }
 
+// An unclassified message (empty chat kind) is still not a private reply when it names a chat or topic: the canonical
+// channel.PrivateReply predicate fail-closes it, as group adapters that send chat_id without classifying the kind do.
+func TestReceiveAgyUnclassifiedIdentifiedChatIsUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		msg  channel.Message
+	}{
+		{name: "chat_id", msg: channel.Message{ChatID: "group-chat-1"}},
+		{name: "chat", msg: channel.Message{Chat: "Group chat"}},
+		{name: "topic", msg: channel.Message{Topic: "topic-name"}},
+		{name: "topic_id", msg: channel.Message{TopicID: "topic-1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const pluginID = "custom-im"
+			if hold := botport.ChannelHold(pluginID, 0); hold != nil {
+				t.Fatalf("test id %q must be non-reserved, got hold %+v", pluginID, hold)
+			}
+			data := &agyCommandData{}
+			book := &agyCommandBook{view: channel.View{ID: pluginID, Kind: channel.KindIM}}
+			var replies []string
+			checkpoints := 0
+			hooks := ReceiveHooks{
+				commandReply:      func(text string) { replies = append(replies, text) },
+				commandCheckpoint: func() error { checkpoints++; return nil },
+			}
+			owner := true
+			msg := tc.msg
+			msg.ID, msg.Text, msg.Owner = "m1", "/agy fix it", &owner
+			binding := NewBinding(pluginID, "", 0, 0, 0)
+
+			_, handled, err := Receive(t.Context(), book, data, binding, msg, "", hooks)
+			if err != nil || !handled {
+				t.Fatalf("handled=%v err=%v", handled, err)
+			}
+			want := i18n.T(i18n.En, "http-status.unavailable")
+			if len(replies) != 1 || replies[0] != want {
+				t.Fatalf("replies %q, want %q", replies, want)
+			}
+			if checkpoints != 0 || data.applyCalls != 0 || len(data.starts) != 0 {
+				t.Fatalf("checkpoints=%d apply=%d starts=%d", checkpoints, data.applyCalls, len(data.starts))
+			}
+		})
+	}
+}
+
+// A classified direct chat carrying a chat id stays private: PrivateReply returns true for ChatKindDirect even when
+// ChatID is present, so the shared /agy launch still runs.
+func TestReceiveAgyDirectChatWithChatIDStarts(t *testing.T) {
+	spec := proto.ExecutionSpec{Runtime: "agy", Channel: proto.NativeChannel("agy")}
+	data := &agyCommandData{
+		device:  assistantwire.Device{ID: "box", Name: "Box", Online: true, Home: "/home/box"},
+		catalog: assistantwire.ChatModelCatalog{Choices: []proto.CombinationVerdict{{Spec: spec, Level: proto.CombinationAllowed}}},
+	}
+	book := &agyCommandBook{
+		view: channel.View{ID: channel.Feishu, Kind: channel.KindIM},
+		main: NewTarget("box", "Box", "Topic", proto.Session{SessionID: "s1", Cwd: "/work"}, true, false),
+	}
+	data.order = &book.order
+	var replies []string
+	var checkpoints int
+	hooks := ReceiveHooks{
+		commandReply:      func(text string) { replies = append(replies, text) },
+		commandCheckpoint: func() error { checkpoints++; book.order = append(book.order, "once"); return nil },
+		applyRoute: func(to channel.Target) (Binding, error) {
+			return NewBinding(channel.Feishu, "", 0, 0, 0), nil
+		},
+	}
+	msg := agyTestMessage("/agy fix the flaky test", false)
+	msg.ChatKind = channel.ChatKindDirect
+	msg.ChatID = "direct-chat-1"
+
+	run, handled, err := Receive(t.Context(), book, data, NewBinding(channel.Feishu, "", 0, 0, 0), msg, "", hooks)
+	if err != nil || !handled || run != nil {
+		t.Fatalf("Receive: run=%v handled=%v err=%v", run, handled, err)
+	}
+	if checkpoints != 1 || data.applyCalls != 1 || len(data.starts) != 1 {
+		t.Fatalf("checkpoints=%d apply=%d starts=%d", checkpoints, data.applyCalls, len(data.starts))
+	}
+	if want := []string{"once", "apply", "start"}; !slices.Equal(book.order, want) {
+		t.Fatalf("launch order %v, want %v", book.order, want)
+	}
+	if len(replies) != 1 {
+		t.Fatalf("replies %q", replies)
+	}
+}
+
 func TestReceiveAgyReplyAnchorUsesQuotedConversation(t *testing.T) {
 	spec := proto.ExecutionSpec{Runtime: "agy", Channel: proto.NativeChannel("agy")}
 	data := &agyCommandData{
@@ -285,6 +371,7 @@ func TestReceiveAgyReplyAnchorUsesQuotedConversation(t *testing.T) {
 		},
 	}
 	msg := agyTestMessage("/agy fix it", false)
+	msg.ChatKind = channel.ChatKindDirect
 	msg.ChatID, msg.ReplyTo = "chat-1", "om-bot-a"
 
 	_, handled, err := Receive(t.Context(), book, data, NewBinding(channel.Feishu, "", 0, 0, 0), msg, "", hooks)
@@ -317,6 +404,7 @@ func TestReceiveAgyGoneReplyAnchorFailsClosed(t *testing.T) {
 	var replies []string
 	hooks := ReceiveHooks{commandReply: func(text string) { replies = append(replies, text) }}
 	msg := agyTestMessage("/agy fix it", false)
+	msg.ChatKind = channel.ChatKindDirect
 	msg.ChatID, msg.ReplyTo = "chat-1", "om-bot-gone"
 
 	_, handled, err := Receive(t.Context(), book, data, NewBinding(channel.Feishu, "", 0, 0, 0), msg, "", hooks)

@@ -186,6 +186,7 @@ type PlanTask struct {
 	// StartPermission is the effective mode of the last started assignment, not a caller choice. It lets task_spawn
 	// recover that mode when an older node omits the live parent permission.
 	StartPermission string `json:"start_permission,omitempty"`
+	PlanOnly        bool   `json:"plan_only,omitempty"` // reading for an untrusted source: in plan until the owner's Start; only the hub sets it
 	// CallerPermission is the permission the caller actually named: empty when it named none, before the card or a
 	// start settles Permission. Nil is an opaque legacy row whose Permission is retained rather than guessing its source.
 	// The hub owns this pointer; tool input cannot set it directly.

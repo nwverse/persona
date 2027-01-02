@@ -46,7 +46,7 @@ func autoRetryableStart(err error) bool {
 	_, rb := errors.AsType[*requestBlocked](err)
 	_, msg := errors.AsType[*i18n.Message](err)
 	return startfailure.AutoRetryable(err, b || d || q || qs || ws || rb || isAdmissionDenied(err) || errors.Is(err, errGatewayTaskHandled) || errors.Is(err, db.ErrTodoPutOff),
-		models.StartRefused(err) || models.StartStalled(err) || launcherSpecificFailure(err),
+		models.StartRefused(err) || models.StartStalled(err) || !errors.Is(err, errMachineOffline) && taskapp.LauncherSpecificFailure(err),
 		msg && !errors.Is(err, errMachineOffline),
 		taskapp.TransientStartErr(err) || models.StartWaitEnded(err) || errors.Is(err, errMachineOffline) || errors.Is(err, apierr.ErrOffline), wsCode, wsReason)
 }

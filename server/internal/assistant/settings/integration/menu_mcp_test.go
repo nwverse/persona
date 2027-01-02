@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/convpins/pintest"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
@@ -366,13 +367,13 @@ func TestMCPMenuRestartPostgres(t *testing.T) {
 			<-done
 			second, observer, _ := pooltest.OpenObserved(t, url)
 			st := &menuPGStore{Store: repositorystore.New(second)}
-			if state, _, _, envelope, found, err := st.GetPreparedApproval(ctx, card.ID); err != nil || !found || state != db.PreparedApprovalPending || len(envelope) == 0 {
+			if state, _, _, envelope, found, err := st.GetPreparedApproval(ctx, card.ID); err != nil || !found || state != approvalstore.PreparedApprovalPending || len(envelope) == 0 {
 				t.Fatalf("pending approval: %q, found=%v, err=%v", state, found, err)
 			}
-			wantState, wantMenu, count := db.PreparedApprovalCompleted, w.LabOn, int32(1)
+			wantState, wantMenu, count := approvalstore.PreparedApprovalCompleted, w.LabOn, int32(1)
 			if tc.stale {
 				g.Put(t, st, settings.ProfileKey, assistant.Settings{Features: choicetest.Labs(w.UILabs{MainContextMenu: w.LabOff}), Lists: pintest.Migrated()})
-				wantState, wantMenu, count = db.PreparedApprovalCancelled, w.LabOff, 0
+				wantState, wantMenu, count = approvalstore.PreparedApprovalCancelled, w.LabOff, 0
 			}
 			restarted, hub := newMenuManager(t, st, true)
 			restarted.FleetUp(ctx)
