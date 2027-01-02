@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 func normalized(s string) string {
@@ -109,7 +110,7 @@ func ReviewIntent(todo, title, changed string, options []assistantwire.TodoDecis
 
 func AskIntent(ix proto.Interaction) Intent {
 	var a askUserWire
-	if ix.ToolName != "ask_user" || json.Unmarshal(ix.ToolInput, &a) != nil || !AskUserRequired(a.Scope, a.Action) {
+	if !toolcaps.ForQuestion(ix.ToolName).Ask() || json.Unmarshal(ix.ToolInput, &a) != nil || !AskUserRequired(a.Scope, a.Action) {
 		return Intent{}
 	}
 	scope := []string{"session", ix.MachineID, ix.SessionID}

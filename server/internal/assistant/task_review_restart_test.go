@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -38,7 +39,9 @@ func TestRestoredTaskReviewBeforeFirstNodeList(t *testing.T) {
 				t.Fatalf("missing judged review: %+v", entry.Signal)
 			}
 			at := todoNow(s, todo.ID).Supervision.UpdatedAt.Truncate(time.Microsecond).Add(time.Microsecond + 437*time.Nanosecond)
-			v, _, err := s.updateSupervisionAt(ctx, todo.ID, at, func(*Supervision) bool { return true })
+			ledger := *todoNow(s, todo.ID).Supervision.Clone()
+			ledger.UpdatedAt = at
+			v, _, err := seedSupervisionValue(ctx, s, todo.ID, ledger)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -76,7 +79,7 @@ func TestRestoredTaskReviewBeforeFirstNodeList(t *testing.T) {
 func TestOrdinaryTaskReviewKeyKeepsDistinctEvents(t *testing.T) {
 	at := time.Date(2026, 1, 2, 3, 4, 5, 123456437, time.UTC)
 	stored := at.Truncate(time.Microsecond)
-	key := func(at time.Time) string { return reviewKey(&Supervision{UpdatedAt: at}) }
+	key := func(at time.Time) string { return reviewKey(&todobook.Supervision{UpdatedAt: at}) }
 	if key(at) != key(stored) || key(at) == key(stored.Add(time.Microsecond)) {
 		t.Fatal("review identity changed across SQL precision or merged the next review")
 	}

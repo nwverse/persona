@@ -63,12 +63,12 @@ func TestLarkFileLoopAndVariableNoteOtherModes(t *testing.T) {
 			n.mu.Unlock()
 			n.writeModes(sid, "", tc.mode, "", false, false)
 			if tc.space {
-				n.gates().MarkSpace(sid)
+				n.commandLink().Proxy().MarkSpace(sid)
 			}
 			fh.mu.Lock()
 			fh.answer = func(proto.Interaction) proto.Resolution { no := false; return proto.Resolution{Allow: &no} }
 			fh.mu.Unlock()
-			decision, reason, err := n.larkCheck(context.Background(), sid, t.TempDir(), tc.command,
+			decision, reason, err := n.commandGate().Check(context.Background(), sid, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: sid, ExpiresAt: time.Now().Add(time.Minute)})
 			cards := fh.interactions()
 			if err != nil || decision != tc.want || len(cards) != tc.cards {

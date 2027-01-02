@@ -1,8 +1,10 @@
 package assistant
 
 import (
+	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
@@ -50,7 +52,7 @@ func TestTakingOverBindsTheConnectionOnce(t *testing.T) {
 		if i > 0 {
 			first.HandOver()
 		}
-		if taken, _ := s.TakeOver(); len(taken) != 2 || p.Connection() != Connection(s.testConnection) || r.router.Snapshot().Generation() != at+uint64(i) {
+		if taken := s.TakeOver(); len(taken) != 2 || p.Connection() != Connection(s.testConnection) || r.router.Snapshot().Generation() != at+uint64(i) {
 			t.Fatalf("%s took %d over, on %v, generation %d after %d", s.name, len(taken), p.Connection(), r.router.Snapshot().Generation(), at)
 		}
 		if s.owner.Session("p") != p || s.owner.Provisional("q-key") != q {
@@ -59,6 +61,30 @@ func TestTakingOverBindsTheConnectionOnce(t *testing.T) {
 	}
 	if first.owner.Count() != 0 || first.owner.Provisional("p-key") != nil {
 		t.Fatal("the ended connection still has a process")
+	}
+}
+
+func TestKeepDoesNotRetainAReapedProcess(t *testing.T) {
+	r := newTestResident()
+	seat := seatAt(r, "first")
+	p := appServer("conv", "key")
+	r.kept.Set(p.ID(), p)
+	r.recoveries.byID[p.ID()] = &Recovery{proc: p}
+	p.WaitedFor()
+
+	seat.Keep(p)
+	if _, ok := r.kept.Get(p.ID()); ok {
+		t.Fatal("a reaped process stayed in the handover table")
+	}
+	if r.recoveries.Of(p.ID()) != nil {
+		t.Fatal("a reaped process kept its recovery entry after late Keep")
+	}
+
+	other := appServer("other", "other-key")
+	other.WaitedFor()
+	seat.Keep(other)
+	if _, ok := r.kept.Get(other.ID()); ok {
+		t.Fatal("a late publish put a reaped process into the handover table")
 	}
 }
 
@@ -141,7 +167,7 @@ func TestAConversationIsFoundOnEveryConnection(t *testing.T) {
 				next := seatAt(r, "next")
 				node.Lock()
 				seats = append(seats, next)
-				taken, _ := next.TakeOver()
+				taken := next.TakeOver()
 				node.Unlock()
 				if over = false; p != nil && (len(taken) != 1 || taken[0] != p) {
 					t.Fatalf("the running process was not taken over: %v", taken)
@@ -163,6 +189,150 @@ func TestAConversationIsFoundOnEveryConnection(t *testing.T) {
 		}
 		if chain := r.recoveries.Of("conv"); chain != nil && chain.proc != p {
 			t.Fatalf("a chain is left of a process that exited")
+		}
+	})
+}
+
+// Track a conversation across connection and process generations. A late operation
+// must leave both the current process and the chain that follows it intact.
+func TestSeatOwnershipHandoverAndRetirementModel(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		const id = "conv"
+		r := newTestResident()
+		join := func(name string) seated {
+			s := seatAt(r, name)
+			s.owner.JoinResident(r)
+			return s
+		}
+		s := join("first")
+		var cur *Process
+		var key string
+		var chain *Recovery
+		check := func(step string) {
+			if s.owner.Session(id) != cur || s.owner.Provisional(key) != cur || s.Holder(id) != cur ||
+				!r.kept.Has(id, cur) || cur.Connection() != s.on || cur.Stopped() {
+				t.Fatalf("%s: lost the current process %s on %s", step, key, s.name)
+			}
+			if r.recoveries.Of(id) != chain || chain.proc != cur || chain.running || chain.pending != nil {
+				t.Fatalf("%s: changed the recovery of %s", step, key)
+			}
+		}
+		reserve := func() {
+			f := NewFailure(failedWords, nil)
+			a, held, here := s.Reserve(cur, chain, f, failedVerdict())
+			if a == nil || !held || !here || chain != nil && a.Recovery() != chain {
+				t.Fatal("the active connection did not reserve its attempt")
+			}
+			chain = a.Recovery()
+			if other, held, here := s.Reserve(cur, chain, f, failedVerdict()); other != nil || !held || !here {
+				t.Fatal("a second failure did not join the in-flight send")
+			}
+			if done, sending := r.recoveries.Sending(id); !sending || done != a.done {
+				t.Fatal("the original attempt lost the send")
+			}
+			if a.Sent() == nil {
+				t.Fatal("the attempt lost the second failure")
+			}
+			a.Ended()
+			check("reserve")
+		}
+		publish := func(name string) {
+			key, cur = name, appServer(id, name)
+			if !s.Publish(cur) {
+				t.Fatal("could not publish the current process")
+			}
+			reserve()
+		}
+
+		// Finish even the shortest trace with a replacement, adoption and both retirements.
+		steps := rapid.SliceOfN(rapid.SampledFrom([]string{"reserve", "handover", "replace", "close", "retire"}), 0, 15).Draw(t, "steps")
+		for i, step := range append(steps, "replace", "handover", "close", "retire") {
+			if cur == nil {
+				publish("start-" + strconv.Itoa(i))
+			}
+			switch step {
+			case "reserve":
+				reserve()
+			case "handover":
+				prev := s
+				prev.owner.CloseRecovery()
+				prev.HandOver()
+				if prev.owner.Session(id) != nil || prev.owner.Provisional(key) != nil || prev.Holder(id) != cur {
+					t.Fatal("handover did not leave the process with the resident alone")
+				}
+				f := NewFailure("between connections "+strconv.Itoa(i), nil)
+				if a, held, here := prev.Reserve(cur, chain, f, failedVerdict()); a != nil || !held || !here {
+					t.Fatal("the closed connection did not park the failure")
+				}
+				s = join(strconv.Itoa(i))
+				if taken := s.TakeOver(); len(taken) != 1 || taken[0] != cur {
+					t.Fatal("the new connection did not adopt the current process")
+				}
+				carried := s.owner.TakeCarried()
+				if len(carried) != 1 || len(s.owner.TakeCarried()) != 0 {
+					t.Fatal("the parked failure was not delivered exactly once")
+				}
+				if p, c, text, _ := carried[0].Resume(); p != cur || c != chain || text != f.text {
+					t.Fatal("the carried failure changed during adoption")
+				}
+				if a, held, here := prev.Reserve(cur, chain, f, failedVerdict()); a != nil || held || here {
+					t.Fatal("the previous connection accepted a failure after adoption")
+				}
+				check("stale reservation")
+				if p, here := prev.TakeForClose(id); p != nil || here {
+					t.Fatal("close on the previous connection did not request a retry")
+				}
+				check("stale close")
+				if spare, c, here := prev.DetachReaped(cur); spare || c != nil || here {
+					t.Fatal("the previous connection claimed the adopted process's exit")
+				}
+				check("stale exit")
+			case "replace":
+				old := cur
+				publish("replacement-" + strconv.Itoa(i))
+				for _, late := range rapid.Permutation([]string{"stop", "retry", "idle", "exit"}).Draw(t, "late operations") {
+					switch late {
+					case "stop":
+						s.StopBound(old)
+					case "retry":
+						if p, busy := s.TakeUnlessTurning(id, old); p != nil || busy {
+							t.Fatal("a stale retry acted on the replacement")
+						}
+					case "idle":
+						if s.ReleaseIdle(id, old, time.Now(), false, false, true).LetGo() {
+							t.Fatal("a stale idle observation retired a process")
+						}
+					case "exit":
+						old.WaitedFor()
+						if spare, c, here := s.DetachReaped(old); spare || c != nil || !here {
+							t.Fatal("the old exit claimed the replacement's recovery")
+						}
+					}
+					check(late)
+				}
+			case "close", "retire":
+				if step == "close" {
+					if p, here := s.TakeForClose(id); p != cur || !here {
+						t.Fatal("the current connection could not close its process")
+					}
+				} else {
+					if p, busy := s.TakeUnlessTurning(id, cur); p != nil || !busy {
+						t.Fatal("a retry retired a busy process")
+					}
+					check("busy retry")
+					cur.ReleaseTurn()
+					if p, busy := s.TakeUnlessTurning(id, cur); p != cur || busy {
+						t.Fatal("a retry left an idle process behind")
+					}
+				}
+				if s.owner.Count() != 0 || len(s.owner.Keys()) != 0 || s.Holder(id) != nil || r.recoveries.Of(id) != nil {
+					t.Fatalf("%s left a process or recovery registered", step)
+				}
+				if p, here := s.TakeForClose(id); p != nil || !here {
+					t.Fatal("an empty conversation requested a close retry")
+				}
+				cur, chain = nil, nil
+			}
 		}
 	})
 }
@@ -199,7 +369,9 @@ func TestALateEndLeavesTheSuccessor(t *testing.T) {
 		}
 		end(last)
 		after := seatAt(r, "after")
-		if taken, failed := after.TakeOver(); len(taken)+len(failed) != 0 || after.Holder("conv") != nil || after.owner.Provisional("last") != nil {
+		taken := after.TakeOver()
+		failed := after.owner.TakeCarried()
+		if len(taken)+len(failed) != 0 || after.Holder("conv") != nil || after.owner.Provisional("last") != nil {
 			t.Fatalf("a process %s between two connections was taken over: %v", name, taken)
 		}
 		if r.recoveries.Of("conv") != nil {
@@ -216,7 +388,7 @@ func TestTakingOverForgetsARestoredProcessThatExited(t *testing.T) {
 		t.Fatal("a running process was not published")
 	}
 	p.WaitedFor()
-	if taken, _ := s.TakeOver(); len(taken) != 0 || s.owner.Session("conv") != nil || s.owner.Provisional("key") != nil || s.Holder("conv") != nil {
+	if taken := s.TakeOver(); len(taken) != 0 || s.owner.Session("conv") != nil || s.owner.Provisional("key") != nil || s.Holder("conv") != nil {
 		t.Fatalf("took over %v; by the conversation %p, by the key %p, for the next connection %p", taken, s.owner.Session("conv"), s.owner.Provisional("key"), s.Holder("conv"))
 	}
 }
@@ -317,4 +489,8 @@ func TestALateEndKeepsTheLaterWritePolicy(t *testing.T) {
 	if got := policy.Launch("conv"); !got.OSSandbox {
 		t.Fatalf("the replacement starts with %+v, the earlier process's", got)
 	}
+}
+
+func standaloneSeat(o *Owner) Seat {
+	return NewSeat(nil, nil, o, &execpolicy.PolicyStore{})
 }

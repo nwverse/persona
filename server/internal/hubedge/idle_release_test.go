@@ -209,6 +209,31 @@ func TestSlotNeedsBothLocalAndNativeReleaseChecks(t *testing.T) {
 	}
 }
 
+// An edge of any version asks the same question for an update's switch and for its own replacement.
+func TestSlotAnswersARefreshWithItsOwnCheck(t *testing.T) {
+	for _, refresh := range []bool{false, true} {
+		s := &Slot{pending: &switchReceipt{refresh: refresh}}
+		switchErr, refreshErr := errors.New("for a switch"), errors.New("for a refresh")
+		if s.SetIdle(func() error { return nil }); refresh && s.idleForRelease() == nil {
+			t.Fatal("a refresh without its check was allowed")
+		}
+		s.SetReleaseCheck(func() error { return switchErr })
+		s.SetRefreshCheck(func(reserve bool) error {
+			if !reserve {
+				t.Error("the last question before the release keeps no new work away")
+			}
+			return refreshErr
+		})
+		want := switchErr
+		if refresh {
+			want = refreshErr
+		}
+		if err := s.idleForRelease(); !errors.Is(err, want) {
+			t.Errorf("refresh %v: %v", refresh, err)
+		}
+	}
+}
+
 func TestControlledSwitchRequiresIdleBeforeRelease(t *testing.T) {
 	te := startEdge(t, "v1", nil)
 	if got := getBody(t, te.url+"/busy?on=1"); got != "busy=true" {

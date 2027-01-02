@@ -161,7 +161,7 @@ func (c *Component) switchAll(ctx context.Context, in assistantwire.ModelSwitchA
 		provider := overrideProvider(in.Provider, plan.inputs.providers)
 		target := switchTarget{req: assistantwire.ModelSwitchSourceTarget{Provider: in.Provider, Model: in.Model, Effort: in.Effort}, provider: provider}
 		if provider.ID == "" && strings.HasPrefix(in.Provider, "launcher.") && !ExternalProvider(in.Provider) && ctx.Value(switchRuntimeReadDenied{}) != true {
-			liveCtx := c.host.WithRequestDeviceMemo(ctx)
+			liveCtx := WithRequestDeviceMemo(ctx)
 			machine := c.host.Settings(liveCtx).machineID
 			listed, _ := c.runtimeModelSources(liveCtx, machine)
 			if source, ok := switchRuntimeSources(machine, listed, plan.inputs.providers)[in.Provider]; ok {
@@ -252,8 +252,8 @@ func (c *Component) switchAll(ctx context.Context, in assistantwire.ModelSwitchA
 	}
 	if rt := targets[0].runtime; rt != nil && (len(plan.changes) != 0 || len(follow) != 0) {
 		// A plan can take time. Do not turn an earlier successful preview or planner read into a write to a now absent runtime.
-		freshCtx, _ := devicelist.LiveContext(c.host.WithoutRequestDeviceMemo(ctx))
-		freshCtx = WithLauncherRefresh(c.host.WithRequestDeviceMemo(freshCtx))
+		freshCtx, _ := devicelist.LiveContext(WithoutRequestDeviceMemo(ctx))
+		freshCtx = WithLauncherRefresh(WithRequestDeviceMemo(freshCtx))
 		machine := targets[0].provider.Machines[0]
 		listed, _ := c.runtimeModelSources(freshCtx, machine)
 		fresh, ok := switchRuntimeSources(machine, listed, plan.inputs.providers)[in.Provider]

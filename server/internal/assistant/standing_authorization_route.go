@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,7 +27,7 @@ type standingInteractionStore interface {
 type standingAnswer struct {
 	s       *Service
 	ix      proto.Interaction
-	task    Todo
+	task    todobook.Todo
 	updated time.Time
 }
 
@@ -158,7 +159,7 @@ func (s *Service) persistStandingInteraction(card *cardbook.Card, ix proto.Inter
 	return err
 }
 
-func standingTaskAllows(ctx context.Context, s *Service, task Todo, action string) bool {
+func standingTaskAllows(ctx context.Context, s *Service, task todobook.Todo, action string) bool {
 	if cardpolicy.StandingTaskForbids(task.Title+"\n"+task.Notes, action) {
 		return false
 	}

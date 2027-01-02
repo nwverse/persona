@@ -14,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -36,7 +38,7 @@ func TestWorkerReportBookkeepsWhenAutomaticSupervisionIsOff(t *testing.T) {
 	failSupervisionIf(t, locksAfter != locksBefore, "report UUID retained a task-space lock: before=%d after=%d", locksBefore, locksAfter)
 	queued := storedSupervisePending(t, s)
 	failSupervisionIf(t, len(queued) != 0, "supervision-off report was spooled as a wake: %+v", queued)
-	current, _ := s.todoNow(task.ID)
+	current, _ := s.book().Now(task.ID)
 	progress := current.Supervision.Progress
 	failSupervisionIf(t, progress == nil || progress.Kind != supervisequeue.UpReportBlocked, "missing report progress: %+v", progress)
 	items, err := s.feedItems(ctx, task.Supervision.Supervisor, time.Time{})
@@ -126,9 +128,7 @@ func TestRuntimeRejectionKeepsActualErrorAfterPRBinding(t *testing.T) {
 				}
 			}
 			failSupervisionIf(t, !strings.Contains(report.Detail, want) || strings.Contains(report.Detail, "todo_repository_links_add") || report.DeliveryAssociationPR != "", "misclassified rejection: %+v", report)
-			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].PRURL = artifactPR
-			s.todos.mu.Unlock()
+			s.book().SetStage(todo.ID, stages.TodoStage{PR: artifactPR})
 			s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
 			s.sendDigest(t.Context())
 			notice := strings.Join(f.noticesTo("conv1"), "\n")
@@ -155,14 +155,12 @@ func TestRuntimeAssociationRecheckedBeforeDelivery(t *testing.T) {
 				}
 			}
 			failSupervisionIf(t, report.DeliveryAssociationPR != artifactPR || !strings.Contains(report.Detail, "todo_repository_links_add"), "no durable exact-PR condition: %+v", report)
-			s.todos.mu.Lock()
 			if binding == "same" {
-				s.todos.todos[todo.ID].PRURL = artifactPR
+				s.book().SetStage(todo.ID, stages.TodoStage{PR: artifactPR})
 			}
 			if binding == "different" {
-				s.todos.todos[todo.ID].PRURL = "https://github.com/example/app/pull/999"
+				s.book().SetStage(todo.ID, stages.TodoStage{PR: "https://github.com/example/app/pull/999"})
 			}
-			s.todos.mu.Unlock()
 			decoded, ok := supervisequeue.DecodeSignals[supervisequeue.Signal](supervisequeue.EncodeSignals([]supervisequeue.Signal{report}))
 			failSupervisionIf(t, !ok || len(decoded) != 1 || decoded[0].DeliveryAssociationPR != artifactPR, "queue lost exact association condition")
 			report = decoded[0]
@@ -238,7 +236,7 @@ func TestDeliveryAssociationResolutionUsesExactDeliveryRole(t *testing.T) {
 			st.memRepoStore.mu.Lock()
 			st.memRepoStore.sets["todo_example"] = repository.TaskSet{TodoID: "todo_example", Repositories: []repository.TaskRepository{{RepoID: "repo_example", Links: []repository.TaskLink{link}}}}
 			st.memRepoStore.mu.Unlock()
-			task := Todo{ID: "todo_example"}
+			task := todobook.Todo{ID: "todo_example"}
 			resolved := s.deliveryAssociationResolved(t.Context(), task, artifactPR)
 			failSupervisionIf(t, resolved != (role == repository.LinkRoleDelivery), "role=%s resolved=%v", role, resolved)
 			failSupervisionIf(t, s.deliveryAssociationResolved(t.Context(), task, "https://github.com/example/project/pull/8"), "another PR resolved the rejection")
@@ -253,7 +251,7 @@ func TestReportingAssociationNoticeRecheckedBeforeDrain(t *testing.T) {
 				s, f := reportingWithTask(t)
 				agentTasksOn(t, s)
 				task := onlyTodo(s)
-				task.Supervision = &Supervision{Supervisor: task.Origin}
+				task.Supervision = &todobook.Supervision{Supervisor: task.Origin}
 				g := supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Key: "association-rejected", At: time.Now(), DeliveryAssociationPR: artifactPR, Detail: "Association repair required"}
 				failSupervisionIf(t, !s.deliverReportingReport(t.Context(), task, g), "reporting route not used")
 				rs := relayNow(t, s)
@@ -274,9 +272,7 @@ func TestReportingAssociationNoticeRecheckedBeforeDrain(t *testing.T) {
 					rs.Queue[task.Origin][0] = msg
 				})
 				if bound {
-					s.todos.mu.Lock()
-					s.todos.todos[task.ID].PRURL = artifactPR
-					s.todos.mu.Unlock()
+					s.book().SetStage(task.ID, stages.TodoStage{PR: artifactPR})
 				}
 				idle := proto.Session{SessionID: task.Origin, MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 				f.setSessions("server", idle)
@@ -317,9 +313,7 @@ func TestResolvedDeliveryConditionsDoNotConsumeOtherReports(t *testing.T) {
 			}
 			s.supervise.mu.Unlock()
 			failSupervisionIf(t, pending != 3, "conditional and unrelated facts joined into %d slots", pending)
-			s.todos.mu.Lock()
-			s.todos.todos[task.ID].PRURL = artifactPR
-			s.todos.mu.Unlock()
+			s.book().SetStage(task.ID, stages.TodoStage{PR: artifactPR})
 			s.superviseTimes = superviseTimings{gather: time.Nanosecond, every: time.Nanosecond, urgent: time.Nanosecond}
 			s.sendDigest(t.Context())
 			notice := strings.Join(f.noticesTo("conv1"), "\n")
@@ -383,7 +377,7 @@ func TestMissingDeliverySourceHonorsLegacyAcknowledgment(t *testing.T) {
 // drives the real reportToSupervisor on the in-memory repository store with a fresh service per case so
 // queued signals cannot merge across reports.
 func TestReportToSupervisorDeliveryPRRepairMem(t *testing.T) {
-	setup := func(t *testing.T, seedReference bool) (*Service, *fakeHub, Todo, TodoAgent) {
+	setup := func(t *testing.T, seedReference bool) (*Service, *fakeHub, todobook.Todo, todobook.TodoAgent) {
 		t.Helper()
 		mem := newMemRepoStore()
 		s, f := newQuietServiceOn(t, mem)

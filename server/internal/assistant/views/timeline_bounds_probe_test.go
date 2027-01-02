@@ -59,20 +59,14 @@ type timelineProbeHost struct {
 
 func (h *timelineProbeHost) RunCtx() context.Context { return h.life }
 
-func (h *timelineProbeHost) TimelineHighlightsEnabled(context.Context) bool { return true }
-
-func (h *timelineProbeHost) ModelPaused(error) (bool, bool) { return false, false }
-
-func (h *timelineProbeHost) InfoTagFailure(error) string { return "synthetic" }
+func (h *timelineProbeHost) ViewSettings(context.Context) SettingsView {
+	return NewSettingsView(false, true, "")
+}
 
 func (h *timelineProbeHost) ConversationEvent(context.Context, string, any) { h.events.Add(1) }
 
-func (h *timelineProbeHost) PurposeModelFingerprint(context.Context, string) (string, error) {
+func (h *timelineProbeHost) ModelFingerprint(context.Context, string) (string, error) {
 	return h.fp, nil
-}
-
-func (h *timelineProbeHost) TimelineHistory(context.Context) TimelineHistoryStore {
-	return &timelineHistoryFake{history: &h.history, items: &h.items}
 }
 
 func (h *timelineProbeHost) Chat(ctx context.Context, r ai.Request) (ai.Reply, error) {
@@ -97,7 +91,7 @@ func (h *timelineProbeHost) Chat(ctx context.Context, r ai.Request) (ai.Reply, e
 	return ai.Reply{Text: string(b)}, nil
 }
 
-func (h *timelineProbeHost) TimelineImportancePurposeModel() *ai.Client {
+func (h *timelineProbeHost) PurposeModel(string) *ai.Client {
 	return ai.NewRun(ai.Config{}, h.Chat)
 }
 
@@ -110,7 +104,12 @@ func timelineProbe(t *testing.T, n int) (*Component, *timelineProbeHost, *timeli
 			proto.Item{ID: fmt.Sprintf("a%d#0", i), Seq: 2*i + 2, Role: "assistant", Kind: proto.KindText, Text: "answer", TS: time.Now()},
 		)
 	}
-	c := New(h)
+	c := New(h,
+		WithTimelineModels(func() TimelineModels { return h }),
+		WithTimelineHistory(func(context.Context) TimelineHistoryStore {
+			return &timelineHistoryFake{history: &h.history, items: &h.items}
+		}),
+	)
 	c.timelineImportanceChat = h
 	return c, h, s
 }

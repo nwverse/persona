@@ -1,7 +1,33 @@
 //! Opt-in host release measurements, including the real Agents-list C boundary. Never a wall-clock CI gate.
 
+#[path = "../../../tests/hotpath_codecs.rs"]
+mod codecs;
 #[path = "../../../tests/hotpath_meter.rs"]
 mod meter;
+use persona_core_domain as domain;
+
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn byte_codec_hotpaths() {
+    assert!(!black_box(cfg!(debug_assertions)), "use --release");
+    println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    codecs::measure("ffi_codec", |project, input| {
+        // replay_json validates the borrowed bytes, then transfers the String's storage.
+        let bytes = black_box(input.as_bytes());
+        project(std::str::from_utf8(bytes).unwrap()).unwrap().into_bytes()
+    });
+}
+
+#[test]
+#[ignore = "host-only release benchmark; see native/app-core/README.md"]
+fn message_and_list_hotpaths() {
+    assert!(!black_box(cfg!(debug_assertions)), "use --release");
+    println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    codecs::message_and_list("ffi_codec", |project, input| {
+        let bytes = black_box(input.as_bytes());
+        project(std::str::from_utf8(bytes).unwrap()).unwrap().into_bytes()
+    });
+}
 
 use std::fs;
 use std::hint::black_box;

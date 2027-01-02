@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -146,12 +147,12 @@ func TestCloseoutAskOnlyWhenDue(t *testing.T) {
 			f.triage = `{"phase":"blocked","on":"external","line":"等 CI","wait":{"what":"CI 通过","check_minutes":5}}`
 		},
 		"supervised": func(s *Service, _ *fakeHub, _ *proto.Session) {
-			putTodo(s, Todo{ID: "todo_x", Title: "任务", Supervision: &Supervision{Supervisor: "conv-main"},
-				Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+			putTodo(s, todobook.Todo{ID: "todo_x", Title: "任务", Supervision: &todobook.Supervision{Supervisor: "conv-main"},
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 		},
 		"completed todo": func(s *Service, _ *fakeHub, _ *proto.Session) {
 			at := time.Now()
-			putTodo(s, Todo{ID: "todo_x", Title: "任务", DoneAt: &at, Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+			putTodo(s, todobook.Todo{ID: "todo_x", Title: "任务", DoneAt: &at, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 		},
 		"source-owned": func(_ *Service, _ *fakeHub, c *proto.Session) { c.SourceKind = "runtime" },
 		"archived":     func(_ *Service, _ *fakeHub, c *proto.Session) { c.Archived = true },
@@ -180,7 +181,7 @@ func TestCloseoutAskOnlyWhenDue(t *testing.T) {
 func TestCloseoutAskDoneWithoutEvidence(t *testing.T) {
 	s, f := askService(t)
 	f.triage = `{"phase":"done","line":"改好了"}`
-	putTodo(s, Todo{ID: "todo_x", Title: "任务", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+	putTodo(s, todobook.Todo{ID: "todo_x", Title: "任务", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 	f.setSessions("box", justStopped("s1", askReply, time.Minute))
 	triage(t, s, "s1")
 	if w, ok := reportOf(t, s, "s1"); !ok || w.Phase != proto.WorkDone || !w.WakeAt.IsZero() || w.CloseoutAsk != "" {
@@ -209,12 +210,12 @@ func TestCloseoutAskYieldsToTheUser(t *testing.T) {
 		"asking":        func(_ *Service, c *proto.Session) { c.PendingInteractions = 1 },
 		"switch off":    func(s *Service, _ *proto.Session) { s.work.switches = &TriageSwitches{Enabled: true} },
 		"supervised since": func(s *Service, _ *proto.Session) {
-			putTodo(s, Todo{ID: "todo_x", Title: "任务", Supervision: &Supervision{Supervisor: "conv-main"},
-				Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+			putTodo(s, todobook.Todo{ID: "todo_x", Title: "任务", Supervision: &todobook.Supervision{Supervisor: "conv-main"},
+				Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 		},
 		"todo completed since": func(s *Service, _ *proto.Session) {
 			at := time.Now()
-			putTodo(s, Todo{ID: "todo_x", Title: "任务", DoneAt: &at, Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}})
+			putTodo(s, todobook.Todo{ID: "todo_x", Title: "任务", DoneAt: &at, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}})
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

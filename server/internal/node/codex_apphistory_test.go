@@ -11,11 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+
+	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sqlitecli"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -388,7 +389,7 @@ func TestCodexAppChatHistoryAfterItsRolloutWasDeleted(t *testing.T) {
 	if err := os.Remove(rollout); err != nil {
 		t.Fatal(err)
 	}
-	expireRollouts(home, true)
+	codexhistory.Expire(home, true)
 	if got := n.codexAppHistoryPath(src, newListRound().rolloutFacts()); got != "" {
 		t.Fatalf("found App history before it was written: %q", got)
 	}
@@ -784,7 +785,7 @@ func TestAWatchedCodexAppChatWhoseRolloutGoes(t *testing.T) {
 	if err := os.Remove(rollout); err != nil {
 		t.Fatal(err)
 	}
-	expireRollouts(home, true)
+	codexhistory.Expire(home, true)
 	turns = append(turns, historyTurn{thread: appChat, id: "t1", status: "completed", ordinal: 1,
 		items: [][2]string{userItem("u1", "second"), answerItem("a1", "after the rollout went")}})
 	writeCodexHistory(t, home, turns)

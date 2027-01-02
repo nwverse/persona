@@ -17,7 +17,9 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machineremove"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -38,6 +40,12 @@ func diskMachineIDs(t *testing.T, h *Hub) []string {
 	return out
 }
 
+type failedRevocation struct{ *memPairTrustStore }
+
+func (failedRevocation) RevokeMachineCredentials(context.Context, string) ([]string, error) {
+	return nil, context.DeadlineExceeded
+}
+
 // A signed-in full device removes a paired computer through DELETE /api/v1/machines/{id}; the hub advertises
 // machine_remove, removes the hub.json entry, reports restart.required, and rejects unknown or non-full callers.
 func TestDeviceRemovesAComputer(t *testing.T) {
@@ -45,6 +53,12 @@ func TestDeviceRemovesAComputer(t *testing.T) {
 	if !slices.Contains(h.features(), featureMachineRemove) {
 		t.Fatal("the hub does not advertise machine_remove")
 	}
+	// Ordinary removal must leave the entry for retry if credential retirement fails.
+	h.store = failedRevocation{newMemPairTrustStore()}
+	if _, err := h.machineRemoveDeps().Remove(t.Context(), "ren-b", "phone", "device"); !errors.Is(err, context.DeadlineExceeded) || !slices.Equal(diskMachineIDs(t, h), []string{"ren-a", "ren-b"}) {
+		t.Fatalf("removal with failed revocation: %v", err)
+	}
+	h.store = nil
 	code, out := call(t, h.routes(), "DELETE", "/api/v1/machines/ren-b", h.cfg.Token, "")
 	if code != http.StatusOK || out["ok"] != true {
 		t.Fatalf("DELETE /api/v1/machines/ren-b: %d %v", code, out)
@@ -199,13 +213,13 @@ func TestCompromisedNodeRevocationHubGuards(t *testing.T) {
 	if _, err := h.newPairCodeAt(t.Context(), "rev-link", "https://hub.example"); err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("newPairCodeAt = %v, want revoked", err)
 	}
-	if _, _, err := h.computerForScoped(t.Context(), "rev-link", nil, false, "admin", ""); err == nil || !strings.Contains(err.Error(), "revoked") {
+	if _, _, err := h.enrollment().ComputerFor(t.Context(), "rev-link", nil, false, "admin"); err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("computerForScoped(add==nil) = %v, want revoked", err)
 	}
-	if _, _, err := h.computerForScoped(t.Context(), "", &machineAddRequest{Name: "Rev Link"}, false, "admin", ""); err == nil || !strings.Contains(err.Error(), "revoked") {
+	if _, _, err := h.enrollment().ComputerFor(t.Context(), "", &httpauth.MachineAddRequest{Name: "Rev Link"}, false, "admin"); err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("computerForScoped(reuse by name) = %v, want revoked", err)
 	}
-	if err := h.addMachine(&MachineConfig{ID: "rev-link", Kind: kindLink}, "admin"); err == nil || !strings.Contains(err.Error(), "revoked") {
+	if err := h.enrollment().Add(&MachineConfig{ID: "rev-link", Kind: kindLink}, "admin"); err == nil || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("addMachine = %v, want revoked", err)
 	}
 	if err := h.addSSHMachine(t.Context(), &MachineConfig{ID: "rev-ssh", SSHHost: "rev-ssh.local"}, "admin"); err == nil || !strings.Contains(err.Error(), "revoked") {
@@ -232,8 +246,11 @@ func TestCompromisedNodeRevocationHubGuards(t *testing.T) {
 
 	// 4. [Pass 2 P0/P1] Revoked machines excluded from Assistant listing/calls, sessions/start, start-options, and share delegation.
 	revM := newMachine(h, MachineConfig{ID: "rev-link", Kind: kindLink})
+	revM.online, revM.peer = true, &busNode{h: h, id: revM.cfg.ID, done: make(chan struct{})}
 	h.reg().AddMachines(revM)
 	h.reg().PutMachine("rev-link", revM)
+	_, execErr := extterminal.MachinesExec(t.Context(), "fixture", json.RawMessage(`{"machine_id":"rev-link","command":"id"}`), h.devicesOwner(), h.execMachines())
+	requireThat(t, errors.As(execErr, &rpcErr) && rpcErr.Code == "machine_revoked", "extension call to revoked computer: %v", execErr)
 	h.reg().SetAbsorbed(map[string]string{"rev-abs": "rev-link"})
 	h.trust.revocations.Add(machineremove.RevocationRecord{MachineID: "rev-abs"})
 	if ids := h.machineIDs(); slices.Contains(ids, "rev-link") || slices.Contains(ids, "rev-abs") {

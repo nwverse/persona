@@ -250,3 +250,27 @@ func TestOneMemoryLeavesGuestsAndHealthAlone(t *testing.T) {
 		t.Error("notes crossed between the main memory and the Health space's")
 	}
 }
+
+// userSetupNode is a node whose home is home and whose own default Claude profile is ~/.claude.
+func userSetupNode(t *testing.T, home string) *Node {
+	t.Helper()
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	os.Unsetenv("CLAUDE_CONFIG_DIR")
+	n := assistantNode(t)
+	n.home, n.dir = home, filepath.Join(home, ".persona")
+	return n
+}
+
+// writtenSettings is what assistantCompactionSettings writes for a conversation in cwd and profile on settings.
+func writtenSettings(t *testing.T, n *Node, cwd, settings, profile string) map[string]any {
+	t.Helper()
+	path, err := n.assistantCompactionSettings("test-id", cwd, settings, assistantCompaction{profile: profile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := launchers.ReadSettings(path, cwd, n.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}

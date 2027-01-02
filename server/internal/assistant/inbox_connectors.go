@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	inboxsource "github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -26,8 +27,8 @@ type InboxConnector = assistantwire.InboxConnector
 // replyConnectorItem sends the user's reply to a connector's item, to its thread through the connector (the hub's);
 // the same text on an item already replied to went out already.
 func (s *Service) replyConnectorItem(ctx context.Context, r inboxReplyReq) (already bool, err error) {
-	c := r.item
-	if s.repeatedReply(ctx, r, r.text) {
+	c := r.Item()
+	if s.inbox.replyFlow.Repeated(ctx, r, r.Text()) {
 		return true, nil
 	}
 	if !c.Connector.CanReply {
@@ -40,12 +41,12 @@ func (s *Service) replyConnectorItem(ctx context.Context, r inboxReplyReq) (alre
 	// A transport duplicate may be this manager's first delivered receipt.
 	// Only the local repeat above can skip sent/waiting bookkeeping.
 	if err = s.deliverInboxReply(ctx, r, func(ctx context.Context) error {
-		_, err := s.ConnectorReply(ctx, c.Source, connector.InboxReply{Thread: c.Connector.Thread, ItemID: c.ID, Last: c.Last, Text: r.text, Mentions: r.mentions}, r.sendID)
+		_, err := s.ConnectorReply(ctx, c.Source, connector.InboxReply{Thread: c.Connector.Thread, ItemID: c.ID, Last: c.Last, Text: r.Text(), Mentions: r.Mentions()}, r.SendID())
 		return err
 	}); err != nil {
 		return false, err
 	}
-	r.once.SetClientID(r.text)
+	r.Once().SetClientID(r.Text())
 	return false, nil
 }
 
@@ -138,7 +139,7 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 		switch {
 		case label != "":
 			option.Name = i18n.InboxSourceLabelName(lang, label)
-		case source == inboxPostSource:
+		case source == inboxsource.PostSource:
 			option.Name = i18n.T(lang, "assistant-inbox_post.label")
 		}
 		seen[key] = option
@@ -147,13 +148,13 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 	for _, option := range cfg.SourceOptions {
 		seen[db.InboxSourceLabel{Source: option.Source}] = option
 	}
-	for _, source := range []string{inboxPostSource, "lark", "mail"} {
+	for _, source := range []string{inboxsource.PostSource, "lark", "mail"} {
 		add(source, "")
 	}
 	for _, source := range cfg.Extensions {
 		add(source, "")
 	}
-	add(inboxPostSource, i18n.InboxScheduledSourceLabel)
+	add(inboxsource.PostSource, i18n.InboxScheduledSourceLabel)
 	for _, pair := range s.inbox.SourceLabels() {
 		add(pair[0], "")
 		add(pair[0], pair[1])
@@ -179,7 +180,7 @@ func (s *Service) inboxSourceOptions(ctx context.Context, lang i18n.Lang) ([]ass
 		return nil, err
 	}
 	for _, task := range sc.Tasks {
-		add(inboxPostSource, task.InboxSource)
+		add(inboxsource.PostSource, task.InboxSource)
 	}
 	sc.Mu.Unlock()
 	return slices.SortedFunc(maps.Values(seen), assistantwire.CompareInboxSourceOptions), nil

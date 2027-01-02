@@ -249,6 +249,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "the main chat's last seven days of capability calls, always-loaded context budget, and pin or fold recommendations",
 			Value: "read-only (get)",
 		},
+		"assistant.review_slot_gate": {
+			Title: "Independent task reviews",
+			About: "Keep reviewers on the original task. Shadow warns about missing parents. Enforce blocks those requests. Off keeps existing behavior.",
+			Value: `"off" (default), "shadow", "enforce" or {"mode":"shadow","directions":{"<direction>":"enforce"}}`,
+		},
 		"assistant.max_rework_rounds": {
 			Title: "Maximum rework rounds",
 			About: "how many consecutive stalled or low-ROI rework rounds a task may take before escalating to needs_user, " +

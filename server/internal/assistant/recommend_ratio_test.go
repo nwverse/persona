@@ -63,7 +63,7 @@ func TestRecommendMachineLowestRatioBeatsLowerLoad(t *testing.T) {
 	keepRows(s, "higher-load-open", workingFleetRows(1))
 
 	pl := newPlacement("auto", "enforce")
-	ctx := context.WithValue(context.Background(), placementKey{}, pl)
+	ctx := withPlacement(context.Background(), pl)
 	got, ok := s.recommendMachine(ctx, "", nil)
 	if !ok {
 		t.Fatal("expected a healthy recommendation")
@@ -280,7 +280,7 @@ func TestRecommendMachineRespectsHubAndMachineMinMemory(t *testing.T) {
 		keepRows(s, "hub-1", nil)
 
 		pl := newPlacement("auto", "enforce")
-		ctx := context.WithValue(context.Background(), placementKey{}, pl)
+		ctx := withPlacement(context.Background(), pl)
 		if got, ok := s.recommendMachine(ctx, "", nil); ok {
 			t.Fatalf("expected hub with 2.0 GiB free to be rejected, got %q", got.ID)
 		}

@@ -199,7 +199,7 @@ func (c *Component) projectInheritance(e modelEvaluator, inputs inheritanceInput
 	raw, err := json.Marshal(struct {
 		Manager, DefaultPermissionMode string
 		Rows                           []inheritanceRevisionRow
-	}{c.host.AssistantID(), catalog.DefaultPermissionMode, revisions})
+	}{c.assistantID(), catalog.DefaultPermissionMode, revisions})
 	if err != nil {
 		return catalog, err
 	}

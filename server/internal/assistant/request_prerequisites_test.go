@@ -81,7 +81,7 @@ func TestRequestPrerequisitesDispatch(t *testing.T) {
 		if err := env.s.reopenTodo(ctx, second.ID); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := env.s.updateSupervision(ctx, second.ID, func(ledger *Supervision) bool {
+		if _, _, err := env.s.updateSupervision(ctx, second.ID, func(ledger *todobook.Supervision) bool {
 			ledger.State = todobook.ReviewRework
 			return true
 		}); err != nil {

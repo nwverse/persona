@@ -15,8 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
-
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -28,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
+	"github.com/pelletier/go-toml/v2"
 )
 
 func checkCodexExecArgs(t *testing.T, args []string) {
@@ -822,9 +821,7 @@ printf '\n'
 	t.Setenv("SHELL", "/bin/zsh")
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
-	oldFind := findAgyExecutable
-	findAgyExecutable = func() string { return fakeAgyBin }
-	t.Cleanup(func() { findAgyExecutable = oldFind })
+	t.Setenv("PATH", filepath.Dir(fakeAgyBin)+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	// 1. Verified built-in Antigravity companion is admitted and sets BuiltinCompanion=true.
 	t.Run("builtin Antigravity companion admitted", func(t *testing.T) {
@@ -834,10 +831,7 @@ printf '\n'
 		n, _ := runtimeNode(t)
 		n.home = home
 		const builtinInst = "builtin-agy-test-1"
-		n.runtimeHost.agy().mu.Lock()
-		n.runtimeHost.agy().instance = builtinInst
-		n.runtimeHost.agy().bin = fakeAgyBin
-		n.runtimeHost.agy().mu.Unlock()
+		stageAgy(t, n.runtimeHost, builtinInst, 0, fakeAgyBin)
 
 		dialRuntime(t, n, map[string]any{
 			"runtime":  "agy",
@@ -846,7 +840,7 @@ printf '\n'
 			"launcher": "agy",
 			"caps":     map[string]any{"start": true},
 		})
-		ls := n.runtimes.launchers()
+		ls := n.runtimes.Launchers()
 		if len(ls) != 1 || ls[0].Name != "agy" || !ls[0].BuiltinCompanion {
 			t.Fatalf("expected BuiltinCompanion=true for built-in agy, got %+v", ls)
 		}
@@ -872,7 +866,7 @@ printf '\n'
 			"launcher": "agy",
 			"caps":     map[string]any{"start": true},
 		})
-		ls := n.runtimes.launchers()
+		ls := n.runtimes.Launchers()
 		if len(ls) != 1 || ls[0].Name != "agy" || ls[0].BuiltinCompanion {
 			t.Fatalf("expected BuiltinCompanion=false for external agy, got %+v", ls)
 		}
@@ -899,7 +893,7 @@ printf '\n'
 			},
 			"caps": map[string]any{"start": true},
 		})
-		for _, l := range n.runtimes.launchers() {
+		for _, l := range n.runtimes.Launchers() {
 			if l.BuiltinCompanion {
 				t.Fatalf("non-builtin runtime launcher marked BuiltinCompanion: %+v", l)
 			}
@@ -981,7 +975,7 @@ printf '\n'
 					tc.edit(hello)
 				}
 				dialRuntime(t, n, hello)
-				ls := n.runtimes.launchers()
+				ls := n.runtimes.Launchers()
 				if len(ls) != 1 || ls[0].Name != "agy" || ls[0].BuiltinCompanion || ls[0].ModelRun != tc.admitted {
 					t.Fatalf("want ModelRun=%v and BuiltinCompanion=false, got %+v", tc.admitted, ls)
 				}

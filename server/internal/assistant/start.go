@@ -23,7 +23,9 @@ import (
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
+	"github.com/nwverse/persona/server/internal/assistant/foldadapt"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
@@ -81,7 +83,7 @@ var errRenameMain = i18n.Err("assistant-start.rename_main")
 // list identifies the local computer and the computers available for Agent work. The ssh_host aliases are only
 // meaningful from the hub machine.
 func (s *Service) claudeMD(ctx context.Context, here string, larkCLI bool) string {
-	return prompts.RenderAssistantClaudeMD(s.assistantPrompt(ctx, here, larkCLI, s.settings(ctx)))
+	return prompts.RenderAssistantClaudeMD(s.assistantPrompt(ctx, here, larkCLI, s.settings(ctx), foldadapt.Names(s.phoneTools(ctx))))
 }
 
 func (s *Service) automaticCompactPolicy(ctx context.Context) prompts.AutoCompact {
@@ -89,7 +91,7 @@ func (s *Service) automaticCompactPolicy(ctx context.Context) prompts.AutoCompac
 	return prompts.AutoCompact{CompactMode: c.Mode, CompactCustom: c.Custom}
 }
 
-func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool, settings Settings) prompts.AssistantClaudeMD {
+func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool, settings Settings, tools []string) prompts.AssistantClaudeMD {
 	hello := s.hello(ctx)
 	compact := assistantsettings.ReadCompact(ctx, s.store())
 	d := prompts.AssistantClaudeMD{ModelLed: settings.Permissions.Autonomous(), Autonomous: settings.Permissions.Autonomous(), Owner: strings.TrimSpace(hello.Owner), Assistant: hello.AssistantName, Notes: s.notes(ctx), ExtraDirs: s.knowledge.ExtraDirs(ctx),
@@ -97,12 +99,7 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
 		CollaborationRoles: settings.Features.On(featurechannel.FeatureCollaborationRoles()), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
 		PromptRuntimeSlim: settings.Prompt.RuntimeSlim(), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff, PrimaryMemoryWriter: s.knowledge.MemoryRetainConfigured(), CompactMode: compact.Mode, CompactCustom: compact.Custom}
-	phoneTools := s.phoneTools(ctx)
-	phoneNames := make([]string, len(phoneTools))
-	for i, tool := range phoneTools {
-		phoneNames[i] = tool.Name
-	}
-	instprep.ApplyPhoneToolFlags(&d, phoneNames)
+	instprep.ApplyPhoneToolFlags(&d, tools)
 	devices := s.devices(ctx)
 	if i := slices.IndexFunc(devices, func(d Device) bool { return d.ID == here }); i >= 0 {
 		d.OnHub = devices[i].Kind == "local"
@@ -180,19 +177,28 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	if err := s.appCall(ctx, AppConnectors, ConnectorsSignedIn, map[string]any{}, &conns); err != nil {
 		return "", false, err
 	}
-	var plugins struct {
-		Instructions      string                                    `json:"instructions"`
-		InstructionBlocks []assistantwire.ExtensionInstructionBlock `json:"instruction_blocks"`
-		Skills            json.RawMessage                           `json:"skills"`
-	}
+	var plugins assistantwire.WorkspacePlugins
 	// The digest of the hub's own part lets the extensions' data instructions ride along when it changes (the
 	// conversation restarts for it anyway) instead of restarting it on their own (extmgr extension_assistant_data.go).
 	pluginParams := map[string]any{"machine_id": machine}
 	var own, onDemand, viewsGuide, supervisionRef, promptProfile string
 	var nonClaude nodeproto.AssistantInstructionVariants
 	settings := s.settings(ctx)
+	var binding exttools.SpaceBinding
+	if space != "" {
+		binding, _ = s.spaceExtensionBinding(ctx, space)
+	}
+	workspace := instprep.NewWorkspace(space, string(s.lang(ctx)), conns.Connectors, binding, s.trackPolicy(ctx, space).HidesFromExtensions())
+	policy, known := s.toolVisibilityPolicies(ctx)
+	var readers []proto.Session
+	if binding.Valid() || policy != nil && len(policy.Sessions) > 0 {
+		readers, _ = s.nodeSessionsWhere(machine, func(c *proto.Session) bool {
+			return c.Assistant && !c.Archived && c.SessionID != "" && runSpace(*c) == space
+		})
+	}
+	toolNames := workspace.Discover(ctx, s.mcpTools, s.ext, settings.Tools.Folds(), settings.Tools.SensitiveMode(), policy, known, readers, machine, s.canonical)
 	if tmpl == trackTemplateAssistant {
-		d := s.assistantPrompt(ctx, machine, conns.LarkCLI, settings)
+		d := s.assistantPrompt(ctx, machine, conns.LarkCLI, settings, toolNames)
 		workGuide := settings.Prompt.WorkGuide() || d.Direct // the direct instructions leave the rest to the persona-work skill
 		variants := instprep.RenderInstructionVariants(d, workGuide)
 		own, onDemand, viewsGuide = variants.Full, variants.WorkGuide, variants.Views
@@ -206,13 +212,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	if err := s.appCall(ctx, AppPlugins, PluginsAssistant, pluginParams, &plugins); err != nil {
 		return "", false, err
 	}
-	if len(plugins.Skills) == 0 {
-		plugins.Skills = json.RawMessage("null")
-	}
-	var prepExt instprep.PreparedExtensions
 	switch tmpl {
-	case trackTemplateAssistant:
-		prepExt = instprep.PrepareExtensionInstructions(settings.Instructions.Mode(), plugins.Instructions, plugins.InstructionBlocks)
 	case trackTemplateHealth:
 		own, viewsGuide = prompts.RenderAssistantHealthClaudeMDVariants(s.healthPrompt(ctx, machine))
 	case trackTemplateSpace:
@@ -221,7 +221,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 			onDemand = s.spaceClaudeMD(ctx, machine, track, true)
 		}
 	}
-	assembled := instprep.AssembleVariants(instprep.NewVariantInputs(own, onDemand, viewsGuide, nonClaude, tmpl != trackTemplateSpace, prepExt))
+	assembled := workspace.Assemble(settings.Instructions.Mode(), plugins, own, onDemand, viewsGuide, nonClaude)
 	md := assembled.ClaudeMD()
 	var workGuideFeatures nodeproto.WorkGuideFeatures
 	if assembled.WorkGuideMD() != "" {
@@ -231,7 +231,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 		_, workGuideFeatures.PersonalTodos = modules.MCPTool("personal_todo_list")
 		_, workGuideFeatures.TaskWorkspace = modules.MCPTool("workspace_task_trace")
 	}
-	digests, files := skillDigests(plugins.Skills)
+	digests, files, guidesDigest, baseline := assembled.Inventory()
 	deny := s.trackDenyDirs(ctx)
 	denyKey, _ := json.Marshal(deny)
 	kind := s.trackKindOf(ctx, space)
@@ -253,13 +253,13 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 		inboxreconcile.ObserveMounts(ctx, began)
 		skillPins = s.fleet.telemetry.PinnedSkills(ctx, tmpl == trackTemplateSpace, s.lang(ctx).Name())
 	}
-	given := preparedState{md: md, supervisionRef: supervisionRef, promptProfile: promptProfile, skills: digests, nodeVersion: node.Version, workGuide: assembled.WorkGuideMD() != "", workGuideFeatures: workGuideFeatures,
-		viewsGuide: assembled.ViewsGuideMD() != "", deny: string(denyKey), extGuidesDigest: prepExt.GuidesDigest(),
+	given := preparedState{md: md, workspaceBaseline: baseline, supervisionRef: supervisionRef, promptProfile: promptProfile, skills: digests, nodeVersion: node.Version, workGuide: assembled.WorkGuideMD() != "", workGuideFeatures: workGuideFeatures,
+		viewsGuide: assembled.ViewsGuideMD() != "", deny: string(denyKey), extGuidesDigest: guidesDigest,
 		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown, mcpRevision: mounts.Revision, pinnedSkills: len(skillPins.Names) > 0,
 		settingsSkillDefault: ok && nodes.NodeAnnounced(machine, nodeproto.AssistantSettingsSkillDefault)}
 	// A track's instructions end with its SPACE.md, which the node reads (and the user edits there): the node is asked
 	// every time, and what it read is compared after (space_md_digest).
-	if onlyChanged && !files && len(skillPins.Names) == 0 && tmpl != trackTemplateSpace {
+	if onlyChanged && !files && !assembled.NeedsSkillCheck() && len(skillPins.Names) == 0 && tmpl != trackTemplateSpace {
 		s.preparedMu.Lock()
 		same := s.prepared[key] == given
 		s.preparedMu.Unlock()
@@ -286,19 +286,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	}
 	// Older nodes read only claude_md, so they retain every complete instruction. New nodes select each compact
 	// guide only after its managed skill is ready; views_guide_md is the final form when all requested guides are ready.
-	if assembled.WorkGuideMD() != "" {
-		params["work_guide_md"] = assembled.WorkGuideMD()
-		params["work_guide_features"] = workGuideFeatures
-	}
-	if assembled.ViewsGuideMD() != "" {
-		params["views_guide_md"] = assembled.ViewsGuideMD()
-	}
-	if assembled.NonClaude().Full != "" {
-		params["non_claude_instructions"] = assembled.NonClaude()
-	}
-	if assembled.Index() != nil {
-		params["extension_instructions_index"] = assembled.Index()
-	}
+	assembled.AddParams(params, workGuideFeatures)
 	if tmpl == trackTemplateSpace {
 		params["space"] = map[string]any{"slug": track.Slug, "initial_space_md": s.initialSpaceMD(ctx, track)}
 	}
@@ -351,6 +339,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 
 // preparedState is what prepareSpaceIf gave a node for a directory.
 type preparedState struct {
+	workspaceBaseline             string
 	md, skills, deny, nodeVersion string
 	supervisionRef, promptProfile string // Full main policy and prompt profile for .persona-supervision.md and guided slim.
 	settingsSkillDefault          bool
@@ -1482,7 +1471,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 	if err := larkxdm.EndorseSendParams(params, s.visitorOfNonGuest(ctx, p.MachineID, p.SessionID)); err != nil {
 		return nil, false, err
 	}
-	origin, originKnown := s.managerOriginDecision(ctx, p.MachineID, p.SessionID, "", false)
+	origin, originKnown := s.inboxAccess().ManagerOriginDecision(ctx, p.MachineID, p.SessionID, "", false)
 	if originKnown {
 		params["origin_known"] = true // an empty origin is an explicit ordinary decision, including on assistant.model
 	}

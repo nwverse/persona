@@ -8,6 +8,8 @@ import (
 	"net"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -23,7 +25,7 @@ func (n *Node) submitWorkerReport(ctx context.Context, c net.Conn, req sockReque
 	if !nodeclient.ValidReportSubmitRequest(req) || n.awaitStateLoaded(ctx) != nil || n.assistantCallers().ClosedRuntimeWorkerCaller(c) || n.guestCaller(c) {
 		return reportRefused()
 	}
-	if res, handled := n.submitPlatformWorkerReport(ctx, c, req); handled {
+	if res, handled := readonlyreport.SubmitPlatform(ctx, c, req, n.reportProcesses, n); handled {
 		return res
 	}
 	if !localrpc.SameUser(c) {
@@ -48,11 +50,11 @@ func (n *Node) submitWorkerReport(ctx context.Context, c net.Conn, req sockReque
 	if req.CodexThreadID != "" {
 		req.Pane = ""
 	}
-	return n.acceptWorkerReport(ctx, session, req.Pane, req.CodexThreadID, req.OpID, req.Args)
+	return n.AcceptWorkerReport(ctx, session, req.Pane, req.CodexThreadID, req.OpID, req.Args)
 }
 
 // A scoped MCP grant and a verified local worker share the same queue, storing only the verified binding and args.
-func (n *Node) acceptWorkerReport(ctx context.Context, session, pane, thread, op string, args json.RawMessage) proto.ToolResult {
+func (n *Node) AcceptWorkerReport(ctx context.Context, session, pane, thread, op string, args json.RawMessage) proto.ToolResult {
 	return n.acceptBoundReport(ctx, nodeclient.BoundReport, session, pane, thread, op, args)
 }
 
@@ -72,7 +74,7 @@ func (n *Node) queueCLIReport(ctx context.Context, session, thread string, req s
 	return fallback
 }
 
-func (n *Node) reportReadonlyStop(ctx context.Context, session string, args json.RawMessage) {
+func (n *Node) ReportReadonlyStop(ctx context.Context, session string, args json.RawMessage) {
 	if n.reportTodo(session) != "" && n.acceptBoundReport(ctx, nodeclient.ReadonlyStopReport, session, "", "", "", args).IsError {
 		n.logf("read-only stop: could not queue supervisor alert for %s", short(session))
 	}
@@ -138,7 +140,7 @@ func (n *Node) forwardBoundReport(ctx context.Context, raw any) ([]byte, error) 
 		return json.Marshal(reportRefused())
 	}
 	session := n.agentCallers().CLIAgentCaller(r)
-	if r.CodexThreadID != "" && runtimeSessionID(r.SessionID) {
+	if r.CodexThreadID != "" && runtimeowner.SessionID(r.SessionID) {
 		session, _ = n.t3codeCodexRowOf(r.CodexThreadID)
 	}
 	todo, err := nodeclient.BoundReportTodo(r.Args)

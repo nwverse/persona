@@ -40,7 +40,7 @@ func TestArchivedAgentResumeUsesNodeStopCause(t *testing.T) {
 			c := stoppedBoxAgent("stop0001")
 			c.Capabilities.StopCause = tc.snapshot
 			// The hub inventory contains only the retained archive snapshot, not a current node row.
-			rec := agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(c)), Archived: true, ChangedAt: time.Now()}
+			rec := archiveread.Record{Session: archiveread.KeepSession(archiveread.Snapshot(c)), Archived: true, ChangedAt: time.Now()}
 			f.setSessions("box", archiveread.Row(rec))
 			todo := onBoxTask(t, s, c.SessionID, "conv1", false, "finish the fix")
 			resumingNode(f)
@@ -92,9 +92,7 @@ func TestArchivedAgentResumeUsesNodeStopCause(t *testing.T) {
 					t.Fatalf("resume changed launcher, permissions or path: %v", starts)
 				}
 			}
-			s.todos.mu.RLock()
-			count := len(s.todos.todos)
-			s.todos.mu.RUnlock()
+			count := len(s.book().TreeRows())
 			if count != 1 {
 				t.Fatalf("resume replaced the original task: %d todos", count)
 			}
@@ -107,7 +105,7 @@ func TestArchivedStoppedAgentResumeWithExplicitTask(t *testing.T) {
 	c := stoppedBoxAgent("stop0001")
 	c.Agent, c.SourceKind = "codex", "codex_history"
 	c.Capabilities.StopCause = proto.StopUnknown // The snapshot was taken before the system stop.
-	f.setSessions("box", archiveread.Row(agentArchive{Session: archiveread.KeepSession(archiveread.Snapshot(c)), Archived: true}))
+	f.setSessions("box", archiveread.Row(archiveread.Record{Session: archiveread.KeepSession(archiveread.Snapshot(c)), Archived: true}))
 	resumingNode(f)
 	f.answerNode("session.info", func(string, json.RawMessage) (any, error) {
 		return map[string]any{"stop_cause": proto.StopTaskCompleted}, nil

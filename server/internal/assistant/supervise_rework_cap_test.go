@@ -247,11 +247,11 @@ func TestTaskReviewOverallSafetyValve(t *testing.T) {
 func TestSupervisionReloadReconstructsStalledReworkRounds(t *testing.T) {
 	now := time.Now().UTC()
 
-	v1 := &Supervision{
+	v1 := &todobook.Supervision{
 		Supervisor:          "conv1",
 		Round:               2,
 		StalledReworkRounds: 1,
-		Reviews: []TaskReview{
+		Reviews: []todobook.TaskReview{
 			{At: now.Add(-2 * time.Minute), Verdict: todobook.ReviewRework, Round: 1, ReworkKind: reworkRepeatedError, StalledReworkRounds: 1},
 			{At: now.Add(-time.Minute), Verdict: todobook.ReviewRework, Round: 2, ReworkKind: reworkExternalInput, StalledReworkRounds: 1},
 		},
@@ -260,11 +260,11 @@ func TestSupervisionReloadReconstructsStalledReworkRounds(t *testing.T) {
 		t.Fatalf("reload external_input: got %+v", got)
 	}
 
-	v2 := &Supervision{
+	v2 := &todobook.Supervision{
 		Supervisor:          "conv1",
 		Round:               3,
 		StalledReworkRounds: 0,
-		Reviews: []TaskReview{
+		Reviews: []todobook.TaskReview{
 			{At: now.Add(-3 * time.Minute), Verdict: todobook.ReviewRework, Round: 1, ReworkKind: reworkRepeatedError, StalledReworkRounds: 1},
 			{At: now.Add(-2 * time.Minute), Verdict: todobook.ReviewRework, Round: 2, ReworkKind: reworkLowROIEdge, StalledReworkRounds: 2},
 			{At: now.Add(-time.Minute), Verdict: todobook.ReviewRework, Round: 3, ReworkKind: reworkSubstantiveNew, QualityDefect: true},
@@ -274,10 +274,10 @@ func TestSupervisionReloadReconstructsStalledReworkRounds(t *testing.T) {
 		t.Fatalf("reload substantive_new: got %+v", got)
 	}
 
-	legacy := &Supervision{
+	legacy := &todobook.Supervision{
 		Supervisor: "conv1",
 		Round:      2,
-		Reviews: []TaskReview{
+		Reviews: []todobook.TaskReview{
 			{At: now.Add(-2 * time.Minute), Verdict: todobook.ReviewRework, Round: 1, Note: "legacy 1"},
 			{At: now.Add(-time.Minute), Verdict: todobook.ReviewRework, Round: 2, Note: "legacy 2"},
 		},
@@ -286,16 +286,16 @@ func TestSupervisionReloadReconstructsStalledReworkRounds(t *testing.T) {
 		t.Fatalf("reload legacy reviews: got %+v", got)
 	}
 
-	synthetic := &Supervision{Supervisor: "conv1", Round: 2}
+	synthetic := &todobook.Supervision{Supervisor: "conv1", Round: 2}
 	if got := todobook.SupervisionFromRow(synthetic.Row("todo_4")); got.StalledReworkRounds != 2 || got.StalledReworkRoundsOf() != 2 {
 		t.Fatalf("reload synthetic round: got %+v", got)
 	}
 
 	s, _, todo := newSupervisedService(t)
 	ctx := context.Background()
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State, v.Round, v.StalledReworkRounds = todobook.ReviewAccepted, 2, 2
-		v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewAccepted, Note: "done"})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: now, Verdict: todobook.ReviewAccepted, Note: "done"})
 		return true
 	}); err != nil {
 		t.Fatal(err)

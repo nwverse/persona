@@ -175,7 +175,7 @@ func (n *Node) withdrawalBox(ctx context.Context, id string, w withdrawnTurn) (s
 	a, err := n.paneIO().PaneAgent(ctx, w.pane)
 	if err != nil || a == nil || a.Agent != "claude" || n.PaneCaller(w.pane) != id || (a.SessionID() != "" && a.SessionID() != id) {
 		n.missedWithdrawal(id, "unverified Claude pane")
-	} else if pidSession := n.sessionFromKnownProcess(w.pane); pidSession != "" && pidSession != id {
+	} else if pidSession := n.sessionFromKnownProcessIn(w.pane, nil); pidSession != "" && pidSession != id {
 		n.missedWithdrawal(id, "session changed")
 	} else if a.AgentStatus != proto.StatusIdle && a.AgentStatus != proto.StatusDone || claude.SpinnerTitle(a.RawTitle) {
 		n.missedWithdrawal(id, "host busy")

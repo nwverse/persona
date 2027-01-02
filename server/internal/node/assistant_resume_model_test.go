@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 )
 
 // A conversation whose model configuration names no model resumes on its launcher's default: Claude Code would keep
@@ -41,9 +42,9 @@ func TestAssistantResumeModel(t *testing.T) {
 			for _, k := range append([]string{"CLAUDE_CONFIG_DIR"}, nodeassistant.ClaudeModelVars()...) {
 				t.Setenv(k, "")
 			}
-			managed, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
-			claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
-			t.Cleanup(func() { claudeManagedSettings, claudeManagedSettingsDirs = managed, managedDirs })
+			managed, managedDirs := secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs
+			secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = nil, nil
+			t.Cleanup(func() { secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = managed, managedDirs })
 			writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), tt.rc+"\n")
 			settleFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"))
 			n := codexTestNode(t)
@@ -89,9 +90,9 @@ func TestResumeModelOfPrecedenceAndUnset(t *testing.T) {
 		for _, k := range append([]string{"CLAUDE_CONFIG_DIR"}, nodeassistant.ClaudeModelVars()...) {
 			t.Setenv(k, "")
 		}
-		managed, managedDirs := claudeManagedSettings, claudeManagedSettingsDirs
-		claudeManagedSettings, claudeManagedSettingsDirs = nil, nil
-		t.Cleanup(func() { claudeManagedSettings, claudeManagedSettingsDirs = managed, managedDirs })
+		managed, managedDirs := secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs
+		secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = nil, nil
+		t.Cleanup(func() { secgate.ClaudeManagedSettings, secgate.ClaudeManagedSettingsDirs = managed, managedDirs })
 		writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), rc+"\n")
 		settleFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"))
 		n := codexTestNode(t)
@@ -153,8 +154,8 @@ func TestResumeModelOfPrecedenceAndUnset(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(dropInDir, "99-dir.json"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		claudeManagedSettings = []string{baseFile}
-		claudeManagedSettingsDirs = []string{dropInDir}
+		secgate.ClaudeManagedSettings = []string{baseFile}
+		secgate.ClaudeManagedSettingsDirs = []string{dropInDir}
 		got, ok := n.resumeModelOf("claude", cwd, "", profile)
 		if !ok || got != "opus" {
 			t.Fatalf("resumeModelOf = (%q, %v), want (%q, true)", got, ok, "opus")

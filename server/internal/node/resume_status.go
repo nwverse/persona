@@ -9,6 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -72,7 +74,7 @@ func (n *Node) markStoppedIn(s *proto.Session, pass *listRound) {
 	if !n.cli(s.Agent).resumable() {
 		return
 	}
-	if h, _, known := n.runtimes.belongs(s.SessionID); h != nil || known || n.runtimes.unlistedTranscripts()[s.SessionID] {
+	if h, _, known := n.runtimes.Belongs(s.SessionID); h != nil || known || n.runtimes.UnlistedTranscripts()[s.SessionID] {
 		return
 	}
 	kind := s.Host
@@ -82,7 +84,7 @@ func (n *Node) markStoppedIn(s *proto.Session, pass *listRound) {
 	if kind == "" {
 		kind = n.defaultKind()
 	}
-	if _, runtime := engineRuntimes[kind]; runtime || n.hosts.Get(kind) == nil {
+	if runtime := runtimeowner.IsEngine(kind); runtime || n.hosts.Get(kind) == nil {
 		return
 	}
 	if n.isAssistantSessionIn(s.SessionID, pass) || n.runtimeAssistantIn(s.SessionID, pass) || n.freshFork(s.SessionID) {
@@ -124,7 +126,7 @@ func (n *Node) inKeptTerminal(ctx context.Context, id, cwd string) context.Conte
 	if err != nil || len(names) == 0 || !reclaim.AllShells(names) {
 		return ctx // something else is in front: someone is using it
 	}
-	if cwd != "" && !keptShellIn(launch, paneDir(p), cwd) {
+	if cwd != "" && !keptShellIn(launch, scan.PaneDir(p), cwd) {
 		return ctx
 	}
 	log.Printf("resume %s: in the terminal it left (%s)", id, p.PaneID)

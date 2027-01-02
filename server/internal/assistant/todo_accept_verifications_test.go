@@ -45,7 +45,7 @@ func decodeAcceptVerifications(t *testing.T, w *httptest.ResponseRecorder) accep
 
 // userCheckInMain is a task waiting only on the owner's optional verification, in a hub whose main conversation is
 // "main_chat", and the round its tray shows.
-func userCheckInMain(t *testing.T) (*Service, Todo, string) {
+func userCheckInMain(t *testing.T) (*Service, todobook.Todo, string) {
 	t.Helper()
 	s, _, todo := acceptedForUserCheck(t)
 	setSettings(t, s, func(v *Settings) { v.Main = "main_chat" })

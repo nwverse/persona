@@ -280,12 +280,17 @@ func (x *v2Snapshot) nearby(terms []string) bool {
 
 // The bounded view and its overflow compete at the same stage. Rejected
 // rows keep their original text in the request until this pass consumes it.
-func (p *searchPlan) scanOverflow(files []*dirEnt) {
+func (p *searchPlan) scanOverflow(files []*dirEnt, knownStats map[string]fileTime) {
 	if len(files) == 0 {
 		return
 	}
 	s := p.stages[0]
-	s.filter = s.engine.searchFilterAnyContext(s.ctx, p.terms)
+	filter := s.engine.searchFilterPlanContext(s.ctx, p.stages)
+	for _, stage := range p.stages {
+		stage.filter = filter
+		stage.knownStats = knownStats
+		stage.verifySkippedDays = true
+	}
 	var order searchOrder
 	for _, d := range files {
 		if h := s.req.handoff; h != nil && h.scored[d.rel] {
@@ -315,7 +320,7 @@ func (e *Engine) searchHybrid(ctx context.Context, epoch uint64, report searchRe
 		s.spill = req.handoff.texts
 		s.recording = req.handoff.recording
 	}
-	x, overflow := s.snapshot(messages, epoch)
+	x, overflow, overflowStats := s.snapshot(messages, epoch)
 	rankStart := time.Now()
 	defer func() { stats.scanDone(rankStart) }()
 	if x == nil {
@@ -341,7 +346,7 @@ func (e *Engine) searchHybrid(ctx context.Context, epoch uint64, report searchRe
 		}
 	}
 	stats.scanDone(rankStart)
-	plan.scanOverflow(overflow)
+	plan.scanOverflow(overflow, overflowStats)
 	plan.refresh(req.order)
 	rankStart = time.Now()
 	var hits []tieredHit

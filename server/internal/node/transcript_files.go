@@ -10,9 +10,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexrewrite"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
+
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -52,7 +57,7 @@ func (n *Node) readErr(id string, err error) error {
 // readReason is why the node has no transcript of session id to read (missing: the session whose transcript it looked
 // for): proto.NotFoundNoTranscript for a session it knows (knownSession), proto.NotFoundUnknownSession for one it has
 // no record of. A subagent ("<session>@<agent>") goes by its session. None until the node's records have come from the
-// hub on this connection (recordsLoaded: a session missing from them may still be Persona's), nor for a session an
+// hub on this connection (RecordsLoaded: a session missing from them may still be Persona's), nor for a session an
 // Agent runtime runs: registered ownership, a transcript the runtime names, or a runtime assistant conversation. The
 // runtime-shaped id test is only a fallback for an unrecorded id: the node's own record can use that shape too (#11470).
 func (n *Node) readReason(id, missing string) string {
@@ -60,14 +65,14 @@ func (n *Node) readReason(id, missing string) string {
 		id = parent
 	}
 	session, _, _ := strings.Cut(id, subagentSep)
-	_, _, runtimeOwned := n.runtimes.belongs(session)
+	_, _, runtimeOwned := n.runtimes.Belongs(session)
 	if id != missing || runtimeOwned || n.runtimeAssistant(session) || n.runtimes.TranscriptOf(id) != "" {
 		return ""
 	}
 	if n.knownSession(id) || n.StartingSession(id) {
 		return proto.NotFoundNoTranscript
 	}
-	if runtimeSessionID(session) || !n.recordsLoaded() {
+	if runtimeowner.SessionID(session) || !n.RecordsLoaded() {
 		return ""
 	}
 	return proto.NotFoundUnknownSession
@@ -84,31 +89,27 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 	if !n.execution().ObserveIdle(ctx, id, func(ctx context.Context) bool {
 		st, saved := n.state.Get(id)
 		path := n.TranscriptPath(id)
-		src, registered := n.codexPool.Source(id)
-		if !registered {
-			src = codexdaemon.NewSource(n.legacyCodexHome(), id, "")
-		}
-		if !rolloutUUID(src.Thread()) || src.Home() == "" || !n.codexPool.MatchesSourceID(id, src) {
+		src, registered, opaqueUnregistered, ok := n.codexPool.ResolveStopSource(id, path)
+		if !ok {
 			return false
 		}
 		missing = !saved && !registered && path == ""
 		if path != "" {
-			if rolloutID(path) == "" || rolloutThreadID(src.Home(), path) != src.Thread() {
+			if codexrewrite.RolloutID(path) == "" || codexhistory.RolloutThreadID(src.Home(), path) != src.Thread() {
 				return false
 			}
 		} else if _, codex := n.codexArgv(st.Launcher()); !missing && (st.StartedAt().IsZero() || !codex) {
 			return false
 		}
 		archived := path != "" && codexPathArchived(src.Home(), path, nil)
-		if !n.stopInventoryClear(ctx, id, archived) {
-			return false
-		}
-		if n.RefreshHostInventory(ctx, true) != nil || !n.codexThreadUnheld(ctx, id, src) {
+		if !n.stopInventoryClear(ctx, id, archived) || n.RefreshHostInventory(ctx, true) != nil || !n.codexStopUnheld(ctx, id, src, opaqueUnregistered) {
 			return false
 		}
 		history = nodekit.StoppedHistory(id, path, st.StopCause(), st.IsSubagent())
 		now, ok := n.state.Get(id)
-		return saved == ok && now.StartedAt().Equal(st.StartedAt()) && now.StopCauseAt() == st.StopCauseAt() && n.stopInventoryClear(ctx, id, archived)
+		_, nowRegistered := n.codexPool.Source(id)
+		return saved == ok && now.StartedAt().Equal(st.StartedAt()) && now.StopCauseAt() == st.StopCauseAt() &&
+			n.stopInventoryClear(ctx, id, archived) && (!opaqueUnregistered || !nowRegistered)
 	}) {
 		return out, nil
 	}
@@ -121,14 +122,14 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 
 // stopBaseClear checks the non-list guards shared by stopInventoryClear and workspace release.
 func (n *Node) stopBaseClear(ctx context.Context, id string, allowStartWindow bool) bool {
-	if !n.recordsLoaded() || n.isAssistantSession(id) || n.runtimeAssistant(id) || n.desktopSession(id) ||
+	if !n.RecordsLoaded() || n.isAssistantSession(id) || n.runtimeAssistant(id) || n.desktopSession(id) ||
 		n.switching().UnderWay(id) || n.uncertainResumes.Settling(id, time.Now()) || n.startingSessionHoldAfter(id, 0) ||
 		n.codexLoaded(id) || !allowStartWindow && n.withinStartWindowAfter(id, 0) ||
 		n.freshFork(id) || n.resolveAlias(id) != id || n.codexBlocked(id) ||
-		n.runtimes.TranscriptOf(id) != "" || n.runtimes.unlistedTranscripts()[id] || n.resumePending(id) {
+		n.runtimes.TranscriptOf(id) != "" || n.runtimes.UnlistedTranscripts()[id] || n.resumePending(id) {
 		return false
 	}
-	_, _, known := n.runtimes.belongs(id)
+	_, _, known := n.runtimes.Belongs(id)
 	return !known && ctx.Err() == nil
 }
 
@@ -136,7 +137,7 @@ func (n *Node) stopBaseClear(ctx context.Context, id string, allowStartWindow bo
 func (n *Node) stopInventoryClear(ctx context.Context, id string, archived bool) bool {
 	incomplete := n.sessionListIncomplete(nil, false)
 	if !n.stopBaseClear(ctx, id, false) || !n.canPublishSessionList() || n.sessionScope != nil ||
-		incomplete && !archived || n.runtimes.hasPreHelloConn() || n.paneFromMetadata(id) != "" {
+		incomplete && !archived || n.runtimes.HasPreHelloConn() || n.paneFromMetadata(id) != "" {
 		return false
 	}
 	// Check freshness and positive evidence from the same publication.
@@ -146,7 +147,7 @@ func (n *Node) stopInventoryClear(ctx context.Context, id string, archived bool)
 }
 
 func (n *Node) resumePending(id string) bool {
-	if at, ok := codexResumes.Load(id); ok && time.Since(at.(time.Time)) < codexResumeHold {
+	if codexhandoff.UnconfirmedResume(id).Pending() {
 		return true
 	}
 	return n.books().Switches().Resumed(id) || n.panes.View().Claimed(id)
@@ -178,11 +179,11 @@ func (n *Node) startingSessionHoldAfter(id string, stoppedAt int64) bool {
 	n.mu.Lock()
 	proc := n.processes.Has(id)
 	n.mu.Unlock()
-	if _, live := n.agent(id); proc || live || n.externalStarts.has(id) || n.starts.get(id) != nil ||
+	if _, live := n.agent(id); proc || live || n.processes.ExternalStartPending(id) || n.starts.get(id) != nil ||
 		n.startsBegun.Within(id, time.Now(), n.startWait(), stoppedAt) {
 		return true
 	}
-	if st, ok := n.state.Get(id); ok && (st.AwaitingFirstMessage() || isCodexWaitID(id) && st.Pane() != "") {
+	if st, ok := n.state.Get(id); ok && (st.AwaitingFirstMessage() || codexask.IsWaitID(id) && st.Pane() != "") {
 		return true
 	}
 	_, live := n.outsideClaude(id)
@@ -216,10 +217,10 @@ func (n *Node) codexLoaded(id string) bool {
 	return err == nil
 }
 
-// recordsLoaded: this connection has the hub's copy of the node's records (stateReady): not while it loads, nor after
+// RecordsLoaded: this connection has the hub's copy of the node's records (stateReady): not while it loads, nor after
 // a load that failed and is tried again (reloadState) with none of them. A node outside Serve (a test, a command) has
 // them once it is not loading.
-func (n *Node) recordsLoaded() bool {
+func (n *Node) RecordsLoaded() bool {
 	if n.state.IsLoading() {
 		return false
 	}
@@ -286,7 +287,7 @@ func (n *Node) findOwnTranscriptPath(id string, pass *listRound) string {
 				return resolved
 			}
 		}
-		if p := rolloutPathIn(src.Home(), src.Thread(), pass.rolloutFacts()); p != "" {
+		if p := codexhistory.RolloutPathIn(src.Home(), src.Thread(), pass.rolloutFacts().reads()); p != "" {
 			if p != src.Path() {
 				n.codexPool.CacheSourcePath(id, src.Path(), p)
 			}
@@ -364,7 +365,7 @@ func (n *Node) findOwnTranscriptPath(id string, pass *listRound) string {
 	}
 	matches = newestFirstIn(matches, pass.files())
 	if len(matches) == 0 {
-		if p := n.codexPathIn(id, pass.rolloutFacts()); p != "" {
+		if p := n.identityReader().PathIn(id, pass.rolloutFacts().reads()); p != "" {
 			matches = []string{p}
 		} else if p := n.traexPathIn(id, pass.rolloutFacts()); p != "" {
 			matches = []string{p}

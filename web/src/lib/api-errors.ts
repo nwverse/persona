@@ -33,10 +33,10 @@ const MODEL_MARKERS = ["There's an issue with the selected model", "Failed to au
 
 /** What a gateway that can't take Claude Code's on-demand tool loading names in its 400 (the hub's
  *  tool_search_unsupported, read here too for an older hub). */
-const TOOL_SEARCH = ["toolsearch", "tool_search", "tool search", "defer_loading", "tool_reference"];
+const TOOL_SEARCH = "toolsearch|tool_search|tool search|defer_loading|tool_reference".split("|");
 
 /** Model API failures caused by accumulated pictures in a conversation exceeding API size/count/dimension limits (#13045). */
-const IMAGE_LIMIT_MARKERS = ["request too large", "request_too_large", "could not be processed and was removed", "many-image requests"];
+const IMAGE_LIMIT_MARKERS = "request too large|request_too_large|could not be processed and was removed|many-image requests".split("|");
 
 export const IMAGE_LIMIT_CODE = "images_too_large";
 
@@ -52,23 +52,9 @@ export const RUNTIME_STEP_DESYNC_CODE = "runtime_step_desync";
 /** Explicit upstream account suspension or disablement reported in a structured API error envelope (#51866). */
 export const ACCOUNT_RESTRICTED_CODE = "account_restricted";
 
-const ACCOUNT_RESTRICTION_TOKENS = new Set([
-  "account_suspended",
-  "account_disabled",
-  "account_banned",
-  "account_deactivated",
-  "account_terminated",
-  "account_blocked",
-  "account_locked",
-  "account_restricted",
-  "organization_suspended",
-  "organization_disabled",
-  "user_suspended",
-  "user_disabled",
-  "billing_account_suspended",
-  "billing_account_disabled",
-  "consumer_suspended",
-]);
+const ACCOUNT_RESTRICTION_TOKENS = new Set(("account_suspended account_disabled account_banned account_deactivated " +
+  "account_terminated account_blocked account_locked account_restricted organization_suspended organization_disabled " +
+  "user_suspended user_disabled billing_account_suspended billing_account_disabled consumer_suspended").split(" "));
 
 const NAMED_CLI_STATUS_PREFIX_RE = /^(?:⚠\uFE0F?\s+)?([A-Z][A-Z_]+)(?: \(code ([45]\d{2})\))?:\s*/;
 
@@ -201,9 +187,37 @@ function errorValueHasAccountRestriction(v: unknown, depth: number): boolean {
   return false;
 }
 
+const TERMINAL_STOP_TOKENS = ["safeguards_refusal", "account_hold"];
+
+const STRUCTURED_ERROR_CODE_FIELDS = ["type", "code", "status", "reason", "error_code", "subcode", "turn_error_code"] as const;
+
+function isTerminalStopToken(raw: unknown): boolean {
+  const token = normalizeAccountRestrictionToken(raw);
+  return token !== null && TERMINAL_STOP_TOKENS.includes(token);
+}
+
+/** Collects the root error body and bounded explicit `error` / `response.error` (and optionally `session`) envelope
+ *  objects, ignoring arbitrary sibling or diagnostic fields such as `trace`, `request`, or `echo`. */
+function directErrorObjects(root: Record<string, unknown>, includeSession = false): Record<string, unknown>[] {
+  const result: Record<string, unknown>[] = [];
+  const visit = (obj: Record<string, unknown>, depth: number) => {
+    if (depth > 2 || result.includes(obj)) return;
+    result.push(obj);
+    if (isPlainObject(obj.error)) visit(obj.error, depth + 1);
+    if (isPlainObject(obj.response) && isPlainObject(obj.response.error)) visit(obj.response.error, depth + 1);
+    if (includeSession) {
+      if (isPlainObject(obj.session)) visit(obj.session, depth + 1);
+      if (isPlainObject(obj.details)) visit(obj.details, depth + 1);
+      else if (Array.isArray(obj.details)) for (const d of obj.details) if (isPlainObject(d)) visit(d, depth + 1);
+    }
+  };
+  visit(root, 0);
+  return result;
+}
+
 export function errorObjectHasAccountRestriction(obj: Record<string, unknown>, depth = 0): boolean {
   if (depth > 4) return false;
-  for (const field of ["type", "code", "status", "reason", "error_code", "subcode"] as const) {
+  for (const field of STRUCTURED_ERROR_CODE_FIELDS) {
     if (isAccountRestrictionToken(obj[field])) return true;
   }
   if ("error" in obj && errorValueHasAccountRestriction(obj.error, depth + 1)) return true;
@@ -219,15 +233,28 @@ export function errorObjectHasAccountRestriction(obj: Record<string, unknown>, d
   return false;
 }
 
-/** Whether a gateway error body directly reports a terminal model stop (a refusal or an account restriction) that a
- *  retry cannot undo. Only direct stop fields and a message that opens with the refusal count; quoted diagnostics and
- *  nested traces do not. */
+/** Whether a gateway or hub error body explicitly marks the failure non-retryable (`retryable: false`) on the root
+ *  object or a bounded explicit `error` / `response.error` envelope, without attributing a specific stop cause. */
+export function errorObjectIsNonRetryable(obj: Record<string, unknown>): boolean {
+  return directErrorObjects(obj).some((target) => target.retryable === false);
+}
+
+/** Whether a gateway error body directly reports a terminal model stop (a refusal, account restriction, or session
+ *  stop state) on the root object or a bounded explicit `error` / `response.error` / `session` / `details` envelope
+ *  that a retry cannot undo. Quoted diagnostics and nested traces do not count. */
 export function errorObjectHasTerminalStop(obj: Record<string, unknown>): boolean {
-  const stopType = (obj.stop_details as { type?: unknown } | undefined)?.type;
-  const message = (obj.error as { message?: unknown } | undefined)?.message;
-  const refusal = [obj.stop_reason, stopType].some(value => typeof value === "string" && value.trim().toLowerCase() === "refusal")
-    || (typeof message === "string" && /^(?:the model['’]s\s+)?safety classifier refused\b/i.test(message.trim()));
-  return refusal || errorObjectHasAccountRestriction(obj);
+  for (const target of directErrorObjects(obj, true)) {
+    if (target.turn_error_after_work === true || target.updates_paused === true) return true;
+    const stopType = isPlainObject(target.stop_details) ? target.stop_details.type : undefined;
+    const message = target.message;
+    const refusal = [target.stop_reason, stopType].some(
+      (value) => typeof value === "string" && STOP_REFUSAL_REASONS.includes(value.trim().toLowerCase()),
+    ) || (typeof message === "string" && /^(?:the model['’]s\s+)?safety classifier refused\b/i.test(message.trim()));
+    if (refusal) return true;
+    if (STRUCTURED_ERROR_CODE_FIELDS.some((field) => isTerminalStopToken(target[field]))) return true;
+    if (errorObjectHasAccountRestriction(target)) return true;
+  }
+  return false;
 }
 
 /** Whether text carries a structured API error envelope explicitly reporting an account suspension or disablement
@@ -412,8 +439,8 @@ const REFUSAL_MARKERS = ["safeguards flagged", "[frontier_llm]", "safety classif
   "safeguards sometimes flag", "prohibited content guidelines", '"stop_reason":"refusal"', '"stop_reason": "refusal"'];
 
 const STOP_REASON_REFUSAL_RE = /"stop_reason"\s*:\s*"refusal"/;
-const STOP_REFUSAL_REASONS = new Set(["refusal", "content_filter"]);
-const DIRECT_ERROR_TEXT_KEYS = new Set(["message", "detail", "reason", "code", "type", "status"]);
+const STOP_REFUSAL_REASONS = ["refusal", "content_filter"];
+const DIRECT_ERROR_TEXT_KEYS = new Set("message detail reason code type status".split(" "));
 
 type SafeguardsEvidence = "none" | "confirmed" | "ambiguous";
 type JsonObject = Record<string, unknown>;
@@ -481,7 +508,7 @@ function extractEmbeddedJson(text: string): { outside: string; values: Array<Jso
 function hasObjectStopRefusal(obj: JsonObject): boolean {
   for (const [rawKey, val] of Object.entries(obj)) {
     const key = rawKey.toLowerCase();
-    if (key === "stop_reason" && typeof val === "string" && STOP_REFUSAL_REASONS.has(val.trim().toLowerCase())) {
+    if (key === "stop_reason" && typeof val === "string" && STOP_REFUSAL_REASONS.includes(val.trim().toLowerCase())) {
       return true;
     }
     if (key === "stop_details" && isPlainObject(val)) {

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -95,7 +96,7 @@ func TestSourcePermissionReportReachesLeaderAndRetryKeepsOriginalClass(t *testin
 	// The source's current list now says default. A delayed/retried digest still
 	// carries the original observation, not this list's new mode.
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Status: proto.StatusIdle, Agent: "claude", PermissionMode: "default"})
-	lead := TodoAgent{MachineID: "box", SessionID: "s1"}
+	lead := todobook.TodoAgent{MachineID: "box", SessionID: "s1"}
 	kept := []supervisequeue.Signal{{Session: sid, SourcePermission: proof}}
 	if err := s.sendToLeaderNow(context.Background(), lead, "synthetic delayed report", kept); err != nil {
 		t.Fatal(err)

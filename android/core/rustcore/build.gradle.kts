@@ -113,22 +113,18 @@ tasks.withType<Test>().configureEach {
         jvmArgumentProviders.add(FileContentProperty("persona.core.library", files(buildHostCore.flatMap { it.library })))
     }
     if (name == "test") {
-        inputs.file(coreWorkspace.file("tests/entries_manifest.json"))
-            .withPropertyName("entriesManifest").withPathSensitivity(PathSensitivity.RELATIVE)
-        inputs.file(coreWorkspace.file("tests/triage_manifest.json"))
-            .withPropertyName("triageManifest").withPathSensitivity(PathSensitivity.RELATIVE)
-        inputs.file(coreWorkspace.file("tests/sidebar_chats_manifest.json"))
-            .withPropertyName("sidebarChatsManifest").withPathSensitivity(PathSensitivity.RELATIVE)
-        inputs.file(coreWorkspace.file("tests/fold_summary_manifest.json"))
-            .withPropertyName("foldSummaryManifest").withPathSensitivity(PathSensitivity.RELATIVE)
-        inputs.file(coreWorkspace.file("tests/session_search_manifest.json"))
-            .withPropertyName("sessionSearchManifest").withPathSensitivity(PathSensitivity.RELATIVE)
-        inputs.file(coreWorkspace.file("tests/chat_search_manifest.json"))
-            .withPropertyName("chatSearchManifest").withPathSensitivity(PathSensitivity.RELATIVE)
-        inputs.file(coreWorkspace.file("tests/inbox_manifest.json"))
-            .withPropertyName("inboxManifest").withPathSensitivity(PathSensitivity.RELATIVE)
-        inputs.file(coreWorkspace.file("tests/deep_links_manifest.json"))
-            .withPropertyName("deepLinksManifest").withPathSensitivity(PathSensitivity.RELATIVE)
+        jvmArgs("-Xcheck:jni")
+        // Auto-discover every app-core test manifest and case expander so adding a fixture PR never has to edit
+        // build.gradle.kts and invalidate the shared Android Gradle Configuration Cache (#52936).
+        inputs.files(fileTree(coreWorkspace.dir("tests")) { include("*_manifest.json", "*_cases.py") })
+            .withPropertyName("coreTestManifests").withPathSensitivity(PathSensitivity.RELATIVE)
+        // The optional cross-reader differentials supply requests, never fixture answers.
+        providers.gradleProperty("personaCountsTrace").orNull?.let { trace ->
+            jvmArgumentProviders.add(FileContentProperty("persona.counts.trace", files(trace)))
+        }
+        providers.gradleProperty("personaRewindTrace").orNull?.let { trace ->
+            jvmArgumentProviders.add(FileContentProperty("persona.rewind.trace", files(trace)))
+        }
         filter {
             excludeTestsMatching("persona.core.rustcore.RustCoreBoundaryCostTest")
             excludeTestsMatching("persona.core.rustcore.KotlinCodecComparisonTest")

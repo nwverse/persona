@@ -26,36 +26,28 @@ func handoffPackage(t *testing.T, version string) (proto.PluginNodeProgram, []by
 // handoffStart is startParams for the imessage id running the fake connector mode.
 func handoffStart(version, mode string) proto.PluginNodeStart {
 	s := startParams(version, mode)
-	s.ID = imessagewire.ID
-	s.Name = "Messages"
+	s.ID, s.Name = imessagewire.ID, "Messages"
 	return s
 }
 
 // handoffCall invokes plugin.node.call for imessage and returns the answer's raw JSON.
 func handoffCall(t *testing.T, n *Node, method string, params json.RawMessage) (json.RawMessage, error) {
 	t.Helper()
-	res, err := pluginCall(t, n, "plugin.node.call", proto.PluginNodeCall{
-		ID:     imessagewire.ID,
-		Method: method,
-		Params: proto.PluginNodeCallParams(params),
-	})
+	res, err := pluginCall(t, n, "plugin.node.call", proto.PluginNodeCall{ID: imessagewire.ID, Method: method, Params: proto.PluginNodeCallParams(params)})
 	if err != nil {
 		return nil, err
 	}
-	raw, ok := res.(json.RawMessage)
-	if !ok {
-		b, _ := json.Marshal(res)
-		return b, nil
+	if raw, ok := res.(json.RawMessage); ok {
+		return raw, nil
 	}
-	return raw, nil
+	b, _ := json.Marshal(res)
+	return b, nil
 }
 
 // packageConnectorList asserts the fake package's one running Messages connector and returns its row.
 func packageConnectorList(t *testing.T, raw json.RawMessage) map[string]any {
 	t.Helper()
-	var got struct {
-		Connectors []map[string]any `json:"connectors"`
-	}
+	var got struct{ Connectors []map[string]any }
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatalf("package connector.list answer %s: %v", raw, err)
 	}
@@ -96,8 +88,12 @@ func TestPluginIMessageHandoff(t *testing.T) {
 	if got, _ := infoMap["builtin_handoffs"].([]any); !slices.Equal(got, []any{imessagewire.ID}) {
 		t.Fatalf("node.info JSON builtin_handoffs %v (%s)", infoMap["builtin_handoffs"], infoJSON)
 	}
-	if _, ok := infoMap["builtin_programs"].([]any); !ok {
-		t.Fatalf("builtin_programs absent from node.info JSON: %s", infoJSON)
+	if got, ok := infoMap["builtin_programs"].([]any); len(info.BuiltinPrograms) == 0 {
+		if _, present := infoMap["builtin_programs"]; present {
+			t.Fatalf("empty builtin_programs must be omitted: %s", infoJSON)
+		}
+	} else if !ok || !slices.EqualFunc(got, info.BuiltinPrograms, func(id any, want string) bool { return id == want }) {
+		t.Fatalf("node.info JSON builtin_programs %v, want %v", infoMap["builtin_programs"], info.BuiltinPrograms)
 	}
 
 	// (b) the hand-off id can be started as a package; the other built-in ids stay refused.

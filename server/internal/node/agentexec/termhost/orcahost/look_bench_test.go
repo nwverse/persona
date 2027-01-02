@@ -42,7 +42,7 @@ func newBenchReadHost(b *testing.B) (*orcarttest.Fake, *Host, *benchProcessLocal
 			},
 		},
 	}
-	h := New(&orcart.Client{MetaPath: fake.MetaPath}, local)
+	h := New(&orcart.Client{MetaPath: fake.MetaPath}, local, local)
 	if _, err := h.Snapshot(b.Context()); err != nil {
 		b.Fatalf("warmup Snapshot: %v", err)
 	}

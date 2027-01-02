@@ -29,14 +29,14 @@ const (
 func (s *Store) writeProjectReplayMetadata(project *Project) error {
 	path := s.entityPath(KindProject, project.Slug)
 	var current map[string]json.RawMessage
-	if _, err := readJSON(path, &current); err != nil {
+	if _, err := s.readCodecJSON(path, &current); err != nil {
 		return err
 	}
 	fields := entityMap(project)
 	if applied := current[replayMetadataKey]; applied != nil {
 		fields[replayMetadataKey] = applied
 	}
-	return writeJSON(path, fields)
+	return s.writeEntityJSON(KindProject, project.Slug, path, fields)
 }
 
 func withoutReplayMetadata(raw json.RawMessage) json.RawMessage {
@@ -120,7 +120,7 @@ func (s *Store) primaryReplayApplied(kind, id string, update UserUpdate) (bool, 
 		return false, nil
 	}
 	var fields map[string]json.RawMessage
-	if _, err := readRegularJSONStrict(s.entityPath(kind, id), &fields); err != nil {
+	if _, err := s.readCodecJSONStrict(s.entityPath(kind, id), &fields); err != nil {
 		return false, err
 	}
 	return (replayMetadataEdit{opID: update.OpID, step: replayPrimary}).applied(fields)
@@ -188,9 +188,8 @@ func (s *Store) prepareReplayMetadata(kind, id string, edit replayMetadataEdit, 
 	if edit.summary == "" {
 		return false, nil
 	}
-	path := s.path(kind, id, "summary.md")
 	next := replaySummaryBody(kind, edit.summary)
-	old, exists, err := readRegularFileStrict(path)
+	old, exists, err := s.readSummaryBytesStrict(kind, id)
 	if err != nil {
 		return false, err
 	}
@@ -202,7 +201,7 @@ func (s *Store) prepareReplayMetadata(kind, id string, edit replayMetadataEdit, 
 	}
 	changed := !bytes.Equal(old, next)
 	if changed {
-		if err := writeFile(path, next); err != nil {
+		if err := s.writeSummaryBytes(kind, id, next); err != nil {
 			return false, err
 		}
 	}

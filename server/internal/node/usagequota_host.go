@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 
@@ -26,6 +27,7 @@ import (
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -65,8 +67,8 @@ func (n *Node) quotaSources() orchestrator.Sources {
 		n.builtinAgyExecutable, // builtinAgyPath
 		n.trackAgyProfileCall,  // trackProfileCall
 		func(token any) bool {
-			h, ok := token.(*runtimeConn)
-			return ok && runtimeConnClosed(h)
+			h, ok := token.(*runtimeowner.Conn)
+			return ok && runtimeowner.ConnClosed(h)
 		}, // hostClosed
 		probeLocalAgyUserStatus,                                 // localAgyStatus
 		func() []string { return desktopSeedEnv(os.Environ()) }, // seedEnv
@@ -123,7 +125,7 @@ func (n *Node) cursorActiveSince(since time.Time) bool {
 	if n.runtimes == nil {
 		return false
 	}
-	return slices.ContainsFunc(n.runtimes.appendSessions(nil), func(s proto.Session) bool {
+	return slices.ContainsFunc(n.runtimes.AppendSessions(nil), func(s proto.Session) bool {
 		return strings.EqualFold(s.Agent, "cursor") && (s.Status == proto.StatusWorking || s.UpdatedAt.After(since))
 	})
 }
@@ -132,7 +134,7 @@ func (n *Node) runtimeLaunchers() []proto.Launcher {
 	if n.runtimes == nil {
 		return nil
 	}
-	return n.runtimes.launchers()
+	return n.runtimes.Launchers()
 }
 
 // readableUsageCodexHomes filters unreachable homes with the index budget.
@@ -180,10 +182,10 @@ func (n *Node) beginUsageCodexScan() orchestrator.CodexScan {
 }
 
 func (s *usageCodexScan) Rollouts(home string) []orchestrator.CodexRolloutFile {
-	list, _ := rolloutsIn(home, s.facts)
+	list, _ := codexhistory.RolloutsIn(home, s.facts.reads())
 	out := make([]orchestrator.CodexRolloutFile, 0, len(list))
 	for _, r := range list {
-		out = append(out, orchestrator.NewCodexRolloutFile(r.path, r.mtime))
+		out = append(out, orchestrator.NewCodexRolloutFile(r.Path, r.Mtime))
 	}
 	return out
 }
@@ -412,10 +414,9 @@ func (n *Node) usageWindowsRefresh(ctx context.Context, _ struct{}) (proto.Usage
 	return snapshot, err
 }
 
-func (n *Node) usageRuntimeReport(h *runtimeConn) orchestrator.RuntimeReport {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return orchestrator.NewRuntimeReport(h.hello.Runtime, h.daemon != "", h.builtinAgy, h.localAgy, h.pid, maps.Clone(h.agyACPPIDs))
+func (n *Node) usageRuntimeReport(h *runtimeowner.Conn) orchestrator.RuntimeReport {
+	at := h.Facts()
+	return orchestrator.NewRuntimeReport(at.Hello().Runtime, at.Daemon() != "", at.BuiltinAgy(), at.LocalAgy(), at.PID(), h.ACPWorkers())
 }
 
 // SystemCodexUsageCLI prefers the machine's Codex CLI and falls back to the Desktop bundle.

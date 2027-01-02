@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -70,7 +71,7 @@ func (n *Node) workAgentPlanStartAllowed(ctx context.Context, kind, launcher str
 		return false
 	}
 	if kind == agyAgent {
-		return n.agyPlanStartAllowed(ctx, launcher, argv)
+		return n.reportLaunch().AgyPlanStartAllowed(ctx, launcher, argv, n)
 	}
 	return true
 }
@@ -100,7 +101,7 @@ func agyEffortModel(model, effort string) string {
 
 func (n *Node) agyPaneStartModel(ctx context.Context, launcher, model, effort string) (string, error) {
 	managedModel := ""
-	if !shellLauncherNames()[launcher] {
+	if !runtimeowner.ShellLauncherNames()[launcher] {
 		if managed, ok := n.managed.Launcher(launcher); ok {
 			managedModel = managed.Model
 		}
@@ -148,16 +149,16 @@ func (n *Node) agyAutoModeUnavailable(launcher string) bool {
 		return false
 	}
 	name := cmp.Or(launcher, agyAgent)
-	h := n.runtimes.launcherRuntime(name)
+	h := n.runtimes.LauncherRuntime(name)
 	if h == nil && name != agyAgent {
-		h = n.runtimes.launcherRuntime(agyAgent)
+		h = n.runtimes.LauncherRuntime(agyAgent)
 	}
 	if h == nil {
 		return false
 	}
-	l, ok := h.launcherNamed(name)
+	l, ok := h.LauncherNamed(name)
 	if !ok && name != agyAgent {
-		l, ok = h.launcherNamed(agyAgent)
+		l, ok = h.LauncherNamed(agyAgent)
 	}
 	return ok && l.PermissionModes != 0 && !slices.Contains(l.PermissionModes.List(), "auto")
 }
@@ -336,7 +337,7 @@ func (n *Node) workAgentStartCommand(ctx context.Context, launch host.Launcher, 
 func (n *Node) finishPiStart(ctx context.Context, launch host.Launcher, created *host.Created, cwd, launcher, model, prompt string, done func(), before map[string]bool) (*proto.Session, error) {
 	pane := created.Pane.String()
 	id, err := light.WaitForExtension(ctx, piResumeWait, func() (string, bool) {
-		id := n.runtimes.sessionInPane(pane, n.ownPane)
+		id := n.runtimes.SessionInPane(pane, n.ownPane)
 		return id, id != ""
 	})
 	if id == "" {
@@ -350,12 +351,12 @@ func (n *Node) finishPiStart(ctx context.Context, launch host.Launcher, created 
 	if err := n.refreshHosts(ctx); err != nil {
 		return nil, err
 	}
-	_, owner, live := n.runtimes.rowOf(id)
+	_, owner, live := n.runtimes.RowOf(id)
 	if before != nil {
-		if !live || owner.agent() != piAgent || owner.remoteAgent() || owner.isDaemon() {
+		if !live || owner.Agent() != piAgent || owner.RemoteAgent() || owner.IsDaemon() {
 			return nil, nodekit.ErrVisitorMismatch
 		}
-		if err := assistantguest.ClaimVisitor(n.state, id, before, recordwire.VisitorStart{}, runtimeIDRe.MatchString(id)); err != nil {
+		if err := assistantguest.ClaimVisitor(n.state, id, before, recordwire.VisitorStart{}, runtimeowner.ValidID(id)); err != nil {
 			return nil, err
 		}
 	}
@@ -386,7 +387,7 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 		title = startTitle[0]
 	}
 	id = n.state.StartWorkAgent(id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, mode, title, sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)))
-	n.bindPaneSeen(pane, id, time.Now)
+	n.BindPaneSeen(pane, id, time.Now)
 	n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
 	return panes.WriteCurrent(id, n.resolveAlias, func(id string) {
 		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})
@@ -832,12 +833,12 @@ func (o cursorWorkAgentStartOwner) prepare(ctx context.Context, launcher, model,
 		return workAgentStartSettings{}, err
 	}
 	mode = cmp.Or(mode, o.n.cursorDefaultPermissionMode())
-	o.n.ensureCursorHooksForLaunch() // cursorhooks.go: the pane reports its conversation from the first event
+	o.n.cursor.EnsureHooksForLaunch(o.n.cursorHookSettings(), o.n.logf) // the pane reports its conversation from the first event
 	// The concrete model names the effort, so none is recorded beside it.
 	return workAgentStartSettings{model: resolved, mode: mode}, nil
 }
 func (o cursorWorkAgentStartOwner) beforeType(pane, cwd string) {
-	o.n.noteCursorLaunch(pane, cwd, time.Now()) // before the command: only what this Cursor reports counts (cursor_pane.go)
+	o.n.cursor.NoteLaunch(pane, cwd, time.Now()) // before the command: only what this Cursor reports counts
 }
 func (o cursorWorkAgentStartOwner) beforeFirstMessage(ctx context.Context, pane string) {
 	o.n.waitCursorReady(ctx, pane) // its input box first (workagent_first.go)

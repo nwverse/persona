@@ -63,7 +63,7 @@ const staleTodoSweepEvery = 5 * time.Minute
 // by bookkeeping such as workspace/origin/direction writes, so this first version may postpone a stale alert after a
 // non-progress edit. A dedicated real-progress ledger (last_real_progress_at) is the follow-up that can remove those
 // false negatives without a migration here.
-func staleTodoBaseline(t Todo) time.Time {
+func staleTodoBaseline(t todobook.Todo) time.Time {
 	at := t.CreatedAt
 	for _, candidate := range []*time.Time{t.ReopenedAt, t.RestoredAt} {
 		if candidate != nil && candidate.After(at) {
@@ -104,7 +104,7 @@ func staleTodoBaseline(t Todo) time.Time {
 
 // staleTodoUnplannedReason applies the deterministic exclusions that do not require extra stores. now distinguishes
 // a future/unclaimed reminder from one already pushed; open owner asks and queues are checked by the caller.
-func staleTodoUnplannedReason(t Todo, now time.Time) string {
+func staleTodoUnplannedReason(t todobook.Todo, now time.Time) string {
 	if t.DoneAt != nil || t.Cancelled() || t.ClosedForGood() {
 		return radar.StaleSkipClosed
 	}
@@ -178,7 +178,7 @@ func staleTodoUnplannedReason(t Todo, now time.Time) string {
 
 // staleTodoCandidate is the pure age decision after all I/O-backed exclusions (open decisions/cards, dependencies,
 // queues) have been checked.
-func staleTodoCandidate(t Todo, now time.Time, threshold time.Duration, early ...time.Duration) (key string, minutes int, ok bool) {
+func staleTodoCandidate(t todobook.Todo, now time.Time, threshold time.Duration, early ...time.Duration) (key string, minutes int, ok bool) {
 	earlyThreshold := radar.DefaultUnstartedAfter
 	if len(early) > 0 {
 		earlyThreshold = early[0]
@@ -206,7 +206,7 @@ func staleTodoCandidate(t Todo, now time.Time, threshold time.Duration, early ..
 
 // staleTodoOlderThan keeps the briefing's generic-threshold semantics: passing the same value as both bars prevents
 // the early no-due rule from lowering it.
-func staleTodoOlderThan(t Todo, now time.Time, threshold time.Duration) bool {
+func staleTodoOlderThan(t todobook.Todo, now time.Time, threshold time.Duration) bool {
 	_, _, ok := staleTodoCandidate(t, now, threshold, threshold)
 	return ok
 }

@@ -117,8 +117,8 @@ func TestLinkSwitchHubStoppedMidBegin(t *testing.T) {
 	op := newSwitchOp()
 	var err error
 	h.reg().WithAddOrReuse(func() {
-		requireNoError(t, h.linkSwitchRecord(ctx, nil, "lsw-bare", op, "device", switchBegin, nil))
-		err = h.swapMachineKind(ctx, "lsw-bare", kindLink, func(MachineConfig) error { return nil })
+		requireNoError(t, h.machineTrust().RecordSwitch(ctx, (*busConn)(nil).managerID(), "lsw-bare", op, "device", switchBegin, nil))
+		err = h.machineTrust().SwapKind(ctx, "lsw-bare", kindLink, func(MachineConfig) error { return nil })
 	})
 	requireNoError(t, err)
 	h.linkSwitch = linkSwitches{} // the hub restarted
@@ -126,7 +126,7 @@ func TestLinkSwitchHubStoppedMidBegin(t *testing.T) {
 
 	requireErrorIs(t, resultError(h.reg().MoveMachine(ctx, "lsw-bare", "m-0e0e0e")), errLinkSwitchInProgress)
 	requireEqual(t, adminMachinesRequest(h, "DELETE", "/api/v1/admin/machines/lsw-bare", "").Code, http.StatusConflict, "machine removal status")
-	h.nameAfterSystem(ctx, "lsw-bare", "bare-host")
+	h.naming().NameAfterSystem(ctx, "lsw-bare", "bare-host")
 	requireThat(t, listedName(h, "lsw-bare") == "lsw-bare", "renamed after its system")
 	refusedWith(t, "a hash it never recorded", busEnd(h, nil, devicewire.LinkSwitchEnd{MachineID: "lsw-bare", Operation: op,
 		PairHash: hashToken("jp_x"), Outcome: devicewire.LinkSwitchRolledBack}), bus.CodeInvalidParams)

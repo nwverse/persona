@@ -206,7 +206,7 @@ func TestAgentCardSupervisionDefaultMainOnly(t *testing.T) {
 	e.sessions("mac", allMac...)
 	e.f.setSessions("mac", allMac...)
 
-	openTask := func(title, origin, supervisor, session, source, via string) Todo {
+	openTask := func(title, origin, supervisor, session, source, via string) todobook.Todo {
 		task, err := e.s.createTodo(ctx, title, "", origin, "")
 		if err != nil {
 			t.Fatal(err)
@@ -221,7 +221,7 @@ func TestAgentCardSupervisionDefaultMainOnly(t *testing.T) {
 	openTask("Main->Lead task", "conv1", "lead1", "main-lead-worker", "manual", "")
 	openTask("Side task", "side1", "side1", "side-worker", "manual", "")
 	closedMainTodo := openTask("Done main", "conv1", "conv1", "closed-main-worker", "manual", "")
-	if _, _, err := e.s.updateSupervision(ctx, closedMainTodo.ID, func(v *Supervision) bool { v.State = todobook.ReviewAccepted; return true }); err != nil {
+	if _, _, err := e.s.updateSupervision(ctx, closedMainTodo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewAccepted; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.s.autoDoneTodo(ctx, closedMainTodo.ID, "accepted", time.Now().UTC()); err != nil {
@@ -433,7 +433,7 @@ func TestNativeCodexChildCardFollowsDirectionTask(t *testing.T) {
 	cardSupervisionScope(t, e.s, "")
 	task := e.todo
 	task.Origin, task.PlanID = "conv1", "plan-shared"
-	task.Supervision = &Supervision{Supervisor: "conv1", SupervisorSource: "plan"}
+	task.Supervision = &todobook.Supervision{Supervisor: "conv1", SupervisorSource: "plan"}
 	putTodo(e.s, task)
 	mustDo(t, e.s.savePlan(t.Context(), &TaskPlan{ID: task.PlanID, Conversation: task.Origin, State: planStarted,
 		Tasks: []PlanTask{{TodoID: task.ID, Machine: child.MachineID, Cwd: child.Cwd, Workspace: &TaskWorkspace{Mode: workspaceNew}}}}))

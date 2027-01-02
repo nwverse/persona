@@ -16,7 +16,7 @@ import { Icon, type IconName } from "../../../ui/icons";
 import { AttachedPhotos, MessagePictures } from "../../chat/LazyPhotos";
 import { LazyFileCards } from "../../chat/LazyFileCards";
 import { MessageActions } from "./MessageActions";
-import { QuoteStack } from "../../chat/Quote";
+import { QuoteStack } from "../../after-paint";
 import { MarkdownOnDemand } from "../../../ui/MarkdownOnDemand";
 import { PathTextOnDemand } from "../../../ui/PathTextOnDemand";
 import { useFullText } from "../../chat/FullText";

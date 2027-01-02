@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
@@ -60,7 +62,7 @@ func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
 	if _, live := n.agent(id); live {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
-	if _, _, runtime := n.runtimes.belongs(id); runtime || n.runtimes.unlistedTranscripts()[id] {
+	if _, _, runtime := n.runtimes.Belongs(id); runtime || n.runtimes.UnlistedTranscripts()[id] {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
 	st, _ := n.state.Get(id)
@@ -174,7 +176,7 @@ func (n *Node) commitClaudeTakeover(ctx context.Context, id, token string, confi
 			return nil, mapClaudeStopErr(ctx, err)
 		}
 	}
-	if err := settledTakeoverTranscript(ctx, src.path, claudeTakeoverRefusal("fork_only")); err != nil {
+	if err := codextakeover.SettledTranscript(ctx, src.path, claudeTakeoverRefusal("fork_only")); err != nil {
 		return nil, err
 	}
 	writer, err = n.claudeTakeoverWriter(id, r.execution.ConfigDir)
@@ -220,7 +222,7 @@ func (n *Node) checkClaudeTakeoverStart(ctx context.Context, id string, r resume
 		return ctx, claudeTakeoverRefusal("fork_only")
 	}
 	ver, ok := n.canLoadClaudeTakeoverHooks(ctx)
-	if _, codex := n.codexLauncher(ctx, r.launcher); codex || !ok {
+	if _, codex := n.codexCommands().Launcher(ctx, r.launcher); codex || !ok {
 		return ctx, claudeTakeoverRefusal("fork_only")
 	}
 	ctx = context.WithValue(ctx, claudePluginsChecked{}, ver)

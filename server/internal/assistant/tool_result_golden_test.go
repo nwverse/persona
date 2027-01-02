@@ -19,13 +19,16 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // toolResults collects one tool's answers, one section per outcome, for its golden file.
@@ -195,7 +198,7 @@ func TestGoldenTaskReviewResults(t *testing.T) {
 		return func(t *testing.T) (string, error) {
 			var s *Service
 			var f *fakeHub
-			var todo Todo
+			var todo todobook.Todo
 			if bot {
 				s, f, todo, _, _ = conclusionService(t, false)
 				s.noBackground = false
@@ -226,7 +229,7 @@ func TestGoldenTaskReviewResults(t *testing.T) {
 	r.run("rework past its rounds with a decision, a Lark card", func(t *testing.T) (string, error) {
 		s, f, todo, _, _ := conclusionService(t, false)
 		waitsForReview(t, s, f, todo.ID, "补了一部分")
-		if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.Round = todobook.MaxReworkRounds; return true }); err != nil {
+		if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool { v.Round = todobook.MaxReworkRounds; return true }); err != nil {
 			t.Fatal(err)
 		}
 		return reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "rework", "note": "把深色截图补上，再跑一遍 CI",
@@ -237,7 +240,7 @@ func TestGoldenTaskReviewResults(t *testing.T) {
 	r.run("rework past the overall safety cap with a decision", func(t *testing.T) (string, error) {
 		s, f, todo := newSupervisedService(t)
 		waitsForReview(t, s, f, todo.ID, "round 10 done")
-		if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool { v.Round = todobook.MaxTotalReworkRounds; return true }); err != nil {
+		if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool { v.Round = todobook.MaxTotalReworkRounds; return true }); err != nil {
 			t.Fatal(err)
 		}
 		return reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "rework", "rework_kind": reworkExternalInput, "note": "yet another PR review cycle",
@@ -352,5 +355,173 @@ func TestGoldenReportToSupervisorResults(t *testing.T) {
 	rs, _ := reportingWithTask(t)
 	agentTasksOn(t, rs)
 	r.run("urgent:false on a reporting conversation's task", say(rs, "s1", later))
+	r.check()
+}
+
+// Keep the real settle deadline in the answer. Only the two pending stops need a virtual clock.
+func TestGoldenAgentInterruptResults(t *testing.T) {
+	r := newToolResults(t, "agent_interrupt")
+	const next = "Check the tests"
+	agent := boxAgent("worker-1")
+	working := agent
+	working.Status, working.State = proto.StatusWorking, proto.StateWorking
+	call := func(t *testing.T, s *Service, then string) (string, error) {
+		return runJSON(t, s, "conv1", r.tool, map[string]any{"machine": "box", "session_id": agent.SessionID, "then": then})
+	}
+	s, f := newQuietService(t)
+	record := func(name, then string, c proto.Session) {
+		r.run(name, func(t *testing.T) (string, error) {
+			f.setSessions("box", c)
+			return call(t, s, then)
+		})
+	}
+	record("idle", "", agent)
+	record("idle, redirect", next, agent)
+	record("stopped", "", working)
+	record("stopped, sent", next, working)
+	f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) { return map[string]bool{"queued": true}, nil })
+	record("stopped, queued", next, working)
+	f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) { return nil, &rpc.Error{Code: proto.CodeTurnOverBackground} })
+	record("background work", "", working)
+	record("background work, queued", next, working)
+	f.answerNode(DeviceSessionSend, nil)
+	record("background work, sent", next, working)
+	f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) { return map[string]bool{"not_running": true}, nil })
+	record("node found no turn", "", working)
+	record("node found no turn, redirect", next, working)
+	for _, tc := range []struct{ name, then string }{{"still working", ""}, {"still working, queued", next}} {
+		r.run(tc.name, func(t *testing.T) (out string, err error) {
+			supervisedBubble(t, func(t *testing.T, s *Service, f *fakeHub, _ todobook.Todo) {
+				f.setSessions("box", working)
+				f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) { return map[string]bool{"ok": true}, nil })
+				f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) { return map[string]bool{"queued": true}, nil })
+				out, err = call(t, s, tc.then)
+			})
+			return
+		})
+	}
+	f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) { return nil, fmt.Errorf("stop failed") })
+	record("stop failed", next, working)
+	silent := s.nodeSilent("box", "session.interrupt", context.DeadlineExceeded)
+	f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) { return nil, silent })
+	record("no answer from node", "", working)
+	f.answerNode("session.interrupt", nil)
+	f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) { return nil, fmt.Errorf("send failed") })
+	record("stopped, send failed", next, working)
+	record("idle, send failed", next, agent)
+	f.answerNode(DeviceSessionSend, nil)
+	offline, assistant, history, external := working, working, working, working
+	offline.Status, offline.State = proto.StatusOffline, ""
+	assistant.Assistant = true
+	history.SourceKind, history.ReadOnlyReason = "codex_history", "history only"
+	external.SourceKind, external.Capabilities = proto.SourceRuntime, &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true}
+	record("already stopped", next, offline)
+	record("assistant", "", assistant)
+	record("read only", "", history)
+	record("external session", next, external)
+	r.run("assignment unavailable", func(t *testing.T) (string, error) {
+		s, f := newQuietServiceOn(t, newFailTodoLoadStore())
+		f.setSessions("box", external)
+		return call(t, s, next)
+	})
+	r.run("could not save the follow-up", func(t *testing.T) (string, error) {
+		store := &memStore{}
+		s, f := newQuietServiceOn(t, &memOver{memStore: store, putSetting: func(ctx context.Context, key string, v any) error {
+			if key == sendsOutKey {
+				return fmt.Errorf("write failed")
+			}
+			return store.PutSetting(ctx, key, v)
+		}})
+		f.setSessions("box", agent)
+		done := time.Now().Add(-time.Minute)
+		putTodo(s, todobook.Todo{ID: "todo_123456", Origin: "conv1", DoneAt: &done, DoneBy: db.DoneByReview,
+			Supervision: &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewAccepted}, Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: agent.SessionID}}})
+		return call(t, s, next)
+	})
+	r.run("external assignment ended while stopping", func(t *testing.T) (string, error) {
+		s, f := newQuietService(t)
+		f.setSessions("box", external)
+		task := onBoxTask(t, s, agent.SessionID, "conv1", false)
+		f.beforeNodeCall("session.interrupt", func(ctx context.Context, _ DeviceCall) error {
+			return s.ownerDoneTodo(ctx, task.ID, "closed while stopping")
+		})
+		return call(t, s, next)
+	})
+	onBoxTask(t, s, agent.SessionID, "conv2", false, "Run the tests")
+	record("exit on another conversation's task", "/exit", working)
+	for _, stage := range []string{"recheck", "stopping"} {
+		r.run("boundary changed at "+stage, func(t *testing.T) (string, error) {
+			s, f := newQuietService(t)
+			f.setSessions("box", working)
+			onBoxTask(t, s, agent.SessionID, "conv1", false)
+			moved := working
+			moved.Space = SpaceHealth
+			if stage == "stopping" {
+				f.beforeNodeCall("session.interrupt", func(context.Context, DeviceCall) error {
+					f.setSessions("box", moved)
+					return nil
+				})
+			} else {
+				var reads atomic.Int32
+				f.mu.Lock()
+				f.beforeSessionGetCall = func(machine, id string) {
+					if machine == "box" && id == agent.SessionID && reads.Add(1) == 2 {
+						f.setSessions("box", moved)
+					}
+				}
+				f.mu.Unlock()
+			}
+			return call(t, s, next)
+		})
+	}
+	no := false
+	unanswered := map[string]proto.Resolution{
+		"expired":           {Dismiss: true, Reason: proto.DismissedExpired},
+		"withdrawn":         {Dismiss: true, Reason: proto.DismissedWithdrawn},
+		"cleared":           {Dismiss: true, Reason: proto.DismissedCleared},
+		"denied for them":   {Allow: &no, AnsweredBy: proto.AnsweredByAssistant},
+		"closed, no choice": {Dismiss: true},
+	}
+	for _, outcome := range []string{"declined", "expired", "withdrawn", "cleared", "denied for them", "closed, no choice",
+		"idle", "background", "stopped", "disappeared"} {
+		r.run("phone, "+outcome, func(t *testing.T) (string, error) {
+			f := healthHub()
+			f.devices = append(f.devices, Device{ID: "box", Name: "box", Online: true, Reachable: true})
+			f.hello.Assistant.Machines = append(f.hello.Assistant.Machines, "box")
+			c := working
+			c.Space = SpaceHealth
+			f.setSessions("box", c)
+			s := newTestService(t, f)
+			setSettings(t, s, func(v *Settings) { v.MachineID, v.Main = "server", "main-0000-0000" })
+			testGo(t, func() {
+				card, ok := awaitCard(s)
+				if !ok || card.ToolName != r.tool {
+					t.Error("missing interrupt card")
+					return
+				}
+				answer := json.RawMessage(`{"allow":true}`)
+				switch outcome {
+				case "declined":
+					answer = json.RawMessage(`{"allow":false}`)
+				case "idle", "background":
+					c.Status, c.State = proto.StatusIdle, proto.StateIdle
+					if outcome == "background" {
+						c.State, c.Background = proto.StateWorking, []proto.BackgroundTask{{ID: "job"}}
+					}
+					f.setSessions("box", c)
+				case "stopped":
+					f.setSessions("box", offline)
+				case "disappeared":
+					f.setSessions("box")
+				default:
+					answer, _ = json.Marshal(unanswered[outcome])
+				}
+				if _, err := s.Action(t.Context(), Action{Op: "answer", InteractionID: card.ID, Answer: answer}); err != nil {
+					t.Error(err)
+				}
+			})
+			return runJSON(t, s, "sleep-000-0000", r.tool, map[string]any{"machine": "box", "session_id": agent.SessionID})
+		})
+	}
 	r.check()
 }

@@ -157,6 +157,9 @@ func ReleaseClose() Release { return Release{release: 2} }
 // ReleaseForceClose closes a confirmation-blocked agent and rejects its pending confirmations.
 func ReleaseForceClose() Release { return Release{release: 3} }
 
+// Valid reports whether a tool mapping produced a release operation. The zero Release is invalid for authorization.
+func (x Release) Valid() bool { return x.release != 0 }
+
 // ReleaseVisitor is told which release mode was requested.
 type ReleaseVisitor interface {
 	VisitStop()

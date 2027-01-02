@@ -3,14 +3,15 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"maps"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/codexgoal"
 	"github.com/nwverse/persona/server/internal/assistant/codexgoal/codexgoaltest"
@@ -48,13 +49,13 @@ func (d *goalSyncDevices) CallNode(_ context.Context, _, method string, raw json
 	return d.Answer(method, raw)
 }
 
-func goalSyncTodo(waiting bool) Todo {
-	t := Todo{
+func goalSyncTodo(waiting bool) todobook.Todo {
+	t := todobook.Todo{
 		ID: "todo-goal-sync", Origin: "conv1",
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "thread-1"}},
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "thread-1"}},
 	}
 	if waiting {
-		t.Supervision = &Supervision{State: todobook.ReviewParked, Reviews: []TaskReview{{Verdict: todobook.ReviewParked, At: time.Now().UTC()}}}
+		t.Supervision = &todobook.Supervision{State: todobook.ReviewParked, Reviews: []todobook.TaskReview{{Verdict: todobook.ReviewParked, At: time.Now().UTC()}}}
 	}
 	return t
 }
@@ -63,7 +64,7 @@ func newGoalSyncService() (*Service, *goalSyncDevices) {
 	row := proto.Session{SessionID: "thread-1", Agent: "codex", Goal: &proto.GoalInfo{Status: proto.GoalActive}}
 	d := &goalSyncDevices{sessions: map[string]proto.Session{"thread-1": row}}
 	s := &Service{devs: d}
-	s.logf, s.goalSyncReportFailure = func(string, ...any) {}, func(Todo, SessionRef, string) {}
+	s.logf, s.goalSyncReportFailure = func(string, ...any) {}, func(todobook.Todo, SessionRef, string) {}
 	return s, d
 }
 
@@ -114,14 +115,14 @@ func TestCodexGoalWakeRetriesTransientFailureAndStopsAtThree(t *testing.T) {
 	for _, scenario := range []string{"transient", "persistent", "released", "closed"} {
 		s, d := newGoalSyncService()
 		task, reports := goalSyncTodo(true), 0
-		s.todos.todos = map[string]*Todo{task.ID: &task}
-		s.goalSyncReportFailure = func(Todo, SessionRef, string) { reports++ }
+		restoreTodoInventoryForTest(s, map[string]*todobook.Todo{task.ID: &task}, nil, nil)
+		s.goalSyncReportFailure = func(todobook.Todo, SessionRef, string) { reports++ }
 		d.Fail, d.FailNext = scenario != "transient", 1
 		switch scenario { // Change the task when the first failed attempt is logged.
 		case "released":
-			s.logf = func(string, ...any) { task.Agents[0].ReleasedAt = new(time.Time) }
+			s.logf = func(string, ...any) { bookReleaseFirstAgent(s, task.ID) }
 		case "closed":
-			s.logf = func(string, ...any) { task.DoneAt = new(time.Time) }
+			s.logf = func(string, ...any) { bookEditFull(s, task.ID, func(t *todobook.Todo) { t.DoneAt = new(time.Time) }) }
 		}
 		_, err := s.resumeCodexGoalForWake(t.Context(), task, ref, params)
 		calls := d.Calls()
@@ -152,7 +153,7 @@ func TestTaskReviewParkPausesAndAgentWakeResumesGoal(t *testing.T) {
 	d.mu.Lock()
 	d.sessions = map[string]proto.Session{session: row}
 	d.mu.Unlock()
-	s.goalSyncReportFailure = func(Todo, SessionRef, string) {}
+	s.goalSyncReportFailure = func(todobook.Todo, SessionRef, string) {}
 	if _, err := reviewErr(s, task.ID, waitingPark()); err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +196,7 @@ func TestCodexGoalSyncTerminalFailureSuppressedAcrossRestart(t *testing.T) {
 	firstRow.SetStartedAt(started)
 	d.sessions["thread-1"] = firstRow
 	var reports int
-	s.goalSyncReportFailure = func(Todo, SessionRef, string) { reports++ }
+	s.goalSyncReportFailure = func(todobook.Todo, SessionRef, string) { reports++ }
 	d.TerminalCode, d.TerminalError = assistantwire.GoalSyncErrorTerminalFinished, "电脑上这个 Agent 的终端已经结束，这次什么都没输入"
 
 	task := goalSyncTodo(true)
@@ -275,7 +276,7 @@ func TestCodexWakeBeforeTheRestartReconciliationKeepsTheGoalActive(t *testing.T)
 			_, d := newGoalSyncService()
 			st := &goalStore{memStore: &memStore{}}
 			d.Goal, st.Row = assistantwire.GoalSyncStatusActive, codexwake.State{Generation: tc.row, Done: true}
-			tasks := map[string]*Todo{}
+			tasks := map[string]*todobook.Todo{}
 			wait := func(waiting bool) { // every task enters a new wait, or ends the one it has
 				for i, id := range strings.Split(strings.TrimSuffix(tc.tasks, "-"), "") {
 					task := goalSyncTodo(waiting)
@@ -285,10 +286,14 @@ func TestCodexWakeBeforeTheRestartReconciliationKeepsTheGoalActive(t *testing.T)
 					}
 				}
 			}
+			lay := func(s *Service) { // the tasks as they are now
+				restoreTodoInventoryForTest(s, tasks, map[[2]string]string{{"box", "thread-1"}: "a"}, nil)
+			}
 			start := func() *Service {
 				s, _ := newGoalSyncService()
 				s.setStore(func() Store { return st })
-				s.devs, s.todos.loaded, s.todos.todos, s.todos.activeBySession = d, true, tasks, map[[2]string]string{{"box", "thread-1"}: "a"}
+				s.devs = d
+				lay(s)
 				return s
 			}
 			expect := func(when string, goal assistantwire.GoalSyncStatus, pauses int) {
@@ -314,6 +319,7 @@ func TestCodexWakeBeforeTheRestartReconciliationKeepsTheGoalActive(t *testing.T)
 			}
 			expect("the late pauses", assistantwire.GoalSyncStatusActive, 1)
 			wait(true)
+			lay(s)
 			s.syncCodexGoalsForTask(ctx, *tasks["a"])
 			expect("a new wait", assistantwire.GoalSyncStatusPaused, 2)
 			wait(false) // ended before the next process saw it: the row's success is the earlier wake's
@@ -328,7 +334,7 @@ func TestCodexGoalSyncPausesSharedSessionOnlyWhenEveryTaskWaits(t *testing.T) {
 	s, d := newGoalSyncService()
 	waiting, other := goalSyncTodo(true), goalSyncTodo(false)
 	other.ID = "todo-other"
-	s.todos.todos = map[string]*Todo{waiting.ID: &waiting, other.ID: &other}
+	seedTodoMap(s, map[string]*todobook.Todo{waiting.ID: &waiting, other.ID: &other})
 	for _, want := range []int{0, 1} { // a linked task is working; then every linked task waits
 		s.syncCodexGoalsForTask(context.Background(), waiting)
 		s.syncCodexGoalsForTask(context.Background(), other)

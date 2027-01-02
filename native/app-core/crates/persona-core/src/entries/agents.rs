@@ -322,16 +322,18 @@ impl<'a> Agents<'a> {
         let mut background = Background::default();
         let mut background_working = false;
         let mut first_ask = None::<Time>;
-        let mut states = HashSet::new();
+        // The common one-binding case needs neither a deduplication table nor a hash set of
+        // statuses. Repeated bindings for the same key still take the first occurrence only.
+        let mut first_state = None;
+        let mut other_states = HashSet::new();
         let mut seen = HashSet::new();
         let mut shared_ask = false;
         let mut current = todo.current();
-        let multiple = current
-            .next()
-            .is_some_and(|first| current.any(|other| other.key != first.key));
-        for agent in todo.current() {
+        let first = current.next();
+        let multiple = first.is_some_and(|first| current.any(|other| other.key != first.key));
+        for agent in todo.current().take(if multiple { usize::MAX } else { 1 }) {
             let key = agent.key.pair();
-            if !seen.insert(key) {
+            if multiple && !seen.insert(key) {
                 continue;
             }
             let own = self.homes.get(&key).copied() == Some(&todo.id);
@@ -359,26 +361,27 @@ impl<'a> Agents<'a> {
             };
             if !own && state == Status::NeedsYou {
                 shared_ask = true;
-            } else {
-                states.insert(state);
+            } else if *first_state.get_or_insert(state) != state {
+                other_states.insert(state);
             }
         }
+        let has = |state| first_state == Some(state) || other_states.contains(&state);
         let activity = background.finish();
-        let active_turn = states.contains(&Status::Working) || states.contains(&Status::Waiting);
+        let active_turn = has(Status::Working) || has(Status::Waiting);
         let live = activity.is_some() || active_turn;
-        let status = if first_ask.is_some() || states.contains(&Status::NeedsYou) {
+        let status = if first_ask.is_some() || has(Status::NeedsYou) {
             Status::NeedsYou
-        } else if states.contains(&Status::Interrupted) && !active_turn && !todo.raw_parked() {
+        } else if has(Status::Interrupted) && !active_turn && !todo.raw_parked() {
             Status::Interrupted
-        } else if states.contains(&Status::UsageLimit) {
+        } else if has(Status::UsageLimit) {
             Status::UsageLimit
-        } else if states.contains(&Status::Unread) {
+        } else if has(Status::Unread) {
             Status::Unread
-        } else if states.contains(&Status::Working) || (shared_ask && states.is_empty()) {
+        } else if has(Status::Working) || (shared_ask && first_state.is_none()) {
             Status::Working
-        } else if states.contains(&Status::Waiting) {
+        } else if has(Status::Waiting) {
             Status::Waiting
-        } else if seen.is_empty() {
+        } else if first.is_none() {
             Status::NotStarted
         } else {
             Status::FollowUp

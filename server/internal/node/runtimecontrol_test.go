@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
@@ -75,7 +76,7 @@ func TestRuntimeLaunchers(t *testing.T) {
 
 	_ = host.peer.Notify("runtime.launchers", map[string]any{"launchers": []map[string]any{{"name": "paseo-grok", "agent": "paseo"}}})
 	waitFor(t, "the new launchers", func() bool {
-		return n.runtimes.launcherRuntime("paseo-grok") != nil && n.runtimes.launcherRuntime("paseo-codex") == nil
+		return n.runtimes.LauncherRuntime("paseo-grok") != nil && n.runtimes.LauncherRuntime("paseo-codex") == nil
 	})
 }
 
@@ -511,7 +512,7 @@ func TestRuntimeLauncherAvailabilityCheck(t *testing.T) {
 func TestRuntimeAvailabilityCheckRequiresOptIn(t *testing.T) {
 	n, _ := runtimeNode(t)
 	host := dialRuntime(t, n, paseoEngineHello())
-	if _, handled := n.runtimeLauncherCheck(context.Background(), n.runtimes.launcherRuntime("paseo-claude"), "paseo-claude", t.TempDir(), "probe", ""); handled {
+	if _, handled := n.runtimeLauncherCheck(context.Background(), n.runtimes.LauncherRuntime("paseo-claude"), "paseo-claude", t.TempDir(), "probe", ""); handled {
 		t.Fatal("older runtime intercepted the shell check")
 	}
 	if len(host.got("launchers.check")) != 0 {
@@ -683,7 +684,7 @@ func TestRuntimeLauncherPromptOptionalPreservedOnHelloLauncher(t *testing.T) {
 }
 
 func TestCleanLaunchersDropsEmptyEfforts(t *testing.T) {
-	got := cleanLaunchers([]runtimeLauncher{{
+	got := cleanLaunchers([]runtimewire.Launcher{{
 		Name:  "paseo-claude",
 		Agent: "claude",
 		Models: []proto.AgentModel{{

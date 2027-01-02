@@ -79,7 +79,7 @@ func TestRuntimeAssistantSubagentNormalizationRoutingAndHistory(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "runtime sessions normalized", func() bool { return len(n.runtimes.appendSessions(nil)) == 4 })
+	waitFor(t, "runtime sessions normalized", func() bool { return len(n.runtimes.AppendSessions(nil)) == 4 })
 
 	sessions := listed(t, n)
 

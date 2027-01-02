@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -26,7 +27,7 @@ var decisionSweepEvery = time.Minute
 var askInlineSlack = 5 * time.Second
 
 // Older task decisions may recommend an action only the owner can perform. Outside decisions deliver the option to its source, so the source's label does not make it a hub terminal action.
-func manualTerminalRecommendation(a *acceptance.Ask, agents []TodoAgent) bool {
+func manualTerminalRecommendation(a *acceptance.Ask, agents []todobook.TodoAgent) bool {
 	return a.OutsideID == "" && a.IsDecision() && terminalResumeLabel(a.Recommend, agents)
 }
 
@@ -35,7 +36,7 @@ func (s *Service) directionDecisionWaits(ctx context.Context, why string) bool {
 	return decisionCardSource(why) == cardDecisionDirection && set(s.settings(ctx).DirectionDecisionsWait)
 }
 
-func askDeadlineText(a *acceptance.Ask, l i18n.Lang, loc *time.Location, now time.Time, agents []TodoAgent, waits bool) string {
+func askDeadlineText(a *acceptance.Ask, l i18n.Lang, loc *time.Location, now time.Time, agents []todobook.TodoAgent, waits bool) string {
 	return a.DeadlineText(l, loc, now, manualTerminalRecommendation(a, agents), decisionCardSource(a.WhyOwner) == cardDecisionDirection, waits)
 }
 
@@ -89,7 +90,7 @@ func (s *Service) handleTaskDeadline(ctx context.Context, id string, asked, now 
 	if s.supervisorSettlePending(id, now) {
 		return
 	}
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok {
 		return
 	}
@@ -130,7 +131,7 @@ func (s *Service) remindOverdue(ctx context.Context, id string, asked, now time.
 	held, _ := s.accept.Ask(id)
 	if receipt, _ := s.pushDecisionAbout(ctx, id, asked); receipt != nil && !s.attentionMode().HoldsDecisions(ctx) && s.accept.EndWait(ctx, id, asked, now) {
 		s.askChanged(ctx)
-		if t, ok := s.todoNow(id); ok { // one still held for a briefing is not pushed a second time, and told as when it is
+		if t, ok := s.book().Now(id); ok { // one still held for a briefing is not pushed a second time, and told as when it is
 			s.tellMainOfHeld(ctx, t, &held)
 		}
 	}
@@ -141,7 +142,7 @@ func (s *Service) remindOverdue(ctx context.Context, id string, asked, now time.
 	if f, ready := s.chat().Features(ctx); !ready || !f.Reports {
 		return
 	}
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok || a.Ended(taskFacts(t), "") || a.Stale(taskFacts(t)) || ownerDecisionReturned(t.Supervision) {
 		return
 	}
@@ -189,7 +190,7 @@ func (s *Service) sweepAskDeadlines(now time.Time) {
 	}
 	b.Unlock()
 	for _, id := range due {
-		if t, ok := s.todoNow(id); !ok || t.DoneAt != nil {
+		if t, ok := s.book().Now(id); !ok || t.DoneAt != nil {
 			continue // closed by the owner meanwhile: askTodoClosed told the conversation
 		}
 		s.askTodoDue(ctx, id, false, now)
@@ -234,7 +235,7 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 		// a default being sent takes its ask off the list (#18758); a reminder leaves the listed ask as it was
 		s.askChanged(ctx)
 	}
-	t, _ := s.todoNow(id)
+	t, _ := s.book().Now(id)
 	l, loc := s.lang(ctx), s.location(ctx)
 	if !a.Reversible {
 		s.logf("ask_user to-do %s: deadline passed on a question that cannot be undone: reminded, not taken", id)
@@ -333,7 +334,7 @@ func (s *Service) askDefaultFailed(ctx context.Context, id string) {
 }
 
 // askExpiredResult is ask_user's answer once its card expired unanswered and became question to-do t. Past a reversible deadline: its recommended options, taken by default. Otherwise that it waits as a to-do, saying when its options are taken by default (a deadline after the card's wait), or that its deadline passed and, as it cannot be undone, nothing was taken.
-func (s *Service) askExpiredResult(ctx context.Context, ix proto.Interaction, t Todo, d askround.Deadline) string {
+func (s *Service) askExpiredResult(ctx context.Context, ix proto.Interaction, t todobook.Todo, d askround.Deadline) string {
 	moved := prompts.QuestionMovedToTodo{TodoID: t.ID, Title: t.Title}
 	if d.At.IsZero() {
 		return prompts.RenderQuestionMovedToTodo(moved)

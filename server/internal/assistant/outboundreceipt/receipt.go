@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connector/sentstore"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -39,7 +41,37 @@ type Receipt = assistantwire.ExternalReceipt
 // Store is the interaction/ledger read port receipt reconciliation needs.
 type Store interface {
 	Interactions(ctx context.Context, machine, session string, limit int) ([]db.InteractionRecord, error)
-	SentAsUsersForInteractions(ctx context.Context, ids []string, since time.Time) ([]db.SentAsUser, error)
+	SentAsUsersForInteractions(ctx context.Context, ids []string, since time.Time) ([]connectorwire.SentAsUser, error)
+}
+
+type interactionReader interface {
+	Interactions(ctx context.Context, machine, session string, limit int) ([]db.InteractionRecord, error)
+}
+
+type sentInteractionReader interface {
+	SentAsUsersForInteractions(ctx context.Context, ids []string, since time.Time) ([]connectorwire.SentAsUser, error)
+}
+
+type composedStore struct {
+	interactionReader
+	sentInteractionReader
+}
+
+// StoreOf returns raw as a Store when it directly implements Store or when it
+// supplies Interactions plus a sentstore.StoreOf-adaptable ledger handle.
+func StoreOf(raw any) (Store, bool) {
+	if st, ok := raw.(Store); ok && st != nil {
+		return st, true
+	}
+	ir, ok := raw.(interactionReader)
+	if !ok || ir == nil {
+		return nil, false
+	}
+	sr := sentstore.StoreOf(raw)
+	if sr == nil {
+		return nil, false
+	}
+	return composedStore{interactionReader: ir, sentInteractionReader: sr}, true
 }
 
 // InteractionIDs returns resolved outward-write ids whose ledger rows a receipt scan needs.
@@ -56,7 +88,7 @@ func InteractionIDs(records []db.InteractionRecord) []string {
 // SelectAll returns every qualifying terminal receipt, newest first. Since is the process/activation horizon and is
 // preferred when set; TurnStart/ContinuedIDs retain the narrow current-turn path for callers without a durable horizon.
 // Pending and unverified allowed approvals are omitted so their deterministic ID is not consumed before a final result.
-func SelectAll(records []db.InteractionRecord, sends []db.SentAsUser, since, turnStart time.Time,
+func SelectAll(records []db.InteractionRecord, sends []connectorwire.SentAsUser, since, turnStart time.Time,
 	continuedIDs map[string]bool, claimed func(notificationID string) bool,
 ) []Receipt {
 	if since.IsZero() && turnStart.IsZero() {
@@ -203,7 +235,7 @@ func endedWithoutDecision(outcome string) bool {
 	}
 }
 
-func receiptText(ix proto.Interaction, outcome string, sends []db.SentAsUser, resolvedAt time.Time) (code, title, body string, ok bool) {
+func receiptText(ix proto.Interaction, outcome string, sends []connectorwire.SentAsUser, resolvedAt time.Time) (code, title, body string, ok bool) {
 	code, title, body, terminal := sendReceiptText(ix.ID, sends, resolvedAt)
 	if terminal {
 		return code, title, body, true
@@ -221,7 +253,7 @@ func receiptText(ix proto.Interaction, outcome string, sends []db.SentAsUser, re
 	}
 }
 
-func sendReceiptText(interactionID string, sends []db.SentAsUser, resolvedAt time.Time) (code, title, body string, terminal bool) {
+func sendReceiptText(interactionID string, sends []connectorwire.SentAsUser, resolvedAt time.Time) (code, title, body string, terminal bool) {
 	pending := false
 	for _, row := range sends {
 		var through struct {

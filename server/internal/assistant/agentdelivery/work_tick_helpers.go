@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // LimitStillDue re-checks a usage-limit continuation immediately before sending: drops the wake
@@ -59,7 +60,7 @@ func CardsUp(
 		return out
 	}
 	for _, ix := range res.Interactions {
-		if ix.ToolName == workCardTool {
+		if toolcaps.ForQuestion(ix.ToolName).Work() {
 			out[ix.ID] = ix
 		}
 	}

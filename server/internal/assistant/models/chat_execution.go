@@ -31,7 +31,7 @@ func (c *Component) chatDefault(ctx context.Context, d ExecDecl, machine string,
 			s.Model, s.Effort = cmp.Or(s.Model, b.Model), cmp.Or(s.Effort, b.Effort)
 		}
 		if l == "" {
-			l = c.host.AssistantDefaultLauncher(ctx)
+			l = c.assistantDefaultLauncher(ctx)
 		}
 	}
 	if a, ok := d.Alias(l); ok {

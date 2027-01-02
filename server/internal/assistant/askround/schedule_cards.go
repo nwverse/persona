@@ -4,6 +4,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // ScheduleCards counts a session's cards without changing what the owner sees.
@@ -16,7 +17,7 @@ func ScheduleCards(views []fleetstate.ActiveCardView, session string, async func
 			continue
 		}
 		ix := v.Ix()
-		if !cardpolicy.ManagerOwnedQuestion(string(ix.Kind), ix.ToolName) &&
+		if !cardpolicy.ManagerOwnedQuestion(string(ix.Kind), toolcaps.ForQuestion(ix.ToolName)) &&
 			(ix.Kind != proto.IxQuestion || !ix.AskedWithoutWaiting() || !ix.NoHandBack ||
 				v.Codex() || v.Claimed() || v.HasPrepared() || !async(ix)) {
 			return 0, false

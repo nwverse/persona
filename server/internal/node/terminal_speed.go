@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"slices"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
@@ -83,7 +82,8 @@ func (n *Node) setTerminalSpeed(ctx context.Context, id, tier string) error {
 }
 
 func (n *Node) setClaudeTerminalSpeed(ctx context.Context, id, pane, tier string) error {
-	err := termhost.SetClaudeSpeed(claudeSpeedDeps{n: n}, ctx, id, pane, tier)
+	d := claudeSpeedDeps{n: n}
+	err := termhost.SetClaudeSpeed(ctx, d, d, termhost.NewSpeedTiming(nodeassistant.CodexEffortTimeout, modelLook), id, pane, tier)
 	switch {
 	case errors.Is(err, termhost.ErrSpeedUnsupported):
 		return speedUnsupported()
@@ -100,8 +100,6 @@ func (n *Node) setClaudeTerminalSpeed(ctx context.Context, id, pane, tier string
 
 // claudeSpeedDeps adapts the Node seams to the termhost /fast confirmation state machine.
 type claudeSpeedDeps struct{ n *Node }
-
-var _ termhost.ClaudeSpeedDeps = claudeSpeedDeps{}
 
 func (d claudeSpeedDeps) TranscriptPath(id string) string { return d.n.TranscriptPath(id) }
 
@@ -144,5 +142,3 @@ func (d claudeSpeedDeps) Uncertain(err error) error               { return sessi
 func (d claudeSpeedDeps) Typed(pane, cmd string)                  { d.n.execution().Input().Typed(pane, cmd) }
 func (d claudeSpeedDeps) RefreshMeta(path string, st os.FileInfo) { d.n.metaNow(path, st) }
 func (d claudeSpeedDeps) NotifySessionsSoon()                     { d.n.notifySessionsSoon() }
-func (d claudeSpeedDeps) WaitTimeout() time.Duration              { return nodeassistant.CodexEffortTimeout }
-func (d claudeSpeedDeps) PollInterval() time.Duration             { return modelLook }

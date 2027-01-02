@@ -175,10 +175,16 @@ func newPgOkrEnv(t *testing.T, name string) *pgOkrEnv {
 	}}
 	config := &pgOkrConfig{dirs: dirs}
 	backend := kernel.NewRecordBackend("pg-okr-test", func() platform.Store { return database })
+	// Bind every collection the module manifest declares, so the test space never drifts from module.json: the
+	// lazy legacy import writes its receipt to direction_okr, while the retired four collections stay read-only.
+	collections := (taskworkspace.Module{}).Info().RecordCollections
+	if len(collections) == 0 {
+		t.Fatal("task-workspace module declares no record_collections")
+	}
 	records := pgOkrSpaceRecords{
 		space: modapi.RecordSpace{
 			ModuleID:    "task-workspace",
-			Collections: []string{"okr_state", "okr_observations", "okr_evidence", "okr_rollups"},
+			Collections: collections,
 		},
 		backend: backend,
 	}
@@ -252,6 +258,7 @@ func TestPostgresOkrLegacyRecordsRemainReadOnly(t *testing.T) {
 				Collection: modapi.RecordCollection(collection),
 				Key:        modapi.RecordLogicalKey(key),
 				Expected:   0,
+				SortKey:    []byte(key),
 				Data:       data,
 			})
 		}

@@ -5,20 +5,21 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
-	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,10 +36,6 @@ func sendNotTaken(err error) bool {
 	err = supervisequeue.WithWriterRefusal(err)
 	code, _ := supervisequeue.ErrorCode(err)
 	return supervisequeue.SendNotTaken(err, relayFailureOf(err), code, CodeMachineOffline)
-}
-
-func viewActionRetryable(lang i18n.Lang, err error) (bool, string) {
-	return undeliveredbg.ViewActionRetryable(lang, err, ErrNoDevice, supervisequeue.ErrorCode, logicalSwitchingReason, CodeMachineOffline, time.Now().UTC())
 }
 
 // refusedForGood: the relay send failed with err, and the conversation will never take the message.
@@ -298,7 +295,7 @@ func (s *Service) relayRefusedNotice(ctx context.Context, machine, to string, ms
 	}
 	name := short(to)
 	if c, ok := s.session(ctx, machine, to); ok {
-		name = conversationName(c, s.settings(ctx).Main)
+		name = s.conversationDisplayName(ctx, c, s.settings(ctx))
 	}
 	about.Language, about.Tool, about.ID, about.Title, about.Excerpt = answerLanguage(s.hello(ctx).Locale), msg.Tool, to, name, clip(oneLine(msg.Text), 120)
 	return relay.Message{From: to, FromTitle: "对话「" + name + "」", Tool: relay.RefusedTool, State: supervisequeue.NoticeState(about), Text: prompts.RenderRelayRefused(about), // i18n-ignore: the queue's label, as the task notices'
@@ -337,14 +334,14 @@ func (s *Service) tellCardsRefused(ctx context.Context, machine, to, code string
 func (s *Service) tellRelayResumed(ctx context.Context, to string, told []string) {
 	for _, from := range told {
 		c, _ := s.session(ctx, s.conversationMachine(ctx, to, ""), to)
-		name := cmp.Or(conversationName(c, s.settings(ctx).Main), short(to))
+		name := cmp.Or(s.conversationDisplayName(ctx, c, s.settings(ctx)), short(to))
 		s.keepRelayLater(from, relay.Message{From: to, FromTitle: name, Tool: relay.RefusedTool, OnceID: "relay-resumed-" + to, Text: prompts.RenderRelayResumed(prompts.RelayResumed{ID: to, Title: name}), At: time.Now().UTC(), Internal: true})
 	}
 }
 
 // quietNoticeRefused: the conversation refused quiet task msg.From's notice for good, so the push the notice stood
 func (s *Service) quietNoticeRefused(ctx context.Context, msg relay.Message) {
-	t, ok := s.todoNow(msg.From)
+	t, ok := s.book().Now(msg.From)
 	if !ok {
 		return
 	}
@@ -404,7 +401,7 @@ func (s *Service) pendingUnroutedIx(id string) (proto.Interaction, bool) {
 }
 
 // newestUnroutedTaskCard is the newest pending card of task t's agents not held by a supervisor route.
-func (s *Service) newestUnroutedTaskCard(t Todo) (proto.Interaction, bool) {
+func (s *Service) newestUnroutedTaskCard(t todobook.Todo) (proto.Interaction, bool) {
 	want := map[string]map[string]bool{}
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil {

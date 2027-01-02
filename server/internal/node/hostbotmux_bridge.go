@@ -2,16 +2,16 @@ package node
 
 import (
 	"context"
-	"path/filepath"
-	"reflect"
+	"iter"
 	"slices"
-	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/engineport"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/subagentlife/agentusage"
@@ -53,13 +53,6 @@ func newBotmux(bin string, logf func(format string, args ...any)) host.Host {
 	return b.OpenHost(bin, logf)
 }
 
-// botmuxHost returns the registered BotMux host as the strong port, or nil when it is absent or a test fake that does
-// not implement the port.
-func (n *Node) botmuxHost() engineport.BotmuxHost {
-	h, _ := n.hosts.Get(host.Botmux).(engineport.BotmuxHost)
-	return h
-}
-
 // nodeHosts are the hosts a node drives: its engine's, and botmux's when botmux is installed and wanted (useBotmux).
 func nodeHosts(engine string, botmux bool, logf func(format string, args ...any)) []host.Host {
 	return nodeHostsFor(proto.EngineHostsOf(engine), botmux, logf)
@@ -67,7 +60,7 @@ func nodeHosts(engine string, botmux bool, logf func(format string, args ...any)
 
 // nodeHostsFor are a set's hosts, and botmux's as for nodeHosts.
 func nodeHostsFor(c proto.EngineChoice, botmux bool, logf func(format string, args ...any)) []host.Host {
-	hs := engineHostsFor(c, logf)
+	hs := engineDrivers.hosts(c, logf)
 	// tmux is not an engine to choose: it lists nothing and opens nothing. It is how a pane a Claude Code waits in is
 	// read and answered (#2562), so it is always there, next to whichever engine the machine chose.
 	hs = append(hs, termhost.NewTmuxHost(tmux.Client{}))
@@ -90,34 +83,19 @@ func nodeHostsFor(c proto.EngineChoice, botmux bool, logf func(format string, ar
 // out of the next list pushed, within a second; on, they come with the next refresh. The hub's word beats a fallback.
 func (n *Node) useBotmux(on, fallback bool) {
 	n.eng.mu.Lock()
-	if n.eng.botmux != nil && (fallback || *n.eng.botmux == on) {
+	if !n.eng.botmux.Choose(on, fallback) {
 		n.eng.mu.Unlock()
 		return
 	}
-	n.eng.botmux = &on
-	n.eng.botmuxSaid.Store(true)
-	// The engine's hosts stay as they are (their watchers hold them); only botmux comes or goes.
-	all := n.hosts.All()
-	hs := slices.DeleteFunc(slices.Clone(all), func(h host.Host) bool { return h.Kind() == host.Botmux })
-	removed := !on && len(hs) < len(all)
-	switch bin := botmuxBin(); {
-	case on && len(hs) < len(all): // registered already
-	case on && bin != "":
-		if h := newBotmux(bin, n.logf); h != nil {
-			n.hosts.Set(append(hs, h)...)
-		}
-		n.syncBotmuxOwner()
-	case removed:
-		n.hosts.Set(hs...)
-	}
+	removed := n.eng.botmux.Reconcile(n.hosts, botmuxBin(), func(bin string) host.Host { return newBotmux(bin, n.logf) })
 	n.eng.mu.Unlock()
 	if !removed {
 		return
 	}
 	// Its sessions go now, not when the hosts next answer: a refresh nobody answers (herdr not running) keeps the
 	// agents as they were. A refresh still asking botmux drops its answer (refreshHosts), so they do not come back.
-	resolved := n.resolveCodexRows(nil)
-	n.panes.RemoveBotmux(n.sweepingGrants(resolved))
+	resolved := n.reports().ResolveCodexRows(nil)
+	n.panes.RemoveBotmux(n.reports().SweepingGrants(resolved))
 	n.inventory.BumpGeneration(&n.outsideListGen)
 }
 
@@ -126,7 +104,7 @@ func (n *Node) useBotmux(on, fallback bool) {
 // before the word (node.info comes first), and their coming back would read as new turns. The hub lists the sessions
 // right after its word.
 func (n *Node) botmuxPending() bool {
-	return !n.eng.botmuxSaid.Load() && botmuxBin() != ""
+	return n.eng.botmux.Pending() && botmuxBin() != ""
 }
 
 // setBotmuxOwner keeps the id the hub handed and gives it to the botmux host. Anything that is not a union_id clears
@@ -137,20 +115,8 @@ func (n *Node) setBotmuxOwner(raw string) {
 		n.logf("botmux: ignoring a BotMux Owner Union ID that is not a union_id")
 	}
 	n.eng.mu.Lock()
-	n.eng.botmuxOwner = id
-	n.syncBotmuxOwner()
+	n.eng.botmux.SetOwner(n.hosts, id)
 	n.eng.mu.Unlock()
-}
-
-// syncBotmuxOwner gives the botmux host the id kept (after the hosts are replaced, as syncHerdrHostBlocked). n.eng.mu
-// is held.
-func (n *Node) syncBotmuxOwner() {
-	if n.hosts == nil {
-		return
-	}
-	if h := n.botmuxHost(); h != nil {
-		h.SetOwner(n.eng.botmuxOwner)
-	}
 }
 
 // Settings' suggestions for the BotMux Owner Union ID, read-only (proto.MethodBotmuxOwnerCandidates).
@@ -170,36 +136,13 @@ func (n *Node) botmuxOwnerSuggestions(context.Context, struct{}) (proto.BotmuxOw
 	return b.OwnerCandidates(), nil
 }
 
-// botmuxThreads finds the thread of each Codex and compatible variants session botmux lists (pane → the session id the
-// node keys it on). botmux does not report it (it keeps the CLI's own id in its store), but it opens every prompt it
-// hands these CLIs with <session_id>botmux id</session_id>, so the rollout whose head carries the session's id is its
-// thread — the bridge botmux uses itself (Codex's history.jsonl, the compatible CLI's threads table: both say what the
-// rollouts say). Only rollouts in the session's working directory are read, each head once; of several (a fork copies
-// the head) the most recently written. A session whose rollout is not found (none yet, or a CODEX_HOME / TRAE_HOME of
-// its own that this node does not know) is not listed.
-func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
-	out := cursor.BotmuxThreads(agents)
-	for _, kind := range []string{"codex", traexAgent} {
-		cwds := map[string]bool{}
-		var mine []host.Agent
-		for _, a := range agents {
-			if a.Agent == kind && a.Cwd != "" && host.ParsePane(a.PaneID).Kind == host.Botmux {
-				mine = append(mine, a)
-				cwds[filepath.Clean(a.Cwd)] = true
-			}
-		}
-		if len(mine) == 0 {
-			continue
-		}
+// botmuxRollouts reads only homes the CLI list owner can use this round.
+func (n *Node) botmuxRollouts(kind string) iter.Seq[scan.Rollout] {
+	return func(yield func(scan.Rollout) bool) {
 		homes := []string{n.traexHome()}
 		if kind == "codex" {
 			homes = n.botmuxCodexHomes()
 		}
-		type hit struct {
-			home, thread string
-			at           time.Time
-		}
-		best := map[string]hit{} // botmux id → its newest rollout
 		var pass *rolloutRound
 		var deadline time.Time
 		if kind == "codex" && n.codexPool != nil {
@@ -208,49 +151,32 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 			deadline = time.Now().Add(n.CodexHomeListBudget())
 		}
 		for _, home := range homes {
-			var list []codexRollout
+			var list []codexhistory.Rollout
 			if kind == "codex" && n.codexPool != nil {
 				ok, absent, failure := n.codexHomeStatusWithFailure(home, deadline)
 				if !ok || absent {
 					if absent {
 						failure = failure.WithReason(codexhome.ReasonAbsent)
 					}
-					pass.markHomeUnavailable(home, failure)
+					pass.reads().MarkHomeUnavailable(home, failure)
 					continue
 				}
-				list, ok = rolloutsIn(home, pass)
+				list, ok = codexhistory.RolloutsIn(home, pass.reads())
 				// The newest matching rollout determines pane identity. A refresh
 				// may still discover a newer match for the same botmux session.
-				if !ok || pass.refreshingRollouts(home) {
+				if !ok || pass.reads().RefreshingRollouts(home) {
 					continue
 				}
 			} else {
-				list = rollouts(home)
+				list = codexhistory.Rollouts(home)
 			}
 			for _, r := range list {
-				if r.sub || r.cwd == "" || !cwds[filepath.Clean(r.cwd)] {
-					continue
-				}
-				for _, id := range transcript.BotmuxIDsIn(r.path) {
-					if h, ok := best[id]; !ok || r.mtime.After(h.at) {
-						best[id] = hit{home, r.id, r.mtime}
-					}
+				if !yield(scan.NewRollout(home, r.ID, r.Path, r.Cwd, r.Mtime, r.Sub)) {
+					return
 				}
 			}
-		}
-		for _, a := range mine {
-			h, ok := best[strings.ToLower(host.ParsePane(a.PaneID).ID)]
-			if !ok {
-				continue
-			}
-			id := h.thread
-			if kind == "codex" {
-				id = n.codexPool.PublicID(h.home, id)
-			}
-			out[a.PaneID] = id
 		}
 	}
-	return out
 }
 
 // botmuxCodexHomes are the Codex homes this node reads (codex_registry.go), ~/.codex among them.
@@ -267,101 +193,18 @@ func (n *Node) botmuxCodexHomes() []string {
 	return homes
 }
 
-// botmuxSessionID identifies a BotMux transcript and reports whether its session can be refreshed.
-func (n *Node) botmuxSessionID(sessionID string) (id string, live bool) {
-	v := n.panes.View()
-	agent, listed := v.AgentOK(sessionID)
-	pane := agent.PaneID
-	if !listed {
-		pane = v.LastPane(sessionID)
-	}
-	if ref := host.ParsePane(pane); ref.Kind == host.Botmux {
-		return ref.ID, listed && agent.AgentStatus != proto.StatusOffline
-	}
-	return "", false
+func (n *Node) botmuxHost() engineport.BotmuxHost {
+	h, _ := n.hosts.Get(host.Botmux).(engineport.BotmuxHost)
+	return h
 }
 
-// applyBotmuxTurns decorates BotMux wrapper items and overlays structured BotMux turn records for a BotMux session.
-// Non-BotMux sessions return items untouched with no decoration and no network calls.
-func (n *Node) applyBotmuxTurns(ctx context.Context, sessionID string, f *transcript.File, items []proto.Item, afterSeq bool) []proto.Item {
-	ctx, cancel := context.WithTimeout(ctx, botmuxTurnsReadTimeout)
-	defer cancel()
-	return n.applyBotmux(ctx, sessionID, f, items, false, afterSeq)
-}
-
-// applyBotmuxTurnsCached is the non-blocking variant for live pushItems: it uses only cached structured turns
-// and triggers a bounded asynchronous refresh without holding up the session push lock.
-func (n *Node) applyBotmuxTurnsCached(sessionID string, f *transcript.File, items []proto.Item) []proto.Item {
-	return n.applyBotmux(context.Background(), sessionID, f, items, true, true)
-}
-
-func (n *Node) applyBotmux(ctx context.Context, sessionID string, f *transcript.File, items []proto.Item, cacheOnly, replacePrefix bool) []proto.Item {
-	if len(items) == 0 {
-		return items
-	}
-	bmxSID, live := n.botmuxSessionID(sessionID)
-	if bmxSID == "" {
-		return items
-	}
-	var turns []transcript.BotmuxTurn
-	if h := n.botmuxHost(); h != nil {
-		if cacheOnly || !live {
-			turns = h.CachedSessionTurns(bmxSID)
-		} else {
-			turns, _ = h.SessionTurns(ctx, bmxSID)
-		}
-	}
-	var prefix, suffix []proto.Item
-	if f != nil {
-		prefix, suffix = f.TurnWindow(items[0].Seq, items[len(items)-1].Seq)
-	}
-	transcriptID := n.botmuxTranscriptID(sessionID)
-	if cacheOnly {
-		suffix = nil
-	}
-	if len(prefix) > 0 || len(suffix) > 0 {
-		combined := make([]proto.Item, 0, len(prefix)+len(items)+len(suffix))
-		combined = append(combined, prefix...)
-		combined = append(combined, items...)
-		combined = append(combined, suffix...)
-		combined = decorateBotmuxTurns(combined, turns, transcriptID)
-		if replacePrefix && len(prefix) > 0 && slices.ContainsFunc(items, func(item proto.Item) bool {
-			return item.Kind == proto.KindToolResult
-		}) {
-			before := decorateBotmuxTurns(prefix, turns, transcriptID)
-			changed := botmuxChangedItems(before, combined)
-			for index, item := range changed {
-				if item.Seq >= items[0].Seq {
-					changed = changed[:index]
-					break
-				}
-			}
-			if cacheOnly {
-				changed = f.WithImages(changed)
-			}
-			return append(changed, combined[len(prefix):len(prefix)+len(items)]...)
-		}
-		return combined[len(prefix) : len(prefix)+len(items)]
-	}
-	return decorateBotmuxTurns(items, turns, transcriptID)
-}
-
-func (n *Node) botmuxTranscriptID(sessionID string) string {
-	if source, ok := n.codexPool.Source(sessionID); ok {
-		return source.Thread()
-	}
-	return sessionID
-}
-
-func decorateBotmuxTurns(items []proto.Item, turns []transcript.BotmuxTurn, transcriptID string) []proto.Item {
-	return transcript.ApplyBotmuxTurns(transcript.DecorateBotmux(items), turns, transcriptID)
-}
+func (n *Node) botmux() scan.Botmux { return scan.New(n.hosts, &n.panes).Botmux(n.codexPool) }
 
 func (n *Node) refreshWatchedBotmux(w *watch) {
 	if w == nil || w.ctx == nil || w.ctx.Err() != nil || n.peer == nil {
 		return
 	}
-	bmxSID, live := n.botmuxSessionID(w.id)
+	bmxSID, live := n.botmux().SessionID(w.id)
 	if !live || bmxSID == "" {
 		return
 	}
@@ -376,15 +219,15 @@ func (n *Node) refreshWatchedBotmux(w *watch) {
 		n.mu.Lock()
 		watched := n.watchBook.ActiveValue(w.id) == w
 		n.mu.Unlock()
-		current, live := n.botmuxSessionID(w.id)
+		current, live := n.botmux().SessionID(w.id)
 		if !watched || w.ctx.Err() != nil || !live || current != bmxSID {
 			return
 		}
 		items, history := w.f.LoadedItems()
-		transcriptID := n.botmuxTranscriptID(w.id)
-		before := decorateBotmuxTurns(items, previous, transcriptID)
-		after := decorateBotmuxTurns(items, h.CachedSessionTurns(bmxSID), transcriptID)
-		changed := botmuxChangedItems(before, after)
+		transcriptID := n.botmux().TranscriptID(w.id)
+		before := scan.DecorateTurns(items, previous, transcriptID)
+		after := scan.DecorateTurns(items, h.CachedSessionTurns(bmxSID), transcriptID)
+		changed := scan.ChangedItems(before, after)
 		if len(changed) > 0 {
 			agentusage.AgentUsage(w.f, changed)
 			changed = n.echoed(w.id, w.f, w.f.WithImages(changed))
@@ -394,38 +237,6 @@ func (n *Node) refreshWatchedBotmux(w *watch) {
 		}
 	})
 }
-
-// When an updated reply was folded, resend the entire run so replacing the fold preserves its other items.
-func botmuxChangedItems(before, after []proto.Item) []proto.Item {
-	changed := make([]bool, len(after))
-	hasChanges := false
-	for index := range before {
-		if !reflect.DeepEqual(before[index].Botmux, after[index].Botmux) {
-			changed[index] = true
-			hasChanges = true
-		}
-	}
-	if !hasChanges {
-		return nil
-	}
-	var out []proto.Item
-	index := 0
-	for _, item := range transcript.FoldWork(after) {
-		end := index + 1
-		if item.Fold != nil {
-			end = index + item.Fold.Items
-		}
-		if slices.Contains(changed[index:end], true) {
-			out = append(out, after[index:end]...)
-		}
-		index = end
-	}
-	return out
-}
-
-// botmuxTurnsReadTimeout bounds the synchronous structured-turn read on the transcript path; it lives with the node
-// wiring because the timeout wraps a Node-side transcript read.
-const botmuxTurnsReadTimeout = 200 * time.Millisecond
 
 // botmuxRejection decodes the optional host's daemon and owner failures.
 func botmuxRejection(err error) (app, why, reason string, down bool) {
@@ -453,7 +264,7 @@ func botmuxRejection(err error) (app, why, reason string, down bool) {
 
 // ParkedPane recognizes an engine-owned session even when its row has expired.
 func (n *Node) ParkedPane(ctx context.Context, id string) (string, bool) {
-	if h, ok := n.hosts.Get(host.Botmux).(engineport.BotmuxHost); ok {
+	if h := n.botmuxHost(); h != nil {
 		if a, err := h.Agent(ctx, host.PaneRef{Kind: host.Botmux, ID: id}); err == nil && a != nil {
 			return a.PaneID, true
 		}

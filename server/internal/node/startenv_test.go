@@ -95,7 +95,7 @@ func TestUserShellTabHasNoStartupEnv(t *testing.T) {
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
 	f.reply("session.snapshot", paneSnapshot(cwd))
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t3"}, "root_pane": map[string]any{"pane_id": "w1:p3"}})
@@ -180,7 +180,7 @@ func TestHerdrCoreUserTerminalHasNoStartupEnv(t *testing.T) {
 	proj := mkdir(t, filepath.Join(home, "proj"))
 	hc.doc = appDoc(proj)
 	hc.setTerminals(hcTerminal("t1", "", "", 50, "zsh", proj, "S1", "T1", "proj / 1"))
-	if _, err := n.listPanes(context.Background()); err != nil {
+	if _, err := n.browser().ListPanes(context.Background(), n.defaultKind); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := request(t, n, "panes.new", map[string]any{"workspace_id": "S1"}); err != nil {

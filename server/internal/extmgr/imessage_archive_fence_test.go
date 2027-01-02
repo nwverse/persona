@@ -85,7 +85,6 @@ func (s *archiveFenceStore) PutSetting(ctx context.Context, key string, v any) e
 }
 
 func TestIMessageArchiveFenceRecoversReservations(t *testing.T) {
-	needsIMessageModule(t)
 	ctx := context.Background()
 	store := newMemStore()
 	var before imessageArchiveFence
@@ -126,7 +125,6 @@ func TestIMessageArchiveFenceRecoversReservations(t *testing.T) {
 }
 
 func TestIMessageArchiveFenceAbortAfterUncertainPersistence(t *testing.T) {
-	needsIMessageModule(t)
 	ctx := context.Background()
 	store := &committedErrorArchiveStore{memStore: newMemStore()}
 	var first imessageArchiveFence
@@ -166,7 +164,6 @@ func TestIMessageArchiveFenceAbortAfterUncertainPersistence(t *testing.T) {
 }
 
 func TestIMessageArchiveFenceEndAfterUncertainPersistence(t *testing.T) {
-	needsIMessageModule(t)
 	ctx := context.Background()
 	store := &committedErrorArchiveStore{memStore: newMemStore()}
 	var f imessageArchiveFence
@@ -191,7 +188,6 @@ func TestIMessageArchiveFenceEndAfterUncertainPersistence(t *testing.T) {
 }
 
 func TestIMessageArchiveFenceMissingRecordFailsClosed(t *testing.T) {
-	needsIMessageModule(t)
 	ctx := context.Background()
 	store := &archiveFenceStore{memStore: newMemStore()}
 	var f imessageArchiveFence
@@ -227,7 +223,6 @@ func TestIMessageArchiveFenceMissingRecordFailsClosed(t *testing.T) {
 }
 
 func TestIMessageSettingReadFailureFailsClosedAndRecovers(t *testing.T) {
-	needsIMessageModule(t)
 	for _, saved := range []bool{false, true} {
 		t.Run(map[bool]string{false: "saved off", true: "saved on"}[saved], func(t *testing.T) {
 			ctx := context.Background()
@@ -236,7 +231,7 @@ func TestIMessageSettingReadFailureFailsClosedAndRecovers(t *testing.T) {
 				t.Fatal(err)
 			}
 			store.fail.Store(true)
-			h := newTestManager(t)
+			h := legacyIMessageManager(t)
 			h.store = store
 			h.connectors = connector.NewRegistry(nil)
 			startTestMessages(t, h, "example", false)
@@ -265,14 +260,13 @@ func TestIMessageSettingReadFailureFailsClosedAndRecovers(t *testing.T) {
 }
 
 func TestIMessageSettingRefreshRecoversSavedChoice(t *testing.T) {
-	needsIMessageModule(t)
 	ctx := context.Background()
 	store := &imessageAIReadStore{memStore: newMemStore()}
 	if err := store.PutSetting(ctx, imessageAIKey, true); err != nil {
 		t.Fatal(err)
 	}
 	store.fail.Store(true)
-	h := newTestManager(t)
+	h := legacyIMessageManager(t)
 	h.store = store
 	h.connectors = connector.NewRegistry(nil)
 	startTestMessages(t, h, "example", false)
@@ -297,7 +291,6 @@ func (s isolatedArchiveFenceStore) PutSetting(ctx context.Context, _ string, v a
 }
 
 func TestIMessageArchiveFencePostgresRestart(t *testing.T) {
-	needsIMessageModule(t)
 	address := os.Getenv("PERSONA_TEST_DATABASE_URL")
 	if address == "" {
 		t.Skip("PERSONA_TEST_DATABASE_URL is required for the disposable Postgres fixture")
@@ -343,7 +336,6 @@ func TestIMessageArchiveFencePostgresRestart(t *testing.T) {
 }
 
 func TestIMessageArchiveFenceStorageFailureAndCancellation(t *testing.T) {
-	needsIMessageModule(t)
 	ctx := context.Background()
 	store := &archiveFenceStore{memStore: newMemStore()}
 	store.failRead.Store(true)
@@ -397,7 +389,6 @@ func TestIMessageArchiveFenceStorageFailureAndCancellation(t *testing.T) {
 }
 
 func TestIMessageArchiveFenceDeadlineWhileReservationStoreIsBusy(t *testing.T) {
-	needsIMessageModule(t)
 	store := &blockingArchiveFenceStore{memStore: newMemStore(), entered: make(chan struct{}), release: make(chan struct{})}
 	var release sync.Once
 	t.Cleanup(func() { release.Do(func() { close(store.release) }) })
@@ -472,14 +463,12 @@ func TestIMessageArchiveFenceReplaceDuringReservation(t *testing.T) {
 }
 
 func TestIMessageArchiveRejectsInFlightCursorAfterSwitch(t *testing.T) {
-	needsIMessageModule(t)
-	manager, _ := imessageMarketHub(t)
+	manager := legacyIMessageMarketHub(t)
 	checkIMessageInFlightCursor(t, manager)
 }
 
 func TestIMessageInFlightSwitchPostgres(t *testing.T) {
-	needsIMessageModule(t)
-	manager := newTestManager(t)
+	manager := legacyIMessageManager(t)
 	store := isolatedExtensionStore(t)
 	manager.store, manager.opts.Store = store, store
 	startTestExtensions(t, manager)
@@ -543,7 +532,6 @@ func checkIMessageInFlightCursor(t *testing.T, manager *Manager) {
 }
 
 func TestIMessageArchiveFenceDoesNotDiscardCorruptReservations(t *testing.T) {
-	needsIMessageModule(t)
 	store := newMemStore()
 	store.settings[imessageArchiveReservationsKey] = json.RawMessage(`{"version":1,"tokens":["bad"]}`)
 	var f imessageArchiveFence
@@ -557,8 +545,7 @@ func TestIMessageArchiveFenceDoesNotDiscardCorruptReservations(t *testing.T) {
 }
 
 func TestIMessageArchivePendingResponseIsLocalized(t *testing.T) {
-	needsIMessageModule(t)
-	h := newTestManager(t)
+	h := legacyIMessageManager(t)
 	store := newMemStore()
 	store.settings[imessageArchiveReservationsKey] = json.RawMessage(`{"version":1,"tokens":["bad"]}`)
 	h.store = store
@@ -574,8 +561,7 @@ func TestIMessageArchivePendingResponseIsLocalized(t *testing.T) {
 }
 
 func TestIMessageLegacyArchiveCallerFailsClosed(t *testing.T) {
-	needsIMessageModule(t)
-	h := newTestManager(t)
+	h := legacyIMessageManager(t)
 	h.store = newMemStore()
 	h.connectors = connector.NewRegistry(nil)
 	startTestMessages(t, h, "example", false)
@@ -661,7 +647,6 @@ func TestIMessageArchiveMacPostgresRestart(t *testing.T) {
 }
 
 func TestIMessageBuiltinSwitchDrainsArchive(t *testing.T) {
-	needsIMessageModule(t)
 	ctx := t.Context()
 	h, _ := imessageCutoverHub(t, "")
 	setUpBuiltinIMessageRow(t, h, []string{"mac"}, true)

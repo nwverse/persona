@@ -48,11 +48,13 @@ internal/meetingsessionwire
 internal/meetingwire
 internal/modapi
 internal/modelretry/httpstatus
+internal/modules/computer-use/nodecua/grounding
 internal/modules/task-workspace/okr/okrwire
 internal/node/agentexec
 internal/node/sessionexec/inputwire
 internal/node/sessionexec/record/recordwire
 internal/node/agentexec/termhost/orcahost/orcawire
+internal/node/resident/runtimewire
 internal/nodegraphwire
 internal/nodeproto
 internal/noderunner/runnerproto

@@ -1,9 +1,10 @@
 package fleetcountadapt
 
 import (
+	"testing"
+
 	"github.com/nwverse/persona/server/internal/assistant/agentview"
 	"github.com/nwverse/persona/server/internal/proto"
-	"testing"
 )
 
 func TestInterruptedHostKeepsRestartReason(t *testing.T) {

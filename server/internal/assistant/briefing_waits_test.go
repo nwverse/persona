@@ -38,21 +38,17 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 
 	task := func(title string) string {
 		id := e.leaderTask(title, lead)
-		e.s.todos.mu.Lock()
-		e.s.todos.todos[id].Origin = lead
-		e.s.todos.mu.Unlock()
+		bookEditRow(e.s, id, func(t *todobook.Todo) { t.Origin = lead })
 		return id
 	}
-	edit := func(id string, fn func(*Todo)) {
+	edit := func(id string, fn func(*todobook.Todo)) {
 		t.Helper()
-		e.s.todos.mu.Lock()
-		fn(e.s.todos.todos[id])
-		e.s.todos.mu.Unlock()
+		bookEditFull(e.s, id, fn)
 	}
 	released := func(id string, at time.Time) {
 		t.Helper()
-		edit(id, func(v *Todo) {
-			v.Agents = []TodoAgent{{MachineID: "server", SessionID: "released-" + id, LinkedAt: at.Add(-time.Hour), ReleasedAt: &at}}
+		edit(id, func(v *todobook.Todo) {
+			v.Agents = []todobook.TodoAgent{{MachineID: "server", SessionID: "released-" + id, LinkedAt: at.Add(-time.Hour), ReleasedAt: &at}}
 		})
 	}
 	var sessions []proto.Session
@@ -76,15 +72,15 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 
 	needs := task("Owner chooses the rollout")
 	released(needs, now.Add(-3*time.Hour))
-	edit(needs, func(v *Todo) {
+	edit(needs, func(v *todobook.Todo) {
 		v.Supervision.State, v.Supervision.UpdatedAt = todobook.ReviewNeedsUser, now.Add(-2*time.Hour)
-		v.Supervision.Reviews = []TaskReview{{At: now.Add(-2 * time.Hour), Verdict: todobook.ReviewNeedsUser, Reason: "choose a rollout"}}
+		v.Supervision.Reviews = []todobook.TaskReview{{At: now.Add(-2 * time.Hour), Verdict: todobook.ReviewNeedsUser, Reason: "choose a rollout"}}
 	})
 
 	review := task("Supervisor reviews the patch")
 	released(review, now.Add(-3*time.Hour))
 	pendingSince := now.Add(-90 * time.Minute)
-	edit(review, func(v *Todo) {
+	edit(review, func(v *todobook.Todo) {
 		v.Supervision.State, v.Supervision.UpdatedAt, v.Supervision.PendingSince = todobook.ReviewPending, now.Add(-90*time.Minute), &pendingSince
 	})
 
@@ -105,9 +101,9 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 	parked := task("Waits for the vendor")
 	released(parked, now.Add(-5*time.Hour))
 	parkedUntil := now.Add(24 * time.Hour)
-	edit(parked, func(v *Todo) {
+	edit(parked, func(v *todobook.Todo) {
 		v.Supervision.State = todobook.ReviewParked
-		v.Supervision.Reviews = []TaskReview{{At: now.Add(-4 * time.Hour), Verdict: todobook.ReviewParked, Until: parkedUntil,
+		v.Supervision.Reviews = []todobook.TaskReview{{At: now.Add(-4 * time.Hour), Verdict: todobook.ReviewParked, Until: parkedUntil,
 			WaitingOn: "vendor", Reason: "upstream API", Parks: 1}}
 	})
 
@@ -137,7 +133,7 @@ func TestBriefDirectionsListStoppedWork(t *testing.T) {
 
 	mainWait := e.leaderTask("Main direction owner decision", main)
 	released(mainWait, now.Add(-3*time.Hour))
-	edit(mainWait, func(v *Todo) {
+	edit(mainWait, func(v *todobook.Todo) {
 		v.Origin = main
 		v.Supervision.State, v.Supervision.UpdatedAt = todobook.ReviewNeedsUser, now.Add(-time.Hour)
 	})
@@ -253,13 +249,12 @@ func TestBriefDirectionsUseHubZoneNamesAndTaskLinks(t *testing.T) {
 	e.title(lead, "Platform")
 	parked := e.leaderTask("Parked until tomorrow", lead)
 	linkedAt, releasedAt := now.Add(-2*time.Hour), now.Add(-time.Hour)
-	e.s.todos.mu.Lock()
-	todo := e.s.todos.todos[parked]
-	todo.Origin = lead
-	todo.Agents = []TodoAgent{{MachineID: "server", SessionID: "released-parked", LinkedAt: linkedAt, ReleasedAt: &releasedAt}}
-	todo.Supervision.State = todobook.ReviewParked
-	todo.Supervision.Reviews = []TaskReview{{At: releasedAt, Verdict: todobook.ReviewParked, Until: until, WaitingOn: "vendor"}}
-	e.s.todos.mu.Unlock()
+	bookEditFull(e.s, parked, func(todo *todobook.Todo) {
+		todo.Origin = lead
+		todo.Agents = []todobook.TodoAgent{{MachineID: "server", SessionID: "released-parked", LinkedAt: linkedAt, ReleasedAt: &releasedAt}}
+		todo.Supervision.State = todobook.ReviewParked
+		todo.Supervision.Reviews = []todobook.TaskReview{{At: releasedAt, Verdict: todobook.ReviewParked, Until: until, WaitingOn: "vendor"}}
+	})
 
 	dirs, _ := e.s.briefDirections(ctx, now, i18n.ZhHans, testWeb)
 	byID := map[string]prompts.BriefDirection{}
@@ -299,16 +294,16 @@ func TestBriefTaskWaitUsesLatestAgentActivity(t *testing.T) {
 		{SessionID: "old", State: proto.StateWorking, UpdatedAt: now.Add(-3 * time.Hour), Activity: "old stopped tool"},
 		{SessionID: "current", State: proto.StateIdle, UpdatedAt: now.Add(-30 * time.Minute), Activity: "recent answer"},
 	}
-	if w, stopped := s.briefTaskWait(context.Background(), Todo{ID: "todo-live", Title: "Still active"}, agents, nil, nil,
+	if w, stopped := s.briefTaskWait(context.Background(), todobook.Todo{ID: "todo-live", Title: "Still active"}, agents, nil, nil,
 		now, waits, nil, nil); stopped {
 		t.Fatalf("an old agent hid the newer agent's activity: %+v", w)
 	}
-	task := Todo{ID: "unknown", Agents: []TodoAgent{{MachineID: "box", SessionID: "session"}}}
+	task := todobook.Todo{ID: "unknown", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "session"}}}
 	if w, _ := s.briefTaskWait(context.Background(), task, nil, nil, nil, now, waits, nil, nil); w.Kind != "status_unknown" {
 		t.Fatalf("missing inventory must leave status unknown: %+v", w)
 	}
 	agents[1].UpdatedAt = now.Add(-2 * time.Hour)
-	w, stopped := s.briefTaskWait(context.Background(), Todo{ID: "todo-stopped", Title: "Both stopped"}, agents, nil, nil,
+	w, stopped := s.briefTaskWait(context.Background(), todobook.Todo{ID: "todo-stopped", Title: "Both stopped"}, agents, nil, nil,
 		now, waits, nil, nil)
 	if !stopped || w.Kind != "stalled" || !w.Since.Equal(agents[1].UpdatedAt) || w.Reason != "recent answer" {
 		t.Fatalf("the latest stopped session did not supply the wait row: %+v, stopped %v", w, stopped)
@@ -321,7 +316,7 @@ func TestBriefTaskCardWaitIdentityAndPrivacy(t *testing.T) {
 	s := newStorelessService(t, newFakeHub().withMachine())
 	waits := defaultTestWaits(t, s)
 	now := time.Now().UTC()
-	todo := Todo{ID: "todo-real", Title: "The real task title"}
+	todo := todobook.Todo{ID: "todo-real", Title: "The real task title"}
 	for _, kind := range []string{"question", "permission", "private"} {
 		t.Run(kind, func(t *testing.T) {
 			ix := proto.Interaction{ID: "ix-card", MachineID: "server", SessionID: "s-card", Kind: proto.IxQuestion,

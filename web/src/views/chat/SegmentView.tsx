@@ -33,11 +33,8 @@ import { BlockShareContext, type BlockShareHandler } from "../../ui/block-share"
 import { CardConversation, CardItem } from "../../ui/AssistantCard";
 import { cardReply } from "../../lib/card-reply";
 import { CardReplyPlaces } from "../../lib/card-reply-place";
-import { InjectedHint, MergedBubble } from "../shell/chat/Messages";
-import { ReplyModelLabel } from "./ReplyModel";
 import type { ReplyModel } from "../../lib/model-change";
-import { CardReplyNote, EngineSwitchDivider, ForwardBlock, ForwardCards, LoopTick, ModelChangeDivider, PeerMessage, SideRequestFrame } from "../after-paint";
-import { ContextGroup } from "./ContextGroup";
+import { CardReplyNote, ContextGroup, EngineSwitchDivider, ForwardBlock, ForwardCards, InjectedHint, LoopTick, MergedBubble, ModelChangeDivider, PeerMessage, QuoteStack, ReplyModelLabel, SideRequestFrame } from "../after-paint";
 import type { InlineBubbleContent } from "./InlineUserBubble";
 import type { LatestPlan } from "./latest-plan";
 import { AttachedPhotos } from "./LazyPhotos";
@@ -51,7 +48,6 @@ import { skillEditText } from "../../lib/skill-mentions";
 import { contextXML } from "../../lib/context-xml";
 import type { ContextRef } from "../../lib/links";
 import { useIsLatestMessage } from "./latest-message-time";
-import { QuoteStack } from "./Quote";
 import { PathTextOnDemand } from "../../ui/PathTextOnDemand";
 import { MessagePictures } from "./LazyPhotos";
 import { useFoldScroll } from "./fold-scroll";
@@ -62,9 +58,12 @@ import { rowLoading } from "../../ui/row-loading";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { DisclosureBody, DisclosureHeader } from "../../ui/DisclosureSection";
 import { WorkGroup, WorkNodes, type WorkProps } from "./WorkGroup";
-import { turnChanges, turnChangesHeight } from "../../lib/turn-changes";
 import { useTurnChangesShown } from "../../lib/turn-changes-read";
+import { onDemand } from "../../lib/on-demand";
 import type { Step } from "../../lib/turns";
+
+const turnChangesMod = onDemand(() => import("../../lib/turn-changes"));
+export const preloadTurnChanges = () => turnChangesMod.load();
 import { useCallSeeker } from "./jump";
 import { t } from "../../i18n";
 import { useMessageFeedback } from "../../lib/message-send";
@@ -291,7 +290,7 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
         {editNode ?? ((displayText || forwards.length > 0) && (
           <MessageActions text={displayText} loadFull={loadFullText} editText={displayTrailer
             ? `${displayContexts.map((c) => contextXML({ ...c, kind: c.kind as ContextRef["kind"], title: c.title ?? "", url: c.url ?? "" })).join("\n")}\n\n${displayText}${displayTrailer}`
-            : skillEditText(displayContexts, displayText)} isUser ts={msg.ts} side messageId={onDelete ? undefined : msg.id} userMessage={onDelete ? undefined : msg} onDelete={onDelete}
+            : skillEditText(displayContexts, displayText)} isUser ts={msg.ts} side messageId={onDelete ? undefined : msg.id} userMessage={msg} onDelete={onDelete}
             starSource={!onDelete && !sendState ? { mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput } : undefined}
             pinSource={!onDelete && confirmed && mid && sid && msg.id ? { mid, sid, id: msg.id, lineId, role: "user", ts: msg.ts, generation: msg.rawInput?.[0]?.input_generation } : undefined}
             images={msg.images} photos={msg.photos} disabled={Boolean(local)} className="max-w-full">
@@ -707,9 +706,10 @@ export const SegmentView = memo(function SegmentView({
       : undefined,
   );
   const counted = processBlocks.showTurnChanges && cardOn && showFinishedDetails && lineStyle === "agents" && Boolean(seg.user);
+  const turnChangesLib = turnChangesMod.useModule(counted);
   // the session's folder from the store, so the card follows it when it comes in after the transcript
   const cwd = useStore(() => (counted ? getSession(mid, sid)?.cwd : undefined));
-  const changes = useMemo(() => (counted ? turnChanges(own, cwd) : null), [counted, own, cwd]);
+  const changes = useMemo(() => (counted && turnChangesLib ? turnChangesLib.turnChanges(own, cwd) : null), [counted, turnChangesLib, own, cwd]);
   // the web pages the finished exchange used, in a Persona conversation and an Agent's alike (#9132)
   const sourced = processBlocks.showTurnSources && showFinishedDetails && Boolean(seg.user) && own.some(webStep);
   // what the finished exchange used, for its reply bar (#5426): the work summary's time when it has one summary
@@ -732,7 +732,7 @@ export const SegmentView = memo(function SegmentView({
   const estimate = useMemo(() => segmentHeight(seg.user, nodes, divided, switched, toolViewEstimate.views, {
     notifyViews: toolViewEstimate.notifications,
     collaborationRoles,
-  }) + (changes ? 12 + turnChangesHeight(changes) : 0) + (sourced ? 14 + SOURCES_HEIGHT : 0), [seg.user, nodes, divided, switched, toolViewEstimate, collaborationRoles, changes, sourced]);
+  }) + (changes && turnChangesLib ? 12 + turnChangesLib.turnChangesHeight(changes) : 0) + (sourced ? 14 + SOURCES_HEIGHT : 0), [seg.user, nodes, divided, switched, toolViewEstimate, collaborationRoles, changes, turnChangesLib, sourced]);
   // the model that wrote the finished reply: named for people, the provider's own name a tap away (#26534)
   const replyModel = showFinishedDetails ? seg.replyModel : undefined;
   const latestAnswer = (latestItem || streaming !== undefined) && (

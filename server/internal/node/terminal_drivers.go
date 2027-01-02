@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
@@ -39,7 +40,7 @@ func (n *Node) AppInput(ctx context.Context, id string, msg inputwire.Message, s
 	}
 	if route, ok := sessionexec.RouteFrom(ctx); !ok || route.Kind != proto.SessionRouteTerminal {
 		if n.externalCodex(id) {
-			if n.codexResumableIn(ctx, id, nil) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
+			if n.handoff().Resumable(ctx, id, n.inspectList(nil)) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
 				return true, termflow.StoppedRefusal(id)
 			}
 			return true, telemetry.NodeSendOf(ctx).Via("codex_app").Handed(n.codexPool.SendInput(ctx, id, msg.Text, msg.Images, steer))
@@ -75,7 +76,7 @@ func (n *Node) DesktopInput(ctx context.Context, id string, msg inputwire.Messag
 }
 
 func (n *Node) RuntimeInput(ctx context.Context, id string, msg inputwire.Message, opts inputwire.SendOptions) (bool, error) {
-	if _, ok := engineRuntimes[n.StartKind(ctx)]; ok {
+	if runtimeowner.IsEngine(n.StartKind(ctx)) {
 		return true, telemetry.NodeSendOf(ctx).Via("runtime").Handed(n.continueInRuntime(ctx, id, msg.Text, msg.Images, string(opts.ClientMsgID)))
 	}
 
@@ -118,7 +119,9 @@ func (n *Node) AssistantInput(id string) bool {
 	return n.isAssistantSession(id) || n.runtimeAssistant(id)
 }
 
-func (n *Node) RequiresResume(id string) bool { return n.codexPath(id) != "" || n.traexPath(id) != "" }
+func (n *Node) RequiresResume(id string) bool {
+	return n.identityReader().Path(id) != "" || n.traexPath(id) != ""
+}
 
 func (n *Node) CanOpen(id string) bool { return n.freshFork(id) || n.desktopSession(id) }
 
@@ -148,12 +151,12 @@ func (n *Node) CanInterject(id string) bool {
 	if !n.runtimeAssistant(id) {
 		return false
 	}
-	h, _, ok := n.runtimes.belongs(id)
-	return ok && h != nil && h.traits().companionSteer
+	h, _, ok := n.runtimes.Belongs(id)
+	return ok && h != nil && h.Traits().CompanionSteer
 }
 
 func (n *Node) InterruptNative(ctx context.Context, id, kind string) (bool, error) {
-	if h, _, ok := n.runtimes.belongs(id); ok && h != nil {
+	if h, _, ok := n.runtimes.Belongs(id); ok && h != nil {
 		return true, n.assistantInterruptRuntime(ctx, id, "a2a_urgent", "urgent_delivery")
 	}
 	if n.codexPool.Joined(id) || n.externalCodex(id) {

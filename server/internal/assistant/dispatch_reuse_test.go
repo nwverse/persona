@@ -68,7 +68,7 @@ func TestDispatchReuseAllowsSeparateWorkAndKeepsReason(t *testing.T) {
 	if refused {
 		t.Fatalf("separate work was refused: %s", got)
 	}
-	for _, candidate := range s.todos.todos {
+	for _, candidate := range todoRowsForTest(s) {
 		if candidate.ID != todo.ID {
 			b, _ := s.tbriefs.OfTodo(s, candidate.ID)
 			if len(b.DistinctFrom) == 1 && b.DistinctFrom[0].Reason == reason {
@@ -86,10 +86,7 @@ func TestDispatchReuseDistinctFromDoesNotBypassReadonlyGate(t *testing.T) {
 	old := mustCreateTodo(t, t.Context(), s, "Read-only investigation", "")
 	setStage(s, old.ID, stages.TodoStage{Readonly: true})
 
-	cur, ok := s.todoNow(old.ID)
-	if !ok {
-		t.Fatal("todo missing")
-	}
+	cur := mustNow(t, s, old.ID)
 	task := PlanTask{Title: "Implement the fix", Readonly: false,
 		DistinctFrom: []briefs.TaskDistinctFrom{{TodoID: old.ID, Reason: "read-only vs code changes"}}}
 
@@ -106,13 +103,10 @@ func TestDispatchReuseDistinctFromDoesNotBypassReadonlyGate(t *testing.T) {
 	}
 
 	// A parked historical investigation may be separated with a normal reason even though it remains open.
-	s.todos.mu.Lock()
-	s.todos.todos[old.ID].Supervision = &Supervision{State: todobook.ReviewParked, Reviews: []TaskReview{{Verdict: todobook.ReviewParked}}}
-	s.todos.mu.Unlock()
-	parked, ok := s.todoNow(old.ID)
-	if !ok {
-		t.Fatal("parked todo missing")
-	}
+	bookEditFull(s, old.ID, func(t *todobook.Todo) {
+		t.Supervision = &todobook.Supervision{State: todobook.ReviewParked, Reviews: []todobook.TaskReview{{Verdict: todobook.ReviewParked}}}
+	})
+	parked := mustNow(t, s, old.ID)
 	if err := s.checkMatchedDispatchReuseAt(t.Context(), "conv1", 0, task, parked, false, "", true, false, true, true); err != nil {
 		t.Fatalf("parked historical read-only todo with distinct_from should pass: %v", err)
 	}

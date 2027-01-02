@@ -169,7 +169,8 @@ class CoreSizeTests(unittest.TestCase):
                 self.wait()
 
         fake = FakeArchive()
-        with patch.object(core_size.subprocess, "Popen", return_value=fake), \
+        with patch.object(core_size, "_size_archive_paths", return_value=["server", "sdk/go"]), \
+                patch.object(core_size.subprocess, "Popen", return_value=fake), \
                 patch.object(core_size.subprocess, "run",
                              side_effect=subprocess.CalledProcessError(2, ["tar"])):
             with self.assertRaises(subprocess.CalledProcessError):
@@ -177,6 +178,35 @@ class CoreSizeTests(unittest.TestCase):
         self.assertTrue(fake.killed)
         self.assertTrue(fake.waited)
         self.assertTrue(fake.stdout.closed)
+
+    def test_size_archive_paths_includes_imessage_only_when_present(self):
+        local_vars = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                      "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        env = {key: value for key, value in os.environ.items() if key not in local_vars}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, env, clear=True):
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", directory, "-c", "user.name=Fixture",
+                     "-c", "user.email=fixture@example.com", "-c", "core.hooksPath=/dev/null", *args],
+                    timeout=10,
+                )
+
+            git("init", "-q")
+            (root / "server").mkdir()
+            (root / "server/go.mod").write_text("module example.com/server\n")
+            git("add", "server")
+            git("commit", "-qm", "without imessage")
+            with patch.object(core_size, "ROOT", root):
+                self.assertEqual(core_size._size_archive_paths("HEAD"), ["server", "sdk/go"])
+
+                (root / "extensions/imessage").mkdir(parents=True)
+                (root / "extensions/imessage/go.mod").write_text("module example.com/imessage\n")
+                git("add", "extensions/imessage")
+                git("commit", "-qm", "with imessage")
+                self.assertEqual(core_size._size_archive_paths("HEAD"),
+                                 ["server", "sdk/go", "extensions/imessage"])
 
 
 if __name__ == "__main__":

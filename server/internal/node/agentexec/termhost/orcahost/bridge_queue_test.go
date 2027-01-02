@@ -56,7 +56,7 @@ func (r *ranBridge) advance(d time.Duration) { r.clock.advance(d) }
 func runBridge(t *testing.T, o *orcaisotest.Chats, poll time.Duration) *ranBridge {
 	t.Helper()
 	clock := &testClock{at: time.UnixMilli(1795756224333)}
-	r := runBridgeWithClock(t, &orcart.Client{MetaPath: o.Fake.MetaPath}, &bookBridgeLocal{book: orca.OpenBook("")}, poll, clock)
+	r := runBridgeWithClock(t, &orcart.Client{MetaPath: o.Fake.MetaPath}, (&bookBridgeLocal{book: orca.OpenBook("")}).deps(), poll, clock)
 	t.Cleanup(func() {
 		if bad := o.Fake.Invalid(); len(bad) > 0 {
 			t.Errorf("Orca's schema refused %v", bad)
@@ -66,12 +66,12 @@ func runBridge(t *testing.T, o *orcaisotest.Chats, poll time.Duration) *ranBridg
 }
 
 // runBridgeOn runs one on the Orca behind client with the real wall clock (used by isolated real-Orca tests).
-func runBridgeOn(t *testing.T, client *orcart.Client, local orcahost.BridgeLocal, poll time.Duration) *ranBridge {
+func runBridgeOn(t *testing.T, client *orcart.Client, deps orcahost.BridgeDeps, poll time.Duration) *ranBridge {
 	t.Helper()
-	return runBridgeWithClock(t, client, local, poll, nil)
+	return runBridgeWithClock(t, client, deps, poll, nil)
 }
 
-func runBridgeWithClock(t *testing.T, client *orcart.Client, local orcahost.BridgeLocal, poll time.Duration, clock *testClock) *ranBridge {
+func runBridgeWithClock(t *testing.T, client *orcart.Client, deps orcahost.BridgeDeps, poll time.Duration, clock *testClock) *ranBridge {
 	t.Helper()
 	bridgeEnd, nodeEnd := net.Pipe()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -94,7 +94,7 @@ func runBridgeWithClock(t *testing.T, client *orcart.Client, local orcahost.Brid
 	}
 	nodeDone, bridgeDone := make(chan error, 1), make(chan error, 1)
 	go func() { nodeDone <- r.peer.Serve(ctx, nodeEnd) }()
-	bridge := orcahost.NewBridge(client, bridgeEnd, local, t.Logf)
+	bridge := orcahost.NewBridge(client, bridgeEnd, deps, t.Logf)
 	if clock != nil {
 		orcahost.SetClockForTest(bridge, clock.now)
 	}

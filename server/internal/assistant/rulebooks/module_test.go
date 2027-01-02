@@ -24,16 +24,21 @@ func (modulePorts) Full(*http.Request) bool                 { return true }
 func (modulePorts) Write(http.ResponseWriter, error, error) {}
 func (modulePorts) Report(*http.Request, defect.Defect)     {}
 
-// moduleCallerHost wraps fakeHost and records the identity ToolRead asks OwnerReader with.
+// moduleCallerHost wraps fakeHost and records the identity ToolRead asks ownerReader with.
 type moduleCallerHost struct {
 	fakeHost
 	gotMachine, gotSession string
 	allow                  bool
 }
 
-func (h *moduleCallerHost) OwnerReader(_ context.Context, machine, session string) bool {
-	h.gotMachine, h.gotSession = machine, session
-	return h.allow
+func (h *moduleCallerHost) newComponent() *Component {
+	return New(h,
+		withTestInstalled(func() bool { return h.installed }),
+		withTestOwnerReader(func(_ context.Context, machine, session string) bool {
+			h.gotMachine, h.gotSession = machine, session
+			return h.allow
+		}),
+	)
 }
 
 func newModuleRegistry(c *Component) *seam.Registry {
@@ -49,7 +54,7 @@ func newModuleRegistry(c *Component) *seam.Registry {
 func TestModuleReadPassesCallerIdentity(t *testing.T) {
 	base := platformtest.NewBase(t)
 	h := &moduleCallerHost{fakeHost: fakeHost{FakeBase: base}, allow: false}
-	c := New(h)
+	c := h.newComponent()
 	reg := newModuleRegistry(c)
 	reg.Seal()
 
@@ -87,7 +92,7 @@ func TestModuleReadAnswersTheBook(t *testing.T) {
 	}
 	base.SetStore(store)
 	h := &moduleCallerHost{fakeHost: fakeHost{FakeBase: base, installed: true, rulebooks: []assistantwire.RulebookConfig{book}}, allow: true}
-	c := New(h)
+	c := h.newComponent()
 	reg := newModuleRegistry(c)
 	reg.Seal()
 
@@ -158,7 +163,7 @@ func TestModuleRegistersAndRunsTheViewLoop(t *testing.T) {
 	book := exampleRulebook()
 	book.Materialize = assistantwire.RulebookMaterialize{Enabled: true, MachineID: "box", TargetSlug: "example-view"}
 	h := fakeHost{FakeBase: platformtest.NewBase(t), installed: true, rulebooks: []assistantwire.RulebookConfig{book}}
-	c := New(h)
+	c := New(h, withTestInstalled(func() bool { return h.installed }))
 	rounds := make(chan struct{}, 16)
 	c.UseViewPush(func(context.Context, string, string, bool) {
 		select {

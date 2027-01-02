@@ -47,7 +47,7 @@ func TestAgentSendNewTaskInboxLateClaimRollsBackOnlyNewTask(t *testing.T) {
 					return nil, err
 				}
 				f.agentSent = append(f.agentSent, args)
-				made, ok := s.todos.activeTodo([2]string{"box", "sec00001"})
+				made, ok := s.book().ActiveTodo([2]string{"box", "sec00001"})
 				if !ok || made.ID == other.ID {
 					t.Fatal("send did not exercise a newly created task")
 				}
@@ -65,13 +65,13 @@ func TestAgentSendNewTaskInboxLateClaimRollsBackOnlyNewTask(t *testing.T) {
 			if newID == "" || len(sentToAgent(f)) != 1 || len(f.started()) != 0 || len(f.retires()) != 0 {
 				t.Fatal("late claim retried delivery or changed the running Agent", newID, sentToAgent(f), f.started(), f.retires())
 			}
-			if _, exists := s.todoNow(newID); exists {
+			if _, exists := s.book().Now(newID); exists {
 				t.Fatal("the newly created task survived the conflicting Inbox claim", newID)
 			}
 			if !strings.Contains(text, "newly created task "+newID+" was removed") {
 				t.Fatal("partial success did not explain the rolled-back task", text)
 			}
-			if _, linked := s.todos.activeTodo([2]string{"box", "sec00001"}); linked {
+			if _, linked := s.book().ActiveTodo([2]string{"box", "sec00001"}); linked {
 				t.Fatal("the rolled-back task retained its Agent link")
 			}
 			rows, err := st.ListTodos(t.Context())
@@ -114,11 +114,11 @@ func TestExistingTaskInboxHandoffLateClaimKeepsExistingTask(t *testing.T) {
 	if err == nil || !strings.Contains(text, "do not resend") {
 		t.Fatal("late claim did not report partial delivery", text, err)
 	}
-	got, ok := s.todoNow(todo.ID)
+	got, ok := s.book().Now(todo.ID)
 	if !ok || got.DoneAt != nil || len(got.Agents) != 1 {
 		t.Fatal("late claim removed or closed the pre-existing task", got)
 	}
-	active, ok := s.todos.activeTodo([2]string{todo.Agents[0].MachineID, todo.Agents[0].SessionID})
+	active, ok := s.book().ActiveTodo([2]string{todo.Agents[0].MachineID, todo.Agents[0].SessionID})
 	if !ok || active.ID != todo.ID || len(sentToAgent(f)) != before+1 || len(f.retires()) != 0 {
 		t.Fatal("late claim changed the existing Agent or retried delivery", active)
 	}
@@ -150,7 +150,7 @@ func TestAgentSendNewTaskInboxFailedRollbackNamesRemainingTask(t *testing.T) {
 			return nil, err
 		}
 		f.agentSent = append(f.agentSent, args)
-		made, ok := s.todos.activeTodo([2]string{"box", "sec00001"})
+		made, ok := s.book().ActiveTodo([2]string{"box", "sec00001"})
 		if !ok {
 			t.Fatal("new task is missing before the conflicting claim")
 		}
@@ -166,7 +166,7 @@ func TestAgentSendNewTaskInboxFailedRollbackNamesRemainingTask(t *testing.T) {
 		!strings.Contains(text, "do not resend") {
 		t.Fatal("failed rollback hid the actual remaining task", text, err, newID)
 	}
-	if _, ok := s.todoNow(newID); !ok {
+	if _, ok := s.book().Now(newID); !ok {
 		t.Fatal("failed rollback was reported as a successful removal")
 	}
 	if len(sentToAgent(f)) != 1 || len(f.retires()) != 0 {
@@ -192,10 +192,10 @@ func TestAgentSendNewTaskInboxRejectsExistingClaimBeforeDelivery(t *testing.T) {
 	if err == nil || !strings.Contains(text, "already links to task "+other.ID) || len(sentToAgent(f)) != 0 {
 		t.Fatal("a pre-existing claim was not refused before delivery", text, err, sentToAgent(f))
 	}
-	if _, linked := s.todos.activeTodo([2]string{"box", "sec00001"}); linked {
+	if _, linked := s.book().ActiveTodo([2]string{"box", "sec00001"}); linked {
 		t.Fatal("a refused handoff adopted the Agent")
 	}
-	if got, ok := s.todoNow(other.ID); !ok || got.DoneAt != nil || got.DoneBy == db.DoneByReview {
+	if got, ok := s.book().Now(other.ID); !ok || got.DoneAt != nil || got.DoneBy == db.DoneByReview {
 		t.Fatal("refusing the new task changed the existing claimant")
 	}
 }

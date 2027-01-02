@@ -906,8 +906,8 @@ describe("Toolbar limit overflow parity across secondary scenes", () => {
     const onSelectItem = vi.fn();
     const render = (node: ReactElement) => act(() => root.render(node));
 
-    // 1. Explicit zero on the Files header hides the two capped header actions while the three
-    //    independent tail controls remain visible.
+    // 1. Explicit zero on the Files header hides the two capped header actions while the four
+    //    independent tail controls (including the opt-in remote preview sign-ins shortcut) remain visible.
     const filesRegionId = "core/files.preview-toolbar";
     const filesRegions = withVisibility(buildRegions(filesRegionId, [], "regular", 0), filesRegionId, [
       { id: "core/files.view-mode", visibility: "pinned" },
@@ -915,13 +915,19 @@ describe("Toolbar limit overflow parity across secondary scenes", () => {
       { id: "core/files.preview-port", visibility: "pinned" },
       { id: "core/files.archive-entry-download", visibility: "pinned" },
       { id: "core/files.archive-filter", visibility: "pinned" },
+      { id: "core/files.preview-signins", visibility: "pinned" },
     ], 0);
     render(
       <FilesScene formFactor="regular" regionsById={filesRegions} activeRegionId={filesRegionId}
         focusedItemId={null} showHidden={false} onSelectZone={onSelectZone} onSelectItem={onSelectItem} />,
     );
     expect(host.querySelector('[data-ui-placement="core/files.view-mode"]')).toBeNull();
-    for (const id of ["core/files.preview-port", "core/files.archive-entry-download", "core/files.archive-filter"]) {
+    for (const id of [
+      "core/files.preview-port",
+      "core/files.archive-entry-download",
+      "core/files.archive-filter",
+      "core/files.preview-signins",
+    ]) {
       expect(host.querySelector(`[data-ui-placement="${id}"]`), id).not.toBeNull();
     }
 

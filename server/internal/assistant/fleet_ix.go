@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
@@ -35,6 +36,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/toolcaps"
 )
 
 // The interactions (docs/protocol/protocol.md "Interactions"): the cards the user answers on the phone — a hook's permission, question
@@ -101,12 +103,14 @@ func (s *Service) cardBurstScope(ctx context.Context, ix proto.Interaction) stri
 func (s *Service) noteCardBurstCoalesced(ix proto.Interaction, v cardburst.Verdict, surface string) {
 	s.workEvent(ix.MachineID, ix.SessionID, "card_burst_coalesced", map[string]any{"id": ix.ID, "kind": ix.Kind, "surface": surface, "count": v.Count(), "suppressed": v.Suppressed(), "pattern": v.Label(), "sample": v.Sample()})
 }
+
+// NoteCardBurstTripped records the supervisor notice for a burst verdict (the durable prepared-flow seam).
 func (s *Service) NoteCardBurstTripped(ix proto.Interaction, v cardburst.Verdict) {
-	if !v.JustTripped() {
+	if !v.JustNoticed() {
 		return
 	}
-	s.logf("card burst circuit breaker tripped (%s): %d similar requests (%s)", v.Scope(), v.Count(), v.Label())
-	s.workEvent(ix.MachineID, ix.SessionID, "card_burst_tripped", map[string]any{"id": ix.ID, "kind": ix.Kind, "count": v.Count(), "suppressed": v.Suppressed(), "pattern": v.Label(), "sample": v.Sample(), "cooldown_sec": int(v.CooldownRemaining().Seconds())})
+	s.logf("card burst threshold reached (%s): %d similar requests (%s); merged and routed to the supervisor", v.Scope(), v.Count(), v.Label())
+	s.workEvent(ix.MachineID, ix.SessionID, "card_burst_supervisor_notice", map[string]any{"id": ix.ID, "kind": ix.Kind, "count": v.Count(), "suppressed": v.Suppressed(), "pattern": v.Label(), "sample": v.Sample()})
 }
 
 // holdUnroutedInternalAgentCard keeps a non-six-class Agent card on the apps when no supervisor route can hold it.
@@ -117,7 +121,7 @@ func (s *Service) holdUnroutedInternalAgentCard(ix proto.Interaction, reason str
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if ix.ToolName != cardAskUser && !s.internalAgentReviewExpected(ctx, ix) {
+	if !toolcaps.ForQuestion(ix.ToolName).Ask() && !s.internalAgentReviewExpected(ctx, ix) {
 		return false
 	}
 	src := s.inputCardSource(ix, false)
@@ -563,16 +567,9 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		return proto.Resolution{Dismiss: true}, nil
 	}
 	if !again && restoredHandoff == nil {
-		if burst := s.cardBurstTracker().Observe(s.cardBurstScope(ctx, ix), ix); burst.Tripped() {
-			if res, ok := burst.FailClosedResolution(ix); ok {
-				s.NoteCardBurstTripped(ix, burst)
-				if prepared != nil {
-					prepared.Refused(res)
-				}
-				releaseAdmission()
-				return res, nil
-			}
-		} else if note := burst.CoalesceNote(); note != "" {
+		burst := s.cardBurstTracker().Observe(s.cardBurstScope(ctx, ix), ix)
+		s.NoteCardBurstTripped(ix, burst)
+		if note := burst.CoalesceNote(); note != "" {
 			ix.Reason = strings.TrimSpace(ix.Reason + " " + note)
 		}
 	}
@@ -1012,7 +1009,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	by := cmpOr(endedByOf("", &r), db.EndedBy(ctx))
 	// A manager work card is answered in the manager, not by the stopped agent. Its local dismiss/defer choices remain
 	// valid, but an answer that would send text must be refused before the card is claimed and its answer is retried.
-	if ix, ok := s.pendingIx(id); ok && ix.ToolName == workCardTool && workResolutionSends(ix, r) {
+	if ix, ok := s.pendingIx(id); ok && toolcaps.ForQuestion(ix.ToolName).Work() && workResolutionSends(ix, r) {
 		if sess, found := s.decoratedSession(ix.MachineID, ix.SessionID); found && stoppedAgent(sess) {
 			return &rpc.Error{Code: "agent_stopped", Message: "the agent has stopped and cannot receive this answer"}
 		} else if _, code, broken := s.brokenModelSession(ix.MachineID, ix.SessionID); broken && !(code == proto.TurnErrorModelRoute && workResolutionIsContinue(ix, r)) {
@@ -1027,7 +1024,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		questionSourceFacts = q.sourceFacts
 	}
 	s.questions.mu.Unlock()
-	who := cardbook.NewAnswerer(by, expected.matches).On(approver).Knowing(questionSourceFacts).Standing(authorization != nil).Saving(durableQuestion)
+	who := cardbook.NewAnswerer(by, expected.matches).On(approver).Knowing(questionSourceFacts).Standing(authorization != nil).Saving(func(ix proto.Interaction) bool { return toolcaps.DurableQuestion(string(ix.Kind), ix.ToolName) })
 	if expected != nil {
 		who = who.Supervising(expected.supervisorDecision).Reviewing(expected.handed)
 	}
@@ -1082,7 +1079,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 	told := redacted(ix, r)
 	workCommitted := false
 	local, isLocal := got.Local(ctx)
-	if !isLocal && ix.ToolName == workCardTool && workResolutionSends(ix, r) {
+	if !isLocal && toolcaps.ForQuestion(ix.ToolName).Work() && workResolutionSends(ix, r) {
 		_, err := s.workAnswerCommit(ctx, id, r, func() error {
 			err := s.writeQuestionOutcome(ix, status, by, told)
 			workCommitted = err == nil
@@ -1125,7 +1122,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		}
 	} else if workCommitted {
 		s.fleet.cards.Saved(p, nil)
-	} else if durableQuestion(ix) {
+	} else if toolcaps.DurableQuestion(string(ix.Kind), ix.ToolName) {
 		if err := s.persistQuestion(p, ix, status, told); err != nil {
 			return err
 		}
@@ -1327,7 +1324,7 @@ func (s *Service) pendingIx(id string) (proto.Interaction, bool) {
 func (s *Service) expireLoop(ctx context.Context) {
 	t := time.NewTicker(30 * time.Second)
 	defer t.Stop()
-	_, _ = s.archivedListed(ctx, "", nil, 0) // reads the archive ledger: a stored card of an archived session then ends at the first look
+	_, _ = s.archives().Listed(ctx, "", nil, 0) // reads the archive ledger: a stored card of an archived session then ends at the first look
 	for {
 		select {
 		case <-ctx.Done():
@@ -1340,9 +1337,9 @@ func (s *Service) expireLoop(ctx context.Context) {
 			s.syncPlanInteractions(m) // also converge after a lost rev/status event
 		}
 		s.expireLocalInteractions(time.Now())
-		_, _ = s.archivedListed(ctx, "", nil, 0) // reads the archive ledger when the start could not
-		s.endDepartedCodexQuestions("")          // also after a restart, and after an end that could not be saved
-		s.questionTimeoutTick(time.Now())        // Agents' questions nobody answered in time go on (ask_timeout.go)
+		_, _ = s.archives().Listed(ctx, "", nil, 0) // reads the archive ledger when the start could not
+		s.endDepartedCodexQuestions("")             // also after a restart, and after an end that could not be saved
+		s.questionTimeoutTick(time.Now())           // Agents' questions nobody answered in time go on (ask_timeout.go)
 	}
 }
 

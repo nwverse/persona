@@ -499,7 +499,7 @@ export function stepSelectOption(options: readonly PreviewSelectOption[], from: 
 
 /** What the node says, as JSON. */
 export type PreviewMessage =
-  | { t: "ready"; browser: string; w: number; h: number }
+  | { t: "ready"; browser: string; w: number; h: number; session?: string; tab?: string }
   | { t: "page"; url: string; title: string; loading: boolean; back: boolean; forward: boolean }
   | { t: "external"; url: string }
   | { t: "failed"; url: string; error: string }

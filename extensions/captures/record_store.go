@@ -208,7 +208,7 @@ func (s *hubRecordStore) List(ctx context.Context, scope Scope, filter Filter) (
 	default:
 		collection, order = recordCollectionCaptures, "sort_desc"
 	}
-	rows, err := s.scan(ctx, collection, order, lower, func(capture Capture) bool {
+	rows, err := s.scan(ctx, collection, order, lower, nil, func(capture Capture) bool {
 		return (len(filter.Statuses) == 0 || recordContainsStatus(filter.Statuses, capture.Status)) &&
 			(filter.UpdatedSince.IsZero() || !capture.UpdatedAt.Before(filter.UpdatedSince))
 	}, stop)
@@ -247,7 +247,15 @@ func (s *hubRecordStore) HistoryPage(ctx context.Context, scope Scope, cursor Hi
 		}
 		position = &parsed
 	}
-	rows, err := s.scan(ctx, recordCollectionCaptures, "sort_desc", nil, func(capture Capture) bool {
+	var upper []byte
+	if position != nil {
+		// The hub applies Upper as a strict sort_key < upper bound in both orders. Advance the cursor timestamp by
+		// one nanosecond so the cursor's own sort key (and every same-timestamp row) stays inside the range;
+		// isOlderCapture then applies the ID tie-break and excludes the already-shown row. Rows with a later
+		// timestamp have a larger key and are pushed out of the storage scan entirely.
+		upper = captureSortKey(position.CreatedAt.Add(time.Nanosecond))
+	}
+	rows, err := s.scan(ctx, recordCollectionCaptures, "sort_desc", nil, upper, func(capture Capture) bool {
 		return position == nil || isOlderCapture(capture, *position)
 	}, limit+1)
 	if err != nil {
@@ -341,7 +349,7 @@ func (s *hubRecordStore) work(ctx context.Context, scope Scope, collection strin
 	if limit <= 0 {
 		return nil, nil
 	}
-	return s.scan(ctx, collection, "sort_asc", nil, match, limit)
+	return s.scan(ctx, collection, "sort_asc", nil, nil, match, limit)
 }
 
 func (s *hubRecordStore) SaveClassification(ctx context.Context, scope Scope, id CaptureID, result Classification, notify bool, at time.Time) (bool, error) {
@@ -509,13 +517,13 @@ func (s *hubRecordStore) get(ctx context.Context, collection, key string) (wire.
 func (s *hubRecordStore) scan(
 	ctx context.Context,
 	collection, order string,
-	lower []byte,
+	lower, upper []byte,
 	match func(Capture) bool,
 	stop int,
 ) ([]Capture, error) {
 	var conflict error
 	for range maxScanAttempts {
-		rows, retry, err := s.scanOnce(ctx, collection, order, lower, match, stop)
+		rows, retry, err := s.scanOnce(ctx, collection, order, lower, upper, match, stop)
 		if !retry {
 			return rows, err
 		}
@@ -527,13 +535,16 @@ func (s *hubRecordStore) scan(
 func (s *hubRecordStore) scanOnce(
 	ctx context.Context,
 	collection, order string,
-	lower []byte,
+	lower, upper []byte,
 	match func(Capture) bool,
 	stop int,
 ) ([]Capture, bool, error) {
 	params := wire.RecordsScanParams{Collection: collection, Order: order, Limit: recordScanPage}
 	if lower != nil {
 		params.LowerB64 = base64.StdEncoding.EncodeToString(lower)
+	}
+	if upper != nil {
+		params.UpperB64 = base64.StdEncoding.EncodeToString(upper)
 	}
 	seenCursors := make(map[string]struct{})
 	var rows []Capture

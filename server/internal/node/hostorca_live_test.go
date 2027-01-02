@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,7 +63,7 @@ func TestOrcaLiveReadOnly(t *testing.T) {
 		}
 		if len(procs) > 0 {
 			pid = procs[0]
-			fileID = readClaudeSessionID(filepath.Join(home, ".claude", "sessions", strconv.Itoa(pid)+".json"))
+			fileID = nodeclient.ReadClaudeSessionID(filepath.Join(home, ".claude", "sessions", strconv.Itoa(pid)+".json"))
 		}
 		check := "ok"
 		if a.Agent == "claude" && fileID != id {

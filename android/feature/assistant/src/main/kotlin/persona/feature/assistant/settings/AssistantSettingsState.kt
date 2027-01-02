@@ -981,19 +981,6 @@ internal class AssistantSettingsState(
         return ok
     }
 
-    suspend fun setReadonlyMode(mode: String): Boolean {
-        val config = state.value.config ?: return false
-        val was = config.readonlyMode ?: return false
-        if (was == mode || mode !in AssistantGovernanceBounds.READONLY_MODES) return false
-        return updateGovernanceConfig(
-            requireOwnerMatch = true,
-            optimistic = { it.copy(readonlyMode = mode) },
-            rollback = { it.copy(readonlyMode = was) },
-            update = AssistantConfigUpdate(readonlyMode = mode),
-            verify = { it.readonlyMode == mode },
-        )
-    }
-
     suspend fun setStartRequestedTasks(on: Boolean): Boolean {
         val config = state.value.config ?: return false
         val was = config.startRequestedTasks ?: return false

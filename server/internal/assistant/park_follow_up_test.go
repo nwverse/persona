@@ -103,7 +103,7 @@ func TestExhaustedParkReminderAppearsInBriefingUntilHandled(t *testing.T) {
 		t.Fatal(err)
 	}
 	until := todoNow(s, task.ID).Supervision.Parking().Until
-	_, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		p := v.Parking()
 		p.DueAt, p.DueResends = until.Add(3*time.Hour), maxParkedDueResends
 		return true
@@ -126,12 +126,12 @@ func TestExhaustedParkReminderAppearsInBriefingUntilHandled(t *testing.T) {
 	}
 	p := todoNow(s, task.ID).Supervision.Parking()
 	s.relayDelivered(ctx, "conv1", relay.Message{Tool: relay.SuperviseTool, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{
-		{Todo: task.ID, Kind: supervisequeue.SigParkedDue, Key: parkKey(p)},
+		{Todo: task.ID, Kind: supervisequeue.SigParkedDue, Key: todobook.ParkKey(p)},
 	})})
 	if line := row(); !strings.Contains(line, i18n.T(s.botLang(ctx), "assistant-briefing.park_reminder_delivered")) {
 		t.Fatalf("confirmed delivery must be distinct from handling: %q", line)
 	}
-	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewPending
 		return true
 	}); err != nil {

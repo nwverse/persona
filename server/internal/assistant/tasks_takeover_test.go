@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
 // A handover carries on in the to-do it hands on (#6427): a new agent after the first one stopped works on the same
@@ -18,8 +20,8 @@ import (
 func TestTaskPlanTodoIDSupervisorTakesOverAStoppedAgent(t *testing.T) {
 	e := newThreadEnv(t, nil)
 	e.stoppedAgent01()
-	putTodo(e.s, Todo{ID: "todo_x", Title: "发版", Origin: "c1x1x1", Supervision: &Supervision{Supervisor: "m1"},
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
+	putTodo(e.s, todobook.Todo{ID: "todo_x", Title: "发版", Origin: "c1x1x1", Supervision: &todobook.Supervision{Supervisor: "m1"},
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
 	if _, err := e.s.toolTaskPlan(context.Background(), "m1", reuseArgs(true, "todo_x")); err != nil {
 		t.Fatal(err)
 	}
@@ -35,8 +37,8 @@ func TestTaskPlanTodoIDSupervisorTakesOverAStoppedAgent(t *testing.T) {
 // Plain todo_id still refuses a live Agent; continues explicitly hands it over on the same to-do.
 func TestTakeOverOfAWorkingAgent(t *testing.T) {
 	e := newThreadEnv(t, nil) // agent01 is listed as running
-	putTodo(e.s, Todo{ID: "todo_x", Title: "发版", Origin: "m1", Supervision: &Supervision{Supervisor: "m1"},
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
+	putTodo(e.s, todobook.Todo{ID: "todo_x", Title: "发版", Origin: "m1", Supervision: &todobook.Supervision{Supervisor: "m1"},
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
 	if _, err := e.s.toolTaskPlan(context.Background(), "m1", reuseArgs(true, "todo_x")); err == nil || !strings.Contains(err.Error(), "already working on it") {
 		t.Fatalf("todo_id: %v", err)
 	}
@@ -55,8 +57,8 @@ func TestTakeOverOfAWorkingAgent(t *testing.T) {
 func TestTaskPlanContinuesAnOpenTodoRunsOnIt(t *testing.T) {
 	e := newThreadEnv(t, nil)
 	e.stoppedAgent01()
-	putTodo(e.s, Todo{ID: "todo_x", Title: "发版", Origin: "m1", Supervision: &Supervision{Supervisor: "m1"},
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
+	putTodo(e.s, todobook.Todo{ID: "todo_x", Title: "发版", Origin: "m1", Supervision: &todobook.Supervision{Supervisor: "m1"},
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "agent01"}}})
 	res, err := e.s.toolTaskPlan(context.Background(), "m1", continuesArgs("todo_x"))
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +78,7 @@ func TestContinuationOfAContinuedTodoIsRefused(t *testing.T) {
 	e := newThreadEnv(t, nil)
 	ctx := context.Background()
 	done := time.Now()
-	putTodo(e.s, Todo{ID: "todo_a", Title: "发版", Origin: "m1", DoneAt: &done})
+	putTodo(e.s, todobook.Todo{ID: "todo_a", Title: "发版", Origin: "m1", DoneAt: &done})
 	// A card that waits for Start, planned while todo_a had no successor yet.
 	waiting := continuesArgs("todo_a")
 	waiting = json.RawMessage(strings.Replace(string(waiting), `"readonly":true`, `"readonly":false,"done_when":["PR 合并"]`, 1))
@@ -89,7 +91,7 @@ func TestContinuationOfAContinuedTodoIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	putTodo(e.s, Todo{ID: "todo_b", Title: "接着发版", Origin: "c1x1x1"})
+	putTodo(e.s, todobook.Todo{ID: "todo_b", Title: "接着发版", Origin: "c1x1x1"})
 	if err := e.s.tbriefs.Link(ctx, e.s, brief.ID, "todo_b", "todo_a", "原 Agent 停了"); err != nil {
 		t.Fatal(err)
 	}
@@ -108,8 +110,8 @@ func TestContinuationOfAContinuedTodoIsRefused(t *testing.T) {
 // The duplicate hint looks at a continuation too: the to-do it continues is not its copy, any other like it is.
 func TestPlanDuplicatesLooksAtContinuations(t *testing.T) {
 	e := newThreadEnv(t, nil)
-	putTodo(e.s, Todo{ID: "todo_a", Title: "合并发布 #7240 并补历史", Origin: "m1"})
-	putTodo(e.s, Todo{ID: "todo_c", Title: "合并发布 #7240 补历史数据", Origin: "c1x1x1"})
+	putTodo(e.s, todobook.Todo{ID: "todo_a", Title: "合并发布 #7240 并补历史", Origin: "m1"})
+	putTodo(e.s, todobook.Todo{ID: "todo_c", Title: "合并发布 #7240 补历史数据", Origin: "c1x1x1"})
 	task := PlanTask{Title: "合并发布 #7240 并补历史", Prompt: "接着做", Machine: "box", Cwd: "/code/app", Continues: "todo_a"}
 	got := e.s.planDuplicates(context.Background(), []PlanTask{task}, nil)
 	if !strings.Contains(got, "todo_c") || strings.Contains(got, "todo_a") {

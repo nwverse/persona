@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,7 +23,7 @@ func overviewHub(t *testing.T, publicURL string) (*Service, *fleetDevs, *[]map[s
 	d := newFleetDevs()
 	d.add("server", "srv")
 	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), Devices: d}))
-	s.todos.loaded, s.todos.todos, s.todos.activeBySession = true, map[string]*Todo{}, map[[2]string]string{}
+	seedTodoMap(s, map[string]*todobook.Todo{})
 	return s, d, posts
 }
 
@@ -31,10 +32,10 @@ func addPending(s *Service, id, machine, session, question string) {
 		Kind: proto.IxQuestion, Questions: []proto.Question{{Question: question}}}})
 }
 
-func addActiveTodo(s *Service, td Todo, sessions ...[2]string) {
-	s.todos.todos[td.ID] = &td
+func addActiveTodo(s *Service, td todobook.Todo, sessions ...[2]string) {
+	seedTodoMap(s, map[string]*todobook.Todo{td.ID: &td})
 	for _, x := range sessions {
-		s.todos.activeBySession[x] = td.ID
+		bookSetActiveSession(s, x[0], x[1], td.ID)
 	}
 }
 
@@ -49,7 +50,7 @@ func TestTasksCommandShowsOverviewCard(t *testing.T) {
 				{SessionID: "pane", Cwd: "/code", PaneID: "%1"}})
 			addPending(s, "ixA", "server", "asm", "主对话的问题")
 			addPending(s, "ixB", "server", "pane", "Agent 的问题")
-			addActiveTodo(s, Todo{ID: "todo_1", Title: "手工建的任务"}, [2]string{"server", "s1"}) // Origin ""
+			addActiveTodo(s, todobook.Todo{ID: "todo_1", Title: "手工建的任务"}, [2]string{"server", "s1"}) // Origin ""
 			f := s.hub.(*fakeHub)
 			before := len(sendOnces(f))
 			feishuSay(t, s, f, nil, p2pText("om", cmd, "", ""), "")
@@ -82,7 +83,7 @@ func TestTasksOverviewEmptyAndNoLinks(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	doneAt, _ := time.Parse(time.RFC3339, "2026-11-06T10:00:00Z")
 	s, _, posts := overviewHub(t, "https://hub.example.com")
-	addActiveTodo(s, Todo{ID: "finished", Title: "做完的任务", Origin: "c2", DoneAt: &doneAt}, [2]string{"server", "s9"})
+	addActiveTodo(s, todobook.Todo{ID: "finished", Title: "做完的任务", Origin: "c2", DoneAt: &doneAt}, [2]string{"server", "s9"})
 	feishuSay(t, s, s.hub.(*fakeHub), nil, p2pText("om", "/tasks", "", ""), "")
 	card := (*posts)[0]["card"].(string)
 	for _, want := range []string{"暂时没有等你拍板的事。", "暂时没有在途任务。"} {
@@ -95,7 +96,7 @@ func TestTasksOverviewEmptyAndNoLinks(t *testing.T) {
 	}
 	s2, _, posts2 := overviewHub(t, "")
 	addPending(s2, "ix1", "server", "s1", "要发布吗？")
-	addActiveTodo(s2, Todo{ID: "todo_1", Title: "没有网页版地址的任务"}, [2]string{"server", "s1"})
+	addActiveTodo(s2, todobook.Todo{ID: "todo_1", Title: "没有网页版地址的任务"}, [2]string{"server", "s1"})
 	feishuSay(t, s2, s2.hub.(*fakeHub), nil, p2pText("om", "/tasks", "", ""), "")
 	card = (*posts2)[0]["card"].(string)
 	if strings.Contains(card, "default_url") {
@@ -112,7 +113,7 @@ func TestTasksOverviewPaginatesWithinBudget(t *testing.T) {
 	s, _, posts := overviewHub(t, "https://hub.example.com")
 	for i := 0; i < 25; i++ {
 		id := fmt.Sprintf("todo_%02d", i)
-		addActiveTodo(s, Todo{ID: id, Origin: "conv1", Stage: "review",
+		addActiveTodo(s, todobook.Todo{ID: id, Origin: "conv1", Stage: "review",
 			Title: fmt.Sprintf("第%02d件在途任务标题", i), PRURL: fmt.Sprintf("https://git.example.com/team/repo/pull/%02d", i)},
 			[2]string{"server", id})
 	}
@@ -146,10 +147,10 @@ func TestTasksOverviewListsManualTodos(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	s, d, posts := overviewHub(t, "https://hub.example.com")
 	d.setSessions("server", []proto.Session{{SessionID: "pane", Cwd: "/code", PaneID: "%1"}})
-	s.todos.todos["todo_manual"] = &Todo{ID: "todo_manual", Title: "随手记下的手工任务"}
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_manual": {ID: "todo_manual", Title: "随手记下的手工任务"}})
 	doneAt, _ := time.Parse(time.RFC3339, "2026-11-06T10:00:00Z")
-	s.todos.todos["todo_done"] = &Todo{ID: "todo_done", Title: "做完的手工任务", DoneAt: &doneAt}
-	addActiveTodo(s, Todo{ID: "todo_agent", Title: "Agent 在做的任务"}, [2]string{"server", "pane"})
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_done": {ID: "todo_done", Title: "做完的手工任务", DoneAt: &doneAt}})
+	addActiveTodo(s, todobook.Todo{ID: "todo_agent", Title: "Agent 在做的任务"}, [2]string{"server", "pane"})
 	feishuSay(t, s, s.hub.(*fakeHub), nil, p2pText("om", "/tasks", "", ""), "")
 	card := (*posts)[0]["card"].(string)
 	for _, want := range []string{"随手记下的手工任务", "Agent 在做的任务",
@@ -175,7 +176,7 @@ func TestTasksOverviewDirtyPublicURLHasNoButtons(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	s, _, posts := overviewHub(t, "hub.example.com")
 	addPending(s, "ix1", "server", "pane", "要发布吗？")
-	s.todos.todos["todo_1"] = &Todo{ID: "todo_1", Title: "脏地址的任务"}
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_1": {ID: "todo_1", Title: "脏地址的任务"}})
 	feishuSay(t, s, s.hub.(*fakeHub), nil, p2pText("om", "/tasks", "", ""), "")
 	card := (*posts)[0]["card"].(string)
 	if strings.Contains(card, "default_url") {

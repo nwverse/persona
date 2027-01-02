@@ -96,7 +96,7 @@ func pendingSlotMark(t *testing.T, ctx context.Context, display bool) (*Componen
 	store := refreshCommitStore{database, newRefreshBarrier(), newRefreshBarrier(), newRefreshBarrier()}
 	host.store = store
 	runner := refreshSlotHost{slotHost{host, page.ID}, make(chan struct{}, 3), make(chan struct{}, 3)}
-	service := New(runner)
+	service := runner.newComponent()
 	t.Cleanup(func() { service.cancelPageRefresh(page.ID) })
 	grantStreak(t, service, page.ID)
 	blocked := blockedRefreshStore{store, make(chan struct{}), make(chan struct{})}
@@ -351,7 +351,7 @@ func TestPageSlotAbortCommittedMark(t *testing.T) {
 			if err != nil || current.RefreshAskedAt != nil || current.RefreshDevice != "" || current.RefreshID != "" {
 				t.Fatalf("aborted mark left a pending refresh: %v", err)
 			}
-			if state := New(runner).pageRefreshStatusFor(current, nil, nil, time.Now()); state != "" {
+			if state := runner.newComponent().pageRefreshStatusFor(current, nil, nil, time.Now()); state != "" {
 				t.Fatalf("after restart: %s", state)
 			}
 			if result := mustPage(t, service, page.ID, wire.UIRequest{Action: "persona.refresh"}); result.Toast != "Checking now…" {
@@ -417,7 +417,7 @@ func checkLateRefresh(t *testing.T, restartFirst bool) {
 	}
 	grant()
 	runner := refreshSlotHost{slotHost{host, id}, make(chan struct{}, 2), make(chan struct{}, 2)}
-	service := New(runner)
+	service := runner.newComponent()
 	defer service.cancelPageRefresh(id)
 	store := blockedRefreshStore{database, make(chan struct{}), make(chan struct{})}
 	request := pageRequest{s: service, st: store, device: "old", l: i18n.En, version: 10, loc: time.UTC, now: time.Now()}

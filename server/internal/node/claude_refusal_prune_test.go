@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 // pruneVirtualPrompt is a user row Claude Code writes itself (a summary line, a tool note): no turn starts there.
@@ -134,7 +136,7 @@ func TestAssistantRecoveryResendKeepsRefusedTurnForFallbackModel(t *testing.T) {
 	f.n.mu.Unlock()
 	rec := f.n.failTurn(f.proc(id)).Recovery()
 
-	rctx := withAssistantRecovery(context.Background(), rec, false)
+	rctx := nodeassistant.WithRecovery(context.Background(), rec, false)
 	nextExec := cliExec()
 	nextExec.Model = "fallback-model"
 	if _, err := f.n.admitAssistant(rctx, assistantMessage{id: id, launcher: "claude", text: "continue the request above"}, nextExec); err != nil {

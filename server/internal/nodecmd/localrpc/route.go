@@ -1,4 +1,4 @@
-// Package localrpc authenticates local socket peers and routes hook requests.
+// Package localrpc reads local requests and authenticates socket peers.
 //
 //persona:layer application
 package localrpc
@@ -11,8 +11,6 @@ import (
 	"net"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/hooks"
-	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -59,29 +57,4 @@ func Identify(c net.Conn, req *nodeclient.Request, peerPID func(net.Conn) (int, 
 		}
 	}
 	return peer
-}
-
-type reply struct {
-	Output *any `json:"output,omitempty"`
-	Retry  bool `json:"retry,omitempty"`
-	OK     bool `json:"ok,omitempty"`
-}
-
-// RouteHook keeps external decision receipts out of the live authorization path.
-func RouteHook(ctx context.Context, req nodeclient.Request, live func(context.Context, nodeclient.Request) (any, error), auth *hooks.Authorizer) (reply, bool) {
-	switch req.Kind {
-	case "hook":
-		out, err := live(ctx, req)
-		if errors.Is(err, hooks.ErrDisconnected) {
-			return reply{Retry: true}, true
-		}
-		return reply{Output: &out}, true
-	case "hook.decided":
-		var in hookwire.Input
-		if json.Unmarshal(req.Input, &in) == nil && in.HookEventName == "PermissionRequest" && nodeclient.ValidSessionID(string(in.SessionID)) {
-			auth.Decide(in, time.Now())
-		}
-		return reply{OK: true}, true
-	}
-	return reply{}, false
 }

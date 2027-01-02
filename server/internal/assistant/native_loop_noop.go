@@ -14,7 +14,7 @@ import (
 
 // nativeLoopNoopEvidence projects a supervised task's progress and criteria onto the ledger's rule. An unsupervised
 // task has none: its loop rounds get their receipts.
-func nativeLoopNoopEvidence(t Todo, fire proto.Item, reply string) string {
+func nativeLoopNoopEvidence(t todobook.Todo, fire proto.Item, reply string) string {
 	v := t.Supervision
 	if v == nil {
 		return ""
@@ -26,7 +26,7 @@ func nativeLoopNoopEvidence(t Todo, fire proto.Item, reply string) string {
 	return turns.NativeLoopNoopEvidence(fire, reply, progress, v.Criteria)
 }
 
-func (s *Service) nativeLoopNoopSignal(ctx context.Context, t Todo) (supervisequeue.Signal, bool) {
+func (s *Service) nativeLoopNoopSignal(ctx context.Context, t todobook.Todo) (supervisequeue.Signal, bool) {
 	if t.DoneAt != nil || t.Supervision == nil {
 		return supervisequeue.Signal{}, false
 	}
@@ -36,7 +36,7 @@ func (s *Service) nativeLoopNoopSignal(ctx context.Context, t Todo) (supervisequ
 	}
 	e, ok, _ := s.tasks.turns.Lookup(ctx, t.ID)
 	if !turns.LoopNoopStreakActive(ok, e, t.ReopenedAt, func(machine, session string) bool {
-		return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+		return slices.ContainsFunc(t.Agents, func(a todobook.TodoAgent) bool {
 			return a.Active() && a.MachineID == machine && a.SessionID == session
 		})
 	}) {
@@ -49,31 +49,24 @@ func (s *Service) nativeLoopNoopSignal(ctx context.Context, t Todo) (supervisequ
 	}, true
 }
 
-func (s *Service) signalNativeLoopNoop(ctx context.Context, t Todo) {
+func (s *Service) signalNativeLoopNoop(ctx context.Context, t todobook.Todo) {
 	if g, ok := s.nativeLoopNoopSignal(ctx, t); ok {
 		s.signal(g)
 	}
 }
 
 // A later supervisor decision supersedes the round that was already running.
-func (s *Service) finishNativeLoopPark(ctx context.Context, t Todo, began time.Time) {
+func (s *Service) finishNativeLoopPark(ctx context.Context, t todobook.Todo, began time.Time) {
 	held := t.Supervision.Parking()
 	if held == nil || held.At.After(began) {
 		return
 	}
-	if _, _, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
-		park := cur.Supervision.Parking()
-		return cur.DoneAt == nil && park != nil && park.At.Equal(held.At)
-	}, func(v *Supervision) bool {
-		if p := v.Parking(); p != nil && p.Evidence != nil && p.Evidence.Kind == "watch" {
-			return false
-		}
-		v.Waits, v.State = nil, ""
-		if v.Round > 0 {
-			v.State = todobook.ReviewRework
-		}
-		return true
-	}); err != nil {
+	out, changed, err := s.book().FinishNativeLoopPark(ctx, t.ID, held.At, s.supervisionDB(), s.todoDB() != nil)
+	if err == nil && changed {
+		s.ledgerCommitEffects(ctx, t.ID, out)
+		s.notifyLedgerProgress(out.Progress())
+	}
+	if err != nil {
 		s.logf("task %s: finish a native loop's park: %v", t.ID, err)
 	}
 }
