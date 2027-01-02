@@ -70,7 +70,7 @@ func TestKBSearchTodoCheckToggleAndFailClosed(t *testing.T) {
 		{"WithTodoStateIf false", []Option{WithTodoStateIf(false, func(context.Context, string) int { return memoryapp.TodoStateClosed })}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := NewWithSync(h, reader, tc.opts...).Tool(ctx, "kb_search", []byte(`{"query":"warehouse"}`))
+			out, err := h.componentWithSync(reader, tc.opts...).Tool(ctx, "kb_search", []byte(`{"query":"warehouse"}`))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -91,7 +91,7 @@ func TestKBSearchTodoCheckToggleAndFailClosed(t *testing.T) {
 		{"WithTodoStoreIf true nil", []Option{WithTodoStoreIf(true, nil)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := NewWithSync(h, reader, tc.opts...).Tool(ctx, "kb_search", []byte(`{"query":"warehouse"}`))
+			out, err := h.componentWithSync(reader, tc.opts...).Tool(ctx, "kb_search", []byte(`{"query":"warehouse"}`))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -168,7 +168,7 @@ func TestKBSearchTodoTriStateWithStore(t *testing.T) {
 
 	run := func(opts ...Option) []string {
 		t.Helper()
-		out, err := NewWithSync(h, reader, opts...).Tool(ctx, "kb_search", []byte(`{"query":"warehouse"}`))
+		out, err := h.componentWithSync(reader, opts...).Tool(ctx, "kb_search", []byte(`{"query":"warehouse"}`))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -231,7 +231,7 @@ func TestKBSearchTodoLookupMemoizesWithinCall(t *testing.T) {
 	})
 	lookups := 0
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
-	out, err := NewWithSync(h, reader, WithTodoState(func(_ context.Context, ref string) int {
+	out, err := h.componentWithSync(reader, WithTodoState(func(_ context.Context, ref string) int {
 		lookups++
 		if ref == "todo-shared" {
 			return memoryapp.TodoStateOpen
@@ -299,7 +299,7 @@ func TestKBSearchTodoTriStateProperties(t *testing.T) {
 			}
 			opts = append(opts, WithTodoState(lookup))
 		}
-		matches, _ := NewWithSync(h, reader, opts...).searchRecall(ctx, h.e, "warehouse", "", true)
+		matches, _ := h.componentWithSync(reader, opts...).searchRecall(ctx, h.e, "warehouse", "", true)
 
 		want := true
 		if todoCheck && hasWhen && event == "todo_closed" {

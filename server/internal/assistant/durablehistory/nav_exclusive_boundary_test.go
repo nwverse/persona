@@ -114,7 +114,7 @@ func TestMaybePromptNavigationBackfillExclusiveFloor(t *testing.T) {
 	base.SetStore(st)
 	base.SetDevices(assistantwire.Device{ID: "pc", Online: true, Reachable: true})
 	host := &deltaHost{FakeBase: base, sessions: map[string]proto.Session{}}
-	c := New(host)
+	c := New(host, host.opts()...)
 	const sid = "schedule-edge"
 	if err := st.pageStore.PutConversationPage(t.Context(), db.ConversationPage{
 		MachineID: "pc", SessionID: sid, History: "h1", Revision: 10, ThroughSeq: 10, Tail: true,

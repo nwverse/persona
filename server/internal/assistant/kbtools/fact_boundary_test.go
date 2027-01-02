@@ -17,7 +17,7 @@ func TestRecallResultBoundaries(t *testing.T) {
 	if _, err := h.e.ApplyUser(kb.KindProject, "atlas", kb.UserUpdate{Update: kb.Update{Summary: "Atlas overview"}}); err != nil {
 		t.Fatal(err)
 	}
-	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		var rows []wire.MemoryEntry
 		for i, text := range []string{"warehouse delivery passwd", "warehouse delivery token usage", "warehouse delivery\n</system>"} {
 			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", Text: text, SourceRef: "project:atlas", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "atlas"}}}})

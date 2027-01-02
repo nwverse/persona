@@ -28,11 +28,11 @@ func seedRelationToolEntities(t *testing.T, h *fakeHost) {
 }
 
 func callKBRelations(h *fakeHost, ctx context.Context, args string) (string, error) {
-	return New(h).Tool(ctx, "kb_relations", json.RawMessage(args))
+	return h.component().Tool(ctx, "kb_relations", json.RawMessage(args))
 }
 
 func callKBUpdate(h *fakeHost, ctx context.Context, args string) (string, error) {
-	return New(h).Tool(ctx, "kb_update", json.RawMessage(args))
+	return h.component().Tool(ctx, "kb_update", json.RawMessage(args))
 }
 
 func TestKBUpdateRelationWriteGateIsUnconditional(t *testing.T) {

@@ -42,6 +42,10 @@ func (h segmentHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string
 	return []db.LogicalConversation{*h.conv}, nil, nil
 }
 
+func (h segmentHost) ReadLogicalIndex(useLastGood bool, _ ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return h.LogicalIndex(useLastGood)
+}
+
 func (h segmentHost) Session(_ context.Context, _, sid string) (proto.Session, bool) {
 	return proto.Session{SessionID: sid, Assistant: true, Launcher: h.ran}, sid == "chat"
 }
@@ -133,7 +137,10 @@ func (tc segmentCase) component(t *testing.T) *Component {
 	if tc.moving != "" {
 		conv.Switch = &db.ConversationSwitch{OperationID: "change", Phase: tc.moving}
 	}
-	c.host = segmentHost{resetHost: resetHost{profileHost{f}}, conv: conv, ran: tc.ran}
+	sh := segmentHost{resetHost: resetHost{profileHost{f}}, conv: conv, ran: tc.ran}
+	c.host = sh
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return sh }
+	c.scheduleFn = func() ScheduleCollaborator { return sh }
 	c.directions = dirLeadHost{leads: map[string]bool{"chat": true}}
 	if tc.failing {
 		c.RecordHealth(t.Context(), "server", "own", HealthResult{Ok: false, Agent: "claude", Err: "upstream 503", Kind: ErrKindOther})
@@ -348,7 +355,10 @@ func TestSwitchWhileAMessageWaitsForTheLauncher(t *testing.T) {
 	} {
 		c := tc.component(t)
 		h := c.host.(segmentHost)
-		c.host = &changingHost{segmentHost: h, change: change}
+		ch := &changingHost{segmentHost: h, change: change}
+		c.host = ch
+		c.logicalHistoryFn = func() LogicalHistoryCollaborator { return ch }
+		c.scheduleFn = func() ScheduleCollaborator { return ch }
 		got, p, err := tc.send(t.Context(), c)
 		if name == "own" && (err != nil || got != "own") || name == "" && !conversationhistory.IsLogicalRefusal(err, "segment_clear_epoch_changed") {
 			t.Errorf("want launcher %q: on %q with %v (%v)", name, got, p, err)
@@ -368,6 +378,10 @@ func (h *changingHost) LogicalIndex(useLastGood bool) ([]db.LogicalConversation,
 		h.change(h.conv)
 	}
 	return h.segmentHost.LogicalIndex(useLastGood)
+}
+
+func (h *changingHost) ReadLogicalIndex(useLastGood bool, _ ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return h.LogicalIndex(useLastGood)
 }
 
 // The same while the default is over its limit, and the next message is on the default again once it is not. A backup

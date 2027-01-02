@@ -113,7 +113,7 @@ func (c *Component) modelRoleRoutes() {
 			apierr.Write(w, status, err)
 			return
 		}
-		c.host.ProfileChanged(ctx)
+		c.profileChanged(ctx)
 		c.ProfileEvent(ctx, catalog.state.Active)
 		writeCatalog(w, r)
 	}

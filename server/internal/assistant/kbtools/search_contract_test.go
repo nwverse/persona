@@ -40,7 +40,7 @@ func TestRecallCompletionContract(t *testing.T) {
 		{"guest timeout", WithGuestMemory(guest, "isolated"), factRead{{Err: context.DeadlineExceeded}}, recallTimeout},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := NewWithSync(h, tc.reader)
+			c := h.componentWithSync(tc.reader)
 			hits, status := c.searchRecall(tc.ctx, h.e, "warehouse", "", true)
 			if len(hits) != 0 || status != tc.want {
 				t.Fatalf("got %v status=%v want %v", hits, status, tc.want)
@@ -58,7 +58,7 @@ func TestRecallCompletionContract(t *testing.T) {
 		})
 	}
 	for _, ctx := range []context.Context{guest, WithGuestMemory(guest, "isolated")} {
-		out, err := New(h).Tool(ctx, "kb_search", []byte(`{"query":"warehouse"}`))
+		out, err := h.component().Tool(ctx, "kb_search", []byte(`{"query":"warehouse"}`))
 		if err != nil || strings.Contains(out, "owner marker") || strings.Contains(out, "private.json") {
 			t.Fatalf("guest fell back to owner: %q %v", out, err)
 		}

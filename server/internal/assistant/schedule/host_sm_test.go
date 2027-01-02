@@ -191,7 +191,7 @@ func newServiceOnSM(t testing.TB, f *hubSM, st platform.Store) *Component {
 	l4.HandleCalls(f.call)
 	l4.HandleAppCalls(f.appCall)
 	mh := &modelsHostSM{&modelsHostST{tagsModelHost: &tagsModelHost{&modelsTestHost{base: l4.FakeBase}}, FakeBase: l4.FakeBase, schedule: c}}
-	m := models.New(mh)
+	m := models.New(mh, models.WithSchedule(func() models.ScheduleCollaborator { return mh }))
 	m.SetModelsSecret(secretkey.NewWithFallback(""))
 	m.ModelPickRoutes()
 	m.LastGoodRoutes()

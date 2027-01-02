@@ -262,7 +262,7 @@ func isHistoryTimeoutErr(err error) bool {
 }
 
 func (c *Component) historyMachineKey(machine string) string {
-	aliases := c.host.PhysicalAliases(machine)
+	aliases := c.physicalAliases(machine)
 	if len(aliases) == 0 {
 		return machine
 	}
@@ -639,12 +639,12 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	}
 	defer func() {
 		if handled && err == nil {
-			if gone := s.host.ConversationAvailable(ctx, machine, p.SessionID); gone != nil {
+			if gone := s.conversationAvailable(ctx, machine, p.SessionID); gone != nil {
 				result, err = nil, gone
 			}
 		}
 	}()
-	if err := s.host.ConversationAvailable(ctx, machine, p.SessionID); err != nil {
+	if err := s.conversationAvailable(ctx, machine, p.SessionID); err != nil {
 		return nil, true, err
 	}
 	h, err := st.ConversationHistory(ctx, machine, p.SessionID)
@@ -652,7 +652,7 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 		s.host.Logf("assistant: read durable history: %v", err)
 		return nil, false, nil
 	}
-	if h == nil && !s.host.Eligible(ctx, machine, p.SessionID) {
+	if h == nil && !s.eligible(ctx, machine, p.SessionID) {
 		return nil, false, nil
 	}
 	frozenEnd, frozenCovered := 0, false
@@ -678,7 +678,7 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 			if !frozenCovered && !histguard.HasFrozenSegment(ctx) && p.Before == nil &&
 				h.History != "" && h.TailSeq != nil && *h.TailSeq > 0 &&
 				logread.Covers(h.Coverage, 0, *h.TailSeq) && !s.MachineOffline(ctx, machine) {
-				if listedSession, listedOK := s.host.ListedSession(ctx, machine, p.SessionID); listedOK &&
+				if listedSession, listedOK := s.listedSession(ctx, machine, p.SessionID); listedOK &&
 					(listedSession.Rev > 0 && (h.Revision != listedSession.Rev || s.dirty(searchKey{machine, p.SessionID}))) {
 					res := s.catchUpHistoryDelta(ctx, st, machine, p.SessionID, h)
 					if res.kind == deltaPersisted && res.updated != nil && !res.commitPending {
@@ -709,7 +709,7 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	var c proto.Session
 	var listed bool
 	if h != nil {
-		c, listed = s.host.ListedSession(ctx, machine, p.SessionID)
+		c, listed = s.listedSession(ctx, machine, p.SessionID)
 		if !listed && !reconnecting && s.archivedAgyChanged(ctx, st, h) {
 			return nil, false, nil
 		}
@@ -874,7 +874,7 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 		params["turn_raw_limit"] = transcript.BackgroundRawScanLimit
 	}
 	sourceRevision := int64(0)
-	if current, known := s.host.ListedSession(ctx, machine, p.SessionID); known {
+	if current, known := s.listedSession(ctx, machine, p.SessionID); known {
 		sourceRevision = current.Rev
 	}
 	source, err := s.SharedRead(ctx, machine, params)
@@ -1099,7 +1099,7 @@ func (c *Component) historyMarkDirty(machine, sid string) {
 	if c.history.changes == nil {
 		c.history.changes = map[searchKey]uint64{}
 	}
-	for _, alias := range c.host.PhysicalAliases(machine) {
+	for _, alias := range c.physicalAliases(machine) {
 		c.history.changes[searchKey{alias, sid}]++
 	}
 	c.history.mu.Unlock()
@@ -1382,7 +1382,7 @@ func (s *Component) historyInputPreviews(ctx context.Context, st PageStore, h *d
 		if h.TailSeq == nil || s.MachineOffline(ctx, machine) || s.dirty(searchKey{machine, sid}) {
 			return nil, false
 		}
-		if c, known := s.host.ListedSession(ctx, machine, sid); known {
+		if c, known := s.listedSession(ctx, machine, sid); known {
 			if c.Rev == 0 || h.Revision != c.Rev {
 				return nil, false
 			}
@@ -1434,7 +1434,7 @@ func (s *Component) historyUserInputs(ctx context.Context, st PageStore, h *db.C
 		if s.MachineOffline(ctx, h.MachineID) || s.dirty(searchKey{h.MachineID, h.SessionID}) {
 			return nil, false
 		}
-		if c, known := s.host.ListedSession(ctx, h.MachineID, h.SessionID); known {
+		if c, known := s.listedSession(ctx, h.MachineID, h.SessionID); known {
 			if c.Rev == 0 || h.Revision != c.Rev {
 				return nil, false
 			}
@@ -1703,7 +1703,7 @@ func (c *Component) Remember(ctx context.Context, st PageStore, machine, sid str
 		stop := context.AfterFunc(runCtx, cancelPersist)
 		defer stop()
 	}
-	if err := c.host.ConversationAvailable(persistCtx, machine, sid); err != nil {
+	if err := c.conversationAvailable(persistCtx, machine, sid); err != nil {
 		return err
 	}
 	from := 0
@@ -1940,7 +1940,7 @@ func (s *Component) pruneRemovedWakeMachines(ctx context.Context) ([]assistantwi
 			continue
 		}
 		known[d.ID] = true
-		for _, alias := range s.host.PhysicalAliases(d.ID) {
+		for _, alias := range s.physicalAliases(d.ID) {
 			if alias != "" {
 				known[alias] = true
 			}
@@ -2000,7 +2000,7 @@ func (c *Component) Signal(machine, event string, raw json.RawMessage) {
 	}
 	expanded := make([]searchKey, 0, len(keys))
 	for _, k := range keys {
-		for _, alias := range c.host.PhysicalAliases(k.machine) {
+		for _, alias := range c.physicalAliases(k.machine) {
 			expanded = append(expanded, searchKey{alias, k.session})
 		}
 	}
@@ -2024,7 +2024,7 @@ func (s *Component) Sweep(ctx context.Context, st PageStore) {
 	if s.history.pressure.Holding(s.historyNow()) {
 		return // durable reads keep timing out: the sweep's reads and writes wait (histguard.Pressure)
 	}
-	shadowed := s.host.Shadows(ctx)
+	shadowed := s.shadows(ctx)
 	quiet := quietBudget{reads: quietReadsPerSweep, checks: quietChecksPerSweep}
 	machines, complete := s.pruneRemovedWakeMachines(ctx)
 	if !complete { // the clean-up's list serves the whole round (#40003); without a complete one the sweep reads its own
@@ -2041,11 +2041,11 @@ func (s *Component) Sweep(ctx context.Context, st PageStore) {
 		if s.historyMachineBackedOff(machineKey, s.historyNow()) {
 			continue
 		}
-		list, known := s.host.ListedSessions(ctx, machine.ID)
+		list, known := s.listedSessions(ctx, machine.ID)
 		if !known {
 			continue
 		}
-		aliases := strings.Join(s.host.PhysicalAliases(machine.ID), "\x00")
+		aliases := strings.Join(s.physicalAliases(machine.ID), "\x00")
 		start := s.historySweepStart(machineKey, len(list))
 		periodicProbes, sourceSyncs := 0, 0
 		firstDeferred, stoppedAt := -1, -1
@@ -2162,7 +2162,7 @@ func (s *Component) sweepConversationWithBudget(ctx context.Context, st PageStor
 		return "", historySyncOutcome{}, nil
 	}
 	source := machine
-	root, lookupErr := s.host.LogicalConversation(ctx, source, c.SessionID)
+	root, lookupErr := s.logicalConversation(ctx, source, c.SessionID)
 	if errors.Is(lookupErr, db.ErrConversationDeleted) {
 		s.historyNoteLook(listed, historyLook{aliases: aliases, deleted: true}, c)
 		return "", historySyncOutcome{}, nil
@@ -2174,7 +2174,7 @@ func (s *Component) sweepConversationWithBudget(ctx context.Context, st PageStor
 		matches := 0
 		var matched logwire.Segment
 		for _, seg := range root.Segments {
-			if seg.SessionID == c.SessionID && s.host.SameMachine(seg.MachineID, source) {
+			if seg.SessionID == c.SessionID && s.sameMachine(seg.MachineID, source) {
 				source = seg.MachineID
 				matched = seg
 				matches++
@@ -2433,7 +2433,7 @@ func (s *Component) syncWithBudget(ctx context.Context, st PageStore, machine st
 			s.Wake()
 			return outcome, nil
 		}
-		if err := s.host.ConversationAvailable(ctx, machine, c.SessionID); err != nil {
+		if err := s.conversationAvailable(ctx, machine, c.SessionID); err != nil {
 			return outcome, err
 		}
 		h, err := st.ConversationHistory(ctx, machine, c.SessionID)
@@ -2525,7 +2525,7 @@ func (s *Component) syncWithBudget(ctx context.Context, st PageStore, machine st
 		if page.CommittedToSeq != nil {
 			logicalEnd = max(after, commitThrough)
 		}
-		if err := s.host.ObserveLogical(ctx, machine, c.SessionID, prevHistory, page.History, logicalEnd, c.Rev); err != nil {
+		if err := s.observeLogical(ctx, machine, c.SessionID, prevHistory, page.History, logicalEnd, c.Rev); err != nil {
 			return outcome, err
 		}
 		s.notifyAfterHistorySync(ctx, st, machine, c)

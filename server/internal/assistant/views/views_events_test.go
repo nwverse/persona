@@ -47,7 +47,7 @@ func TestViewNotificationsCoalesceLatestVersion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) { // the second ViewChanged gathers changes for passes on the bubble's clock
 		f := newFakeHub().withMachine()
 		hub := &viewEventHub{fakeHub: f, store: &fakeViewsStore{}, views: make(chan wire.AssistantView, 4)}
-		s := New(hub)
+		s := New(hub, WithConversationDelivery(nil, hub.ConversationEvent, nil, nil))
 		for _, version := range []int64{1, 3, 2} {
 			s.ViewChanged(wire.AssistantView{ID: "view_example", Conversation: "conversation-a", Version: version})
 		}

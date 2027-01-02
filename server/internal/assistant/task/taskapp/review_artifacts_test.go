@@ -376,27 +376,38 @@ func TestCleanCriterionReportsNormalizationAndErrors(t *testing.T) {
 }
 
 // TestCleanCriterionArtifactsPRBindLocator pins the criterion artifact index wrapped around
-// PR binder failures (the binder owns observed-head facts and its "head_oid required" message).
+// PR binder failures (such as a non-PR URL) and strips caller-forged version_unverified.
 func TestCleanCriterionArtifactsPRBindLocator(t *testing.T) {
 	linkedTrue := func(wireids.MachineID) bool { return true }
-	headless := errors.New("head_oid required when no PR head has been observed")
+	badPR := errors.New(`artifacts: pull-request URL required`)
 	_, err := CleanCriterionArtifactsWithBase(
-		[]assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/o/r/pull/1"}},
-		"", "", func(*assistantwire.CriterionArtifact) error { return headless }, linkedTrue,
+		[]assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://example.com/not-a-pr"}},
+		"", "", func(*assistantwire.CriterionArtifact) error { return badPR }, linkedTrue,
 	)
-	if err == nil || !strings.Contains(err.Error(), "artifacts[0] (pr): head_oid required") {
+	if err == nil || !strings.Contains(err.Error(), "artifacts[0] (pr): artifacts: pull-request URL required") {
 		t.Fatalf("expected located PR bind error, got %v", err)
 	}
 
-	// Normal control: the binder fills an observed head and cleaning preserves it.
+	// Normal control: the binder fills an observed head and cleaning strips forged version_unverified.
 	got, err := CleanCriterionArtifactsWithBase(
-		[]assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/o/r/pull/1"}},
+		[]assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/o/r/pull/1", VersionUnverified: true}},
 		"", "", func(a *assistantwire.CriterionArtifact) error {
+			if a.VersionUnverified {
+				t.Error("caller-forged version_unverified was not stripped before bindPR")
+			}
 			a.HeadOid = "0123456789abcdef0123456789abcdef01234567"
 			return nil
 		}, linkedTrue,
 	)
-	if err != nil || len(got) != 1 || got[0].HeadOid != "0123456789abcdef0123456789abcdef01234567" {
+	if err != nil || len(got) != 1 || got[0].HeadOid != "0123456789abcdef0123456789abcdef01234567" || got[0].VersionUnverified {
 		t.Fatalf("observed head should be preserved: %+v, %v", got, err)
+	}
+
+	// FormatArtifactWarnings deduplicates and AppendArtifactWarnings skips errors.
+	if got := FormatArtifactWarnings([]string{"warn one", " warn one ", "warn two", ""}); got != " Note: warn one warn two" {
+		t.Fatalf("FormatArtifactWarnings = %q", got)
+	}
+	if got := AppendArtifactWarnings("ok", errors.New("boom"), []string{"warn"}); got != "ok" {
+		t.Fatalf("AppendArtifactWarnings on error = %q", got)
 	}
 }

@@ -35,7 +35,7 @@ func TestResolveHandoffProjectForWorker(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, required := ResolveHandoffProject(ctx, h, cmp.Or(tc.todo, tc.task), "server", tc.dir, func(context.Context) string { return tc.leader })
+			got, required := h.component().ResolveHandoffProject(ctx, cmp.Or(tc.todo, tc.task), "server", tc.dir, func(context.Context) string { return tc.leader })
 			if got != tc.want || required != (tc.leader != "" && tc.task == "" && tc.todo == "" && tc.dir == "") {
 				t.Fatalf("got %q (inherited %t), want %q", got, required, tc.want)
 			}

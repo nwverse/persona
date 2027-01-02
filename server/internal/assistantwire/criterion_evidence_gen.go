@@ -59,18 +59,21 @@ func (v CriterionObservedState) Valid() bool {
 }
 
 type CriterionArtifact struct {
-	Kind           CriterionArtifactKind  `json:"kind"`
-	URL            string                 `json:"url,omitempty"`
-	Path           string                 `json:"path,omitempty"`
-	MachineID      wireids.MachineID      `json:"machine_id,omitempty"`
-	Label          string                 `json:"label,omitempty"`
-	HeadOid        string                 `json:"head_oid,omitempty"`
-	Build          string                 `json:"build,omitempty"`
-	CurrentBuild   string                 `json:"current_build,omitempty"`
-	Stale          bool                   `json:"stale,omitempty"`
-	CurrentHeadOid string                 `json:"current_head_oid,omitempty"`
-	ObservedState  CriterionObservedState `json:"observed_state,omitempty"`
-	ObservedAt     string                 `json:"observed_at,omitempty"`
+	Kind      CriterionArtifactKind `json:"kind"`
+	URL       string                `json:"url,omitempty"`
+	Path      string                `json:"path,omitempty"`
+	MachineID wireids.MachineID     `json:"machine_id,omitempty"`
+	Label     string                `json:"label,omitempty"`
+	HeadOid   string                `json:"head_oid,omitempty"`
+	// Server-set when a PR artifact had no valid or observed head_oid; unverified artifacts are never treated as
+	// verified or merged proof.
+	VersionUnverified bool                   `json:"version_unverified,omitempty"`
+	Build             string                 `json:"build,omitempty"`
+	CurrentBuild      string                 `json:"current_build,omitempty"`
+	Stale             bool                   `json:"stale,omitempty"`
+	CurrentHeadOid    string                 `json:"current_head_oid,omitempty"`
+	ObservedState     CriterionObservedState `json:"observed_state,omitempty"`
+	ObservedAt        string                 `json:"observed_at,omitempty"`
 	// When the observer last detected a different head or build; unchanged successful reads retain it.
 	VersionChangedAt string `json:"version_changed_at,omitempty"`
 }

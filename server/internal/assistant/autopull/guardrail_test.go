@@ -46,7 +46,7 @@ func TestCheckTaskGuardrailAndExhaustion(t *testing.T) {
 	if err := h.store.PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: "economy"}); err != nil {
 		t.Fatal(err)
 	}
-	mc := models.New(h)
+	mc := models.New(h, models.WithLogicalHistory(nil, func() models.DeviceLayer { return h.layer }))
 	now := time.Now()
 	snap := NewQuotaSnapshot(now, nil)
 	if blocked, detail := snap.CheckTask(ctx, mc, "box", "claude", "", "", "", models.ModelPick{}, ""); !blocked || detail == nil || detail.Launcher != "claude" {

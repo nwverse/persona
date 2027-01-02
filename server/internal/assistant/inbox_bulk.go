@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -75,6 +76,14 @@ func (s *Service) setInboxBulkTodos(ctx context.Context, action string, targets 
 	out := inboxBulkResult{Changed: res.Changed, Unchanged: res.Unchanged, Failed: res.Failed, Skipped: make([]inboxBulkSkip, len(res.Skipped))}
 	for i, sk := range res.Skipped {
 		out.Skipped[i] = inboxBulkSkip{ID: sk.ID, Reason: sk.Reason}
+	}
+	return out
+}
+
+func linkFileResult(in inboxlink.FileResult) inboxBulkResult {
+	out := inboxBulkResult{Changed: in.Changed(), Unchanged: in.Unchanged(), Failed: in.Failed(), Skipped: make([]inboxBulkSkip, len(in.Skipped()))}
+	for i, sk := range in.Skipped() {
+		out.Skipped[i] = inboxBulkSkip{ID: sk.ID(), Reason: sk.Reason()}
 	}
 	return out
 }
@@ -161,17 +170,11 @@ func (s *Service) SyncInboxTaskLink(ctx context.Context, item assistantwire.Exte
 	if s.inboxReady(ctx) != nil {
 		return
 	}
-	w, notify := s.inboxLinks().Rebind(string(item), string(clearTask), string(setTask), time.Now())
-	if w != nil {
-		s.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its task link update")
-	} else if len(notify) > 0 {
+	notify, forward := s.inboxLinkBridge().SyncLink(ctx, string(item), string(clearTask), string(setTask))
+	if len(notify) > 0 {
 		s.inboxChanged(ctx, notify)
 	}
-	// A manual binding can match an older unforwarded event whose PR/task link did
-	// not exist when its collection round ran. Run the idempotent forward pass now
-	// instead of waiting for the next inbox collection (#26188). The forward ledger
-	// makes the extra pass safe; a clear only removes a binding and needs no forward.
-	if setTask != "" && s.inboxTodoForwardOn(ctx) {
+	if forward {
 		s.forwardInboxSoon(ctx)
 	}
 }

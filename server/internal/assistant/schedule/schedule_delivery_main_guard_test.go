@@ -115,7 +115,8 @@ func TestTaskDeliveryForConversationSuppressesMainSessionAtSource(t *testing.T) 
 		MachineID: "server", SessionID: "topic-1", Delivery: testFeishuThreadAnchor(),
 	}
 
-	c := New(&deliveryGuardTestHost{main: "main-chat", known: true})
+	hKnown := &deliveryGuardTestHost{main: "main-chat", known: true}
+	c := New(hKnown, WithSettingsQueries(nil, hKnown.KnownMain, nil, nil, nil))
 	c.sched.Loaded = true
 	c.sched.Tasks = []Task{mainTask, topicTask}
 
@@ -149,7 +150,8 @@ func TestTaskDeliveryForConversationSuppressesMainSessionAtSource(t *testing.T) 
 
 	// When the main conversation cannot be identified, the conservative mayBeMain predicate
 	// fails closed for every session (the same rule isolateScheduledConversation uses).
-	cUnknown := New(&deliveryGuardTestHost{main: "", known: false})
+	hUnknown := &deliveryGuardTestHost{main: "", known: false}
+	cUnknown := New(hUnknown, WithSettingsQueries(nil, hUnknown.KnownMain, nil, nil, nil))
 	cUnknown.sched.Loaded = true
 	cUnknown.sched.Tasks = []Task{topicTask}
 	if label, delivery := cUnknown.TaskDeliveryForConversation(context.Background(), "server", "topic-1"); label != "" || delivery != nil {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
@@ -275,29 +274,35 @@ func PendingSince(before, after string, since *time.Time, now time.Time) *time.T
 	return since
 }
 
-// RestatedDecisionError checks a needs_user review against an earlier "You decide" owner response.
+// DecideYourselfAnchor returns the timestamp anchoring a "You decide" review round
+// (ownerResponseAt when present, otherwise reviewAt).
+func DecideYourselfAnchor(ownerResponseAt, reviewAt time.Time) time.Time {
+	if !ownerResponseAt.IsZero() {
+		return ownerResponseAt
+	}
+	return reviewAt
+}
+
+// RestatedDecisionError checks a needs_user review against an earlier "You decide" owner response in the same round.
+// Within the same round, any reversible decision is refused regardless of wording; irreversible, externally visible,
+// or spending decisions (newNeverDefault) remain allowed only as a plain two-option approval.
 func RestatedDecisionError(
-	verdict, prevVerdict, prevOwnerResponse, prevWhyOwner, prevHead, prevReason, headline, reason, decisionElse string,
-	neverDefault bool,
+	verdict, prevVerdict, prevOwnerResponse, whyOwner, decisionElse string,
+	sameRound, newNeverDefault bool,
 	optionCount int,
 ) error {
-	if verdict != reviewNeedsUserState || prevVerdict != reviewNeedsUserState || prevOwnerResponse != "decide_yourself" {
+	if verdict != reviewNeedsUserState || prevVerdict != reviewNeedsUserState || prevOwnerResponse != "decide_yourself" || !sameRound {
 		return nil
 	}
-	if neverDefault {
+	if newNeverDefault {
 		if optionCount != 2 {
-			return fmt.Errorf("the user answered this decision \"You decide\", and it cannot be taken for them (%s): restate it as a "+
-				"plain approval with exactly two options (go ahead, or not), each leads_to spelling out the consequence", prevWhyOwner)
+			return fmt.Errorf("the user answered \"You decide\" in this round, and this decision cannot be taken for them (%s): restate it as a "+
+				"plain approval with exactly two options (go ahead, or not), each leads_to spelling out the consequence", whyOwner)
 		}
 		return nil
 	}
-	sameQuestion := (headline != "" && prevHead != "" && strings.EqualFold(headline, prevHead)) ||
-		(reason != "" && prevReason != "" && strings.EqualFold(reason, prevReason))
-	if sameQuestion {
-		return errors.New("the user answered this decision \"You decide\": don't ask them the same thing again. Decide it, tell the " +
-			"task's agent (agent_send) and say in a line what you assumed. " + decisionElse)
-	}
-	return nil
+	return errors.New("the user already answered \"You decide\" in this round: do not ask another reversible decision. Decide it yourself, tell the " +
+		"task's agent (agent_send) and say in a line what you assumed. " + decisionElse)
 }
 
 // WithdrawNeedsUserError validates task_review withdraw_needs_user authorization and task state.

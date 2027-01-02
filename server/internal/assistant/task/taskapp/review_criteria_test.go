@@ -205,4 +205,7 @@ func TestAllCriteriaEvidenced(t *testing.T) {
 	if AllCriteriaEvidenced([]db.TodoCriterion{{State: "pending"}}) {
 		t.Fatal("pending -> false")
 	}
+	if !AllCriteriaEvidenced([]db.TodoCriterion{{State: "met", Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: "https://github.com/o/r/pull/1", VersionUnverified: true}}}}) {
+		t.Fatal("a met criterion must not reopen a finished task because its PR version is unverified")
+	}
 }

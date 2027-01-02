@@ -186,7 +186,7 @@ func TestScopeEnforcementOnSearchListGet(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	comp := NewWithSync(h, fakeSyncWarnings{})
+	comp := h.componentWithSync(fakeSyncWarnings{})
 	scope := NewScope([]string{"alpha"}, []string{"release-faq"}, []string{"oncall-public"})
 	ctx := WithScope(context.Background(), scope)
 
@@ -366,7 +366,7 @@ func TestScopeAllowlistStripsProvenanceExtraMetaLogSourcesAndHiddenChildCount(t 
 		t.Fatal(err)
 	}
 
-	comp := New(h)
+	comp := h.component()
 	ctx := WithScope(context.Background(), NewScope([]string{"alpha", "kid"}, nil, nil))
 
 	// Check kb_get across every section.
@@ -444,7 +444,7 @@ func TestScopeSearchConcurrentWithOwnerNoRace(t *testing.T) {
 	if err := st.PutSummary(kb.KindProject, "alpha", "alpha shared cache needle\n"); err != nil {
 		t.Fatal(err)
 	}
-	comp := New(h)
+	comp := h.component()
 	guestCtx := WithScope(context.Background(), NewScope([]string{"alpha"}, nil, nil))
 	start := make(chan struct{})
 	var wg sync.WaitGroup

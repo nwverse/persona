@@ -585,7 +585,7 @@ func (c *Component) ModelConfigRoutes() {
 		superviseChanged := false
 		defer func() {
 			if superviseChanged {
-				c.host.ProfileChanged(ctx)
+				c.profileChanged(ctx)
 				state, _ := c.ReadModelProfileState(ctx)
 				c.ProfileEvent(ctx, state.Active)
 			}
@@ -710,7 +710,7 @@ func (c *Component) ModelConfigRoutes() {
 			return
 		}
 		if id == PurposeReviewPlan {
-			c.host.ProfileChanged(ctx)
+			c.profileChanged(ctx)
 		}
 		superviseChanged = id == PurposeSupervise
 		// Read the saved settings with a memo created after the write.

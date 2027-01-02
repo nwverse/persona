@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/startops/startopstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -43,12 +43,12 @@ const (
 	codeReceiptTempFail = "start_receipt_unavailable"
 )
 
-// Store is the durable backing store for conversation-start receipts (*db.DB implements it directly).
+// Store is the durable backing store for conversation-start receipts (*startopstore.Store implements it directly).
 type Store interface {
-	BeginAssistantStartOp(ctx context.Context, op db.AssistantStartOp) (*db.AssistantStartOp, bool, error)
-	AssistantStartOp(ctx context.Context, opID proto.StartOpID) (*db.AssistantStartOp, error)
+	BeginAssistantStartOp(ctx context.Context, op startopstore.AssistantStartOp) (*startopstore.AssistantStartOp, bool, error)
+	AssistantStartOp(ctx context.Context, opID proto.StartOpID) (*startopstore.AssistantStartOp, error)
 	BindAssistantStartTarget(ctx context.Context, opID proto.StartOpID, machine wireids.MachineID) (bool, error)
-	FinishAssistantStartOp(ctx context.Context, opID proto.StartOpID, state db.AssistantStartOpState, result []byte) (bool, error)
+	FinishAssistantStartOp(ctx context.Context, opID proto.StartOpID, state startopstore.AssistantStartOpState, result []byte) (bool, error)
 	ReconcileAssistantStartOp(ctx context.Context, opID proto.StartOpID, machine wireids.MachineID, result []byte) (bool, error)
 	ForgetAssistantStartOp(ctx context.Context, opID proto.StartOpID) error
 	DeleteExpiredAssistantStartOp(ctx context.Context, opID proto.StartOpID, before time.Time) (bool, error)
@@ -56,9 +56,10 @@ type Store interface {
 	CleanupAssistantStartOps(ctx context.Context, before time.Time) error
 }
 
-// StoreOf extracts a durable Store from any store value (such as *db.DB), returning nil when absent.
+// StoreOf extracts a durable Store from any store value (such as *startopstore.Store,
+// *repositorystore.Store, *db.DB, or a custom fake), returning nil when absent.
 func StoreOf(st any) Store {
-	s, _ := st.(Store)
+	s, _ := startopstore.Resolve[Store](st)
 	return s
 }
 
@@ -288,8 +289,8 @@ func (d *Deduper) Cleanup(ctx context.Context, st Store) {
 
 // MayStillFinish reports whether op was marked unknown by RecoverAssistantStartOps recently enough that a previous
 // manager slot draining behind the hub edge may still write its final outcome.
-func (d *Deduper) MayStillFinish(op *db.AssistantStartOp, now time.Time) bool {
-	if op == nil || op.State != db.AssistantStartOpUnknown || len(op.Result) > 0 || op.RecoveredAt.IsZero() {
+func (d *Deduper) MayStillFinish(op *startopstore.AssistantStartOp, now time.Time) bool {
+	if op == nil || op.State != startopstore.AssistantStartOpUnknown || len(op.Result) > 0 || op.RecoveredAt.IsZero() {
 		return false
 	}
 	return now.Sub(op.RecoveredAt) < d.lateFinishGrace()
@@ -452,7 +453,7 @@ func (d *Deduper) do(
 			if !settled {
 				if claimed {
 					pctx, pcancel := context.WithTimeout(context.Background(), DefaultPersistTimeout)
-					if _, err := st.FinishAssistantStartOp(pctx, opID, db.AssistantStartOpUnknown, nil); err != nil {
+					if _, err := st.FinishAssistantStartOp(pctx, opID, startopstore.AssistantStartOpUnknown, nil); err != nil {
 						d.logf("finalize abandoned assistant start receipt %s: %v", opID, err)
 					}
 					pcancel()
@@ -511,7 +512,7 @@ func (d *Deduper) coordinate(
 		if ctx.Err() != nil {
 			return inDoubtOutcome(lang, assistantwire.CodeAssistantInDoubt)
 		}
-		stored, claimed, err := st.BeginAssistantStartOp(ctx, db.AssistantStartOp{
+		stored, claimed, err := st.BeginAssistantStartOp(ctx, startopstore.AssistantStartOp{
 			OpID:   opID,
 			Caller: caller,
 			Digest: digest,
@@ -561,8 +562,8 @@ func (d *Deduper) coordinate(
 	return receiptUnavailableOutcome(lang, errors.New("operation claim contended"))
 }
 
-func (d *Deduper) isExpired(op *db.AssistantStartOp) bool {
-	if op == nil || op.State == db.AssistantStartOpPending || op.CreatedAt.IsZero() {
+func (d *Deduper) isExpired(op *startopstore.AssistantStartOp) bool {
+	if op == nil || op.State == startopstore.AssistantStartOpPending || op.CreatedAt.IsZero() {
 		return false
 	}
 	return !d.now().Before(op.CreatedAt.UTC().Add(d.retention()))
@@ -571,7 +572,7 @@ func (d *Deduper) isExpired(op *db.AssistantStartOp) bool {
 // persist reports whether the caller can return its own outcome. A lost or
 // uncertain write needs a read of the durable receipt, never a second send.
 func (d *Deduper) persist(ctx context.Context, st Store, id proto.StartOpID, out Outcome) bool {
-	state := db.AssistantStartOpUnknown
+	state := startopstore.AssistantStartOpUnknown
 	switch out.disposition {
 	case dispositionRetryable:
 		if err := st.ForgetAssistantStartOp(ctx, id); err != nil {
@@ -579,17 +580,17 @@ func (d *Deduper) persist(ctx context.Context, st Store, id proto.StartOpID, out
 		}
 		return true
 	case dispositionDone:
-		state = db.AssistantStartOpDone
+		state = startopstore.AssistantStartOpDone
 	case dispositionFailed:
-		state = db.AssistantStartOpFailed
+		state = startopstore.AssistantStartOpFailed
 	}
 	var raw []byte
-	if state != db.AssistantStartOpUnknown || len(out.body) > 0 && out.status >= 200 && out.status <= 599 {
+	if state != startopstore.AssistantStartOpUnknown || len(out.body) > 0 && out.status >= 200 && out.status <= 599 {
 		var err error
 		raw, err = json.Marshal(storedResult{Status: out.status, Body: out.body})
 		if err != nil {
 			d.logf("marshal assistant start receipt %s: %v", id, err)
-			_, _ = st.FinishAssistantStartOp(ctx, id, db.AssistantStartOpUnknown, nil)
+			_, _ = st.FinishAssistantStartOp(ctx, id, startopstore.AssistantStartOpUnknown, nil)
 			return false
 		}
 	}
@@ -619,7 +620,7 @@ func (d *Deduper) resolveExisting(
 	opID proto.StartOpID,
 	caller string,
 	digest string,
-	op *db.AssistantStartOp,
+	op *startopstore.AssistantStartOp,
 	reconcile reconcileFunc,
 ) (Outcome, bool) {
 	started := time.Now()
@@ -637,15 +638,15 @@ func (d *Deduper) resolveExisting(
 			return conflictOutcome(lang), false
 		}
 		switch op.State {
-		case db.AssistantStartOpDone:
+		case startopstore.AssistantStartOpDone:
 			return decodeStoredOutcome(lang, op.Result, dispositionDone), false
-		case db.AssistantStartOpFailed:
+		case startopstore.AssistantStartOpFailed:
 			return decodeStoredOutcome(lang, op.Result, dispositionFailed), false
-		case db.AssistantStartOpUnknown:
+		case startopstore.AssistantStartOpUnknown:
 			if !d.MayStillFinish(op, d.now()) {
 				return d.resolveUnknown(ctx, st, lang, opID, op, reconcile), false
 			}
-		case db.AssistantStartOpPending:
+		case startopstore.AssistantStartOpPending:
 			// Wait for the owning slot to finish or forget the receipt.
 		default:
 			return inDoubtOutcome(lang, codeSendInDoubt), false
@@ -681,7 +682,7 @@ func (d *Deduper) resolveExisting(
 	}
 }
 
-func (d *Deduper) resolveUnknown(ctx context.Context, st Store, lang i18n.Lang, id proto.StartOpID, op *db.AssistantStartOp, reconcile reconcileFunc) Outcome {
+func (d *Deduper) resolveUnknown(ctx context.Context, st Store, lang i18n.Lang, id proto.StartOpID, op *startopstore.AssistantStartOp, reconcile reconcileFunc) Outcome {
 	fallback := func() Outcome {
 		if len(op.Result) > 0 {
 			return decodeStoredOutcome(lang, op.Result, dispositionUnknown)

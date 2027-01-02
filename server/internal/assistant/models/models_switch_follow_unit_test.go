@@ -41,6 +41,12 @@ func (h *multiStageFollowHost) StoreInstalled() bool                    { return
 func (h *multiStageFollowHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
 	return h.logical, h.byKey, nil
 }
+func (h *multiStageFollowHost) ReadLogicalIndex(useLastGood bool, _ ...bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	return h.LogicalIndex(useLastGood)
+}
+func (h *multiStageFollowHost) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
+	return nil
+}
 func (h *multiStageFollowHost) LogicalUpdatePick(ctx context.Context, sid string, change func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
 	for i := range h.logical {
 		c := &h.logical[i]
@@ -122,6 +128,7 @@ func TestConversationPicksAndPlanFollowMultiStageAndRuntime(t *testing.T) {
 	})
 	c.host = h
 	c.policy = h
+	c.logicalHistoryFn = func() LogicalHistoryCollaborator { return h }
 	ctx := t.Context()
 
 	// Seed an external-adapter pick alongside the multi-stage conversation.

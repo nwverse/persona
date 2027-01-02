@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/readmodel"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -83,7 +84,7 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 	for _, row := range rows {
 		list = append(list, listedTodo{Todo: formatOwnedTodo(row.Todo()), hasChildren: row.HasChildren()})
 	}
-	records.ExtraSteps(list, func(t listedTodo) string { return t.PartOf }, func(t listedTodo) string { return t.ID }, func(t *listedTodo) { t.hasChildren = true })
+	records.ExtraSteps(list, func(t *listedTodo) string { return t.PartOf }, func(t *listedTodo) string { return t.ID }, func(t *listedTodo) { t.hasChildren = true })
 	return s.hydrateTodoReadRows(ctx, list, briefs, resultReports, true, ids, loc)
 }
 
@@ -96,7 +97,7 @@ func fillHistoricalTodo(r *listedTodo, t *todobook.Todo) bool {
 	if b := t.Historical.Brief; b != nil {
 		v := b.View()
 		r.Brief = &v
-		r.Todo = withoutRequestEcho(r.Todo, v)
+		r.Todo = readmodel.WithoutRequestEcho(r.Todo, v)
 	}
 	return true
 }
@@ -146,7 +147,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	// errPlanNotFound did, and another read error keeps failing the whole list.
 	var plans map[string]*TaskPlan
 	var saved taskapp.SavedPrerequisites
-	if slices.ContainsFunc(list, func(r listedTodo) bool { return r.needsPiecePrerequisites() }) {
+	if todolist.Any(list, (*listedTodo).needsPiecePrerequisites) {
 		if history == nil {
 			history = historicalRows(list)
 		}

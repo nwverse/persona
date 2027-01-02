@@ -741,8 +741,9 @@ class Call:
                     continue
                 msg = json.loads(payload or b"{}")
                 kind = msg.get("type")
-                self.hub.LOG.write("  VOICE2 %s\n" % kind)
-                self.hub.LOG.flush()
+                # No synchronous stderr write here: the reader thread must dispatch the message before any host
+                # file stall (the hub's stderr is a log file on contended CI runners) delays the run frames a resend
+                # answers. The structured LOG below is what GET /mock/voice2 exposes.
                 if kind == "interrupt":
                     LOG["interrupts"] += 1
                     if self.speaking:

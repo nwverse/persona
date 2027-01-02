@@ -59,7 +59,7 @@ func (c *Component) TaskMachine(ctx context.Context, t Task) string {
 	if t.ExecutionMachineID != "" {
 		return t.ExecutionMachineID
 	}
-	def := c.host.SettingsMachineID(ctx)
+	def := c.settingsMachineID(ctx)
 	if t.Cwd == "" && !t.ContinuesSource() {
 		return c.fallbackScheduleMachine(ctx, def, time.Now())
 	}
@@ -110,10 +110,10 @@ func (c *Component) checkTaskExecutionSpace(ctx context.Context, t Task, machine
 	if t.Space == identity.SpaceHealth {
 		return i18n.Err("assistant-schedule.execution_health_directory")
 	}
-	if c.host.CrossSpaceDenied(ctx, "", t.Space) {
+	if c.crossSpaceDenied(ctx, "", t.Space) {
 		return i18n.Err("assistant-schedule.execution_space_directory")
 	}
-	return c.host.CheckSpaceTaskCwd(ctx, machine, t.Space, t.Cwd)
+	return c.checkSpaceTaskCwd(ctx, machine, t.Space, t.Cwd)
 }
 
 // Before continuing a space's assistant, verify its actual cwd against the node's canonical directory of the space
@@ -134,7 +134,7 @@ func (s *Component) taskSourceCwd(ctx context.Context, t Task, ongoing bool) (st
 	if ongoing && c.ExecutionMachineID() != "" {
 		machine = string(c.ExecutionMachineID())
 	}
-	cwd, err := s.host.PrepareSpace(ctx, machine, t.Space)
+	cwd, err := s.prepareSpace(ctx, machine, t.Space)
 	return cwd, err == nil && cwd != "" && c.Cwd == cwd
 }
 
@@ -191,7 +191,7 @@ func (c *Component) sourceExecutionView(t Task) TaskExecution {
 }
 
 func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string, validate bool, binding ...assistantwire.ModelBinding) (TaskExecution, error) {
-	ex := TaskExecution{MachineID: machine, Cwd: t.Cwd, PermissionMode: cmp.Or(t.PermissionMode, c.host.DefaultPermissionMode(ctx), "bypassPermissions")}
+	ex := TaskExecution{MachineID: machine, Cwd: t.Cwd, PermissionMode: cmp.Or(t.PermissionMode, c.defaultPermissionMode(ctx), "bypassPermissions")}
 	if err := c.checkTaskExecutionSpace(ctx, t, machine); err != nil {
 		return ex, err
 	}
@@ -206,7 +206,7 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 		}
 	}
 	ex.Launcher, ex.Model, ex.Effort = strings.TrimPrefix(b.Provider, "launcher."), b.Model, b.Effort
-	ex.PermissionMode = cmp.Or(t.PermissionMode, b.PermissionMode, c.host.DefaultPermissionMode(ctx), "bypassPermissions")
+	ex.PermissionMode = cmp.Or(t.PermissionMode, b.PermissionMode, c.defaultPermissionMode(ctx), "bypassPermissions")
 	ex.BindingFingerprint, ex.Fingerprint = c.taskExecutionFingerprints(ctx, machine, b)
 	if !validate {
 		if m := c.modelsComp(); m != nil {
@@ -217,17 +217,17 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 			// prepare instructions or ask the node to create anything.
 			ex.SpaceTargetWorkdir = t.Cwd
 			if d, ok := c.host.Device(ctx, machine); ok {
-				ex.Cwd = c.host.SpaceCwd(ctx, d, t.Space)
+				ex.Cwd = c.spaceCwd(ctx, d, t.Space)
 			}
 		} else if ex.Cwd == "" {
 			if d, ok := c.host.Device(ctx, machine); ok {
-				ex.Cwd = c.host.SpaceCwd(ctx, d, t.Space) // "" for a space without a directory, never the assistant's
+				ex.Cwd = c.spaceCwd(ctx, d, t.Space) // "" for a space without a directory, never the assistant's
 			}
 		}
 		return ex, nil
 	}
 	if machine == "" {
-		return ex, c.host.MissingAssistantMachine(ctx)
+		return ex, c.missingAssistantMachine(ctx)
 	}
 	d, ok, err := c.lookupDevice(ctx, machine)
 	if err != nil {
@@ -282,7 +282,7 @@ func (c *Component) taskExecutionOn(ctx context.Context, t Task, machine string,
 		ex.Cwd = result.Cwd
 		if t.Space != "" {
 			// The node resolves links; judge the canonical path too before putting it in the run and prompt.
-			if err := c.host.CheckSpaceTaskCwd(ctx, machine, t.Space, ex.Cwd); err != nil {
+			if err := c.checkSpaceTaskCwd(ctx, machine, t.Space, ex.Cwd); err != nil {
 				return ex, err
 			}
 		}
@@ -474,7 +474,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 			return nil, i18n.Err("assistant-schedule.execution_directory", i18n.Args{"error": "directory validation is unavailable; update this computer"})
 		}
 		if t.Space != "" {
-			if err := c.host.CheckSpaceTaskCwd(ctx, p.MachineID, t.Space, result.Cwd); err != nil {
+			if err := c.checkSpaceTaskCwd(ctx, p.MachineID, t.Space, result.Cwd); err != nil {
 				return nil, err
 			}
 		}

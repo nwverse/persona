@@ -118,7 +118,8 @@ func TestTodosRevisionCoversFullRowsAndStableViews(t *testing.T) {
 	}{
 		{"seen", http.MethodPut, "/api/v1/todos/todo_bench000001/seen", ""},
 		{"restored", http.MethodPut, "/api/v1/todos/todo_bench000002/restored", ""},
-		{"someday", http.MethodPut, "/api/v1/todos/todo_bench000003/someday", `{"until":"2027-01-01T00:00:00Z"}`},
+		{"someday", http.MethodPut, "/api/v1/todos/todo_bench000003/someday",
+			`{"until":"` + time.Now().UTC().AddDate(0, 0, 7).Format(time.RFC3339) + `"}`}, // ahead of whenever the test runs
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before := readTodosRevision(s, "").Header().Get("ETag")

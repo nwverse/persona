@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/sentinel"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
@@ -83,20 +84,9 @@ type superviseBook struct {
 	routingMu       sync.RWMutex // moves and card creation exclude routing/delivery; ordinary deliveries may run concurrently
 	askTickMu       sync.Mutex   // one askTick pass at a time: a refusal starts a pass of its own beside the tick (#38697)
 	mu              sync.Mutex
-	sentinelMu      sync.Mutex // serializes read-modify-write of the #18675 sentinel recovery budget document
-	// sentinelMem is the process-memory fallback for the sentinel budget when the Service has no Store
-	// (storeless build). The published map is treated as immutable after publication: loadSentinelRecovery
-	// copies it under the atomic pointer and mutateSentinelDoc builds a new map and publishes it via save, so a
-	// lock-free sweep read cannot race an off-loop nudge worker's settlement write under `go test -race`
-	// (#19627 ARK R10 P2, inline 4813936924). sentinelMu still serializes the load-mutate-save RMW.
-	sentinelMem atomic.Pointer[sentinelRecoveryDoc]
-	// sentinelInflight tracks tasks whose bounded nudge delivery (a stopped-agent resume can take minutes plus
-	// compaction) is running on a worker goroutine, so a later 30 s sweep does not dispatch a duplicate attempt while
-	// the first delivery is still out (#19627 ARK R6 P2). Guarded by sentinelInflightMu; sentinelWg drains the
-	// workers (tests wait on it at cleanup).
-	sentinelInflightMu  sync.Mutex
-	sentinelInflight    map[string]struct{}
-	sentinelWg          sync.WaitGroup
+	// sentinel is the sentinel recovery (#18675), which owns its budget, its locks and its deliveries, made on first use
+	// (sentinel_wire.go).
+	sentinel            atomic.Pointer[sentinel.Component]
 	digestMu            sync.Mutex // one whole digest, including todo and durable-pending restoration; teardown drains it
 	stopScans           supervisequeue.StopScans
 	dedupMu             sync.Mutex // serializes digest reservations and delivery
@@ -1318,7 +1308,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	lists := machineSessions{}                 // each machine listed once for all the supervised tasks (#3029)
 	history := s.planHistoryOnce()             // and the plans read once, when a task's start needs them (start_remedy.go)
 	_, _ = loadTodoPlans(ctx, s, tasks)        // batch open tasks' plans once for remedyWatch and stuckWatch
-	sentinelDoc := s.loadSentinelRecovery(ctx) // #18675: the sentinel budget is one shared settings row; read once per sweep
+	sentinels := sentinelOf(s).StartSweep(ctx) // #18675: the sentinel budget is one shared settings row; read once per sweep
 	var remediedPlans []string                 // plan ids remedied this sweep, so the stuck watch sees post-remedy history
 	s.backfillBriefs(ctx, tasks)               // tasks from before briefs get one from what they still have (task_brief.go)
 	groups := allStoppedTaskGroups(tasks)
@@ -1433,8 +1423,8 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		}
 		s.briefClock(ctx, t, now) // past its brief's clock with no end (task_brief_scope.go)
 		s.signalNativeLoopNoop(ctx, t)
-		s.watchTurn(ctx, t, agents)                                         // a turn that ended with no working heard, or was left half handled (task_turns.go)
-		s.maybeSentinelRecoveryDoc(ctx, t, agents, lists, now, sentinelDoc) // #18675 bounded resume for the sentinel
+		s.watchTurn(ctx, t, agents)                                            // a turn that ended with no working heard, or was left half handled (task_turns.go)
+		sentinels.Plan(ctx, t, agents, cardlessAgentsReachable(t, lists), now) // #18675 bounded resume for the sentinel
 	}
 	s.sweepMatters(ctx, now, lists)
 	s.stuckWatch(ctx, now, &stuckWatchReads{lists: lists, history: s.planHistoryAfterRemedies(ctx, history, remediedPlans)})
@@ -1443,7 +1433,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	}
 	if s.todosLoaded() {
 		s.pruneHandledStalls(ctx, openIDs)
-		s.pruneSentinelRecovery(ctx, openIDs) // #19627 r4: drop episodes of finished/deleted tasks
+		sentinels.Prune(ctx, openIDs) // #19627 r4: drop episodes of finished/deleted tasks
 	}
 	s.queueTodoBlockerSweep(ctx, now)
 }

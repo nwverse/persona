@@ -298,7 +298,7 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
         networkCallback = callback
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
-                clearUnversionedPairingData(app)
+                clearUnversionedPairingData(app, ensureActive = { ensureActive() })
                 val restored = gate.withLock { restoreLocked() }
                 if (!restored) gate.withLock { app.pairings.load()?.let { pairLegacyLocked(it) } }
             } catch (cancelled: CancellationException) { throw cancelled }

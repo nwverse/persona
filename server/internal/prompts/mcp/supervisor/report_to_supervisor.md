@@ -105,7 +105,7 @@ For a genuinely output-free stretch (long build/test/migration), set `quiet_unti
           "number": { "type": "integer", "minimum": 1, "description": "One-based done_when position." },
           "state": { "type": "string", "enum": ["pending", "met", "not_met"] },
           "evidence": { "type": "string", "maxLength": 600, "description": "Required for met/not_met: command+output, link, or missing." },
-          "artifacts": {"type":"array","maxItems":8,"description":"Optional proof; PR head_oid/deploy build identify the version, live fields server-only.","items":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["pr","file","image","url","deploy"]},"url":{"type":"string"},"machine_id":{"type":"string"},"path":{"type":"string"},"label":{"type":"string"},"head_oid":{"type":"string"},"build":{"type":"string"}}}}
+          "artifacts": {"type":"array","maxItems":8,"description":"Optional proof; PR head_oid optional (unverified if unobserved), deploy build pins.","items":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["pr","file","image","url","deploy"]},"url":{"type":"string"},"machine_id":{"type":"string"},"path":{"type":"string"},"label":{"type":"string"},"head_oid":{"type":"string"},"build":{"type":"string"}}}}
         }
       }
     },

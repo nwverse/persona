@@ -37,7 +37,7 @@ func TestMainFactsTrustsTheEngine(t *testing.T) {
 	const query = "orchard irrigation schedule"
 	read := func(r memorySearchReader) string {
 		var texts []string
-		for _, e := range NewWithSync(h, r).MainFacts(WithMemoryPersonal(t.Context(), true), query) {
+		for _, e := range h.componentWithSync(r).MainFacts(WithMemoryPersonal(t.Context(), true), query) {
 			texts = append(texts, e.Assistant("").Text)
 		}
 		return strings.Join(texts, "|")
@@ -76,7 +76,7 @@ func TestOwnerRecallCurrentWordsAndOrder(t *testing.T) {
 	for _, q := range []string{"好的", "进展呢", "有结果吗？", "那这个呢", "登录 cookie 和密码怎么改？", "上周 token 消耗如何？", "token usage", "show the access token", strings.Repeat("orchard ", 257) + "status", "Read-only monitoring errors=0, no automatic rollback", "a < b"} { // i18n-ignore: user query fixtures
 		t.Run(q, func(t *testing.T) {
 			calls := 0
-			c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, personal bool) []wire.MemoryEntriesResult {
+			c := h.componentWithSync(semanticReadFunc(func(p wire.MemoryEntriesParams, personal bool) []wire.MemoryEntriesResult {
 				calls++
 				if !personal || p.Query != q {
 					t.Error("changed owner query")
@@ -109,7 +109,7 @@ func TestOwnerRecallRejectsGuestAndRoom(t *testing.T) {
 	for name, ctx := range map[string]context.Context{"guest": kbrel.WithCaller(owner, kbrel.Caller{Known: true, Guest: true}), "room": meetingtools.WithRoomScope(owner), "space": kbrel.WithCaller(owner, kbrel.Caller{Known: true, Space: "room"}), "unknown": kbrel.WithCaller(owner, kbrel.Caller{}), "guestSession": WithGuestMemory(owner, "example")} {
 		t.Run(name, func(t *testing.T) {
 			r := &queryRecordingReader{}
-			if rows := NewWithSync(newHost(t), r).MainFacts(ctx, "hello"); len(rows) != 0 || len(r.queries) != 0 {
+			if rows := newHost(t).componentWithSync(r).MainFacts(ctx, "hello"); len(rows) != 0 || len(r.queries) != 0 {
 				t.Fatal("unauthorized read")
 			}
 		})
@@ -133,7 +133,7 @@ func TestOwnerRecallRechecksProjectDuringRead(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := WithMemoryPersonal(t.Context(), true)
-			c := NewWithSync(h, semanticReadFunc(func(params wire.MemoryEntriesParams, personal bool) []wire.MemoryEntriesResult {
+			c := h.componentWithSync(semanticReadFunc(func(params wire.MemoryEntriesParams, personal bool) []wire.MemoryEntriesResult {
 				p.LocalOnly, p.Status = tc.local, tc.status
 				if err := h.e.Store.PutProject(p); err != nil {
 					t.Error(err)
@@ -148,7 +148,7 @@ func TestOwnerRecallRechecksProjectDuringRead(t *testing.T) {
 			}
 			if tc.want == 1 {
 				r := &queryRecordingReader{}
-				NewWithSync(h, r).MainFacts(WithMemoryProject(ctx, p.Slug), "hello")
+				h.componentWithSync(r).MainFacts(WithMemoryProject(ctx, p.Slug), "hello")
 				if len(r.queries) > 0 {
 					t.Error("queried a private or archived project")
 				}
@@ -160,7 +160,7 @@ func TestOwnerRecallRechecksProjectDuringRead(t *testing.T) {
 func TestOwnerRecallArchiveExclusion(t *testing.T) {
 	h := newHost(t)
 	_, ref := archiveSemanticChat(t, h)
-	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, personal bool) []wire.MemoryEntriesResult {
+	c := h.componentWithSync(semanticReadFunc(func(p wire.MemoryEntriesParams, personal bool) []wire.MemoryEntriesResult {
 		h.e.ArchiveFence = func() []kb.ArchiveExclusion { return []kb.ArchiveExclusion{kb.ExcludeArchive("", nil)} }
 		page := enginePage("Archived", "Visible")(p, personal)
 		page[0].Entries[0].SourceRef = ref

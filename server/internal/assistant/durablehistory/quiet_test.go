@@ -152,12 +152,21 @@ type quietHost struct {
 	listed []proto.Session
 }
 
-func (h *quietHost) ListedSessions(context.Context, string) ([]proto.Session, bool) {
-	return h.listed, true
-}
-func (h *quietHost) Eligible(_ context.Context, machine, sid string) bool {
-	row, ok := h.c.Quiet(machine, sid)
-	return ok && row.Assistant && row.PaneID == ""
+func (h *quietHost) opts() []Option {
+	return append(fakeHostOpts(),
+		WithAvailability(
+			func(context.Context, string, string) error { return nil },
+			func(_ context.Context, machine, sid string) bool {
+				row, ok := h.c.Quiet(machine, sid)
+				return ok && row.Assistant && row.PaneID == ""
+			},
+			func(context.Context) func(string, string) bool { return func(string, string) bool { return false } },
+		),
+		WithFleetSessions(
+			func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
+			func(context.Context, string) ([]proto.Session, bool) { return h.listed, true },
+		),
+	)
 }
 
 // quietNode answers a machine's history scan with scan and each conversation's page with two items, counting both.
@@ -220,7 +229,7 @@ func quietFixture(t *testing.T) (*Component, *quietHost, *quietNode, *pageStore)
 	node := &quietNode{pages: map[string]int{}, transcripts: map[string]bool{}}
 	base.HandleCalls(node.answer)
 	h := &quietHost{fakeHost: fakeHost{base}}
-	h.c = New(h)
+	h.c = New(h, h.opts()...)
 	return h.c, h, node, st
 }
 
