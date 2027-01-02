@@ -15,8 +15,16 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
+import persona.core.contracts.TodoSendStateEvent
 import persona.core.contracts.api.AgentBot
+import persona.core.contracts.api.HubCodedFailure
+import persona.core.contracts.api.TaskAddress
+import persona.core.contracts.api.TaskAnswerDelivery
 import persona.core.contracts.api.TasksApi
+import persona.core.contracts.api.TodoAnswerDeliveryRecord
+import persona.core.contracts.generated.TodoAskAnswered
+import persona.core.domain.answer.AnswerEntry
+import persona.core.domain.answer.AvailableAction
 import persona.core.domain.sort.AgentBotLine
 import persona.core.domain.tasks.PassedUpFrom
 import persona.core.domain.tasks.TrayNeedsYou
@@ -42,6 +50,12 @@ import persona.core.inbox.InboxSnapshot
 /** The compiler removes the entire branch, including argument evaluation, before shrinking. */
 object ProjectionAdapters {
     const val enabled = false
+    fun approvalPolicy(entry: AnswerEntry, kind: String, locked: Boolean, actions: List<AvailableAction>) = Unit
+    fun tokenCount(count: Long, label: String) = Unit
+    fun todoReply(op: String, reply: TodoAskAnswered, local: TaskAnswerDelivery) = Unit
+    fun todoRefusal(op: String, error: HubCodedFailure?, local: TodoAnswerDeliveryRecord) = Unit
+    fun todoPending(address: TaskAddress, op: String, ref: String?, local: TodoAnswerDeliveryRecord?) = Unit
+    fun todoSettlement(event: TodoSendStateEvent, local: TodoAnswerDeliveryRecord) = Unit
     fun botLine(bot: AgentBot, local: AgentBotLine?) = Unit
     fun botOrder(input: List<AgentBot>, rows: List<AgentBot>) = Unit
     fun passedUpCards(main: String?, manager: String?, sessions: List<Session>, pending: List<Interaction>,
