@@ -1,6 +1,7 @@
 package agysubagent
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 	"time"
@@ -59,7 +60,8 @@ func StepsFromTranscript(steps []agytranscript.AgyStep) []Step {
 
 // ApplyRuntime projects extracted Antigravity subagents onto an ACP companion parent row:
 //   - aligns ToolUseID with the companion's item mapping (created_at + branch, without conversation ID),
-//   - reconciles live running/ended state and freshness against sibling runtime rows and child transcripts,
+//   - reconciles live running/ended state and freshness against its children's runtime rows and transcripts; rows of
+//     other sessions on the same process, and children the parent's transcript says were killed, are left alone,
 //   - enriches model, token count, latest reply preview, and live activity.
 func ApplyRuntime(
 	parentSessionID, sourceInstanceID string,
@@ -84,6 +86,9 @@ func ApplyRuntime(
 			extractUpdated = s.StartedAt
 		}
 		child, hasChild := byUUID[strings.ToLower(s.ID)]
+		// Another session's row says nothing about this subagent, and neither does its transcript.
+		foreign := hasChild && !isChildRow(*child, parentSessionID)
+		hasChild = hasChild && !foreign
 		childActivity := ""
 		childResolved := false
 		if hasChild {
@@ -110,6 +115,9 @@ func ApplyRuntime(
 			childResolved = true
 		} else if hasChild {
 			switch {
+			case extracted.ends[s.ID].outlasts(child.UpdatedAt):
+				s.Running = false
+				childResolved = true
 			case child.Status == proto.StatusWorking || child.Status == proto.StatusBlocked:
 				s.Running = true
 				childResolved = true
@@ -119,7 +127,7 @@ func ApplyRuntime(
 			}
 		}
 		var cm ChildMeta
-		if readChild != nil && (!hasChild || s.Model == "" || s.Tokens == 0 || s.LastText == "" || (s.Running && childActivity == "")) {
+		if readChild != nil && !foreign && (!hasChild || s.Model == "" || s.Tokens == 0 || s.LastText == "" || (s.Running && childActivity == "")) {
 			if loaded, ok := readChild(s.ID); ok {
 				cm = loaded
 				if !cm.modTime.IsZero() && (s.UpdatedAt.IsZero() || cm.modTime.After(s.UpdatedAt)) {
@@ -185,6 +193,21 @@ func indexSiblingRows(parentSessionID, sourceInstanceID string, rows []proto.Ses
 		byUUID[conv] = row
 	}
 	return byUUID
+}
+
+// isChildRow reports whether row is a child of the session parentSessionID. A child that waits for the user has
+// is_subagent and its parent cleared and names the parent in asking_parent_session_id. A subagent row that names no
+// parent is taken for a child: the parent's own transcript says so.
+func isChildRow(row proto.Session, parentSessionID string) bool {
+	parent := cmp.Or(row.ParentSessionID, row.AskingParentSessionID())
+	if parent == "" {
+		return row.IsSubagent
+	}
+	if strings.EqualFold(parent, parentSessionID) {
+		return true
+	}
+	conv := conversationUUID(parent)
+	return conv != "" && conv == conversationUUID(parentSessionID)
 }
 
 func conversationUUID(sessionID string) string {

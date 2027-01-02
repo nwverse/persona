@@ -87,6 +87,7 @@ type Result struct {
 	children            map[string]bool
 	subagents           []proto.Subagent
 	companionToolUseIDs map[string]string
+	ends                map[string]subEnd
 }
 
 // HasInvoke reports whether the transcript referenced any subagent tool.
@@ -155,6 +156,7 @@ type pendingCall struct {
 	sendChildren       bool
 	sendPrevRunning    bool
 	sendPrevUpdated    time.Time
+	sendPrevEnd        subEnd
 	sendExistedChild   bool
 	sendExistedRecord  bool
 	sendOK             bool
@@ -166,6 +168,7 @@ type pendingCall struct {
 type subRecord struct {
 	sub       proto.Subagent
 	lastOrder int
+	end       subEnd
 }
 
 // Extract scans steps for invoke_subagent, send_message, manage_subagents, and subagent
@@ -273,6 +276,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 							existedRecord := records[norm] != nil
 							prevRunning := false
 							var prevUpdated time.Time
+							var prevEnd subEnd
 							inherited := false
 							for j := range k {
 								if slots[j].sendRecipient == norm {
@@ -280,6 +284,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 									existedRecord = slots[j].sendExistedRecord
 									prevRunning = slots[j].sendPrevRunning
 									prevUpdated = slots[j].sendPrevUpdated
+									prevEnd = slots[j].sendPrevEnd
 									inherited = true
 									break
 								}
@@ -288,16 +293,17 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 								if prevRec := records[norm]; prevRec != nil {
 									prevRunning = prevRec.sub.Running
 									prevUpdated = prevRec.sub.UpdatedAt
+									prevEnd = prevRec.end
 								}
 							}
 							id, _ := addChild(norm)
 							pc.sendRecipient = id
 							pc.sendPrevRunning = prevRunning
 							pc.sendPrevUpdated = prevUpdated
+							pc.sendPrevEnd = prevEnd
 							pc.sendExistedChild = existedChild
 							pc.sendExistedRecord = existedRecord
-							rec := ensureRecord(id, stepAt, stepIdx)
-							rec.sub.Running = true
+							ensureRecord(id, stepAt, stepIdx).run()
 						}
 					}
 				case "manage_subagents":
@@ -335,7 +341,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 				if id, ok := addChild(rawID); ok {
 					markConfirmedChild(slots, id, true)
 					rec := ensureRecord(id, stepAt, stepIdx)
-					rec.sub.Running = false
+					rec.stop(stepAt, false)
 					end := nextNoticeBound(m[1], len(step.content), idleMatches, msgStarts)
 					tail := strings.TrimPrefix(step.content[m[1]:end], ".")
 					if preview := extractIdlePreview(tail); preview != "" {
@@ -363,7 +369,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 			if strings.Contains(lower, "server restart") && serverRestartRe.MatchString(step.content) {
 				for _, rec := range ordered {
 					if rec.sub.Running {
-						rec.sub.Running = false
+						rec.stop(stepAt, false)
 						if !stepAt.IsZero() && stepAt.After(rec.sub.UpdatedAt) {
 							rec.sub.UpdatedAt = stepAt
 						}
@@ -381,14 +387,8 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 			failed := step.errText != "" || isFailedStepStatus(step.status)
 			switch pc.name {
 			case "invoke_subagent":
-				text := step.content
-				if readExternal != nil && step.errText == "" && (step.truncatedContent || strings.Contains(text, "The tool's output was truncated")) {
-					if extra := readExternal(curNum); extra != "" {
-						text = text + "\n" + extra
-					}
-				}
-				for _, match := range embeddedUUIDRe.FindAllString(text, -1) {
-					id, ok := addChild(match)
+				for _, raw := range invokedSubagentIDs(step, curNum, readExternal) {
+					id, ok := addChild(raw)
 					if !ok {
 						continue
 					}
@@ -418,6 +418,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 							res.companionToolUseIDs[id] = strings.Clone(pc.companionToolUseID)
 						}
 					}
+					rec.run()
 					rec.sub.Running = !failed
 				}
 			case "send_message":
@@ -436,8 +437,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 					for _, rawID := range embeddedUUIDRe.FindAllString(m[1], -1) {
 						if id, ok := addChild(rawID); ok {
 							markConfirmedChild(slots, id, true)
-							rec := ensureRecord(id, stepAt, stepIdx)
-							rec.sub.Running = true
+							ensureRecord(id, stepAt, stepIdx).run()
 							pc.deliveredIDs = append(pc.deliveredIDs, id)
 						}
 					}
@@ -465,7 +465,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 				if !sendFailed {
 					pc.sendOK = true
 					if rec := records[pc.sendRecipient]; rec != nil {
-						rec.sub.Running = true
+						rec.run()
 						if !stepAt.IsZero() && stepAt.After(rec.sub.UpdatedAt) {
 							rec.sub.UpdatedAt = stepAt
 						}
@@ -488,6 +488,9 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 					}
 				} else if rec := records[pc.sendRecipient]; rec != nil {
 					rec.sub.Running = false
+					if !rec.end.known() {
+						rec.end = pc.sendPrevEnd
+					}
 					if !pc.sendPrevUpdated.IsZero() && rec.sub.UpdatedAt.Equal(pc.calledAt) {
 						rec.sub.UpdatedAt = pc.sendPrevUpdated
 					}
@@ -505,7 +508,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 						continue
 					}
 					for _, rec := range ordered {
-						rec.sub.Running = false
+						rec.stop(stepAt, true)
 						if !stepAt.IsZero() && stepAt.After(rec.sub.UpdatedAt) {
 							rec.sub.UpdatedAt = stepAt
 						}
@@ -516,7 +519,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 					}
 					for _, id := range pc.targetIDs {
 						if rec := records[id]; rec != nil {
-							rec.sub.Running = false
+							rec.stop(stepAt, true)
 							if !stepAt.IsZero() && stepAt.After(rec.sub.UpdatedAt) {
 								rec.sub.UpdatedAt = stepAt
 							}
@@ -553,7 +556,7 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 						}
 						switch classifySubagentState(item.State, item.Status) {
 						case 1:
-							rec.sub.Running = true
+							rec.run()
 							markRunningInPendingSends(slots, id)
 						case -1:
 							clearRunningUnlessActiveSend(slots, rec)
@@ -597,6 +600,12 @@ func Extract(parent string, steps []Step, readExternal func(stepSeq int) string,
 			continue
 		}
 		res.subagents = append(res.subagents, sub)
+		if rec.end.known() {
+			if res.ends == nil {
+				res.ends = make(map[string]subEnd)
+			}
+			res.ends[sub.ID] = rec.end
+		}
 	}
 	sortSubagents(res.subagents)
 	return res
@@ -879,17 +888,7 @@ func parseListedSubagents(output string, complete bool) (items []listedSubagent,
 			return parsed, nil, complete && validCount == len(parsed)
 		}
 	}
-	for _, m := range convIDFieldRe.FindAllStringSubmatchIndex(body, -1) {
-		bs := 0
-		for i := m[0] - 1; i >= 0 && body[i] == '\\'; i-- {
-			bs++
-		}
-		if bs%2 == 1 {
-			continue
-		}
-		fallbackIDs = append(fallbackIDs, body[m[2]:m[3]])
-	}
-	return nil, fallbackIDs, false
+	return nil, conversationIDFields(body), false
 }
 
 func nextNoticeBound(after, total int, lists ...[][]int) int {

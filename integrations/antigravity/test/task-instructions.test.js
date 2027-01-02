@@ -111,6 +111,33 @@ test('immediate start mounts task_instructions as session rule directory without
   assert.equal(existsSync(ruleDir), false)
 })
 
+// The workspaceUris of a subagent receipt name the rule directories of every session on the same agy process. Persona
+// never passes one session's directory to another: agy collects them from the sessions it has open.
+test('sessions sharing one agy process each get only their own task rule directory, and a closed one gives it up', { timeout: SLOW }, async (t) => {
+  const env = setupAgy(t)
+  const { n } = await startRuntime(t, env)
+  const pids = [], ids = []
+  for (const rule of ['Rule A', 'Rule B', 'Rule C']) {
+    const { session } = await n.peer.call('session.start', { cwd: env.workspaceDir, task_instructions: rule, prompt: `Work on ${rule}`, permission_mode: 'bypassPermissions' })
+    pids.push(session.session_id)
+    ids.push(toAgyId(session.session_id))
+    await until(`${rule} turn ended`, () => received(env.record).some((m) => m.ended === ids.at(-1)), SLOW)
+  }
+  await n.peer.call('session.send', { session_id: pids[0], text: 'Go on', client_msg_id: 'again' })
+  await until('first session ran again', () => received(env.record).filter((m) => m.ended === ids[0]).length === 2, SLOW)
+
+  const calls = received(env.record)
+  assert.equal(calls.filter((m) => m.started).length, 1, 'one shared agy process')
+  for (const m of calls.filter((m) => m.method === 'session/new')) assert.equal(m.params.additionalDirectories, undefined)
+  const resumes = calls.filter((m) => m.method === 'session/resume')
+  assert.deepEqual([...new Set(resumes.map((m) => m.params.sessionId))].sort(), [...ids].sort())
+  for (const m of resumes) assert.deepEqual(m.params.additionalDirectories, [policyDirOf(env.taskRulesRoot, m.params.sessionId)])
+
+  await n.peer.call('session.close', { session_id: pids[1] })
+  assert.ok(received(env.record).some((m) => m.method === 'session/close' && m.params.sessionId === ids[1]))
+  assert.deepEqual(ids.map((id) => existsSync(policyDirOf(env.taskRulesRoot, id))), [true, false, true])
+})
+
 test('defer_mcp two-phase start persists task_instructions across worker restart and mounts on activation', { timeout: SLOW }, async (t) => {
   const env = setupAgy(t)
   const { n, logs } = await startRuntime(t, env)

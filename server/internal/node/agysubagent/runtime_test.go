@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,6 +128,8 @@ func TestApplyRuntimeReconcilesLiveStateAndMetadata(t *testing.T) {
 	longRow := proto.Session{
 		SessionID:        "agy-work-" + subLong,
 		SourceInstanceID: "antigravity-work",
+		IsSubagent:       true,
+		ParentSessionID:  "agy-work-" + parent,
 		Status:           proto.StatusWorking,
 		Model:            "gemini-2.5-pro",
 		ContextTokens:    12000,
@@ -142,10 +146,13 @@ func TestApplyRuntimeReconcilesLiveStateAndMetadata(t *testing.T) {
 		Activity:         "Waiting for command approval",
 		UpdatedAt:        now.Add(-5 * time.Second),
 	}
+	blockedRow.SetAskingParentSessionID("agy-work-" + parent) // the node clears is_subagent and the parent while it waits
 
 	ghostRow := proto.Session{
 		SessionID:        "agy-work-" + subGhost,
 		SourceInstanceID: "antigravity-work",
+		IsSubagent:       true,
+		ParentSessionID:  "agy-work-" + parent,
 		Status:           proto.StatusIdle,
 		Model:            "gemini-2.5-flash",
 		ContextTokens:    4500,
@@ -156,6 +163,8 @@ func TestApplyRuntimeReconcilesLiveStateAndMetadata(t *testing.T) {
 	freshEmptyRow := proto.Session{
 		SessionID:        "agy-work-" + subFreshEmpty,
 		SourceInstanceID: "antigravity-work",
+		IsSubagent:       true,
+		ParentSessionID:  "agy-work-" + parent,
 		Status:           proto.StatusIdle,
 		Rev:              1767000000000, // runtime.js sets rev from mtimeMs before any reply lands
 		UpdatedAt:        tStart.Add(34*time.Minute + 2*time.Second),
@@ -164,6 +173,8 @@ func TestApplyRuntimeReconcilesLiveStateAndMetadata(t *testing.T) {
 	resumedOldIdleRow := proto.Session{
 		SessionID:        "agy-work-" + subResumed,
 		SourceInstanceID: "antigravity-work",
+		IsSubagent:       true,
+		ParentSessionID:  "agy-work-" + parent,
 		Status:           proto.StatusIdle,
 		LastText:         "First round done",
 		UpdatedAt:        tStart.Add(10 * time.Minute), // older than send_message at +34m
@@ -225,5 +236,136 @@ func TestApplyRuntimeReconcilesLiveStateAndMetadata(t *testing.T) {
 		if s.Running {
 			t.Errorf("stopped parent left %s running", s.ID)
 		}
+	}
+}
+
+// TestApplyRuntimeRowsAndEnds goes through what a sibling row can be to this session and how the parent's transcript can
+// say the subagent ended, each with a row that works or waits for approval.
+func TestApplyRuntimeRowsAndEnds(t *testing.T) {
+	const (
+		parent = "11111111-1111-4111-8111-111111111111"
+		sub    = "22222222-2222-4222-8222-222222222222"
+		other  = "99999999-9999-4999-8999-999999999999"
+	)
+	start := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	now := start.Add(10 * time.Minute)
+	idx := func(n int) *int { return &n }
+	at := func(min int) string { return start.Add(time.Duration(min) * time.Minute).Format(time.RFC3339) }
+	call := func(i, min int, name, args string) Step {
+		return NewStep(i+1, idx(i), "PLANNER_RESPONSE", "DONE", at(min), "", "", "", fmt.Sprintf("%d@p", i+1), "", false,
+			[]*ToolCall{NewToolCall(name, json.RawMessage(args))})
+	}
+	result := func(i, min int, text string) Step {
+		return NewStep(i+1, idx(i), "GENERIC", "DONE", at(min), "", text, "", "", "", false, nil)
+	}
+	notice := func(i, min int, text string) Step {
+		return NewStep(i+1, idx(i), "SYSTEM_MESSAGE", "DONE", at(min), "", text, "", "", "", false, nil)
+	}
+	killAll := []Step{call(2, 5, "manage_subagents", `{"Action":"kill_all"}`), result(3, 5, "Killed 1 subagent.")}
+	with := func(steps []Step, more ...Step) []Step { return append(slices.Clone(steps), more...) }
+	send := `{"Recipient":"` + sub + `","Message":"go on"}`
+
+	// The row was last updated at minute 7.
+	ends := map[string]struct {
+		steps       []Step
+		byItself    bool // running with no row
+		withWorking bool // running next to this session's own working or blocked row
+	}{
+		"never ended":              {nil, true, true},
+		"sent a message":           {[]Step{notice(2, 5, "[Message] sender="+sub+" content=Half done")}, false, true},
+		"idle before the row":      {[]Step{notice(2, 5, "Subagent "+sub+" has gone idle.")}, false, true},
+		"idle after the row":       {[]Step{notice(2, 8, "Subagent "+sub+" has gone idle.")}, false, false},
+		"restart after the row":    {[]Step{notice(2, 8, "All your subagents and background tasks have been stopped due to server restart.")}, false, false},
+		"kill":                     {[]Step{call(2, 5, "manage_subagents", `{"Action":"kill","ConversationIds":["`+sub+`"]}`), result(3, 5, "Killed.")}, false, false},
+		"kill that failed":         {[]Step{call(2, 5, "manage_subagents", `{"Action":"kill","ConversationIds":["`+sub+`"]}`), result(3, 5, "Error: no such subagent")}, true, true},
+		"kill_all":                 {killAll, false, false},
+		"kill_all, then a message": {with(killAll, notice(4, 6, "[Message] sender="+sub+" content=Last words")), false, false},
+		"kill_all, then idle":      {with(killAll, notice(4, 6, "Subagent "+sub+" has gone idle.")), false, false},
+		"kill_all, then sent to":   {with(killAll, call(4, 6, "send_message", send), result(5, 6, `Message sent to "`+sub+`".`)), true, true},
+		"kill_all, then a failed send": {
+			with(killAll, call(4, 6, "send_message", send), result(5, 6, "Error: subagent is not running")), false, false,
+		},
+		"kill_all, then listed running": {
+			with(killAll, call(4, 6, "manage_subagents", `{"Action":"list"}`),
+				result(5, 6, `You have 1 active subagent(s): [{"conversationId":"`+sub+`","state":"running"}]`)), true, true,
+		},
+	}
+	parentSID := "agy-work-" + parent
+	asking := func(id string) proto.Session {
+		var s proto.Session
+		s.SetAskingParentSessionID(id)
+		return s
+	}
+	rows := map[string]struct {
+		row *proto.Session
+		own bool
+	}{
+		"no row":                       {nil, false},
+		"child":                        {&proto.Session{IsSubagent: true, ParentSessionID: parentSID}, true},
+		"child, parent id in capitals": {&proto.Session{IsSubagent: true, ParentSessionID: "agy-work-" + strings.ToUpper(parent)}, true},
+		"child, other id prefix":       {&proto.Session{IsSubagent: true, ParentSessionID: "agy-" + parent}, true},
+		"child, parent not known":      {&proto.Session{IsSubagent: true}, true},
+		"child waiting for the user":   {new(asking(parentSID)), true},
+		"top-level session":            {&proto.Session{StartedByPersona: true}, false},
+		"another session's child":      {&proto.Session{IsSubagent: true, ParentSessionID: "agy-work-" + other}, false},
+		"another's, waiting":           {new(asking("agy-work-" + other)), false},
+	}
+	for endName, end := range ends {
+		steps := append([]Step{call(0, 0, "invoke_subagent", `{"Role":"Worker"}`), result(1, 0, `{"conversationId":"`+sub+`"}`)}, end.steps...)
+		extracted := Extract(parent, steps, nil, now)
+		for rowName, r := range rows {
+			for _, status := range []string{proto.StatusWorking, proto.StatusBlocked} {
+				t.Run(fmt.Sprintf("%s/%s/%s", endName, rowName, status), func(t *testing.T) {
+					var list []proto.Session
+					if r.row != nil {
+						row := *r.row
+						row.SessionID, row.SourceInstanceID, row.Status = "agy-work-"+sub, "antigravity-work", status
+						row.Model, row.UpdatedAt = "row-model", start.Add(7*time.Minute)
+						list = []proto.Session{row}
+					}
+					read := 0
+					got := ApplyRuntime(parentSID, "antigravity-work", false, extracted, list, func(string) (ChildMeta, bool) {
+						read++
+						return ChildMeta{}, false
+					}, now)
+					if len(got) != 1 {
+						t.Fatalf("subagents = %+v, want one", got)
+					}
+					want, model := end.byItself, ""
+					if r.own {
+						want, model = end.withWorking, "row-model"
+					}
+					if got[0].Running != want || got[0].Model != model {
+						t.Errorf("running = %v, model = %q, want %v, %q", got[0].Running, got[0].Model, want, model)
+					}
+					if foreign := r.row != nil && !r.own; foreign && read != 0 {
+						t.Error("read the transcript of a session that is not a child")
+					}
+				})
+			}
+		}
+	}
+}
+
+// An unrelated session that keeps working does not keep a subagent entry fresh past the stale cutoff.
+func TestApplyRuntimeUnrelatedRowDoesNotKeepEntryRunning(t *testing.T) {
+	const (
+		parent = "11111111-1111-4111-8111-111111111111"
+		peer   = "22222222-2222-4222-8222-222222222222"
+	)
+	start := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	idx := func(n int) *int { return &n }
+	extracted := Extract(parent, []Step{
+		NewStep(1, idx(0), "PLANNER_RESPONSE", "DONE", start.Format(time.RFC3339), "", "", "", "1@p", "", false,
+			[]*ToolCall{NewToolCall("send_message", json.RawMessage(`{"Recipient":"`+peer+`","Message":"hello"}`))}),
+		NewStep(2, idx(1), "GENERIC", "DONE", start.Format(time.RFC3339), "", `Message sent to "`+peer+`".`, "", "", "", false, nil),
+	}, nil, start)
+	now := start.Add(StaleRunningAfter + time.Minute)
+	rows := []proto.Session{{SessionID: "agy-" + peer, SourceInstanceID: "antigravity", Status: proto.StatusWorking, StartedByPersona: true, UpdatedAt: now}}
+	got := ApplyRuntime("agy-"+parent, "antigravity", false, extracted, rows, func(string) (ChildMeta, bool) {
+		return NewChildMeta("m", 1, now, "busy", "busy"), true
+	}, now)
+	if len(got) != 1 || got[0].Running {
+		t.Fatalf("subagents = %+v, want one that ended", got)
 	}
 }
