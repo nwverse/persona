@@ -353,20 +353,6 @@ func (b *Book) applyRehomeCancel(v *Supervision) bool {
 	return true
 }
 
-// CancelRehomed records the cancellation of a leaderless worker without a parent supervisor.
-func (b *Book) CancelRehomed(ctx context.Context, id, reason string, store roundbind.SupervisionStore, persisted, hasStore bool, host ReviewHost) (ReviewOutcome, error) {
-	return b.Review(ctx, ReviewInput{
-		id: id, at: time.Now().UTC(),
-		close:        &ReviewClose{reason: reason},
-		store:        store,
-		persisted:    persisted,
-		hasStore:     hasStore,
-		rehomeCancel: true,
-		needsWrite:   true,
-		host:         host,
-	})
-}
-
 func (b *Book) commitReviewClose(ctx context.Context, tx *ledgerTx, closeReq ReviewClose, in ReviewInput) (*db.TodoRow, *reviewEffects, error) {
 	stillCloses := func() error {
 		if t, ok := b.Now(in.id); ok {

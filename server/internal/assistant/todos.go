@@ -1713,7 +1713,7 @@ func (s *Service) bookConfig(opts ...func(*todobook.Config)) todobook.Config {
 		todobook.WithConfigOnSupervisionRefreshed(func(ctx context.Context, _ string) { s.todosChanged(ctx) }),
 		todobook.WithConfigParts(func() any { return s.store() }),
 		todobook.WithConfigDeleted(func(t todobook.Todo) { s.tevents.Gone(&t) }),
-		todobook.WithConfigWorkStarted(func(id string) time.Time { return taskWorkAt(s, id) }),
+		todobook.WithConfigWorkStarted(func(id string) time.Time { return s.tasks.work.WorkStarted(id) }),
 		todobook.WithConfigCancelRework(func(id string) { s.accept.CancelRework(id) }),
 	}, opts...)...)
 }

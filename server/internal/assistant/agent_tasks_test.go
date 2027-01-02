@@ -35,14 +35,14 @@ func TestAppStartedAgentStaysWithoutATask(t *testing.T) {
 	agentTasksOn(t, s)
 	f.judge = `{"verdict":"done","reason":"修好了"}`
 	appAgent(f, true, "Read", "Edit", "Bash")
-	s.taskTurnSettled(context.Background(), "box", "s1")
+	s.settleTurnReporting(context.Background(), "box", "s1", "", nil)
 
 	if todoCount(s) != 0 || feedKinds(s, "conv1") != "" || len(f.notices()) != 0 {
 		t.Fatalf("manual start was adopted: todos=%d feed=%q notices=%d", todoCount(s), feedKinds(s, "conv1"), len(f.notices()))
 	}
 
 	// Another working turn is still the user's own session, not an assistant dispatch.
-	s.taskTurnSettled(context.Background(), "box", "s1")
+	s.settleTurnReporting(context.Background(), "box", "s1", "", nil)
 	if todoCount(s) != 0 {
 		t.Fatalf("second turn created %d todos", todoCount(s))
 	}
@@ -66,13 +66,13 @@ func TestAgentsLeftWithoutATask(t *testing.T) {
 	t.Run("off", func(t *testing.T) {
 		s, f := newQuietService(t)
 		appAgent(f, true, "Edit", "Bash")
-		s.taskTurnSettled(ctx, "box", "s1")
+		s.settleTurnReporting(ctx, "box", "s1", "", nil)
 		if todoCount(s) != 0 || feedKinds(s, "conv1") != "" || itemReads(f) != 0 || len(f.notices()) != 0 {
 			t.Fatalf("off: %d todos, feed %q, %d reads, %d notices", todoCount(s), feedKinds(s, "conv1"), itemReads(f), len(f.notices()))
 		}
 		// Explicitly off is the default.
 		setSettings(t, s, func(v *Settings) { v.AgentTasks = new(false) })
-		s.taskTurnSettled(ctx, "box", "s1")
+		s.settleTurnReporting(ctx, "box", "s1", "", nil)
 		if todoCount(s) != 0 || itemReads(f) != 0 {
 			t.Fatalf("set off: %d todos, %d reads", todoCount(s), itemReads(f))
 		}
@@ -81,13 +81,13 @@ func TestAgentsLeftWithoutATask(t *testing.T) {
 		s, f := newQuietService(t)
 		agentTasksOn(t, s)
 		appAgent(f, true, "Read", "Grep")
-		s.taskTurnSettled(ctx, "box", "s1")
+		s.settleTurnReporting(ctx, "box", "s1", "", nil)
 		if todoCount(s) != 0 || feedKinds(s, "conv1") != "" {
 			t.Fatalf("%d todos, feed %q", todoCount(s), feedKinds(s, "conv1"))
 		}
 		// A later turn that does work is still the user's own session, not an assistant dispatch.
 		appAgent(f, true, "Bash")
-		s.taskTurnSettled(ctx, "box", "s1")
+		s.settleTurnReporting(ctx, "box", "s1", "", nil)
 		if todoCount(s) != 0 {
 			t.Fatalf("after work: %d todos", todoCount(s))
 		}
@@ -96,7 +96,7 @@ func TestAgentsLeftWithoutATask(t *testing.T) {
 		s, f := newQuietService(t)
 		agentTasksOn(t, s)
 		appAgent(f, false, "Edit", "Bash")
-		s.taskTurnSettled(ctx, "box", "s1")
+		s.settleTurnReporting(ctx, "box", "s1", "", nil)
 		if todoCount(s) != 0 || feedKinds(s, "conv1") != "" || len(f.notices()) != 0 {
 			t.Fatalf("%d todos, feed %q", todoCount(s), feedKinds(s, "conv1"))
 		}
@@ -108,7 +108,7 @@ func TestAgentsLeftWithoutATask(t *testing.T) {
 		f.mu.Lock()
 		f.sessions["box"][0].Assistant = true
 		f.mu.Unlock()
-		s.taskTurnSettled(ctx, "box", "s1")
+		s.settleTurnReporting(ctx, "box", "s1", "", nil)
 		if todoCount(s) != 0 {
 			t.Fatalf("%d todos", todoCount(s))
 		}
@@ -127,7 +127,7 @@ func TestAgentsLeftWithoutATask(t *testing.T) {
 		if w := serve(s, "DELETE", "/api/v1/todos/"+old.ID+"/agents/box/s1", ""); w.Code != 200 {
 			t.Fatalf("unlink: %d %s", w.Code, w.Body)
 		}
-		s.taskTurnSettled(ctx, "box", "s1")
+		s.settleTurnReporting(ctx, "box", "s1", "", nil)
 		if todoCount(s) != 1 {
 			t.Fatalf("%d todos", todoCount(s))
 		}
@@ -444,7 +444,7 @@ func TestAssistantConversationsListedAsAgentsAreNoTasks(t *testing.T) {
 		t.Helper()
 		listed(f, id, cwd)
 		reads := itemReads(f)
-		s.taskTurnSettled(ctx, "server", id)
+		s.settleTurnReporting(ctx, "server", id, "", nil)
 		if n := todoCount(s); n != 0 || itemReads(f) != reads {
 			t.Fatalf("turn end: %d todos, %d reads of its turn", n, itemReads(f)-reads)
 		}
@@ -519,7 +519,7 @@ func TestAssistantConversationsListedAsAgentsAreNoTasks(t *testing.T) {
 			if c, ok := s.session(ctx, "box", id); !ok || s.assistantsConversation(ctx, "box", c) {
 				t.Fatalf("%s on box was mistaken for the server's assistant conversation: %+v, ok %v", id, c, ok)
 			}
-			s.taskTurnSettled(ctx, "box", id)
+			s.settleTurnReporting(ctx, "box", id, "", nil)
 			if got := todoCount(s); got != 0 {
 				t.Fatalf("%s on box was automatically adopted after an ordinary turn: %d todos", id, got)
 			}
@@ -529,7 +529,7 @@ func TestAssistantConversationsListedAsAgentsAreNoTasks(t *testing.T) {
 		s, f := newQuietService(t)
 		agentTasksOn(t, s)
 		listed(f, "a1000001", "/home/me/code/app")
-		s.taskTurnSettled(ctx, "server", "a1000001")
+		s.settleTurnReporting(ctx, "server", "a1000001", "", nil)
 		if got := todoCount(s); got != 0 {
 			t.Fatalf("an ordinary turn automatically adopted the app-opened Agent: %d todos", got)
 		}

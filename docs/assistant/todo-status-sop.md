@@ -321,7 +321,7 @@ still says `accepted` (`docs/assistant/todos.md`). The background supervisor cou
 the main chat: a task a side chat supervises reopens for that chat's sends, not for the background supervisor's.
 
 The send is noted before it goes, with the task and its acceptance. The note is kept in the assistant's settings
-(`assistant.sends_out`, `server/internal/assistant/tasks_sends_out.go`), so a manager restart does not lose it; when it
+(`assistant.sends_out`, `server/internal/assistant/task/work/sends.go`), so a manager restart does not lose it; when it
 cannot be saved, the send is not made and says so. A later write of the notes that fails (removing a refused send's,
 say) is tried again in the background until one goes through. How the send went decides:
 

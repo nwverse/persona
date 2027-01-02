@@ -323,8 +323,6 @@ func BenchmarkSuperviseWatch(b *testing.B) {
 func todoFeedForBench(tb testing.TB, s *Service, id string, n int, old bool) {
 	base := time.Date(2026, 10, 2, 9, 0, 0, 0, time.UTC)
 	st := s.store()
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
 	for i := range n {
 		var kind string
 		var body any

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -153,8 +154,8 @@ func TestPlaceholderTransientFailureDoesNotSwallowBudgetThenRecovers(t *testing.
 	f.setSessions("box", row1)
 
 	// First attempt fails transiently: deferred without consuming budget.
-	if got := s.settleTurn(ctx, "box", "s1", ""); got != settleLater {
-		t.Fatalf("first transient failure = %v, want settleLater", got)
+	if got := s.settleTurnReporting(ctx, "box", "s1", "", nil); got != work.SettleLater {
+		t.Fatalf("first transient failure = %v, want work.SettleLater", got)
 	}
 	if e := turnStateOf(s, todo.ID); e.State == turns.Placeholder || e.Placeholder != nil {
 		t.Fatalf("transient failure wrongly recorded placeholder turn: %+v", e)
@@ -165,7 +166,7 @@ func TestPlaceholderTransientFailureDoesNotSwallowBudgetThenRecovers(t *testing.
 
 	// Node recovers: retry on the same turn succeeds as attempt 1/2.
 	sends.setFail(false)
-	requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleTaken, "recovered retry = %v, want settleTaken")
+	requireSupervisionEqual(t, s.settleTurnReporting(ctx, "box", "s1", "", nil), work.SettleTaken, "recovered retry = %v, want work.SettleTaken")
 	if sends.count() != 1 {
 		t.Fatalf("sends after recovery = %d, want 1", sends.count())
 	}
@@ -174,14 +175,12 @@ func TestPlaceholderTransientFailureDoesNotSwallowBudgetThenRecovers(t *testing.
 	}
 
 	// Second consecutive placeholder turn still gets attempt 2/2.
-	s.tasks.mu.Lock()
-	s.tasks.working[todo.ID] = time.Now()
-	s.tasks.mu.Unlock()
+	s.tasks.work.RecordStretch(todo.ID, time.Now())
 	items2 := turnPage("ph-transient-2", "[no content]", true)
 	f.setItems(items2...)
 	row2 := turnRow(proto.StatusDone, 20, "[no content]")
 	f.setSessions("box", row2)
-	requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleTaken, "second placeholder turn = %v, want settleTaken")
+	requireSupervisionEqual(t, s.settleTurnReporting(ctx, "box", "s1", "", nil), work.SettleTaken, "second placeholder turn = %v, want work.SettleTaken")
 	if sends.count() != 2 {
 		t.Fatalf("sends after second turn = %d, want 2", sends.count())
 	}
@@ -204,11 +203,11 @@ func TestPlaceholderPersistentSendFailureWakesSupervisor(t *testing.T) {
 	f.setSessions("box", row)
 
 	for i := 1; i < placeholderSendFailMost; i++ {
-		if got := s.settleTurn(ctx, "box", "s1", ""); got != settleLater {
-			t.Fatalf("attempt %d = %v, want settleLater", i, got)
+		if got := s.settleTurnReporting(ctx, "box", "s1", "", nil); got != work.SettleLater {
+			t.Fatalf("attempt %d = %v, want work.SettleLater", i, got)
 		}
 	}
-	requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleTaken, "final failure attempt = %v, want settleTaken")
+	requireSupervisionEqual(t, s.settleTurnReporting(ctx, "box", "s1", "", nil), work.SettleTaken, "final failure attempt = %v, want work.SettleTaken")
 	wantTurns(t, "the supervisor woken", turnCounts{messages: 1}, s, todo.ID, f)
 	if e := turnStateOf(s, todo.ID); e.Placeholder == nil || !e.Placeholder.Exhausted || !e.Placeholder.Unresumable ||
 		e.Placeholder.Resumes != 0 || e.Signal == nil || e.Signal.Kind != supervisequeue.SigInterrupted {
@@ -242,7 +241,7 @@ func TestPlaceholderMultiAgentSiblingAndBusyTargetChecks(t *testing.T) {
 	s2Working := proto.Session{SessionID: "s2", MachineID: "box", Cwd: "/code/app", Agent: "codex",
 		Status: proto.StatusWorking, State: proto.StateWorking, Rev: 5, UpdatedAt: now.Add(-time.Second)}
 	f.setSessions("box", s1Done, s2Working)
-	requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleLater, "sibling working: settleTurn = %v, want settleLater")
+	requireSupervisionEqual(t, s.settleTurnReporting(ctx, "box", "s1", "", nil), work.SettleLater, "sibling working: settleTurn = %v, want work.SettleLater")
 	if sends.count() != 0 || turnStateOf(s, todo.ID).Placeholder != nil {
 		t.Fatalf("sibling working consumed send or streak: sends=%d turn=%+v", sends.count(), turnStateOf(s, todo.ID))
 	}
@@ -253,7 +252,7 @@ func TestPlaceholderMultiAgentSiblingAndBusyTargetChecks(t *testing.T) {
 	s2Needs.State = proto.StateNeedsYou
 	s2Needs.PendingInteractions = 1
 	f.setSessions("box", s1Done, s2Needs)
-	requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleLater, "sibling needs_you: settleTurn = %v, want settleLater")
+	requireSupervisionEqual(t, s.settleTurnReporting(ctx, "box", "s1", "", nil), work.SettleLater, "sibling needs_you: settleTurn = %v, want work.SettleLater")
 	if sends.count() != 0 || turnStateOf(s, todo.ID).Placeholder != nil {
 		t.Fatalf("sibling needs_you consumed send or streak: sends=%d turn=%+v", sends.count(), turnStateOf(s, todo.ID))
 	}
@@ -278,7 +277,7 @@ func TestPlaceholderMultiAgentSiblingAndBusyTargetChecks(t *testing.T) {
 
 	// 4. Both s1 and sibling s2 are settled -> resumes s1 only.
 	f.setSessions("box", s1Done, s2Idle)
-	requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleTaken, "all settled: settleTurn = %v, want settleTaken")
+	requireSupervisionEqual(t, s.settleTurnReporting(ctx, "box", "s1", "", nil), work.SettleTaken, "all settled: settleTurn = %v, want work.SettleTaken")
 	sessions, _, _ := sends.snapshot()
 	failSupervisionIf(t, len(sessions) != 1 || sessions[0] != "s1", "resumed sessions = %v, want [s1]", sessions)
 }
@@ -308,7 +307,7 @@ func TestPlaceholderStoppedTargetGuardedResumeAndRefusalConvergence(t *testing.T
 		f.setItems(turnPage("ph-stop-ok", "No response requested.", true)...)
 		f.setSessions("box", stopped)
 
-		requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleTaken, "settleTurn = %v, want settleTaken")
+		requireSupervisionEqual(t, s.settleTurnReporting(ctx, "box", "s1", "", nil), work.SettleTaken, "settleTurn = %v, want work.SettleTaken")
 		if sends.count() != 0 {
 			t.Fatalf("raw send_once called %d times on stopped target, want 0", sends.count())
 		}
@@ -345,7 +344,7 @@ func TestPlaceholderStoppedTargetGuardedResumeAndRefusalConvergence(t *testing.T
 			f.setItems(turnPage("ph-stop-refused", "No response requested.", true)...)
 			f.setSessions("box", stopped)
 
-			requireSupervisionEqual(t, s.settleTurn(ctx, "box", "s1", ""), settleTaken, "settleTurn = %v, want settleTaken")
+			requireSupervisionEqual(t, s.settleTurnReporting(ctx, "box", "s1", "", nil), work.SettleTaken, "settleTurn = %v, want work.SettleTaken")
 			if sends.count() != 0 || starts != 0 {
 				t.Fatalf("refused stopped target triggered send=%d start=%d, want 0/0", sends.count(), starts)
 			}

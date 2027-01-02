@@ -92,7 +92,9 @@ func TestIndependentSupervisorFailedStartAndRetry(t *testing.T) {
 	f.setFailStart(nil)
 	_, err := runJSON(t, s, bg, "task_retry", args)
 	requireSupervisionOK(t, err)
-	waitFor(t, "retried worker", func() bool { return len(todoNow(s, task.ID).Agents) == 1 && !s.tasks.starts.TaskStartOnWay(task.ID) })
+	waitFor(t, "retried worker", func() bool {
+		return len(todoNow(s, task.ID).Agents) == 1 && !s.tasks.starts.TaskStartOnWay(task.ID)
+	})
 	_, err = runJSON(t, s, bg, "task_retry", args)
 	failSupervisionIf(t, err == nil || len(f.noticesTo(cfg.Main)) != 0 || len(f.noticesTo(bg)) != 1, "duplicate retry or Main wake")
 }
@@ -144,7 +146,9 @@ func TestIndependentKeptTerminalWaitsForOwner(t *testing.T) {
 			waitSignal(t, entered, "owner retry at the node")
 			retry(200, "", true)
 			release()
-			waitFor(t, "owner resumed the same task", func() bool { return len(todoNow(s, task.ID).Agents) == 1 && !s.tasks.starts.TaskStartOnWay(task.ID) })
+			waitFor(t, "owner resumed the same task", func() bool {
+				return len(todoNow(s, task.ID).Agents) == 1 && !s.tasks.starts.TaskStartOnWay(task.ID)
+			})
 			failSupervisionIf(t, len(f.started()) != 2 || f.started()[1]["in_pane"] != "w1:p2" || remedyState(t, s, p.ID).By != "user" || remedyState(t, s, p.ID).Attempt != 1, "owner did not resume exactly once in the same terminal")
 		})
 	}

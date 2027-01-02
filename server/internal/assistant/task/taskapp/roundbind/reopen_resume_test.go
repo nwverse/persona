@@ -224,7 +224,7 @@ func TestClassifyAndConfirmUnconfirmedIdle(t *testing.T) {
 	agentLookup := func(mt miniTask) func(int) (string, string, bool) {
 		return func(int) (string, string, bool) { return "old-box", "s-alias", mt.active }
 	}
-	PromoteUnconfirmedLinkedStart(true, false, &mu, "k1", aliasRow, canon,
+	PromoteUnconfirmedLinkedStart(true, false, func(fn func()) { mu.Lock(); defer mu.Unlock(); fn() }, "k1", aliasRow, canon,
 		func() (miniTask, bool) { return miniTask{id: "t1", active: false}, true },
 		func(miniTask) int { return 1 }, agentLookup,
 		func() (string, bool) { return "k1", true },
@@ -234,7 +234,7 @@ func TestClassifyAndConfirmUnconfirmedIdle(t *testing.T) {
 	if promotedMID != "" || promotedSID != "" || ref.id != "t1" {
 		t.Fatalf("unlinked promote should skip: (%q, %q) ref=%+v", promotedMID, promotedSID, ref)
 	}
-	PromoteUnconfirmedLinkedStart(true, false, &mu, "k1", aliasRow, canon,
+	PromoteUnconfirmedLinkedStart(true, false, func(fn func()) { mu.Lock(); defer mu.Unlock(); fn() }, "k1", aliasRow, canon,
 		func() (miniTask, bool) { return miniTask{id: "t1", active: true}, true },
 		func(miniTask) int { return 1 }, agentLookup,
 		func() (string, bool) { return "", false },
@@ -244,7 +244,7 @@ func TestClassifyAndConfirmUnconfirmedIdle(t *testing.T) {
 	if promotedMID != "" || promotedSID != "" {
 		t.Fatalf("cleared marker should skip promote: (%q, %q)", promotedMID, promotedSID)
 	}
-	PromoteUnconfirmedLinkedStart(true, false, &mu, "k1", aliasRow, canon,
+	PromoteUnconfirmedLinkedStart(true, false, func(fn func()) { mu.Lock(); defer mu.Unlock(); fn() }, "k1", aliasRow, canon,
 		func() (miniTask, bool) { return miniTask{id: "t1", active: true}, true },
 		func(miniTask) int { return 1 }, agentLookup,
 		func() (string, bool) { return "k2", true },
@@ -255,7 +255,7 @@ func TestClassifyAndConfirmUnconfirmedIdle(t *testing.T) {
 		t.Fatalf("replaced marker key should skip promote: (%q, %q)", promotedMID, promotedSID)
 	}
 	reads := 0
-	PromoteUnconfirmedLinkedStart(true, false, &mu, "k1", aliasRow, canon,
+	PromoteUnconfirmedLinkedStart(true, false, func(fn func()) { mu.Lock(); defer mu.Unlock(); fn() }, "k1", aliasRow, canon,
 		func() (miniTask, bool) {
 			reads++
 			if reads == 1 {

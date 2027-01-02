@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -427,7 +428,7 @@ func TestGoldenAgentInterruptResults(t *testing.T) {
 	r.run("could not save the follow-up", func(t *testing.T) (string, error) {
 		store := &memStore{}
 		s, f := newQuietServiceOn(t, &memOver{memStore: store, putSetting: func(ctx context.Context, key string, v any) error {
-			if key == sendsOutKey {
+			if key == work.SendsOutKey {
 				return fmt.Errorf("write failed")
 			}
 			return store.PutSetting(ctx, key, v)

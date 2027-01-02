@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -60,17 +59,9 @@ func (s *Service) taskStageSessions(ctx context.Context, d DeviceSessions) {
 		if !ok {
 			continue
 		}
-		s.tasks.mu.Lock()
-		if s.tasks.stageReplies == nil {
-			s.tasks.stageReplies = map[SessionRef][3]string{}
-		}
-		key := [3]string{t.ID, c.LastText, c.UpdatedAt.UTC().Truncate(time.Microsecond).Format(time.RFC3339Nano)}
-		if s.tasks.stageReplies[ref] == key {
-			s.tasks.mu.Unlock()
+		if !s.tasks.work.NewStageReply(ref, t.ID, c.LastText, c.UpdatedAt) {
 			continue
 		}
-		s.tasks.stageReplies[ref] = key
-		s.tasks.mu.Unlock()
 		if t.StageKind == "" {
 			s.restage(ctx, t.ID, stages.Mark{})
 		}
@@ -82,11 +73,5 @@ func (s *Service) taskStageSessions(ctx context.Context, d DeviceSessions) {
 		}
 		s.advanceTaskReplyAt(ctx, t, d.MachineID, c.SessionID, c.LastText, c.UpdatedAt)
 	}
-	s.tasks.mu.Lock()
-	for ref := range s.tasks.stageReplies {
-		if ref.MachineID == d.MachineID && !seen[ref] {
-			delete(s.tasks.stageReplies, ref)
-		}
-	}
-	s.tasks.mu.Unlock()
+	s.tasks.work.ForgetMissingReplies(d.MachineID, seen)
 }

@@ -18,6 +18,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -318,7 +319,7 @@ func (s *Service) deliverPREventToAgent(ctx context.Context, t todobook.Todo, ev
 	if _, err := s.resumeAndSend(ctx, self, am, lastStopped, params, why, prompt, "", nil); err != nil {
 		return todoNodeReceipt{}, err
 	}
-	return todoNodeReceipt{agentSendReply: agentSendReply{OK: true, Queued: contextFull(lastStopped)}}, nil
+	return todoNodeReceipt{AgentSendReply: work.AgentSendReply{OK: true, Queued: contextFull(lastStopped)}}, nil
 }
 
 func (ev prRoutedEvent) message() inboxcontext.PREvent {
@@ -377,10 +378,10 @@ func (s *Service) handleMergedDeliveryPR(ctx context.Context, todoID, prURL stri
 	if t.Supervision == nil {
 		return dropErr
 	}
-	snapResumedAt, snapWorkAt := taskapp.CloneTime(t.Supervision.ResumedAt), taskWorkAt(s, t.ID)
+	snapResumedAt, snapWorkAt := taskapp.CloneTime(t.Supervision.ResumedAt), s.tasks.work.WorkStarted(t.ID)
 	snapUnconfKey, _ := s.tasks.turns.Unconfirmed(ctx, t.ID)
 	roundMatches := func(cur todobook.Todo) bool {
-		return cur.DoneAt == nil && cur.Supervision != nil && inboxcontext.SameResumedMark(snapResumedAt, cur.Supervision.ResumedAt) && s.taskWorkCurrent(t.ID, snapWorkAt)
+		return cur.DoneAt == nil && cur.Supervision != nil && inboxcontext.SameResumedMark(snapResumedAt, cur.Supervision.ResumedAt) && !s.tasks.work.WorkStarted(t.ID).After(snapWorkAt)
 	}
 	agents, notice := s.taskAgents(ctx, t), inboxcontext.PRMergedStopReworkNotice(prURL)
 	readTurn := func(i int) (string, string, bool) {

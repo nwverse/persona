@@ -12,6 +12,8 @@ import (
 	"time"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
+	"github.com/nwverse/persona/server/internal/assistant/task/work/worktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -46,7 +48,7 @@ func TestTaskOutcomeRecorded(t *testing.T) {
 	}
 	for i, d := range list {
 		if d.Question != want[i][0] || d.Choice != want[i][1] || d.Source != db.DecisionOutcome || d.SourceMachine != "box" ||
-			d.SourceSession != "s1" || !strings.HasPrefix(d.SourceMessage, outcomeKey(todo.ID, done)) {
+			d.SourceSession != "s1" || !strings.HasPrefix(d.SourceMessage, work.OutcomeKey(todo.ID, done)) {
 			t.Fatalf("decision %d = %+v", i, d)
 		}
 	}
@@ -60,9 +62,7 @@ func TestTaskOutcomeRecorded(t *testing.T) {
 
 	// The same completion again (another path, a retry): nothing new; even after a restart (its memory gone).
 	s.recordTaskOutcome(todo, done)
-	s.tasks.mu.Lock()
-	s.tasks.outcomes = nil
-	s.tasks.mu.Unlock()
+	worktest.ResetOutcomes(s.tasks.work)
 	s.recordTaskOutcome(todo, done)
 	if again, _ := database.ListTodoDecisions(context.Background(), todo.ID, true); len(again) != 3 || len(f.outcomeAsked) != 1 {
 		t.Fatalf("again: %d decisions, %d model calls", len(again), len(f.outcomeAsked))
@@ -416,7 +416,7 @@ func TestTodoOutcomeAfterReopening(t *testing.T) {
 	store.decisions = []db.TodoDecisionRow{{
 		ID: "dec_first", TodoID: todo.ID, Question: "Outcome", Choice: "Ready to begin",
 		Source: db.DecisionOutcome, SourceMachine: "box", SourceSession: "read-only",
-		SourceMessage: outcomeKey(todo.ID, first) + "#o", CreatedAt: second.Add(time.Minute),
+		SourceMessage: work.OutcomeKey(todo.ID, first) + "#o", CreatedAt: second.Add(time.Minute),
 	}}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
@@ -457,7 +457,7 @@ func TestTodoOutcomeAfterReopening(t *testing.T) {
 	store.decisions = append(store.decisions, db.TodoDecisionRow{
 		ID: "dec_second", TodoID: todo.ID, Question: "Outcome", Choice: "Report published",
 		Source: db.DecisionOutcome, SourceMachine: "box", SourceSession: "publish",
-		SourceMessage: outcomeKey(todo.ID, second) + "#o", CreatedAt: second,
+		SourceMessage: work.OutcomeKey(todo.ID, second) + "#o", CreatedAt: second,
 	})
 	out, rows = read()
 	if !strings.Contains(out, "Earlier phase outcome → Ready to begin") ||

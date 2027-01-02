@@ -314,7 +314,7 @@ func TestAcceptedPlannedTaskStaysClosedWhenOwnerChatsDirectly(t *testing.T) {
 
 	// agent_send from the task's conversation records itself first (tools.go), as the card's routeToTask does.
 	ctx := context.Background()
-	note, err := s.noteAgentSend(ctx, "conv1", "box", "s1", "", "More for the completed task")
+	note, err := s.tasks.work.NoteSend(ctx, "conv1", "box", "s1", "", "More for the completed task")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,7 +322,7 @@ func TestAcceptedPlannedTaskStaysClosedWhenOwnerChatsDirectly(t *testing.T) {
 	if got := todoNow(s, todo.ID); got.DoneAt == nil {
 		t.Fatalf("the task reopened before the send was acknowledged: %+v", got)
 	}
-	note.sent(ctx, nil)
+	s.tasks.work.AnswerSend(ctx, note, nil)
 	if got := todoNow(s, todo.ID); got.DoneAt != nil || got.ReopenedAt == nil {
 		t.Fatalf("the task's conversation sending more did not reopen it: %+v", got)
 	}

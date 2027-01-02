@@ -39,7 +39,7 @@ func (s *Service) ownerResultCompactTail(ctx context.Context, t todobook.Todo) b
 	// newer Working edge whose new runtime row has not landed yet (the "start
 	// heard before the row" resume shape) leaves turn.Work on the old stretch;
 	// that case must keep the gate closed.
-	if !s.taskWorkCurrent(t.ID, turn.Work) {
+	if s.tasks.work.WorkStarted(t.ID).After(turn.Work) {
 		return false
 	}
 	agents, gone, _, ok := s.ownerResultAgents(ctx, t, turn)

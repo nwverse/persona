@@ -3,6 +3,8 @@
 package assistant
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -496,4 +498,85 @@ func TestOutgrownBackgroundKeepsForkAndBreakerStateWithoutReplacement(t *testing
 	wakeRound(s, nextSignal(3))
 	failSupervisionIf(t, f.sentTo("conv1") != beforeMain+1, "main sends after moving: %d", f.sentTo("conv1"))
 	failSupervisionIf(t, f.sentTo(bg) != beforeBackground, "outgrown background received %d new sends", f.sentTo(bg)-beforeBackground)
+}
+
+// forkReadFailStore fails the first read of the fork table and counts its writes through the real Store.
+type forkReadFailStore struct {
+	*memStore
+	mu       sync.Mutex
+	failOnce bool
+	puts     int
+}
+
+func (st *forkReadFailStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	st.mu.Lock()
+	fail := st.failOnce && key == background.ForksKey
+	if fail {
+		st.failOnce = false
+	}
+	st.mu.Unlock()
+	if fail {
+		return false, errors.New("fork table read failed")
+	}
+	return st.memStore.Setting(ctx, key, out)
+}
+
+func (st *forkReadFailStore) PutSetting(ctx context.Context, key string, value any) error {
+	if key == background.ForksKey {
+		st.mu.Lock()
+		st.puts++
+		st.mu.Unlock()
+	}
+	return st.memStore.PutSetting(ctx, key, value)
+}
+
+// The original registration and save path must not write when the first fork read fails: no PutSetting, while the
+// in-memory registration survives. The next successful registration saves the stored branch together with both
+// in-memory forks, and a restarted Service recognizes all of them.
+func TestBackgroundForkReadFailureSkipsWrite(t *testing.T) {
+	s, _, _, _ := privacyService(t)
+	ctx := t.Context()
+	st := &forkReadFailStore{memStore: &memStore{}, failOnce: true}
+	seed := map[string]any{"jia": map[string]any{"base": "bg1", "machine": "server", "at": time.Now().UTC().Format(time.RFC3339)}}
+	raw, err := json.Marshal(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetRaw(background.ForksKey, raw)
+	s.setStore(func() Store { return st })
+	setRoundSupervisor(t, s, "server")
+
+	s.registerBackgroundRoundFork(ctx, "server", "yi", "bg1")
+	st.mu.Lock()
+	puts := st.puts
+	st.mu.Unlock()
+	if puts != 0 {
+		t.Fatalf("a failed first read must not persist the residual table, PutSetting calls=%d", puts)
+	}
+
+	s.registerBackgroundRoundFork(ctx, "server", "bing", "bg1")
+	st.mu.Lock()
+	puts = st.puts
+	st.mu.Unlock()
+	if puts != 1 {
+		t.Fatalf("the successful registration should write once, PutSetting calls=%d", puts)
+	}
+	var stored map[string]background.Fork
+	if _, err := st.Setting(ctx, background.ForksKey, &stored); err != nil {
+		t.Fatalf("read persisted forks: %v", err)
+	}
+	for _, id := range []string{"jia", "yi", "bing"} {
+		if _, ok := stored[id]; !ok {
+			t.Fatalf("persisted table missing %q: %+v", id, stored)
+		}
+	}
+
+	s2, _, _, _ := privacyService(t)
+	s2.setStore(func() Store { return st })
+	setRoundSupervisor(t, s2, "server")
+	for _, id := range []string{"jia", "yi", "bing"} {
+		if _, ok := s2.backgroundForkBase(ctx, "", id); !ok {
+			t.Fatalf("restarted service did not recognize fork %q", id)
+		}
+	}
 }

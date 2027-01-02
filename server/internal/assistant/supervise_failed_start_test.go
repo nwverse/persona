@@ -92,12 +92,7 @@ func TestTaskReviewClosesAFailedStart(t *testing.T) {
 					t.Fatalf("a conclusion or notification was added: ask=%+v posts=%d texts=%d pushes=%d",
 						askOf(s, todo.ID), len(f.appParams(AppFeishu, FeishuPost)), len(f.appParams(AppFeishu, FeishuText)), len(f.pushed()))
 				}
-				s.tasks.mu.Lock()
-				outcome := false
-				for key := range s.tasks.outcomes {
-					outcome = outcome || strings.HasPrefix(key, "outcome:"+todo.ID+":")
-				}
-				s.tasks.mu.Unlock()
+				outcome := s.tasks.work.HasOutcome(todo.ID)
 				failSupervisionIf(t, outcome, "an outcome was recorded for a task that never started")
 			})
 		}

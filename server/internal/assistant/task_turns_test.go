@@ -543,9 +543,7 @@ func TestTaskReceiptReservationIsReleased(t *testing.T) {
 				if machine != "box" {
 					return false
 				}
-				s.tasks.mu.Lock()
-				_, reserved := s.tasks.receipted[todo.ID]
-				s.tasks.mu.Unlock()
+				reserved := s.tasks.work.HasReceipt(todo.ID)
 				if reserved {
 					failures.Add(1)
 				}
@@ -957,9 +955,7 @@ func lateStart(s *Service, f *fakeHub, todo string, n int) {
 	f.judgeBy = func(string) string {
 		if n > 0 {
 			n--
-			s.tasks.mu.Lock()
-			s.tasks.working[todo] = time.Now()
-			s.tasks.mu.Unlock()
+			s.tasks.work.RecordStretch(todo, time.Now())
 		}
 		return reply
 	}
@@ -1201,11 +1197,11 @@ func TestStaleAcceptRoundRevalidatedAtWork(t *testing.T) {
 	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
 		doc.Turns = map[string]turns.TaskTurn{id: {State: turns.Done, Work: work, Judged: &turns.TurnJudged{}}}
 	})
-	s.tasks.working[id] = work
+	s.tasks.work.RecordStretch(id, work)
 	if err := s.staleAcceptRefusalAtWork(id, todobook.ReviewAccepted, true, true, &marker); err != nil {
 		t.Fatalf("settled round at current edge must supersede marker: %v", err)
 	}
-	s.tasks.working[id] = time.Now().Add(time.Hour) // a turn start landed after any pre-lock snapshot
+	s.tasks.work.RecordStretch(id, time.Now().Add(time.Hour)) // a turn start landed after any pre-lock snapshot
 	if err := s.staleAcceptRefusalAtWork(id, todobook.ReviewAccepted, true, true, &marker); err == nil {
 		t.Fatal("newer working edge at the write boundary must refuse acceptance")
 	}
@@ -1276,9 +1272,9 @@ func TestStartMissedTurnOldRoundExclusion(t *testing.T) {
 		}
 		row, page := endedAt("turn-missed", at)
 		f.setSessions("box", row)
-		before := taskWorkAt(s, todo.ID)
-		if _, _, ok := startMissedTurn(t.Context(), s, todo.ID, false, page, row, time.Time{}); ok != tc.want || !ok && !taskWorkAt(s, todo.ID).Equal(before) {
-			t.Errorf("%s: taken up %v, want %v (work moved %v)", name, ok, tc.want, !taskWorkAt(s, todo.ID).Equal(before))
+		before := s.tasks.work.WorkStarted(todo.ID)
+		if _, _, ok := startMissedTurn(t.Context(), s, todo.ID, false, page, row, time.Time{}); ok != tc.want || !ok && !s.tasks.work.WorkStarted(todo.ID).Equal(before) {
+			t.Errorf("%s: taken up %v, want %v (work moved %v)", name, ok, tc.want, !s.tasks.work.WorkStarted(todo.ID).Equal(before))
 		}
 	}
 }

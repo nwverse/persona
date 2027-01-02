@@ -1,0 +1,38 @@
+# Small per-feature state books of the assistant root, each allowed only in the files that own it (#43445, #43790).
+# Row format: Owner.field: file.go ...
+
+Service.autoRuns: supervise_autoreview.go tasks_start.go
+Service.avail: conversations.go
+Service.backlogHints: orchestration_policy.go
+Service.blockerReconcile: acceptance_loop.go todo_blocker_pr_watch.go todo_blockers_reconcile.go
+Service.board: workspace_board.go
+Service.chatReplies: chat_reply.go chat_reply_settings.go
+Service.commitments: outbound_commitments.go
+Service.convSpaces: conversation_space.go memory_rpc.go
+Service.criterionObservations: criterion_observations.go
+Service.directionFilings: direction_sessions.go
+Service.driftChecks: supervise_drift.go
+Service.dtree: direction_tree.go
+Service.guard: dispatch_guard.go
+Service.interrupts: interruptions.go
+Service.offers: route.go
+Service.originDevices: connector_context.go schedule_wire.go
+Service.parkReplies: park_reply.go
+Service.placementSched: placement_queue.go placement_verdicts.go task_queue.go
+Service.poolOwners: pool_owners.go
+Service.preempt: owner_preempt.go
+Service.quiet: quiet.go
+Service.reply: agents_reply.go
+Service.reporters: reporters.go
+Service.spaceRecs: space_recordings.go
+Service.spawnedDone: tasks_spawned_close.go
+Service.stuck: stuck_watch.go
+Service.supervisorSettles: decision_agent_reply.go decision_supervisor_reply.go
+Service.taskActivity: task_close_activity.go task_close_work.go
+Service.taskCloseStops: tasks_close.go tasks_close_stops.go
+Service.taskSpaces: task_space.go
+Service.toolVisibility: tool_visibility.go
+Service.topicFollowups: topic_followup.go
+Service.trust: machine_trust.go
+fleetBook.codexTurn: fleet_ix.go fleet_ix_codex.go fleet_ix_codex_delivery.go
+Service.goalSync: codex_goal_sync.go

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -269,7 +270,7 @@ func answerResumeUncertain(err error) bool {
 }
 
 func answerResumeCanTakeOver(err error) bool {
-	var notKept errSendNotKept
+	var notKept work.SendNotKept
 	return !errors.As(err, &notKept) && agentdelivery.CanTakeOverResume(err, answerResumeUncertain(err),
 		db.ErrTodoCompleted, db.ErrTodoNotFound, acceptance.ErrStore, errOwnerAnswerActiveAgent, acceptance.ErrRoundOver)
 }

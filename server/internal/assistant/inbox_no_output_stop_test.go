@@ -33,7 +33,7 @@ func TestInboxNoOutputConversationStopDoesNotSpendItsRetry(t *testing.T) {
 			if phase == "before receipt" {
 				s.taskInboxTurnEnded(ctx, todo, row, items, true)
 			}
-			s.taskTurnSettled(ctx, "box", "s1")
+			s.settleTurnReporting(ctx, "box", "s1", "", nil)
 			if e, ok, _ := s.tasks.turns.Lookup(ctx, todo.ID); !ok || e.Silent != proto.TurnErrorStopped {
 				t.Fatalf("the conversation stop lost its upstream verdict: %+v", e)
 			}

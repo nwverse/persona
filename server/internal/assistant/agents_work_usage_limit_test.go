@@ -10,6 +10,7 @@ import (
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/task/work/worktest"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
@@ -400,14 +401,12 @@ func TestUsageLimitLooksOncePerAgent(t *testing.T) {
 	for range 5 {
 		s.taskTurnEndedAfter(t.Context(), ref.MachineID, ref.SessionID, at)
 	}
+	// Five ends arm exactly one timer at the first deadline; a later deadline keeps the earliest claim.
+	worktest.AssertTimerGroup(t, &s.tasks.rechecks, 1, at, 5*time.Second)
+	s.taskTurnEndedAfter(t.Context(), ref.MachineID, ref.SessionID, at.Add(time.Minute))
+	worktest.AssertTimerGroup(t, &s.tasks.rechecks, 1, at, 5*time.Second)
+	// An earlier deadline replaces it; the superseded timer stays in the group until it fires, so two are pending.
 	earlier := at.Add(-30 * time.Minute)
-	for _, tc := range []struct{ next, want time.Time }{{at.Add(time.Minute), at}, {earlier, earlier}} {
-		s.taskTurnEndedAfter(t.Context(), ref.MachineID, ref.SessionID, tc.next)
-		s.tasks.mu.Lock()
-		n, got := len(s.tasks.limitLooks), s.tasks.limitLooks[ref]
-		s.tasks.mu.Unlock()
-		if n != 1 || !got.Equal(tc.want) {
-			t.Fatalf("after %v: %d looks at %v, want one at %v", tc.next, n, got, tc.want)
-		}
-	}
+	s.taskTurnEndedAfter(t.Context(), ref.MachineID, ref.SessionID, earlier)
+	worktest.AssertTimerGroup(t, &s.tasks.rechecks, 2, earlier, 5*time.Second)
 }

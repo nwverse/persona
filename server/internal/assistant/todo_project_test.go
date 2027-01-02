@@ -14,6 +14,7 @@ import (
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/work/worktest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -195,9 +196,7 @@ func TestAcceptedOutcomeDirectionOwnershipSettlementAndPrivacy(t *testing.T) {
 	if !strings.Contains(block, "Verified cache fix") || !strings.Contains(block, "Bounded backoff") || !strings.Contains(block, "Check nil store") || !strings.Contains(block, "accepted") || strings.Contains(block, " · agent_reported") {
 		t.Fatalf("dispatch block after acceptance:\n%s", block)
 	}
-	s.tasks.mu.Lock()
-	s.tasks.outcomes = nil
-	s.tasks.mu.Unlock()
+	worktest.ResetOutcomes(s.tasks.work)
 	s.recordTaskOutcome(todo, doneAt)
 	// Health space and NoKBWrite-only track still read their own outcome (one model call each), but write no log.md or memory.jsonl.
 	privTodo, _ := s.createTodo(ctx, "Secret lab audit", "", "conv_health", "")

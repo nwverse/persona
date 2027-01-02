@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
@@ -417,7 +418,7 @@ func TestFastDoneReportTaskTurnEndedOutcome(t *testing.T) {
 				doneRow := fx.finishRow(2, "Done")
 				fx.f.setSessions("box", doneRow)
 
-				resCh := make(chan turnSettle, 1)
+				resCh := make(chan work.TurnSettle, 1)
 				go func() {
 					res, _ := fx.s.taskTurnEndedOutcome(ctx, "box", fx.sid)
 					resCh <- res
@@ -435,8 +436,8 @@ func TestFastDoneReportTaskTurnEndedOutcome(t *testing.T) {
 				if withDone {
 					select {
 					case got := <-resCh:
-						if got != settleTaken {
-							t.Fatalf("outcome = %v, want settleTaken", got)
+						if got != work.SettleTaken {
+							t.Fatalf("outcome = %v, want work.SettleTaken", got)
 						}
 					default:
 						t.Fatal("with valid done report: taskTurnEndedOutcome did not complete at fastDoneSettleDelay")
@@ -457,8 +458,8 @@ func TestFastDoneReportTaskTurnEndedOutcome(t *testing.T) {
 				elapse(time.Millisecond)
 				select {
 				case got := <-resCh:
-					if got != settleTaken {
-						t.Fatalf("outcome = %v, want settleTaken", got)
+					if got != work.SettleTaken {
+						t.Fatalf("outcome = %v, want work.SettleTaken", got)
 					}
 				default:
 					t.Fatal("without done report: taskTurnEndedOutcome did not complete at DoneDelayMS")

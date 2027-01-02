@@ -1855,9 +1855,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		s.savePlacement(ctx, failedPlacement)
 	}
 	s.rejectPlannedHandoff(ctx, &t, err)
-	s.tasks.mu.Lock()
-	s.tasks.receipted[t.TodoID] = time.Now()
-	s.tasks.mu.Unlock()
+	s.tasks.work.ReceiptForFailedStart(t.TodoID, time.Now())
 	if remedied {
 		s.remedyStep(ctx, conversation, t.TodoID, startRemedyBody{Action: "gave_up", By: "hub", Attempt: t.Start.Attempt, Reason: reason})
 	}

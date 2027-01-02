@@ -155,7 +155,7 @@ func saveDeliveryEvidence(ctx context.Context, s *Service, id string, report *as
 }
 
 func keepTaskCheckLocked(ctx context.Context, s *Service, t todobook.Todo, work time.Time, c turns.TaskDoneCheck) {
-	if !s.taskWorkCurrent(t.ID, work) {
+	if s.tasks.work.WorkStarted(t.ID).After(work) {
 		return
 	}
 	check := checkOf(s.lang(ctx), c, work, time.Now().UTC())
@@ -165,9 +165,7 @@ func keepTaskCheckLocked(ctx context.Context, s *Service, t todobook.Todo, work 
 }
 
 func (s *Service) keepTaskCheck(ctx context.Context, t todobook.Todo, work time.Time, c turns.TaskDoneCheck) {
-	s.tasks.completionMu.Lock()
-	defer s.tasks.completionMu.Unlock()
-	keepTaskCheckLocked(ctx, s, t, work, c)
+	s.tasks.work.Completion(func() { keepTaskCheckLocked(ctx, s, t, work, c) })
 }
 
 func (s *Service) clearTaskCheck(ctx context.Context, id string) {

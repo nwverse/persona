@@ -116,7 +116,7 @@ func releaseReplacedRoundAgents(ctx context.Context, s *Service, t todobook.Todo
 	if replaced := roundbind.CollectReplacedAgents(t.Agents, func(a todobook.TodoAgent) (string, string, bool, bool, time.Time) {
 		return a.MachineID, a.SessionID, a.Active(), a.Source == sourceSpawned, a.LinkedAt
 	}, last, gone, proofs.InterruptedKey); len(replaced) > 0 {
-		_ = s.releaseStoppedAgents(ctx, t.ID, replaced, func() bool { return s.taskWorkCurrent(t.ID, since) })
+		_ = s.releaseStoppedAgents(ctx, t.ID, replaced, func() bool { return !s.tasks.work.WorkStarted(t.ID).After(since) })
 		if cur, ok := s.book().Now(t.ID); ok {
 			return cur
 		}
@@ -127,35 +127,20 @@ func releaseReplacedRoundAgents(ctx context.Context, s *Service, t todobook.Todo
 // A final answer can arrive after an idle tick without another working tick.
 // Retry only a receipt held for that answer, rather than notifying the turn twice.
 func (s *Service) takeTaskAnswerRetry(machine, sid string) bool {
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
-	ref := SessionRef{MachineID: machine, SessionID: sid}
-	ok := s.tasks.awaitingAnswer[ref]
-	delete(s.tasks.awaitingAnswer, ref)
-	return ok
-}
-
-func taskWorkAt(s *Service, id string) time.Time {
-	s.tasks.mu.Lock()
-	defer s.tasks.mu.Unlock()
-	return s.tasks.working[id]
-}
-
-func (s *Service) taskWorkCurrent(id string, work time.Time) bool {
-	return !taskWorkAt(s, id).After(work)
+	return s.tasks.work.TakeAnswerRetry(machine, sid)
 }
 
 // Model calls and transcript reads can outlive a turn. Check both the observed
 // turn and fresh runtime state before applying their result, including review state.
 func (s *Service) taskCompletionCurrent(ctx context.Context, t todobook.Todo, work time.Time) bool {
 	current, ok := s.book().Now(t.ID)
-	if !ok || current.DoneAt != nil || current.Title != t.Title || current.Notes != t.Notes || s.autoDoneSkipForWork(ctx, current, work, true) != "" || !s.taskWorkCurrent(t.ID, work) {
+	if !ok || current.DoneAt != nil || current.Title != t.Title || current.Notes != t.Notes || s.autoDoneSkipForWork(ctx, current, work, true) != "" || s.tasks.work.WorkStarted(t.ID).After(work) {
 		return false
 	}
 	if (current.Supervision == nil) != (t.Supervision == nil) || current.Supervision != nil && (!slices.Equal(current.Supervision.DoneWhen, t.Supervision.DoneWhen) || current.Supervision.Round != t.Supervision.Round || !roundbind.SameReviewTimes(current.Supervision.Reviews, t.Supervision.Reviews, func(r todobook.TaskReview) time.Time { return r.At })) {
 		return false
 	}
-	return s.taskRuntimeSettled(ctx, current) && s.taskWorkCurrent(t.ID, work)
+	return s.taskRuntimeSettled(ctx, current) && !s.tasks.work.WorkStarted(t.ID).After(work)
 }
 
 func (s *Service) taskRuntimeSettled(ctx context.Context, t todobook.Todo) bool {
@@ -203,7 +188,7 @@ func (s *Service) resumedReview(ctx context.Context, t todobook.Todo) (stillStop
 	},
 		func(i int) (string, string) { return active[i].MachineID, active[i].SessionID },
 		s.sessionsMutedWithCompleteness, s.readNodeSession, s.machineFresh, s.tasks.turns.ProofEpoch, s.relays.QueueCount, func(c proto.Session) bool {
-			return limitwait.LimitTakenUp(c, time.Now()) || models.TransientRateLimited(c) || s.endHeld(ctx, c.MachineID, c.SessionID)
+			return limitwait.LimitTakenUp(c, time.Now()) || models.TransientRateLimited(c) || s.tasks.work.HoldEnd(ctx, c.MachineID, c.SessionID)
 		})
 	if check == nil {
 		if roundRefused {
@@ -229,7 +214,7 @@ func resumedReviewStillCurrent(s *Service, id string, at time.Time, active []tod
 		curHeard, _ = s.turnStartHeard(id)
 	}
 	curUnconf = s.tasks.turns.ReviewUnconfirmed(id)
-	return roundbind.ResumedReviewStillCurrent(true, true, cur.Supervision.ResumedAt, at, slices.Equal(active, activeUnsupersededAgents(cur, nil)), s.archives().Mark() == mark, s.taskStartInFlight(id), s.tasks.judging.Has(id), s.taskWorkCurrent(id, at.Add(time.Microsecond-time.Nanosecond)), !loaded || roundbind.InterruptedSinceResumed(known, e.State == turns.Interrupted, e.At, at, progKind, progAt), strict, cur.DoneAt != nil, cur.Cancelled(), curHeard, curTimer, curUnconf, cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == todobook.AutoRunning, cur.Supervision.FollowedUpAt, lastRev, extra)
+	return roundbind.ResumedReviewStillCurrent(true, true, cur.Supervision.ResumedAt, at, slices.Equal(active, activeUnsupersededAgents(cur, nil)), s.archives().Mark() == mark, s.taskStartInFlight(id), s.tasks.judging.Has(id), !s.tasks.work.WorkStarted(id).After(at.Add(time.Microsecond-time.Nanosecond)), !loaded || roundbind.InterruptedSinceResumed(known, e.State == turns.Interrupted, e.At, at, progKind, progAt), strict, cur.DoneAt != nil, cur.Cancelled(), curHeard, curTimer, curUnconf, cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == todobook.AutoRunning, cur.Supervision.FollowedUpAt, lastRev, extra)
 }
 
 func (s *Service) resumedRoundStop(ctx context.Context, t todobook.Todo, at time.Time) taskapp.RoundStop {
@@ -265,9 +250,16 @@ func (s *Service) resumedAcceptError(ctx context.Context, t todobook.Todo) error
 // A turn that starts before this lock invalidates the judgment. One that starts
 // afterwards reopens the automatically closed task through taskWorking.
 func (s *Service) finishCurrentTask(ctx context.Context, id, reason string, work time.Time, runs ...*db.TodoRun) (bool, error) {
-	s.tasks.completionMu.Lock()
-	defer s.tasks.completionMu.Unlock()
-	if !s.taskWorkCurrent(id, work) {
+	var lockedOK bool
+	var lockedErr error
+	s.tasks.work.Completion(func() {
+		lockedOK, lockedErr = s.finishCurrentTaskLocked(ctx, id, reason, work, runs...)
+	})
+	return lockedOK, lockedErr
+}
+
+func (s *Service) finishCurrentTaskLocked(ctx context.Context, id, reason string, work time.Time, runs ...*db.TodoRun) (bool, error) {
+	if s.tasks.work.WorkStarted(id).After(work) {
 		return false, nil
 	}
 	return s.autoDoneTodo(ctx, id, reason, work, runs...)

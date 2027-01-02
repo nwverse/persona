@@ -182,9 +182,7 @@ func TestTaskCompletionSideTurnNeedsFreshTaskReport(t *testing.T) {
 				proto.Item{Kind: proto.KindText, Role: "assistant", Text: "I told the other session that this session did not handle that problem."})
 			f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusDone})
 			todo = todoNow(s, todo.ID)
-			s.tasks.mu.Lock()
-			work := s.tasks.working[todo.ID]
-			s.tasks.mu.Unlock()
+			work := s.tasks.work.WorkStarted(todo.ID)
 			s.autoFinishTask(todo, work, true)
 			if got := todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending; got != tc.wantReview {
 				t.Fatalf("pending review = %v, want %v", got, tc.wantReview)
@@ -264,9 +262,7 @@ func TestTaskCompletionRejectsChangedAcceptanceCriteria(t *testing.T) {
 			t.Fatal(err)
 		}
 	}})
-	s.tasks.mu.Lock()
-	work := s.tasks.working[todo.ID]
-	s.tasks.mu.Unlock()
+	work := s.tasks.work.WorkStarted(todo.ID)
 	s.autoFinishTask(todo, work, true)
 	if todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending {
 		t.Fatal("old criteria yielded pending review")
@@ -308,9 +304,7 @@ func TestTaskCompletionRejectsAResumedTurnDuringJudgment(t *testing.T) {
 			}
 			f.judge = `{"verdict":"done","reason":"The previous answer claims success"}`
 			s.taskWorking(ctx, "box", "s1", turns.StartRow{})
-			s.tasks.mu.Lock()
-			work := s.tasks.working[todo.ID]
-			s.tasks.mu.Unlock()
+			work := s.tasks.work.WorkStarted(todo.ID)
 			f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusDone, LastText: "Earlier work finished"})
 			changed := false
 			f.hookReads(receiptHooks{before: func(int) {

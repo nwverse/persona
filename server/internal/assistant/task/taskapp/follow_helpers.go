@@ -514,7 +514,7 @@ func (t *StoppableTimer) armLocked(d time.Duration, fn func()) {
 type TimerGroup struct {
 	mu      sync.Mutex
 	stopped bool
-	timers  map[*time.Timer]struct{}
+	timers  map[*time.Timer]time.Time
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
@@ -528,7 +528,7 @@ func (g *TimerGroup) After(d time.Duration, makeCtx func() (context.Context, fun
 		return
 	}
 	if g.timers == nil {
-		g.timers = map[*time.Timer]struct{}{}
+		g.timers = map[*time.Timer]time.Time{}
 	}
 	if g.ctx == nil {
 		g.ctx, g.cancel = context.WithCancel(context.Background())
@@ -536,6 +536,7 @@ func (g *TimerGroup) After(d time.Duration, makeCtx func() (context.Context, fun
 	groupCtx := g.ctx
 	g.wg.Add(1)
 	var tm *time.Timer
+	fireAt := time.Now().Add(max(d, 0))
 	tm = time.AfterFunc(max(d, 0), func() {
 		defer g.wg.Done()
 		g.mu.Lock()
@@ -551,8 +552,24 @@ func (g *TimerGroup) After(d time.Duration, makeCtx func() (context.Context, fun
 		defer stop()
 		fn(ctx)
 	})
-	g.timers[tm] = struct{}{}
+	g.timers[tm] = fireAt
 	g.mu.Unlock()
+}
+
+// Lookup reports the number of pending timers and the earliest scheduled fire time. It is the read-only observation
+// of the group used to assert which look is armed; production code schedules through After.
+func (g *TimerGroup) Lookup() (count int, earliest time.Time, ok bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stopped || len(g.timers) == 0 {
+		return 0, time.Time{}, false
+	}
+	for _, at := range g.timers {
+		if earliest.IsZero() || at.Before(earliest) {
+			earliest = at
+		}
+	}
+	return len(g.timers), earliest, true
 }
 
 // Stop disarms every pending timer, cancels callbacks under way, and refuses future After calls.

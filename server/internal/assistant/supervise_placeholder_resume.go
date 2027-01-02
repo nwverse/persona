@@ -213,7 +213,7 @@ func (s *Service) placeholderTurnEnded(ctx context.Context, t todobook.Todo, las
 	if current.ReopenedAt != nil && (t.ReopenedAt == nil || !current.ReopenedAt.Equal(*t.ReopenedAt)) {
 		return placeholderDefer
 	}
-	if !s.taskWorkCurrent(current.ID, since) {
+	if s.tasks.work.WorkStarted(current.ID).After(since) {
 		return placeholderDefer
 	}
 	target, state := s.placeholderTargetState(ctx, current, last)

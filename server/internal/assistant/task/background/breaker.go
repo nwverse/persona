@@ -32,6 +32,7 @@ const (
 // can also occur entirely within one idle period, so the open round alone does not tell.
 type RoundRef struct {
 	active  *activeRound
+	seq     uint64
 	turnSeq uint64
 	authSeq uint64
 }
@@ -159,15 +160,14 @@ func (b *Book) RegisterProbe(name string, probe breakerreg.Probe) {
 	b.rounds.breaker.extraProbes.RegisterNamed(name, probe)
 }
 
-// RecheckActive probes the original receiver outside the rounds lock. An end
-// arriving during the probe still has to match the original receipt.
+// RecheckActive probes the original receiver outside the rounds lock. The reference is taken before the probe and
+// passed back to the receiver, which settles that round, and no later one, through FinishIdle.
 func (b *Book) RecheckActive(ctx context.Context, now time.Time) {
-	b.rounds.mu.Lock()
-	round := b.rounds.breaker.active
-	b.rounds.mu.Unlock()
-	if round != nil && round.delivery.recheck != nil {
-		round.delivery.recheck(ctx, now)
+	ref, ok := b.IdleProbe()
+	if !ok || ref.active.delivery.recheck == nil {
+		return
 	}
+	ref.active.delivery.recheck(ctx, now, ref)
 }
 
 // Snapshot is the task state a delivered all_stopped signal observed.
@@ -194,11 +194,11 @@ type Delivery struct {
 	receipt *supervisequeue.Receipt
 	queued  bool
 	active  func(time.Time) bool
-	recheck func(context.Context, time.Time)
+	recheck func(context.Context, time.Time, RoundRef)
 }
 
 // NewDelivery captures the immutable lease check and the receiver probe.
-func NewDelivery(session string, receipt *supervisequeue.Receipt, queued bool, active func(time.Time) bool, recheck func(context.Context, time.Time)) Delivery {
+func NewDelivery(session string, receipt *supervisequeue.Receipt, queued bool, active func(time.Time) bool, recheck func(context.Context, time.Time, RoundRef)) Delivery {
 	return Delivery{session: session, receipt: receipt, queued: queued, active: active, recheck: recheck}
 }
 
@@ -270,7 +270,52 @@ func (b *Book) RoundRef() RoundRef {
 	b.rounds.mu.Lock()
 	defer b.rounds.mu.Unlock()
 	br := &b.rounds.breaker
-	return RoundRef{active: br.active, turnSeq: br.turnSeq, authSeq: br.authSeq}
+	return RoundRef{active: br.active, seq: br.seq, turnSeq: br.turnSeq, authSeq: br.authSeq}
+}
+
+// IdleProbe takes the active-round reference before the caller probes the receiving session outside the lock. It
+// returns false when no round is open.
+func (b *Book) IdleProbe() (RoundRef, bool) {
+	b.rounds.mu.Lock()
+	defer b.rounds.mu.Unlock()
+	br := &b.rounds.breaker
+	if br.active == nil {
+		return RoundRef{}, false
+	}
+	// Sequence the probe against the active round itself: a queued delivery arriving during the unlocked probe
+	// increments the global sequence and waits without replacing br.active, so it must not invalidate this ref.
+	return RoundRef{active: br.active, seq: br.active.seq, turnSeq: br.turnSeq, authSeq: br.authSeq}, true
+}
+
+// FinishIdle settles the round the idle probe observed, and only that one. While it is still active, a queued delivery
+// that arrived during the unlocked probe is promoted in its place. When a direct delivery replaced it, the old round
+// waits under its own receipt: it is settled from there, and the replacement stays active for its own end.
+func (b *Book) FinishIdle(ref RoundRef, now time.Time, host Host) {
+	b.rounds.mu.Lock()
+	defer b.rounds.mu.Unlock()
+	br := &b.rounds.breaker
+	if ref.active == nil || br.active != ref.active || br.active.seq != ref.seq {
+		// A direct delivery replaced the probed round and parked it. Its own receipt proved this end, so it settles
+		// by itself; the replacement stays active.
+		if ref.active != nil && ref.active.delivery.receipt != nil {
+			if i := slices.Index(br.waiting, ref.active); i >= 0 {
+				br.waiting = slices.Delete(br.waiting, i, i+1)
+				br.settle(ref.active, now, host)
+			}
+		}
+		return
+	}
+	round := br.active
+	br.active = nil
+	i := slices.IndexFunc(br.waiting, func(r *activeRound) bool {
+		d := r.delivery
+		return d.queued && d.active != nil && d.active(now)
+	})
+	if i >= 0 {
+		br.activate(br.waiting[i])
+		br.waiting = slices.Delete(br.waiting, i, i+1)
+	}
+	br.settle(round, now, host)
 }
 
 // Progress records the receipt of a progress tool that started at ref, and clears the backoffs it answers. A receipt

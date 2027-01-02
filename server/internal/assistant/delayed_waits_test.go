@@ -13,6 +13,7 @@ import (
 	"time"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/work/worktest"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
@@ -852,9 +853,13 @@ func TestReceiptRecheckClaimErrorReplacesOlderTimer(t *testing.T) {
 	second := newServiceOn(t, f, gate)
 	copyReceiptFixtureTasks(first, second)
 	ref := SessionRef{MachineID: "box", SessionID: "s1"}
-	second.tasks.mu.Lock()
-	second.tasks.limitLooks = map[SessionRef]time.Time{ref: time.Now().Add(-time.Hour)}
-	second.tasks.mu.Unlock()
+	// Restore the older claim via ClaimRecheck (no timer armed), as the previous manager left it.
+	olderAt := time.Now().Add(-time.Hour)
+	release, ok := second.tasks.work.ClaimRecheck(ref, olderAt, false)
+	if !ok {
+		t.Fatal("older in-memory claim was rejected")
+	}
+	defer release()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	second.running.Store(&ctx)
@@ -863,12 +868,8 @@ func TestReceiptRecheckClaimErrorReplacesOlderTimer(t *testing.T) {
 	if err != nil || len(doc.Waits) != 1 || !doc.Waits[0].At.After(w.At) {
 		t.Fatalf("claim error did not persist the retry deadline: %+v, %v", doc.Waits, err)
 	}
-	second.tasks.mu.Lock()
-	localAt := second.tasks.limitLooks[ref]
-	second.tasks.mu.Unlock()
-	if !localAt.Equal(doc.Waits[0].At) {
-		t.Fatalf("older map entry suppressed the rearm: local=%v durable=%v", localAt, doc.Waits[0].At)
-	}
+	// The failed durable claim forces a replace; the one timer matches the durable retry deadline.
+	worktest.AssertTimerGroup(t, &second.tasks.rechecks, 1, doc.Waits[0].At, 2*time.Second)
 	if err := second.schedule().UpdateDelayedWaits(context.Background(), func(doc *schedule.DelayedWaitDoc) (bool, error) {
 		doc.Waits[0].At = time.Now().Add(-time.Second)
 		return true, nil

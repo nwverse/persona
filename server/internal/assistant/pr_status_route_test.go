@@ -30,6 +30,7 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -845,7 +846,7 @@ func feedbackTestTask(t *testing.T, now time.Time) (*Service, *fakeHub, todobook
 	t.Helper()
 	s, f, task := newBoundPRTask(t, &memStore{}, feedbackTestAgent(now, false))
 	turnPREventsRouteOn(t, s)
-	feedbackTestSendReceipt(f, agentSendReply{OK: true})
+	feedbackTestSendReceipt(f, work.AgentSendReply{OK: true})
 	source, forge := newFeedbackTestForge(t)
 	s.deploy.forge = forge
 	return s, f, task, source
@@ -1562,7 +1563,7 @@ func TestPRFeedbackIssueCommentRoutesOnReadyAndDraft(t *testing.T) {
 					agent.Status, agent.State = proto.StatusWorking, proto.StateWorking
 				}
 				s, f, task := newBoundPRTask(t, st, agent)
-				feedbackTestSendReceipt(f, agentSendReply{OK: mode == "idle", Queued: mode == "working"})
+				feedbackTestSendReceipt(f, work.AgentSendReply{OK: mode == "idle", Queued: mode == "working"})
 				source, forge := newFeedbackTestForge(t)
 				source.mu.Lock()
 				source.draft = draft
@@ -1761,7 +1762,7 @@ func TestPRFeedbackIssueCommentConcurrentAndRestartDedupAcrossHeads(t *testing.T
 	agent := feedbackTestAgent(now, false)
 	s, f, task := newBoundPRTask(t, st, agent)
 	turnPREventsRouteOn(t, s)
-	feedbackTestSendReceipt(f, agentSendReply{OK: true})
+	feedbackTestSendReceipt(f, work.AgentSendReply{OK: true})
 	source, forge := newFeedbackTestForge(t)
 	s.deploy.forge = forge
 	s.sweepPRStatuses(ctx, now)
@@ -1807,7 +1808,7 @@ func TestPRFeedbackIssueCommentConcurrentAndRestartDedupAcrossHeads(t *testing.T
 	seedTodoMap(restarted, map[string]*todobook.Todo{restored.ID: &restored})
 	bookSetActiveSession(restarted, agent.MachineID, agent.SessionID, restored.ID)
 	rf.setSessions(agent.MachineID, agent)
-	feedbackTestSendReceipt(rf, agentSendReply{OK: true})
+	feedbackTestSendReceipt(rf, work.AgentSendReply{OK: true})
 	restarted.sweepPRStatuses(ctx, now.Add(2*deployRecheck))
 	if p := todoNow(restarted, task.ID).PRStatus; p == nil || p.HeadOID != "head-two" {
 		t.Fatalf("restarted poll did not observe the new head: %+v", p)
@@ -1835,7 +1836,7 @@ func TestPRFeedbackConcurrentAndRestartDedup(t *testing.T) {
 	agent.State, agent.Status = proto.StateWorking, proto.StatusWorking
 	s, f, task := newBoundPRTask(t, st, agent)
 	turnPREventsRouteOn(t, s)
-	feedbackTestSendReceipt(f, agentSendReply{Queued: true})
+	feedbackTestSendReceipt(f, work.AgentSendReply{Queued: true})
 	source, forge := newFeedbackTestForge(t)
 	s.deploy.forge = forge
 	s.sweepPRStatuses(t.Context(), now)
@@ -1883,7 +1884,7 @@ func TestPRFeedbackConcurrentAndRestartDedup(t *testing.T) {
 	seedTodoMap(restarted, map[string]*todobook.Todo{restored.ID: &restored})
 	bookSetActiveSession(restarted, agent.MachineID, agent.SessionID, restored.ID)
 	rf.setSessions(agent.MachineID, agent)
-	feedbackTestSendReceipt(rf, agentSendReply{Queued: true})
+	feedbackTestSendReceipt(rf, work.AgentSendReply{Queued: true})
 	status.CheckedAt = now.Add(2 * deployRecheck)
 	mustDo(t, restarted.applyPRStatus(t.Context(), todoNow(restarted, task.ID), status))
 	if _, ok := restarted.prFeedbackTarget(t.Context(), task.ID, status.URL, status.HeadOID, status.CheckedAt); !ok {
@@ -2052,9 +2053,9 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			case "external":
 				mustDo(t, s.applyPRStatusClaim(ctx, prStatusClaim{TodoID: task.ID, Status: p, ExternalOnly: true}))
 			case "unsupervisedQueued":
-				feedbackTestSendReceipt(f, agentSendReply{OK: true, Queued: true})
+				feedbackTestSendReceipt(f, work.AgentSendReply{OK: true, Queued: true})
 			case "upgrade":
-				feedbackTestSendReceipt(f, agentSendReply{OK: true, Queued: true})
+				feedbackTestSendReceipt(f, work.AgentSendReply{OK: true, Queued: true})
 				old := p
 				old.Own = false
 				mustDo(t, s.applyPRStatus(ctx, task, old))
@@ -2066,7 +2067,7 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 					f.mu.Lock()
 					defer f.mu.Unlock()
 					f.agentSent = append(f.agentSent, map[string]any{})
-					return agentSendReply{OK: true}, nil
+					return work.AgentSendReply{OK: true}, nil
 				})
 			}
 			if (mode == "external" || mode == "wait") && len(sentToAgent(f)) != 0 {
@@ -2471,7 +2472,7 @@ func TestPRMergedStopsActiveCIReworkAndUnblocksAccept(t *testing.T) {
 				activePrompt = text
 			}
 			mu.Unlock()
-			return agentSendReply{OK: true}, nil
+			return work.AgentSendReply{OK: true}, nil
 		})
 		f.answerNodeLoopback(deviceSessionInterrupt, func(_ string, raw json.RawMessage) (any, error) {
 			mu.Lock()
@@ -2628,7 +2629,7 @@ func TestPRMergedStopsActiveCIReworkAndUnblocksAccept(t *testing.T) {
 				return nil, &rpc.Error{Code: "steer_interrupt_failed", Message: "no steer"}
 			}
 			f4.agentSent = append(f4.agentSent, p)
-			return agentSendReply{OK: true}, nil
+			return work.AgentSendReply{OK: true}, nil
 		})
 		mustDo(t, s4.replayPRStatusClaims(ctx))
 		if sent := sentToAgent(f4); len(*ints4) != 0 || len(sent) != 1 || !strings.Contains(sent[0], "PR merged, stop rework") || todoNow(s4, task4.ID).Supervision.ResumedAt == nil {

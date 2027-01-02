@@ -42,52 +42,6 @@ const (
 	reworkLowROIEdge     = "low_roi_edge"
 )
 
-// commitTaskReview runs the joint review transaction. Accepted closes take C here; tool-only non-close review
-// callers retain their explicit C section so the round recheck stays inside it.
-func (s *Service) commitTaskReview(ctx context.Context, in todobook.ReviewInput) (out todobook.ReviewOutcome, err error) {
-	var progress taskapp.TerminalEvent
-	defer func() {
-		if progress.Valid() {
-			s.notifyInboxTaskProgress(progress)
-		}
-	}()
-	if in.Close() != nil {
-		if in.Close().Accepted() {
-			if err = s.outboundCompletionError(ctx, in.ID()); err != nil {
-				return out, err
-			}
-		}
-		s.fleet.list.LoadSeen(ctx, activityHost{s})
-		_ = s.loadTaskActivity(ctx)
-	}
-	out, err = func() (todobook.ReviewOutcome, error) {
-		if in.Close() != nil && in.Close().Accepted() {
-			s.tasks.completionMu.Lock()
-			defer s.tasks.completionMu.Unlock()
-		}
-		if in.Close() != nil {
-			s.logicalHistory().RefreshLogicalIndex()
-		}
-		if in.RehomeCancel() {
-			reason := ""
-			if in.Close() != nil {
-				reason = in.Close().Reason()
-			}
-			return s.book().CancelRehomed(ctx, in.ID(), reason, in.Store(), in.Persisted(), in.HasStore(), s)
-		}
-		return s.book().Review(ctx, in)
-	}()
-	progress = out.Progress()
-	if err == nil {
-		if !out.Closed() {
-			published := out.Published()
-			s.ledgerCommitEffects(ctx, in.ID(), published)
-		}
-		s.book().PublishReview(ctx, out, s)
-	}
-	return out, err
-}
-
 func (s *Service) registerAskUserOwnerWait(ctx context.Context, id, ixID, reason string) {
 	if id == "" || ixID == "" {
 		return

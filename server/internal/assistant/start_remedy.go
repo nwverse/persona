@@ -492,9 +492,7 @@ func (s *Service) giveUpStart(ctx context.Context, id, by string, told bool) str
 		s.logf("task %s: give up its start: %v", id, err)
 		return p.ID
 	}
-	s.tasks.mu.Lock()
-	s.tasks.receipted[id] = time.Now()
-	s.tasks.mu.Unlock()
+	s.tasks.work.ReceiptForFailedStart(id, time.Now())
 	s.remedyStep(ctx, p.Conversation, id, startRemedyBody{Action: "gave_up", By: by, Attempt: pt.Start.Attempt, Reason: reason})
 	_, _ = s.appendFeedAt(ctx, p.Conversation, feedReceipt, id, receiptBody{Title: pt.Title, State: "failed",
 		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})}, time.Now())

@@ -399,9 +399,7 @@ func (s *Service) outageHoldStillValid(ctx context.Context, g supervisequeue.Sig
 		latestAt = g.Outage.LatestAt
 	}
 	if !latestAt.IsZero() {
-		s.tasks.mu.Lock()
-		work, started := s.tasks.working[t.ID]
-		s.tasks.mu.Unlock()
+		work, started := s.tasks.work.Started(t.ID)
 		if started && work.After(latestAt) {
 			return todobook.Todo{}, nil, false
 		}

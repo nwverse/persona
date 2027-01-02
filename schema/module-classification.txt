@@ -670,6 +670,9 @@ go server/internal/assistant/task/taskfiles core
 go server/internal/assistant/task/tokens core
 go server/internal/assistant/task/turns core
 go server/internal/assistant/task/wakemarks core
+go server/internal/assistant/task/work core
+go server/internal/assistant/task/work/internal/door core
+go server/internal/assistant/task/work/worktest core
 go server/internal/assistant/task/workspace core
 go server/internal/assistant/task/workspace/boardtest core
 go server/internal/assistant/threadguard core

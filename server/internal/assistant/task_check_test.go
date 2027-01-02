@@ -27,9 +27,7 @@ func judgedTask(t *testing.T, s *Service, f *fakeHub, text, judge string) (todob
 	t.Helper()
 	todo := startedTask(t, s, f)
 	s.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
-	s.tasks.mu.Lock()
-	work := s.tasks.working[todo.ID]
-	s.tasks.mu.Unlock()
+	work := s.tasks.work.WorkStarted(todo.ID)
 	f.judge = judge
 	if text == "" {
 		f.setItems()

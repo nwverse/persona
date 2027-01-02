@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -121,7 +122,7 @@ func TestTodoOutboxPREventReceiptsPostgres(t *testing.T) {
 				if fallback {
 					return nil, context.DeadlineExceeded
 				}
-				return agentSendReply{OK: true, Queued: true}, nil
+				return work.AgentSendReply{OK: true, Queued: true}, nil
 			})
 			ctx := t.Context()
 			status := stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-worker", Checks: "failure", CheckedAt: time.Now().UTC()}

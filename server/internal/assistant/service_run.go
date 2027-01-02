@@ -47,7 +47,7 @@ func (s *Service) Run(ctx context.Context) {
 	if err := s.recoverTaskStarts(recoverCtx, s.tasks.recoverBefore); err != nil {
 		s.logf("recover interrupted task starts: %v", err)
 	}
-	s.recoverSendsOut(recoverCtx) // sends of more for accepted tasks the manager before this one left out (tasks_sends_out.go)
+	s.tasks.work.RecoverSends(recoverCtx) // sends of more for accepted tasks the manager before this one left out (task/work)
 	s.approvals.RecoverManager(journalPort(s), taskFailTimeout)
 	s.idleArchives().RecoverAudit(recoverCtx)
 	s.recoverHeldTodoWork(recoverCtx)

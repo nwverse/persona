@@ -16,6 +16,8 @@ import (
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
+	"github.com/nwverse/persona/server/internal/assistant/task/work/worktest"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/db"
@@ -202,43 +204,28 @@ func failSends(f *fakeHub, err error) {
 	f.failSend = err
 }
 
-// ageSends makes the sends of more for accepted tasks that s keeps, in memory and in its database st (nil: none), by
-// older, as if they had been sent that much earlier: the agent reads the text that long after the send.
+// ageSends makes the sends of more for accepted tasks that s keeps, in memory and in its database st (nil: none),
+// older by by through the owner's typed testkit, as if they had been sent that much earlier.
 func ageSends(t *testing.T, s *Service, st Store, by time.Duration) {
 	t.Helper()
 	if by == 0 {
 		return
 	}
-	s.tasks.mu.Lock()
-	for _, o := range s.tasks.sendsOut {
-		for _, n := range o.notes {
-			n.at, n.until = n.at.Add(-by), n.until.Add(-by)
-		}
-	}
-	s.tasks.mu.Unlock()
-	if st == nil {
-		return
-	}
-	list := keptSends(t, st)
-	for i := range list {
-		for j := range list[i].Sends {
-			e := &list[i].Sends[j]
-			e.At, e.Until = e.At.Add(-by), e.Until.Add(-by)
-		}
-	}
-	if err := st.PutSetting(context.Background(), sendsOutKey, list); err != nil {
-		t.Fatal(err)
-	}
+	worktest.AgeSends(t, s.tasks.work, by, st)
 }
 
-// keptSends is what database st keeps of the sends of more for accepted tasks, by agent.
-func keptSends(t *testing.T, st Store) []sendsOutRecord {
+// keptSends is the number of agent entries database st keeps under the sends-out key, read directly as raw JSON
+// rather than through an owner test helper.
+func keptSends(t *testing.T, _ *Service, st Store) int {
 	t.Helper()
-	var list []sendsOutRecord
-	if _, err := st.Setting(context.Background(), sendsOutKey, &list); err != nil {
+	if st == nil {
+		return 0
+	}
+	var raw []json.RawMessage
+	if _, err := st.Setting(context.Background(), work.SendsOutKey, &raw); err != nil {
 		t.Fatal(err)
 	}
-	return list
+	return len(raw)
 }
 
 // The node's errors for a send, as it words them (node/sendsafe.go, node/claudebg.go): a Claude's inbox read the text
@@ -430,7 +417,7 @@ func TestATurnDuringASendWaitsForItsAnswer(t *testing.T) {
 // Claude's inbox holds the text for the person at the computer), may still reach the agent, however long after: queued
 // behind a long turn, or let in once that person looks. The accepted task stays closed until the agent's next turn,
 // which opens it and is the task's, whether it starts soon after the send or an hour later, long past the send's own
-// wait. Only an agent that starts no turn for longer than sendKeep (a week) leaves the task closed through a later
+// wait. Only an agent that starts no turn for longer than work.SendKeep (a week) leaves the task closed through a later
 // turn, and its supervisor hears nothing.
 func TestAnUnknownSendReopensOnTheAgentsNextTurn(t *testing.T) {
 	for _, c := range []struct {
@@ -445,16 +432,16 @@ func TestAnUnknownSendReopensOnTheAgentsNextTurn(t *testing.T) {
 		{"card", "no answer", context.DeadlineExceeded, 0},
 		{"agent_send", "no answer", context.DeadlineExceeded, time.Hour},
 		{"card", "no answer", context.DeadlineExceeded, time.Hour},
-		{"agent_send", "no answer", context.DeadlineExceeded, sendKeep + time.Minute},
-		{"card", "no answer", context.DeadlineExceeded, sendKeep + time.Minute},
+		{"agent_send", "no answer", context.DeadlineExceeded, work.SendKeep + time.Minute},
+		{"card", "no answer", context.DeadlineExceeded, work.SendKeep + time.Minute},
 		{"agent_send", "the node could not confirm it", nodeUnconfirmed, 0},
 		{"agent_interrupt", "the node could not confirm it", nodeUnconfirmed, 0},
 		{"card", "the node could not confirm it", nodeUnconfirmed, 0},
 		{"agent_send", "the node could not confirm it", nodeUnconfirmed, time.Hour},
 		{"agent_interrupt", "the node could not confirm it", nodeUnconfirmed, time.Hour},
-		{"card", "the node could not confirm it", nodeUnconfirmed, sendKeep + time.Minute},
+		{"card", "the node could not confirm it", nodeUnconfirmed, work.SendKeep + time.Minute},
 	} {
-		late := c.later > sendKeep
+		late := c.later > work.SendKeep
 		name := fmt.Sprintf("%s, %s, its turn starts %v after", c.via, c.why, c.later)
 		t.Run(name, inBubble(late, func(t *testing.T) {
 			shorten(t, &liveSendWait, 200*time.Millisecond)
@@ -621,20 +608,20 @@ func TestOverlappingSendsKeepTheHeldTurn(t *testing.T) {
 			ctx := context.Background()
 			s, f, accepted := acceptedPlanTask(t, nil)
 			before := supervisionOf(s, f, accepted.ID)
-			first, err := s.noteAgentSend(ctx, "conv1", "box", longAgent, "", "Please cover the landscape case too")
+			first, err := s.tasks.work.NoteSend(ctx, "conv1", "box", longAgent, "", "Please cover the landscape case too")
 			if err != nil {
 				t.Fatal(err)
 			}
 			longTurn(s, f, proto.StatusWorking, "") // held for the first send's answer
 			closedUnchanged(t, s, accepted)
-			second, err := s.noteAgentSend(ctx, c.second, "box", longAgent, "", "And the portrait case")
+			second, err := s.tasks.work.NoteSend(ctx, c.second, "box", longAgent, "", "And the portrait case")
 			if err != nil {
 				t.Fatal(err)
 			}
 			longTurn(s, f, proto.StatusDone, "Landscape covered: PR https://github.com/o/r/pull/78 is merged") // put off
 			closedUnchanged(t, s, accepted)
-			first.sent(ctx, c.first)
-			second.sent(ctx, c.latter)
+			s.tasks.work.AnswerSend(ctx, first, c.first)
+			s.tasks.work.AnswerSend(ctx, second, c.latter)
 			if got := todoNow(s, accepted.ID); got.DoneAt != nil || got.ReopenedAt == nil {
 				t.Fatalf("a send for the task was taken, and the task stayed closed: %+v", got)
 			}
@@ -700,7 +687,7 @@ func TestMoreForAnAcceptedTaskSurvivesARestartBeforeItsAnswer(t *testing.T) {
 			case "ended":
 				longRow(hub, proto.StatusDone, "Landscape covered: PR https://github.com/o/r/pull/78 is merged")
 			}
-			restarted.recoverSendsOut(ctx) // as Run does when the manager starts
+			restarted.tasks.work.RecoverSends(ctx) // as Run does when the manager starts
 			if c.before == "" {
 				closedUnchanged(t, restarted, accepted) // the restart alone opens nothing
 				longTurn(restarted, hub, proto.StatusWorking, "")
@@ -717,7 +704,7 @@ func TestMoreForAnAcceptedTaskSurvivesARestartBeforeItsAnswer(t *testing.T) {
 	}
 }
 
-// sendsKeepFails is a database whose next read, or next write, of the kept sends (sendsOutKey) fails once when armed;
+// sendsKeepFails is a database whose next read, or next write, of the kept sends (work.SendsOutKey) fails once when armed;
 // everything else works as the database does.
 type sendsKeepFails struct {
 	DB                  *db.DB
@@ -741,14 +728,14 @@ func (d *sendsKeepFails) take(armed *bool) bool {
 }
 
 func (d *sendsKeepFails) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == sendsOutKey && d.take(&d.failRead) {
+	if key == work.SendsOutKey && d.take(&d.failRead) {
 		return false, errors.New("connection reset by peer")
 	}
 	return d.DB.Setting(ctx, key, out)
 }
 
 func (d *sendsKeepFails) PutSetting(ctx context.Context, key string, v any) error {
-	if key == sendsOutKey && d.take(&d.failWrite) {
+	if key == work.SendsOutKey && d.take(&d.failWrite) {
 		return errors.New("connection reset by peer")
 	}
 	return d.DB.PutSetting(ctx, key, v)
@@ -773,13 +760,13 @@ func TestASendOfMoreThatCannotBeKeptIsNotSent(t *testing.T) {
 				database.arm(read, !read)
 				err := sendVia(t, s, via, "conv1", accepted.ID, "Please cover the landscape case too")
 				var msg *i18n.Message
-				var lost errSendNotKept
+				var lost work.SendNotKept
 				switch {
 				case err == nil:
 					t.Fatal("sent, with its note not kept")
 				case via == "card" && !(errors.As(err, &msg) && msg.Key == "assistant-tasks.route_not_kept"):
 					t.Fatalf("the card message: %v, want route_not_kept", err)
-				case via == "agent_interrupt" && (!errors.As(err, &lost) || lost.task != accepted.ID):
+				case via == "agent_interrupt" && (!errors.As(err, &lost) || lost.TaskID() != accepted.ID):
 					t.Fatalf("interrupt: %v, want failed send note for %s", err, accepted.ID)
 				case via == "agent_send" && !strings.Contains(err.Error(), "nothing was sent"):
 					t.Fatalf("the %s: %v, want it to say nothing was sent", via, err)
@@ -837,7 +824,7 @@ func TestARefusedSendIsForgottenWhenItsCleanupWriteFails(t *testing.T) {
 					if meanwhile {
 						longTurn(s, f, proto.StatusWorking, "") // held for the answer
 					}
-					if n := len(keptSends(t, database.DB)); n != 1 {
+					if n := keptSends(t, s, database.DB); n != 1 {
 						t.Errorf("%d agents with sends kept while the send is out, want 1", n)
 					}
 					database.arm(false, true) // the write after the refusal fails
@@ -849,7 +836,7 @@ func TestARefusedSendIsForgottenWhenItsCleanupWriteFails(t *testing.T) {
 					t.Fatal("nothing was written after the refusal")
 				}
 				closedUnchanged(t, s, accepted)
-				waitFor(t, "the refused send to go from what is kept", func() bool { return len(keptSends(t, database.DB)) == 0 })
+				waitFor(t, "the refused send to go from what is kept", func() bool { return keptSends(t, s, database.DB) == 0 })
 
 				// The manager restarts.
 				restarted, hub := newQuietServiceOn(t, database.DB)
@@ -858,7 +845,7 @@ func TestARefusedSendIsForgottenWhenItsCleanupWriteFails(t *testing.T) {
 				if meanwhile {
 					longRow(hub, proto.StatusWorking, "")
 				}
-				restarted.recoverSendsOut(context.Background()) // as Run does when the manager starts
+				restarted.tasks.work.RecoverSends(context.Background()) // as Run does when the manager starts
 				closedUnchanged(t, restarted, accepted)
 				if meanwhile { // the turn that started while the send was out ends
 					longTurn(restarted, hub, proto.StatusDone, "The other dashboard looks fine")
@@ -886,7 +873,7 @@ func TestAHeldTurnOfAnAgentThatWentToAnotherTaskIsThatTasks(t *testing.T) {
 	ctx := context.Background()
 	database := taskRecoveryDatabase(t)
 	s, f, accepted := acceptedPlanTask(t, database)
-	note, err := s.noteAgentSend(ctx, "conv1", "box", longAgent, "", "Please cover the landscape case too")
+	note, err := s.tasks.work.NoteSend(ctx, "conv1", "box", longAgent, "", "Please cover the landscape case too")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -900,13 +887,13 @@ func TestAHeldTurnOfAnAgentThatWentToAnotherTaskIsThatTasks(t *testing.T) {
 		t.Fatalf("hand the agent to the other task: %v", err)
 	}
 	longRow(f, proto.StatusDone, "Release notes tidied")
-	if got := s.settleTurn(ctx, "box", longAgent, ""); got != settleTaken {
-		t.Fatalf("the end of the other task's turn: %v, want taken (settleLater: put off for the accepted task's send)", got)
+	if got := s.settleTurnReporting(ctx, "box", longAgent, "", nil); got != work.SettleTaken {
+		t.Fatalf("the end of the other task's turn: %v, want taken (work.SettleLater: put off for the accepted task's send)", got)
 	}
-	if kept := keptSends(t, database); len(kept) != 0 {
+	if kept := keptSends(t, s, database); kept != 0 {
 		t.Fatalf("still kept for the accepted task: %+v", kept)
 	}
-	note.sent(ctx, context.DeadlineExceeded)
+	s.tasks.work.AnswerSend(ctx, note, context.DeadlineExceeded)
 	closedUnchanged(t, s, accepted)
 	if got := todoNow(s, other.ID); got.DoneAt != nil || got.Supervision == nil || got.Supervision.State != todobook.ReviewPending || got.Check == nil {
 		t.Fatalf("the other task's turn end was not judged for main review: %+v", got)
@@ -925,7 +912,7 @@ func TestASendForATaskReopenedMeanwhileIsForgotten(t *testing.T) {
 	if err := sendTo(t, s, "agent_send", "conv1", "Please cover the landscape case too"); err == nil {
 		t.Fatal("the send's answer came")
 	}
-	if n := len(keptSends(t, database)); n != 1 {
+	if n := keptSends(t, s, database); n != 1 {
 		t.Fatalf("%d agents with sends kept, want 1", n)
 	}
 	if err := s.reopenTodo(ctx, accepted.ID); err != nil {
@@ -933,8 +920,8 @@ func TestASendForATaskReopenedMeanwhileIsForgotten(t *testing.T) {
 	}
 
 	restarted, hub := newQuietServiceOn(t, database)
-	restarted.recoverSendsOut(ctx) // as Run does when the manager starts
-	if kept := keptSends(t, database); len(kept) != 0 {
+	restarted.tasks.work.RecoverSends(ctx) // as Run does when the manager starts
+	if kept := keptSends(t, s, database); kept != 0 {
 		t.Fatalf("still kept for a task that opened again: %+v", kept)
 	}
 	again := reviewAndWait(t, restarted, accepted.ID, todobook.ReviewAccepted)
@@ -1050,7 +1037,7 @@ func TestAHeldTurnStaysWhileItsAnswerOpensTheTask(t *testing.T) {
 			ctx := context.Background()
 			s, f, accepted := acceptedPlanTask(t, nil)
 			before := supervisionOf(s, f, accepted.ID)
-			note, err := s.noteAgentSend(ctx, "conv1", "box", longAgent, "", "Please cover the landscape case too")
+			note, err := s.tasks.work.NoteSend(ctx, "conv1", "box", longAgent, "", "Please cover the landscape case too")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1067,22 +1054,22 @@ func TestAHeldTurnStaysWhileItsAnswerOpensTheTask(t *testing.T) {
 					t.Errorf("not open as its answer takes the turn up: %+v", got)
 				}
 				if c.before {
-					s.saveSendsOut(ctx)
+					s.tasks.work.SaveSends(ctx)
 					return
 				}
 				longRow(f, proto.StatusDone, done)
-				end := make(chan turnSettle, 1)
-				go func() { end <- s.settleTurn(ctx, "box", longAgent, "") }()
+				end := make(chan work.TurnSettle, 1)
+				go func() { end <- s.settleTurnReporting(ctx, "box", longAgent, "", nil) }()
 				select {
 				case got := <-end:
-					if got != settleLater {
-						t.Errorf("the turn's end as its answer takes the turn up: %v, want put off (settleLater)", got)
+					if got != work.SettleLater {
+						t.Errorf("the turn's end as its answer takes the turn up: %v, want put off (work.SettleLater)", got)
 					}
 				case <-time.After(10 * time.Second): // it waits for the answer's lock: it was not put off
 					t.Error("the turn's end as its answer takes the turn up was not put off within 10s")
 				}
 			}
-			note.sent(ctx, c.answer)
+			s.tasks.work.AnswerSend(ctx, note, c.answer)
 			s.sendsSettleHook = nil
 			if !between {
 				t.Fatal("the answer did not open the task")
@@ -1123,12 +1110,12 @@ func TestAnAcceptanceAgainEndsTheSendsBeforeIt(t *testing.T) {
 				st = overrideDB(keep.DB, keep)
 			}
 			s, f, accepted := acceptedPlanTask(t, st)
-			note, err := s.noteAgentSend(ctx, "conv1", "box", longAgent, "", "Please cover the landscape case too")
+			note, err := s.tasks.work.NoteSend(ctx, "conv1", "box", longAgent, "", "Please cover the landscape case too")
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !c.out {
-				note.sent(ctx, context.DeadlineExceeded) // kept, for the agent's next turn
+				s.tasks.work.AnswerSend(ctx, note, context.DeadlineExceeded) // kept, for the agent's next turn
 			}
 			if c.held {
 				longTurn(s, f, proto.StatusWorking, "") // held for the answer
@@ -1138,7 +1125,7 @@ func TestAnAcceptanceAgainEndsTheSendsBeforeIt(t *testing.T) {
 				s, f = newQuietServiceOn(t, overrideDB(keep.DB, keep))
 				f.judge = `{"verdict":"done","reason":"merged"}`
 				keep.arm(true, false)
-				s.recoverSendsOut(ctx) // as Run does when the manager starts: the read fails
+				s.tasks.work.RecoverSends(ctx) // as Run does when the manager starts: the read fails
 				if keep.take(&keep.failRead) {
 					t.Fatal("the restarted manager did not read the kept sends")
 				}
@@ -1153,22 +1140,22 @@ func TestAnAcceptanceAgainEndsTheSendsBeforeIt(t *testing.T) {
 				closedUnchanged(t, s, again)
 			}
 			if c.out { // the answer comes while a send after the acceptance again is out, which then fails
-				later, err := s.noteAgentSend(ctx, "conv1", "box", longAgent, "", "And the portrait case")
+				later, err := s.tasks.work.NoteSend(ctx, "conv1", "box", longAgent, "", "And the portrait case")
 				if err != nil {
 					t.Fatal(err)
 				}
-				note.sent(ctx, nil)
+				s.tasks.work.AnswerSend(ctx, note, nil)
 				closedUnchanged(t, s, again)
-				later.sent(ctx, errors.New("the input box holds a draft; nothing was typed"))
+				s.tasks.work.AnswerSend(ctx, later, errors.New("the input box holds a draft; nothing was typed"))
 				closedUnchanged(t, s, again)
 			}
 			if c.restart {
-				if kept := keptSends(t, keep.DB); len(kept) != 0 {
+				if kept := keptSends(t, s, keep.DB); kept != 0 {
 					t.Fatalf("still kept after the acceptance again: %+v", kept)
 				}
 				s, f = newQuietServiceOn(t, overrideDB(keep.DB, keep))
 				f.judge = `{"verdict":"done","reason":"merged"}`
-				s.recoverSendsOut(ctx) // as Run does when the manager starts
+				s.tasks.work.RecoverSends(ctx) // as Run does when the manager starts
 				before = supervisionOf(s, f, accepted.ID)
 			}
 			judged := judgeCalls(f)

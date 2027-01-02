@@ -9,6 +9,7 @@ import (
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -91,11 +92,11 @@ func TestTurnLookDoesNotWaitForAJudgmentOut(t *testing.T) {
 	ctx := context.Background()
 	s.taskWorking(ctx, "box", "s1", turns.StartRow{}) // a start with nothing to compare: a new stretch, as before #13711
 	began := time.Now()
-	got := s.settleTurn(ctx, "box", "s1", "")
+	got := s.settleTurnReporting(ctx, "box", "s1", "", nil)
 	if took := time.Since(began); took >= judging/2 {
 		t.Fatalf("the look waited %s for the judgment out", took)
 	}
-	if got != settleTaken || judgeCalls(f) != 1 {
+	if got != work.SettleTaken || judgeCalls(f) != 1 {
 		t.Fatalf("settle = %v with %d judge calls, want taken with only the one out", got, judgeCalls(f))
 	}
 	waitFor(t, "the turn's judgment", func() bool {

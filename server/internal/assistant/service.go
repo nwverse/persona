@@ -126,6 +126,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/revision"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	taskwork "github.com/nwverse/persona/server/internal/assistant/task/work"
 	"github.com/nwverse/persona/server/internal/assistant/todo/categories"
 	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
@@ -568,7 +569,7 @@ type Service struct {
 	decisionScratchRoot string        // contained host scratch artifacts used for decision screenshots
 	later               laterBook     // later.go: questions that can wait for a briefing
 	reporters           reporterBook  // reporters.go
-	tasks               tasksState    // tasks.go
+	tasks               taskServices  // tasks.go: retained process singletons; tasks.work owns task state
 	taskSpaces          taskSpaceBook // task_space.go: herdr leader-task placement and ownership
 	questions           questions     // tools.go (ask_user)
 	// deadlineSweeping: a sweep of the decisions past their deadline is running (decision_deadline.go).
@@ -762,7 +763,7 @@ var _ Handler = (*Service)(nil)
 func New(o Options) *Service {
 	// What the modules row switches off with another (modapi.ImpliedOff): ReadModuleSwitch's Off has added it already, a caller that names ids itself has not.
 	o.ModulesOff = modapi.WithImpliedOff(o.ModulesOff)
-	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
+	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, epoch: randomHex(8), tasks: newTaskServices(), born: time.Now(),
 		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig,
 		decisionScratchRoot: o.DecisionScratchRoot, startAutoRetry: o.StartAutoRetry,
 		machineHandoffWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
@@ -822,11 +823,28 @@ func New(o Options) *Service {
 	s.accept = newAcceptance(s)
 	s.writerLease.SetFence(o.WriterLeaseFence)
 	// The turn ledger owns its lock, maps and recovery state. The judging and recovery gates and the round bases stay
-	// on tasksState; the ledger shares their addresses and the quiet book. The store and device reads are deferred so
-	// the ledger never keeps a temporary tasksState literal.
+	// on taskServices; the ledger shares their addresses and the quiet book. The store and device reads are deferred so
+	// the ledger never keeps a temporary taskServices literal.
 	s.tasks.turns = s.newTurnLedger(func() roundbind.RoundStore { return s.store() })
 	s.tasks.judging.Observe(s.observeStoreWriteErr) // a supervision write the writer lease refused stops the manager
 	s.tasks.judging.Bind(s.writerLease.Bind)        // task supervision's model, node and card calls end with the writer lease
+	// The task-work owner shares the row book, turn ledger, judging gate and reply/compact books; the root keeps the
+	// orchestration and reaches its state only through the named work operations. The book resolves lazily through
+	// the single workBook pointer, so a test inventory replacement is visible without rebinding the owner.
+	s.tasks.work = taskwork.New(
+		taskwork.WithRows(func() *todobook.Book { return s.book() }),
+		taskwork.WithLedger(s.tasks.turns),
+		taskwork.WithJudging(&s.tasks.judging),
+		taskwork.WithReplies(&s.tasks.replyWaits),
+		taskwork.WithCompact(&s.tasks.compactFailures),
+		taskwork.WithTaken(&s.tasks.sendsTaken),
+		taskwork.WithStore(func() any { return s.store() }),
+		taskwork.WithClock(time.Now),
+		taskwork.WithLogf(s.logf),
+		taskwork.WithHost(workHost{s: s}),
+		taskwork.WithSettle(&s.tasks.settle),
+		taskwork.WithRetryAfter(sendsRetryEvery),
+	)
 	s.remoteImages = remoteimage.New(remoteimage.Options{CacheDir: o.RemoteImageCache, Logf: o.Logf, DoH: func() string { return remoteimagehttp.DoH(s.repositoryConfig) }})
 	if _, ok := s.store().(logicalhistory.LogicalConversationStore); ok && s.devs != nil {
 		s.devs = logicalhistory.NewLogicalDevices(s.devs, s.logicalHistory())
@@ -1471,7 +1489,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	res, err := larkxComponent(s).FirstMessage(device, method, params, s.nodeSession, func() (json.RawMessage, error) {
 		res, err := s.callDevice(cctx, p)
 		if err == nil && (sessionSend || agentnaming.StartsSession(method)) {
-			s.tasks.sendsTaken.Took(device, memoryapp.SyncDispatch(ctx, params), time.Now()) // before any bookkeeping of the answer (agentSendNote.sent)
+			s.tasks.sendsTaken.Took(device, memoryapp.SyncDispatch(ctx, params), time.Now()) // before any bookkeeping of the answer (NoteSend)
 		}
 		pass.Used(err == nil || supervisequeue.RelayInDoubt(err) || sendUnknown(err))
 		return res, err

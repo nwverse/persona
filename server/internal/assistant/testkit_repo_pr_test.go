@@ -23,6 +23,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -341,7 +342,7 @@ func requirePREventState(t *testing.T, s *Service, event prRoutedEvent, state to
 	return e
 }
 
-func feedbackTestSendReceipt(f *fakeHub, reply agentSendReply) {
+func feedbackTestSendReceipt(f *fakeHub, reply work.AgentSendReply) {
 	f.answerNode(DeviceSessionSend, func(_ string, raw json.RawMessage) (any, error) {
 		var input map[string]any
 		if err := json.Unmarshal(raw, &input); err != nil {

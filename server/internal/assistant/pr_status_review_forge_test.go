@@ -3,6 +3,7 @@
 package assistant
 
 import (
+	"github.com/nwverse/persona/server/internal/assistant/task/work"
 	"slices"
 	"strings"
 	"testing"
@@ -15,7 +16,7 @@ func TestPRFeedbackIssueCommentPaginationAndUpgradeBaseline(t *testing.T) {
 	st := &memStore{}
 	s, f, task := newBoundPRTask(t, st, feedbackTestAgent(now, false))
 	turnPREventsRouteOn(t, s)
-	feedbackTestSendReceipt(f, agentSendReply{OK: true})
+	feedbackTestSendReceipt(f, work.AgentSendReply{OK: true})
 	reviewCursor := prFeedbackCursor{At: now.Add(-time.Minute), IDsAt: []string{"review:11"}}
 	// Seed the persisted shape that PR 1 wrote, before the issue-comments stream existed.
 	prOneCursors := map[string]map[string]prFeedbackCursor{prFeedbackKey(task.ID, task.PRURL): {"reviews": reviewCursor}}

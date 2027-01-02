@@ -1127,9 +1127,7 @@ func TestOwnerResultDeliveryRollsBackWhenAgentResumes(t *testing.T) {
 	requireSupervisionOK(t, s.holdPushes(t.Context(), todo.Origin))
 	ownerDeliveryHistory(f, todo.Origin, ownerDeliveryInput(at.Add(time.Nanosecond), true))
 	st.beforeCommit = func() {
-		s.tasks.mu.Lock()
-		s.tasks.working[todo.ID] = time.Now()
-		s.tasks.mu.Unlock()
+		s.tasks.work.RecordStretch(todo.ID, time.Now())
 	}
 	_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
 		"verdict": todobook.ReviewAccepted, "note": investigationAnswer,

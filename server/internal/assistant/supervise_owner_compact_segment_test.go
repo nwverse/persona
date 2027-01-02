@@ -37,9 +37,7 @@ func installCompactTailPoison(t *testing.T, s *Service, f *fakeHub, todo todoboo
 	ownerDeliveryHistory(f, agent.SessionID, items...)
 
 	poison := time.Now().UTC()
-	s.tasks.mu.Lock()
-	s.tasks.working[todo.ID] = poison
-	s.tasks.mu.Unlock()
+	s.tasks.work.RecordStretch(todo.ID, poison)
 	// The settlement that re-read the same closed result turn rewrites the
 	// ledger turn's Work to the newer stretch (takeTurnAs), as in production.
 	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
@@ -185,9 +183,7 @@ func TestOwnerResultBareAcceptAfterCompactionTail(t *testing.T) {
 		ownerDeliveryHistory(f, agent.SessionID, append(base, compactMetaTail(at)...)...)
 
 		poison := time.Now().UTC()
-		s.tasks.mu.Lock()
-		s.tasks.working[todo.ID] = poison
-		s.tasks.mu.Unlock()
+		s.tasks.work.RecordStretch(todo.ID, poison)
 		// Deliberately do not rewrite the ledger turn's Work: the newer start
 		// was heard but its row never re-settled the turn.
 

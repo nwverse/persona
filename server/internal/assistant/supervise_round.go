@@ -75,15 +75,12 @@ func (s *Service) registerBackgroundRoundFork(ctx context.Context, machine, fork
 	if s.devs != nil && machine != "" {
 		machine = s.devs.Canonical(machine)
 	}
-	snapshot := s.background.RegisterFork(ctx, s.store(), s.logf, forkID, baseID, machine, time.Now().UTC())
-	s.saveBackgroundForks(ctx, snapshot)
-}
-
-func (s *Service) saveBackgroundForks(ctx context.Context, forks map[string]background.Fork) {
-	if forks == nil {
-		forks = map[string]background.Fork{}
+	snapshot, ok := s.background.RegisterFork(ctx, s.store(), s.logf, forkID, baseID, machine, time.Now().UTC())
+	if !ok {
+		// The persisted table could not be read; keep the registration in memory but never write the residual table.
+		return
 	}
-	s.tasks.judging.LogErr(s.tasks.judging.DetachPut(ctx, 5*time.Second, s.store(), background.ForksKey, forks), s.logf, "supervise: save background round forks: %v")
+	s.tasks.judging.LogErr(s.tasks.judging.DetachPut(ctx, 5*time.Second, s.store(), background.ForksKey, snapshot), s.logf, "supervise: save background round forks: %v")
 }
 
 // cachedBackgroundSettings reads the current background and main routing settings.
