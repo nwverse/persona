@@ -206,6 +206,23 @@ nonisolated enum SDKOperations {
 
     // MARK: Frames
 
+    /// The times between display frames while an operation runs. The room for all it may keep is taken when the operation
+    /// starts, so a frame adds one number and allocates nothing: it runs on the main thread on every frame of the very
+    /// scroll it measures.
+    struct FrameIntervals: Sendable {
+        /// The most one operation keeps (a 10 s scroll at 120 Hz is 1200).
+        static let limit = 2000
+        private(set) var values: [Double] = []
+
+        init(counted: Bool) {
+            if counted { values.reserveCapacity(Self.limit) }
+        }
+
+        mutating func add(_ ms: Double) {
+            if values.count < Self.limit { values.append(ms) }
+        }
+    }
+
     /// The intervals between frames while an operation ran, as the web's `frameStats`: how many, the median, the 95th
     /// percentile, the longest, and how many took more than twice the median (dropped). Empty under two.
     static func frameStats(_ intervals: [Double]) -> [String: Any] {

@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -139,20 +138,8 @@ func (b *Book) loadInventoryLocked(ctx context.Context, deps InventoryDeps) erro
 		})
 	b.childrenByTodo, b.closedByRelation, b.byWorkIdentity = nil, nil, nil
 
-	keepFollowUps := map[string]bool{}
 	for _, todo := range tmap {
-		if !todo.ClosedForGood() && todo.Supervision != nil && todo.Supervision.Investigation != nil {
-			for _, f := range todo.Supervision.Investigation.Items {
-				for _, id := range f.Disposition.FollowUpIDs() {
-					keepFollowUps[id] = true
-				}
-			}
-		}
-	}
-
-	for _, todo := range tmap {
-		if !keepFollowUps[todo.ID] && todo.ClosedForGood() && b.history.Index(todo.ID, *todo.DoneAt) {
-			b.history.SetHandoff(todo.ID, todo.Supervision.HandoffOnly())
+		if todo.ClosedForGood() && b.history.Index(todo.ID, *todo.DoneAt) {
 			todo.Notes, todo.Supervision = "", todo.Supervision.Header()
 		}
 		b.indexTodoLocked(todo, true)
@@ -641,86 +628,57 @@ type todoDeleteStore interface {
 	DeleteTodo(context.Context, string) error
 }
 
-// RemoveRequest is the delete boundary and its root-owned validation/archive collaborators.
+// RemoveRequest is the delete boundary and its root-owned validation collaborators.
 type RemoveRequest struct {
 	id             string
 	personal       db.PersonalTodoStore
 	check          func(Todo) error
 	current        func(string) (Todo, bool)
-	hasFindings    func(Todo) bool
 	canRemove      func(context.Context, Todo) error
-	abandonments   DeletedAbandonmentHost
-	ledgerStore    roundbind.SupervisionStore
-	persisted      bool
 	deletePipeline func(context.Context, string) error
 }
 
-// Remove validates, deletes the stored row, evicts the memory row and releases the write boundary. It returns the
-// deleted row and the parent ledgers it wrote, also with an error, for root effects after all book locks are released.
-func (b *Book) Remove(ctx context.Context, req RemoveRequest) (*Todo, []ParentLedger, error) {
+// Remove validates, deletes the stored row, evicts the memory row and releases the write boundary.
+func (b *Book) Remove(ctx context.Context, req RemoveRequest) (*Todo, error) {
 	b.writing.Lock()
 	defer b.writing.Unlock()
-	gone, parents, err := b.removeWriting(ctx, req)
+	gone, err := b.removeWriting(ctx, req)
 	if err == nil && req.deletePipeline != nil {
 		if err = req.deletePipeline(ctx, req.id); err != nil {
 			gone = nil
 		}
 	}
-	return gone, parents, err
+	return gone, err
 }
 
-// removeWriting is Remove under the to-do writer. It holds the ledger writer as well while parent ledgers change.
-func (b *Book) removeWriting(ctx context.Context, req RemoveRequest) (*Todo, []ParentLedger, error) {
-	var parents []ParentLedger
-	undo := func() {}
+// removeWriting is Remove under the to-do writer.
+func (b *Book) removeWriting(ctx context.Context, req RemoveRequest) (*Todo, error) {
 	if current, ok := req.current(req.id); ok {
 		if req.check != nil {
 			if err := req.check(current); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
-		}
-		archives := current.Cancelled() && req.hasFindings != nil && req.hasFindings(current)
-		if archives {
-			b.reviewWriting.Lock()
-			defer b.reviewWriting.Unlock()
 		}
 		if req.canRemove != nil {
 			if err := req.canRemove(ctx, current); err != nil {
-				return nil, nil, err
-			}
-		}
-		if archives && req.abandonments != nil {
-			undo = func() {
-				ids := make([]string, 0, len(parents))
-				for _, p := range parents {
-					ids = append(ids, p.id)
-				}
-				cleared, _ := b.archiveAbandonmentsLocked(context.WithoutCancel(ctx), req, current, false, ids)
-				parents = append(parents, cleared...)
-			}
-			var err error
-			if parents, err = b.archiveAbandonmentsLocked(ctx, req, current, true, req.abandonments.DeletedAbandonmentParents(current.ID)); err != nil {
-				undo()
-				return nil, parents, err
+				return nil, err
 			}
 		}
 	}
 
 	if req.personal != nil {
 		if err := req.personal.DeletePersonalTodo(ctx, req.id); err != nil {
-			undo()
-			return nil, parents, err
+			return nil, err
 		}
 	} else if store, ok := b.storeAny().(todoDeleteStore); ok {
 		if err := store.DeleteTodo(ctx, req.id); err != nil {
-			undo()
-			return nil, parents, err
+			return nil, err
 		}
 	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.evictDeletedLocked(req.id), parents, nil
+	return b.evictDeletedLocked(req.id), nil
 }
 
 func (b *Book) evictDeletedLocked(id string) *Todo {
@@ -1693,6 +1651,12 @@ func (b *Book) Edit(ctx context.Context, req EditRequest) (editResult, error) {
 		}
 		return editResult{}, err
 	}
+	if row == nil {
+		if req.undo != nil {
+			req.undo()
+		}
+		return editResult{}, db.ErrTodoNotFound
+	}
 
 	var hold error
 	b.mu.Lock()
@@ -2441,11 +2405,6 @@ func NewCancelDeps(opts ...func(*CancelDeps)) CancelDeps {
 	return v
 }
 
-// WithRemoveRequestAbandonments sets what the removal of a cancelled follow-up needs to archive it in its parents' ledgers.
-func WithRemoveRequestAbandonments(host DeletedAbandonmentHost, store roundbind.SupervisionStore, persisted bool) func(*RemoveRequest) {
-	return func(o *RemoveRequest) { o.abandonments, o.ledgerStore, o.persisted = host, store, persisted }
-}
-
 // WithCanRemove sets CanRemove on a new RemoveRequest.
 func WithRemoveRequestCanRemove(v func(context.Context, Todo) error) func(*RemoveRequest) {
 	return func(o *RemoveRequest) { o.canRemove = v }
@@ -2464,11 +2423,6 @@ func WithRemoveRequestCurrent(v func(string) (Todo, bool)) func(*RemoveRequest) 
 // WithDeletePipeline sets DeletePipeline on a new RemoveRequest.
 func WithRemoveRequestDeletePipeline(v func(context.Context, string) error) func(*RemoveRequest) {
 	return func(o *RemoveRequest) { o.deletePipeline = v }
-}
-
-// WithHasFindings sets HasFindings on a new RemoveRequest.
-func WithRemoveRequestHasFindings(v func(Todo) bool) func(*RemoveRequest) {
-	return func(o *RemoveRequest) { o.hasFindings = v }
 }
 
 // WithID sets ID on a new RemoveRequest.

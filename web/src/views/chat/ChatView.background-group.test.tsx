@@ -86,8 +86,10 @@ function readItems(transcript: readonly Item[], query: URLSearchParams, extraRou
     const anchor = (entry as { anchor?: { seq?: number } }).anchor;
     return anchor?.seq !== undefined && pageSeqs.has(anchor.seq);
   });
+  const hasMore = page[0]?.seq !== transcript[0].seq;
+  if (!hasMore) historyExhausted = true;
   return {
-    ...common, has_more: page[0]?.seq !== transcript[0].seq,
+    ...common, has_more: hasMore,
     items: page.map((it) => marked.includes(it.id) ? { ...it, supervision_user: true } : it),
     ...(query.get("timeline_meta") === "1" ? { timeline_entries: [
       ...failures.map(({ open, last }) => ({
@@ -158,6 +160,7 @@ const relayAskEscalate: Item[] = [
 
 let host: HTMLDivElement, root: Root, answer: { feed: FeedItem[]; feedMeta: unknown[]; items: Item[]; itemMeta: unknown[]; watermark?: string }, reads: URLSearchParams[];
 let feedRequests: string[];
+let historyExhausted = false;
 
 beforeEach(() => {
   setToken("tok");
@@ -168,6 +171,7 @@ beforeEach(() => {
   answer = { feed: [], feedMeta: [], items: [...failedRound, ...answered], itemMeta: [], watermark: "2026-12-21T09:00:00Z" };
   reads = [];
   feedRequests = [];
+  historyExhausted = false;
   setRoster(roster);
   Object.assign(getState(), { loaded: true, pushGrading: true, features: ["assistant_timeline_v1"], assistant });
   applyCompleteSessions([row]);
@@ -219,7 +223,26 @@ afterEach(async () => {
 });
 
 const settle = async () => { for (let i = 0; i < 8; i++) await act(async () => { await vi.dynamicImportSettled(); }); };
+const waitForPageComplete = async () => {
+  await act(async () => {
+    await vi.waitFor(() => {
+      expect(reads.length).toBeGreaterThan(0);
+      expect(historyExhausted).toBe(true);
+    }, { timeout: 5_000 });
+  });
+  await settle();
+};
+const waitForEarlierPages = async ({ exhausted = true }: { exhausted?: boolean } = {}) => {
+  await act(async () => {
+    await vi.waitFor(() => {
+      expect(reads.some((q) => q.has("before_seq"))).toBe(true);
+      if (exhausted) expect(historyExhausted).toBe(true);
+    }, { timeout: 5_000 });
+  });
+  await settle();
+};
 async function open() {
+  historyExhausted = false;
   await act(async () => { root.render(<ChatView mid={MID} sid={MAIN} assistant />); });
   await settle();
 }
@@ -803,5 +826,473 @@ describe("per-class timeline outside placement (#45548)", () => {
     expect(groups()[0]!.textContent).not.toContain("Interrupted worker");
     expect(groups()[0]!.textContent).not.toContain("Worker still running");
     expect(groups()[0]!.textContent).not.toContain("Failed");
+  });
+
+  it("folds 7 supervision rounds + 2 PR event receipts + 2 supervision rounds into one BackgroundFoldGroup in a non-leader assistant chat (#53150)", async () => {
+    const SIDE = "okr-direction-chat";
+    const sideRow: Session = {
+      machine_id: MID, session_id: SIDE, title: "OKR direction", cwd: "/example", status: "idle", state: "idle", assistant: true,
+    };
+    const sideAssistant = { ...assistant, leaders: [], conversations: [row, sideRow] };
+    Object.assign(getState(), { assistant: sideAssistant });
+    applyCompleteSessions([row, sideRow]);
+    history.replaceState(null, "", `/persona/${SIDE}`);
+
+    const supRound = (n: number, seqBase: number, minute: number): Item[] => [
+      {
+        id: `s${n}-u#0`, seq: seqBase, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:00Z`, role: "user", kind: "text",
+        text: `Supervise OKR task ${n}`, source: { kind: "supervision", title: "Supervision" },
+        injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+      },
+      {
+        id: `s${n}-tu#0`, seq: seqBase + 1, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:05Z`, role: "assistant", kind: "tool_use",
+        tool_use_id: `okr-sf-${n}`, tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: `Patrol ${n} ok` },
+      },
+      {
+        id: `s${n}-tr#0`, seq: seqBase + 2, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:10Z`, role: "user", kind: "tool_result",
+        tool_use_id: `okr-sf-${n}`, text: '{"visibility":"silent"}',
+      },
+    ];
+
+    const firstSeven = Array.from({ length: 7 }, (_, i) => supRound(i + 1, 20 + i * 3, 12 + i)).flat();
+    const lastTwo = Array.from({ length: 2 }, (_, i) => supRound(i + 8, 50 + i * 3, 25 + i)).flat();
+    const pr1: FeedItem = {
+      id: "okr-pr-1", conversation: SIDE, at: "2026-12-21T08:21:00Z", kind: "routed", ref: "todo-okr-1",
+      body: { from: "assistant", text: "[Persona PR Event — automated hub notification]\nCheck 1 passed" },
+    };
+    const pr2: FeedItem = {
+      id: "okr-pr-2", conversation: SIDE, at: "2026-12-21T08:22:00Z", kind: "routed", ref: "todo-okr-1",
+      body: { from: "assistant", text: "[Persona PR Event — automated hub notification]\nCheck 2 passed" },
+    };
+    answer.items = [...owner(10, 10, "Start OKR work"), ...firstSeven, ...lastTwo, ...owner(70, 40, "Status check")];
+    answer.feed = [pr1, pr2];
+    answer.feedMeta = [meta(pr1, "supervision"), meta(pr2, "supervision")];
+
+    const baseFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/api/v1/assistant")) return Response.json(getState().assistant ?? sideAssistant);
+      if (url.pathname.endsWith(`/${SIDE}/items`) && !url.searchParams.has("user_inputs")) {
+        reads.push(url.searchParams);
+        return Response.json(readItems(answer.items, url.searchParams, answer.itemMeta));
+      }
+      return baseFetch(input, init);
+    });
+
+    historyExhausted = false;
+    await act(async () => { root.render(<ChatView mid={MID} sid={SIDE} assistant />); });
+    await waitForEarlierPages({ exhausted: false });
+
+    // All 7 supervision + 2 PR event (attached to round 7) + 2 supervision items coalesce into one collapsed BackgroundFoldGroup.
+    expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("9");
+    expect(host.textContent).not.toContain("Patrol 1 ok");
+    expect(host.textContent).not.toContain("[Persona PR Event");
+    expect(host.textContent).toContain("Answer to Status check");
+
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    const body = host.querySelector("[data-background-fold-body]");
+    expect(body).not.toBeNull();
+    expect(body!.querySelectorAll("[data-background-fold-item]")).toHaveLength(9);
+    expect(body!.querySelectorAll('[data-activity-feed="routed"]')).toHaveLength(2);
+
+    // Master switch off disables folding in the non-leader assistant chat too.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    const expandedAssistant = { ...sideAssistant, main_background_folded: false };
+    Object.assign(getState(), { assistant: expandedAssistant });
+    await act(async () => { root.render(<ChatView mid={MID} sid={SIDE} assistant />); });
+    await settle();
+    expect(groups()).toHaveLength(0);
+    expect(host.textContent).toContain("Patrol 9 ok");
+
+    // An assistant session mounted without the assistant prop (e.g. TeamPanel / TaskPanel relying on session.assistant)
+    // still requests fold_background=1 and folds patrol background rounds; a coding Agent session does neither.
+    const patrolAndOwner: Item[] = [
+      {
+        id: "emb-p1#0", seq: 10, ts: "2026-12-21T08:15:00Z", role: "user", kind: "text",
+        text: "Run quiet patrol", source: { kind: "patrol", title: "Quiet patrol" },
+        injected: { kind: "followup", state: "daily", title: "Quiet patrol", line: "Scheduled patrol" },
+      },
+      { id: "emb-p2#0", seq: 11, ts: "2026-12-21T08:15:05Z", role: "assistant", kind: "text", text: "Patrol narration only.", narration: true },
+      ...owner(20, 40, "Latest"),
+    ];
+    answer.items = patrolAndOwner;
+    answer.feed = [];
+    answer.feedMeta = [];
+
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    reads = [];
+    Object.assign(getState(), { assistant: sideAssistant });
+    applyCompleteSessions([row, sideRow]);
+    await act(async () => { root.render(<ChatView mid={MID} sid={SIDE} />); });
+    await settle();
+    expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
+    expect(groups()).toHaveLength(1);
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    expect(host.querySelectorAll('[data-background-fold-body] [data-background-round="patrol"]')).toHaveLength(1);
+
+    // A coding Agent session (neither assistant prop nor session.assistant) never enables assistant background folding.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    reads = [];
+    const AGENT = "coding-agent-1";
+    const agentRow: Session = {
+      machine_id: MID, session_id: AGENT, title: "Coding Agent", cwd: "/example", status: "idle", state: "idle",
+    };
+    Object.assign(getState(), { assistant: sideAssistant });
+    applyCompleteSessions([row, sideRow, agentRow]);
+    const prevFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith(`/${AGENT}/items`) && !url.searchParams.has("user_inputs")) {
+        reads.push(url.searchParams);
+        return Response.json(readItems(answer.items, url.searchParams, answer.itemMeta));
+      }
+      return prevFetch(input, init);
+    });
+    await act(async () => { root.render(<ChatView mid={MID} sid={AGENT} />); });
+    await settle();
+    expect(reads.some((q) => q.get("fold_background") === "1")).toBe(false);
+    expect(groups()).toHaveLength(0);
+    expect(host.querySelectorAll('[data-background-round="patrol"]')).toHaveLength(0);
+    expect(host.textContent).toContain("Patrol narration only.");
+  });
+
+  it.each([
+    ["unadopted default", undefined],
+    ["adopted with inbox_auto_forward inside", everyClassInside],
+  ] as const)("coalesces PR event + confirmed queued inbox auto-forward + 2 supervision rounds + 1 auto-routed receipt into one BackgroundFoldGroup (%s, #53150)", async (_label, layout) => {
+    placements.value = layout;
+    const supOpening = (id: string, seq: number, ts: string): Item => ({
+      id, seq, ts, role: "user", kind: "text", text: "Supervise task",
+      source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    });
+    const sup1: Item[] = [
+      supOpening("m-s1-u#0", 20, "2026-12-21T08:23:00Z"),
+      { id: "m-s1-tu#0", seq: 21, ts: "2026-12-21T08:23:05Z", role: "assistant", kind: "tool_use", tool_use_id: "m-sf-1", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Main check 1 ok" } },
+      { id: "m-s1-tr#0", seq: 22, ts: "2026-12-21T08:23:10Z", role: "user", kind: "tool_result", tool_use_id: "m-sf-1", text: '{"visibility":"silent"}' },
+    ];
+    const sup2: Item[] = [
+      supOpening("m-s2-u#0", 23, "2026-12-21T08:25:00Z"),
+      { id: "m-s2-tu#0", seq: 24, ts: "2026-12-21T08:25:05Z", role: "assistant", kind: "tool_use", tool_use_id: "m-sf-2", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Main check 2 ok" } },
+      { id: "m-s2-tr#0", seq: 25, ts: "2026-12-21T08:25:10Z", role: "user", kind: "tool_result", tool_use_id: "m-sf-2", text: '{"visibility":"silent"}' },
+    ];
+    const prEvent = cardAt("m-pr-1", "2026-12-21T08:20:00Z", "routed", {
+      from: "assistant",
+      text: "[Persona PR Event — automated hub notification]\nPR opened",
+    });
+    const queuedForward = cardAt("m-fwd-q", "2026-12-21T08:21:00Z", "routed", {
+      from: "assistant",
+      inbox_item: "in-owner-task",
+      todo_forward_status: "queued",
+      sender: "Alex",
+      text: "Inbox auto-forward (queued): https://example.com/pr/9 from Alex (in-owner-task)",
+    });
+    const tailRouted = cardAt("m-pr-2", "2026-12-21T08:27:00Z", "routed", {
+      from: "assistant",
+      text: "[Persona PR Event — automated hub notification]\nChecks green",
+    });
+
+    answer.items = [...owner(10, 10, "First"), ...sup1, ...sup2, ...owner(40, 40, "Second")];
+    answer.feed = [prEvent, queuedForward, tailRouted];
+    answer.feedMeta = [
+      meta(prEvent, "supervision"),
+      meta(queuedForward, "inbox_auto_forward"),
+      meta(tailRouted, "supervision"),
+    ];
+    await open();
+    await waitForEarlierPages();
+
+    // PR event + queued forward (entries) + sup1 + sup2 (with tailRouted attached to sup2) form one collapsed group.
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("4");
+    expect(host.querySelector('[data-testid="inbox-forward-line"]')).toBeNull();
+    expect(host.textContent).not.toContain("[Persona PR Event");
+    expect(host.textContent).not.toContain("Alex");
+
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    const expandedBody = host.querySelector("[data-background-fold-body]");
+    expect(expandedBody).not.toBeNull();
+    expect(expandedBody!.querySelectorAll('[data-background-fold-feed="routed"]')).toHaveLength(2);
+    expect(expandedBody!.querySelectorAll('[data-activity-feed="routed"]')).toHaveLength(1);
+    expect(expandedBody!.querySelector('[data-testid="inbox-forward-line"]')).not.toBeNull();
+  });
+
+  it("keeps failed/fallback/uncertain/empty/unknown inbox auto-forwards outside and splits the preceding PR event receipt (#53150)", async () => {
+    const supOpening = (id: string, seq: number, ts: string): Item => ({
+      id, seq, ts, role: "user", kind: "text", text: "Supervise task",
+      source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    });
+    const sup1: Item[] = [
+      supOpening("f-s1-u#0", 20, "2026-12-21T08:23:00Z"),
+      { id: "f-s1-tu#0", seq: 21, ts: "2026-12-21T08:23:05Z", role: "assistant", kind: "tool_use", tool_use_id: "f-sf-1", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Main check 1 ok" } },
+      { id: "f-s1-tr#0", seq: 22, ts: "2026-12-21T08:23:10Z", role: "user", kind: "tool_result", tool_use_id: "f-sf-1", text: '{"visibility":"silent"}' },
+    ];
+    const sup2: Item[] = [
+      supOpening("f-s2-u#0", 23, "2026-12-21T08:25:00Z"),
+      { id: "f-s2-tu#0", seq: 24, ts: "2026-12-21T08:25:05Z", role: "assistant", kind: "tool_use", tool_use_id: "f-sf-2", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Main check 2 ok" } },
+      { id: "f-s2-tr#0", seq: 25, ts: "2026-12-21T08:25:10Z", role: "user", kind: "tool_result", tool_use_id: "f-sf-2", text: '{"visibility":"silent"}' },
+    ];
+    const prEvent = cardAt("f-pr-1", "2026-12-21T08:20:00Z", "routed", {
+      from: "assistant",
+      text: "[Persona PR Event — automated hub notification]\nPR opened",
+    });
+    const failedForward = cardAt("f-fwd-fail", "2026-12-21T08:21:00Z", "routed", {
+      from: "assistant",
+      inbox_item: "in-owner-task",
+      todo_forward_status: "failed",
+      sender: "Alex",
+      text: "Inbox auto-forward (failed): https://example.com/pr/9 from Alex (in-owner-task)",
+    });
+    const tailRouted = cardAt("f-pr-2", "2026-12-21T08:27:00Z", "routed", {
+      from: "assistant",
+      text: "[Persona PR Event — automated hub notification]\nChecks green",
+    });
+    answer.items = [...owner(10, 10, "First"), ...sup1, ...sup2, ...owner(40, 40, "Second")];
+    answer.feed = [prEvent, failedForward, tailRouted];
+    answer.feedMeta = [
+      meta(prEvent, "supervision"),
+      meta(failedForward, "inbox_auto_forward", "failure_or_alert"),
+      meta(tailRouted, "supervision"),
+    ];
+    await open();
+    await waitForEarlierPages();
+    expect(host.querySelector('[data-testid="inbox-forward-line"]')).not.toBeNull();
+    expect(host.textContent).toContain("Failed");
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+  });
+
+  it("renders external Inbox deliveries with inbox_item and no todo_forward_status via SentLine with body text visible and keeps them outside when server-locked (#53150)", async () => {
+    const supOpening = (id: string, seq: number, ts: string): Item => ({
+      id, seq, ts, role: "user", kind: "text", text: "Supervise task",
+      source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    });
+    const sup1: Item[] = [
+      supOpening("e-s1-u#0", 20, "2026-12-21T08:23:00Z"),
+      { id: "e-s1-tu#0", seq: 21, ts: "2026-12-21T08:23:05Z", role: "assistant", kind: "tool_use", tool_use_id: "e-sf-1", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Check 1 ok" } },
+      { id: "e-s1-tr#0", seq: 22, ts: "2026-12-21T08:23:10Z", role: "user", kind: "tool_result", tool_use_id: "e-sf-1", text: '{"visibility":"silent"}' },
+    ];
+    const sup2: Item[] = [
+      supOpening("e-s2-u#0", 23, "2026-12-21T08:25:00Z"),
+      { id: "e-s2-tu#0", seq: 24, ts: "2026-12-21T08:25:05Z", role: "assistant", kind: "tool_use", tool_use_id: "e-sf-2", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "Check 2 ok" } },
+      { id: "e-s2-tr#0", seq: 25, ts: "2026-12-21T08:25:10Z", role: "user", kind: "tool_result", tool_use_id: "e-sf-2", text: '{"visibility":"silent"}' },
+    ];
+    const externalUpdate = cardAt("ext-upd-1", "2026-12-21T08:21:00Z", "routed", {
+      from: "assistant",
+      inbox_item: "github:external-update-1",
+      text: "External reviewer posted follow-up notes",
+    });
+    answer.items = [...owner(10, 10, "First"), ...sup1, ...sup2, ...owner(40, 40, "Second")];
+    answer.feed = [externalUpdate];
+    answer.feedMeta = [meta(externalUpdate, "inbox_auto_forward", "unknown")];
+    await open();
+    await waitForEarlierPages();
+
+    // Must render via SentLine with body.text visible (never hijacked into InboxForwardLine / Unknown) and stay outside the fold.
+    const sentLine = host.querySelector('[data-testid="sent-line"]');
+    expect(sentLine).not.toBeNull();
+    expect(sentLine!.textContent).toContain("External reviewer posted follow-up notes");
+    expect(host.querySelector('[data-testid="inbox-forward-line"]')).toBeNull();
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+    expect(groups()[0]!.textContent).not.toContain("External reviewer posted follow-up notes");
+  });
+});
+
+describe("session-derived assistant chats without explicit assistant prop (#53150)", () => {
+  const DERIVED = "derived-assistant-chat";
+  const AGENT = "coding-agent-control";
+  const derivedRow: Session = {
+    machine_id: MID, session_id: DERIVED, title: "Derived Assistant", cwd: "/example", status: "idle", state: "idle", assistant: true,
+  };
+  const agentRow: Session = {
+    machine_id: MID, session_id: AGENT, title: "Coding Agent", cwd: "/example", status: "idle", state: "idle",
+  };
+  const derivedAssistant = { ...assistant, main_background_folded: true, leaders: [], conversations: [row, derivedRow] };
+  const supRound = (n: number, baseSeq: number, minute: number, summary: string): Item[] => [
+    {
+      id: `drv-s${n}-u#0`, seq: baseSeq, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:00Z`, role: "user", kind: "text",
+      text: `Supervise task ${n}`, source: { kind: "supervision", title: "Supervision" },
+      injected: { kind: "system", state: "supervise", level: "triage", title: "Supervision", line: "Supervision" },
+    },
+    {
+      id: `drv-s${n}-tu#0`, seq: baseSeq + 1, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:05Z`, role: "assistant", kind: "tool_use",
+      tool_use_id: `drv-sf-${n}`, tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary },
+    },
+    {
+      id: `drv-s${n}-tr#0`, seq: baseSeq + 2, ts: `2026-12-21T08:${String(minute).padStart(2, "0")}:10Z`, role: "user", kind: "tool_result",
+      tool_use_id: `drv-sf-${n}`, text: '{"visibility":"silent"}',
+    },
+  ];
+
+  function setupSessionFetch(
+    sid: string,
+    pageItems: readonly Item[],
+    expandedRangeItems: readonly Item[] = [],
+  ) {
+    historyExhausted = false;
+    const baseFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/api/v1/assistant")) return Response.json(derivedAssistant);
+      if (url.pathname.endsWith(`/${sid}/items`) && !url.searchParams.has("user_inputs")) {
+        reads.push(url.searchParams);
+        if (url.searchParams.has("from_seq") && url.searchParams.has("through_seq")) {
+          const from = Number(url.searchParams.get("from_seq"));
+          const through = Number(url.searchParams.get("through_seq"));
+          return Response.json({
+            history: "h1",
+            to_seq: pageItems.at(-1)?.seq ?? through,
+            items: expandedRangeItems.filter((it) => it.seq >= from && it.seq <= through),
+          });
+        }
+        return Response.json(readItems(pageItems, url.searchParams, answer.itemMeta));
+      }
+      return baseFetch(input, init);
+    });
+  }
+
+  beforeEach(() => {
+    Object.assign(getState(), { assistant: derivedAssistant });
+    applyCompleteSessions([row, derivedRow, agentRow]);
+    history.replaceState(null, "", `/s/${MID}/${DERIVED}`);
+  });
+
+  it("renders and expands server background_fold items without losing the folded round", async () => {
+    const bgFold: Item = {
+      id: "bg:10:15",
+      seq: 10,
+      ts: "2026-12-21T08:15:00Z",
+      role: "assistant",
+      kind: "fold",
+      fold: {
+        scope: "background",
+        through_seq: 15,
+        items: 6,
+        tools: 2,
+        thoughts: 0,
+        rounds: 2,
+        until: "2026-12-21T08:16:10Z",
+        categories: [{ kind: "supervision", count: 2 }],
+      },
+    };
+    const expandedItems: Item[] = [
+      ...supRound(1, 10, 15, "Server fold check 1 ok"),
+      ...supRound(2, 13, 16, "Server fold check 2 ok"),
+    ];
+    setupSessionFetch(DERIVED, [bgFold, ...owner(20, 40, "Latest")], expandedItems);
+
+    await act(async () => { root.render(<ChatView mid={MID} sid={DERIVED} />); });
+    await waitForPageComplete();
+
+    expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+    expect(groups()[0]!.querySelector('[data-testid="background-fold-toggle"]')).not.toBeNull();
+    expect(host.textContent).toContain("Answer to Latest");
+    expect(host.textContent).not.toContain("Supervise task 1");
+
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    await act(async () => {
+      await vi.waitFor(() => expect(host.querySelector('[data-server-fold-body="bg:10:15"]')).not.toBeNull(), { timeout: 3_000 });
+    });
+    await settle();
+
+    const rangeRead = reads.find((q) => q.get("from_seq") === "10" && q.get("through_seq") === "15");
+    expect(rangeRead).toBeDefined();
+    expect(rangeRead!.has("fold_background")).toBe(false);
+    const expanded = host.querySelector('[data-server-fold-body="bg:10:15"]');
+    expect(expanded).not.toBeNull();
+    expect(expanded!.querySelectorAll("[data-background-fold-item]")).toHaveLength(2);
+    expect(expanded!.textContent).toContain("Server fold check 1 ok");
+    expect(expanded!.textContent).toContain("Server fold check 2 ok");
+    const firstRoundToggle = expanded!.querySelector("[data-background-fold-item] button") as HTMLButtonElement | null;
+    expect(firstRoundToggle).not.toBeNull();
+    await act(async () => { firstRoundToggle!.click(); });
+    await settle();
+    expect(expanded!.textContent).toContain("Supervise task 1");
+  });
+
+  it("coalesces consecutive supervision rounds into one BackgroundFoldGroup", async () => {
+    const items: Item[] = [
+      ...supRound(1, 10, 11, "Derived check 1 ok"),
+      ...supRound(2, 13, 12, "Derived check 2 ok"),
+      ...supRound(3, 16, 13, "Derived check 3 ok"),
+      ...owner(20, 40, "Status"),
+    ];
+    setupSessionFetch(DERIVED, items);
+
+    await act(async () => { root.render(<ChatView mid={MID} sid={DERIVED} />); });
+    await waitForEarlierPages();
+
+    expect(reads.some((q) => q.get("fold_background") === "1")).toBe(true);
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("3");
+    expect(host.textContent).not.toContain("Derived check 1 ok");
+    expect(host.textContent).toContain("Answer to Status");
+
+    await act(async () => { groups()[0]!.querySelector("button")!.click(); });
+    await settle();
+    const body = host.querySelector("[data-background-fold-body]");
+    expect(body).not.toBeNull();
+    expect(body!.querySelectorAll("[data-background-fold-item]")).toHaveLength(3);
+  });
+
+  it("requests timeline_meta and fold_classes (without legacy fold_background) when a timeline policy is adopted", async () => {
+    placements.value = everyClassInside;
+    const items: Item[] = [
+      ...supRound(1, 10, 11, "Adopted check 1 ok"),
+      ...supRound(2, 13, 12, "Adopted check 2 ok"),
+      ...owner(20, 40, "Adopted status"),
+    ];
+    setupSessionFetch(DERIVED, items);
+
+    await act(async () => { root.render(<ChatView mid={MID} sid={DERIVED} />); });
+    await waitForEarlierPages();
+
+    const pageReads = reads.filter((q) => q.has("turns"));
+    expect(pageReads.length).toBeGreaterThan(0);
+    expect(pageReads.some((q) => q.get("timeline_meta") === "1" && Boolean(q.get("fold_classes")))).toBe(true);
+    expect(pageReads.some((q) => q.has("fold_background"))).toBe(false);
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("2");
+  });
+
+  it("keeps ordinary coding Agent sessions unfolded on the regular chatRows path", async () => {
+    placements.value = everyClassInside;
+    const items: Item[] = [
+      {
+        id: "ag-p1#0", seq: 10, ts: "2026-12-21T08:15:00Z", role: "user", kind: "text",
+        text: "Run quiet patrol", source: { kind: "patrol", title: "Quiet patrol" },
+        injected: { kind: "followup", state: "daily", title: "Quiet patrol", line: "Scheduled patrol" },
+      },
+      { id: "ag-p2#0", seq: 11, ts: "2026-12-21T08:15:05Z", role: "assistant", kind: "text", text: "Coding agent narration stays visible.", narration: true },
+      ...owner(20, 40, "Agent task"),
+    ];
+    history.replaceState(null, "", `/s/${MID}/${AGENT}`);
+    setupSessionFetch(AGENT, items);
+
+    await act(async () => { root.render(<ChatView mid={MID} sid={AGENT} />); });
+    await waitForPageComplete();
+
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.some((q) => q.has("fold_background"))).toBe(false);
+    expect(reads.some((q) => q.has("timeline_meta"))).toBe(false);
+    expect(reads.some((q) => q.has("fold_classes"))).toBe(false);
+    expect(groups()).toHaveLength(0);
+    expect(host.querySelectorAll('[data-background-round="patrol"]')).toHaveLength(0);
+    expect(host.textContent).toContain("Coding agent narration stays visible.");
+    expect(host.textContent).toContain("Answer to Agent task");
   });
 });

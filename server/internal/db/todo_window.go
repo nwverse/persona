@@ -13,10 +13,6 @@ import (
 const todoEdges = `WITH RECURSIVE links(a,b) AS (
  SELECT id, unnest(after_ids || ARRAY[part_of,covered_by]) FROM ` + todosTable + `
  UNION ALL SELECT todo_id, 'brief:' || brief_id FROM task_brief_todos
- UNION ALL SELECT todo_id, jsonb_array_elements_text(jsonb_path_query_array(investigation_findings,
- '$.items[*].disposition.follow_up_todo_ids[*]')) FROM todo_supervision WHERE investigation_findings IS NOT NULL
- UNION ALL SELECT todo_id, jsonb_array_elements_text(jsonb_path_query_array(investigation_findings,
- '$.items[*].disposition.follow_up_todo_id')) FROM todo_supervision WHERE investigation_findings IS NOT NULL
 ), edges(a,b) AS MATERIALIZED (
  SELECT a,b FROM links WHERE b <> '' UNION ALL SELECT b,a FROM links WHERE b <> ''
 ), reachable(id) AS (`

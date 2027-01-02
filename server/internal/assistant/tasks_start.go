@@ -558,7 +558,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		createdPipeline := false
 		if spec, enabled := rolepipeline.StartRequest(t.RolePipeline, s.collaborationRoles(ctx), readonly); enabled && s.rolePipelineOn(ctx) {
 			spec.HoldReviews = spec.HoldReviews || !s.trustsReviews(ctx, todo.Origin, todo.InboxItem, true)
-			cp, pipeErr := rolepipeline.PreparePlannedPipeline(ctx, s.rolePipelineManagerHost(), todo.ID, todo.Title, spec, t.ReuseTodo, string(s.lang(ctx)), t.Title, t.Prompt, readonly, time.Now(),
+			cp, pipeErr := rolepipeline.PreparePlannedPipeline(ctx, s.rolePipelineManagerHost(), todo.ID, todo.Title, spec, map[bool]string{true: t.ReuseTodo}[t.Continues != t.ReuseTodo], string(s.lang(ctx)), t.Title, t.Prompt, readonly, time.Now(),
 				func(saved *assistantwire.RolePipeline, st0 assistantwire.RolePipelineStage, msg0 string) {
 					s.prepareRolePlanStart(ctx, t, saved, st0, msg0)
 				},
@@ -672,7 +672,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 	} else {
 		s.signalPlannedWriteConflicts(ctx, p)
 		rolepipeline.DispatchPlannedReused(ctx, s.rolePipelineManagerHost(), reusedRolePipelines,
-			func(i int) string { return map[bool]string{true: p.Tasks[i].TodoID}[p.Tasks[i].Error == ""] },
+			func(i int) string {
+				return map[bool]string{true: p.Tasks[i].TodoID}[p.Tasks[i].Error == "" && p.Tasks[i].Queue == nil]
+			},
 			func(i int, err error) {
 				p.Tasks[i].Error = err.Error()
 				s.logf("task %s: dispatch reused collaboration pipeline: %v", p.Tasks[i].TodoID, err)
@@ -710,7 +712,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				s.onPendingPlacementEnqueued(ctx, p.ID, task.TodoID, batchSize)
 				continue
 			}
-			if task.Queue != nil && task.Queue.Key == blockerWaitQueueKey {
+			if task.Queue != nil && task.Queue.Key == blockerWaitQueueKey || task.Queue == nil && reusedRolePipelines[i] != nil {
 				s.tasks.starts.Finish(held[i], proto.Session{}, false)
 				continue
 			}
@@ -723,11 +725,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				req := *opts.shareDelegation
 				task.shareDelegation = &req
 			}
-			rolepipeline.ApplyPostSaveStage0(initialRolePipelines[i], reusedRolePipelines[i], string(s.lang(ctx)), task.Title, task.Prompt, task.roleStage != nil,
-				func(st assistantwire.RolePipelineStage, msg string) {
-					s.prepareRolePlanStart(ctx, &task, initialRolePipelines[i], st, msg)
-				},
-				func(st *assistantwire.RolePipelineStage) { task.roleStage = st })
+			if p0 := initialRolePipelines[i]; p0 != nil && len(p0.Stages) > 0 {
+				s.prepareRolePlanStart(ctx, &task, p0, p0.Stages[0], rolepipeline.NewSessionStageMessage(p0, 0, string(s.lang(ctx)), task.Title, task.Prompt))
+			}
 			task.startClaim = held[i]
 			s.startPlanTaskAsync(p.ID, p.Conversation, i, task, false, nil)
 		}
@@ -833,7 +833,7 @@ func (c continuedBrief) ScopeOf(todoID string) ([]string, int, bool) {
 // if the scope changed between accepting the card and preparing dispatch.
 func (s *Service) supervisePlanTask(ctx context.Context, id, supervisor string, t *PlanTask) error {
 	leaderSource := s.supervisionRoleOf(ctx, supervisor).IsLeader() || s.liveSideSupervisor(ctx, supervisor)
-	out, changed, err := s.book().SupervisePlanTask(ctx, id, supervisor, t.MultiIssueReport, t.Continues, t.DoneWhen, t.ExpectMinutes, leaderSource, continuedBrief{s}, s.supervisionDB(), s.todoDB() != nil)
+	out, changed, err := s.book().SupervisePlanTask(ctx, id, supervisor, t.Continues, t.DoneWhen, t.ExpectMinutes, leaderSource, continuedBrief{s}, s.supervisionDB(), s.todoDB() != nil)
 	if err == nil && changed {
 		s.ledgerCommitEffects(ctx, id, out)
 		s.notifyLedgerProgress(out.Progress())
@@ -1434,7 +1434,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 		return
 	}
-	restoreStage := t.ReuseTodo == "" && t.RolePipeline != nil && t.RolePipeline.Enabled && s.rolePipelineOn(ctx) && (t.Queue != nil || !t.roleInitial)
+	restoreStage := t.RolePipeline != nil && t.RolePipeline.Enabled && s.rolePipelineOn(ctx) && (t.Queue != nil || !t.roleInitial)
 	if startsWithPersonalAgent(t) || restoreStage {
 		todo, ok := s.book().Now(t.TodoID)
 		if !ok {
@@ -1459,8 +1459,6 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			t.rolePrompt, t.roleInitial, t.roleStage = msg, true, st
 			t.pipelineReview = rolepipeline.ReviewsOnInstructions(p, *st) && s.trustsTaskReviews(ctx, &t)
 		}
-	} else if t.roleStage == nil && t.ReuseTodo != "" && t.RolePipeline != nil && t.RolePipeline.Enabled {
-		t.roleStage = rolepipeline.ReusedStageFor(ctx, s.rolePipelineManagerHost(), t.TodoID)
 	}
 	if t.Due == "" && t.DueSource == "" && t.TodoID != "" {
 		if todo, ok := s.book().Now(t.TodoID); ok && todoDueString(todo) == "" && todobook.SupervisorOf(todo) != "" {

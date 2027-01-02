@@ -96,6 +96,7 @@ type RetiredBuiltin struct {
 	evidence            []RetiredEvidence
 	importLegacy        bool
 	moduleContributions []string
+	requireConsent      bool
 }
 
 // NewRetiredImport leaves the decision to persist a row to the slot's importer.
@@ -113,6 +114,23 @@ func NewRetiredBuiltin(manifest json.RawMessage, evidence ...RetiredEvidence) Re
 func (b RetiredBuiltin) WithModuleContributions(contributions ...string) RetiredBuiltin {
 	b.moduleContributions = slices.Clone(contributions)
 	return b
+}
+
+// WithConsentRequired declares that the official standalone replacement may take
+// the retired built-in's orphan slot only after the owner confirms it. The
+// default is false: existing retired entries keep their current unattended
+// takeover. It is a declaration for future retirements whose old installation
+// carried an explicit confirmation guard, so an orphan must never be silently
+// adopted by the automatic handoff.
+func (b RetiredBuiltin) WithConsentRequired() RetiredBuiltin {
+	b.requireConsent = true
+	return b
+}
+
+// RequiresConsent reports whether the entry's orphan takeover needs the owner's
+// explicit confirmation.
+func (b RetiredBuiltin) RequiresConsent() bool {
+	return b.requireConsent
 }
 
 // Manifest returns the frozen last manifest bytes.
@@ -175,6 +193,22 @@ func RetiredBuiltinIDs() []string {
 	return ids
 }
 
+// RetiredBuiltinsSnapshotForTest returns the registered entries by value,
+// retaining every field (including importer and consent metadata that the
+// public accessors rebuild). Tests that replace the global list restore the
+// exact snapshot through SetRetiredBuiltins instead of reconstructing entries
+// from the accessors. It is a read-only test/composition seam, not a query
+// clients should depend on.
+func RetiredBuiltinsSnapshotForTest() map[string]RetiredBuiltin {
+	retiredBuiltinsMu.RLock()
+	defer retiredBuiltinsMu.RUnlock()
+	out := make(map[string]RetiredBuiltin, len(retiredBuiltins))
+	for id, entry := range retiredBuiltins {
+		out[id] = entry
+	}
+	return out
+}
+
 func retiredBuiltin(id string) (RetiredBuiltin, bool) {
 	retiredBuiltinsMu.RLock()
 	defer retiredBuiltinsMu.RUnlock()
@@ -218,6 +252,14 @@ func RetiredBuiltinNeedsStopShell(id string, keepData bool) bool {
 func RetiredBuiltinEvidence(id string) ([]RetiredEvidence, bool) {
 	entry, ok := retiredBuiltin(id)
 	return entry.Evidence(), ok
+}
+
+// RetiredBuiltinRequiresConsent reports whether the registered retired entry's
+// orphan takeover is reserved for explicit owner confirmation. It is false for
+// an unregistered id and for every entry that does not declare the marker.
+func RetiredBuiltinRequiresConsent(id string) bool {
+	entry, ok := retiredBuiltin(id)
+	return ok && entry.RequiresConsent()
 }
 
 func (r *Registry) builtinPresence(id string) (compiled, moduleOff bool) {

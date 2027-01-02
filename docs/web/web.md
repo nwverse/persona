@@ -1923,12 +1923,12 @@ folded trace, now labeled with their source mention. A `scheduled_task` input is
 every other bubble, so a script's send typed into a terminal shows its leading message-source block only as that title,
 and a context it quotes is a chip (#26843).
 
-**Background rounds** (#4314, leaders in #6595, `docs/assistant/assistant.md` "Background rounds"): in the main
-conversation and the leader conversations (`AssistantInfo.leaders`), while `main_background_folded` is on
+**Background rounds** (#4314, leaders in #6595, all assistant conversations in #53150, `docs/assistant/assistant.md` "Background rounds"): in every
+assistant conversation (main, leader, and other assistant chats; coding Agent sessions excluded), while `main_background_folded` is on
 (Settings › Assistant › **Fold background rounds**, `settings/AssistantSettings.tsx`; gate `lib/background-fold.ts`
 `foldsBackgroundRounds`), a round whose first input's source is `conversation`, `followup` or `patrol` folds into the
 same one-line disclosure as a quiet supervision round (`chatLines`' `background` option, `lib/turns.ts`;
-`SupervisionLine` in `views/chat/Lines.tsx`). An ordinary side conversation keeps showing every round.
+`SupervisionLine` in `views/chat/Lines.tsx`). Coding Agent sessions keep showing every round.
 A round with a formal reply stays open unless it explicitly finished silently (#38608, `hasVisibleFormalReply`), and a
 refresh that returns a held raw round as a background placeholder, or the other way round, updates in place instead of
 replacing the page (`lib/transcript-reconcile.ts`). A round that failed or was interrupted stays on the timeline under
@@ -1951,14 +1951,14 @@ intermediate screenshots. Unrecognized text stays readable, and image-only input
 on the first expansion through `views/chat/SupervisionTrace.tsx` (#21759, #23168).
 
 The supervision visibility rule (`supervisionVisible`) keeps rounds that
-asked or told the user shown. Since #35466 the main and leader (direction) conversations share one default-fold model:
+asked or told the user shown. Since #35466 and #53150 all assistant conversations share one default-fold model:
 Settings › Assistant › **Fold background rounds** (`assistant.main_background_folded`, on by default) folds a completed,
 nonempty relay from another conversation together with scheduled-task and follow-up rounds into one-line disclosures.
 Routine relay replies no longer have a separate web switch; the retired `fold_routine_relay_replies` opt-in (#11899) is
 still decoded from stored settings and old clients for compatibility but is merged into the master default. Explicit user
 promotions (including P0, requested results and decisions) remain visible and notify. On Web, an explicitly promoted
 main-conversation relay keeps its incoming handoff behind a collapsed source row; expanding that row reveals the original
-while the answer and interaction cards stay visible. Leader conversations use the same fold model. The conversation `···`
+while the answer and interaction cards stay visible. All other assistant conversations use the same fold model. The conversation `···`
 menu offers a session-only **Expand full log / Restore default folding** row (`leader-view-full`) that overrides the
 default fold for that conversation until it is switched back or the conversation changes; it never writes hub settings.
 Needs you groups rows by the task's supervising conversation (`needsYouBySupervisor`,

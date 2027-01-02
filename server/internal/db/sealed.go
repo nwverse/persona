@@ -451,11 +451,58 @@ func (d *DB) SealedValues(ctx context.Context) ([]SealedValue, error) {
 }
 
 func BackupSealedValues(ctx context.Context, conn *pgx.Conn) ([]SealedValue, error) {
-	return readSealedValues(ctx, conn, func(table, column string) (bool, error) {
+	return readSealedValues(ctx, conn, columnsOf(ctx, conn))
+}
+
+// columnsOf tells whether the database conn is on has a table with a column: a backup may be of an older schema.
+func columnsOf(ctx context.Context, conn *pgx.Conn) func(table, column string) (bool, error) {
+	return func(table, column string) (bool, error) {
 		var ok bool
 		err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) AND attname = $2 AND attnum > 0 AND NOT attisdropped)`, table, column).Scan(&ok)
 		return ok, err
-	})
+	}
+}
+
+// hubSealedColumns are the hub's own columns sealed with the secret.key in its data directory, or with a key derived
+// from it. That key is never rotated, so nothing re-seals them. The hub's other derived keys (review invites, preview
+// origins) seal nothing that is stored. archguard's TestPlacesThatSealAreKnown lists the code that seals them.
+var hubSealedColumns = []struct{ table, column string }{
+	{"peers", "token"},                      // internal/hub/federation
+	{"connector_credentials", "token"},      // internal/hub devices_service.go
+	{"published_artifacts", "token_sealed"}, // internal/hub/artifacts
+}
+
+// HubSharedManagerSecrets is how BackupHubSealedPlaces names the manager's secrets in the hub's database: the copy a
+// move to the manager's own database left there, as it was then (docs/assistant/managers.md "Its own secret.key").
+const HubSharedManagerSecrets = "the built-in manager's old tables"
+
+// BackupHubSealedPlaces names where the hub's database holds values that need the hub's secret.key: its columns
+// ("peers.token") and HubSharedManagerSecrets, never a value. None means that a hub without the key has lost nothing.
+func BackupHubSealedPlaces(ctx context.Context, conn *pgx.Conn) ([]string, error) {
+	var places []string
+	hasColumn := columnsOf(ctx, conn)
+	for _, c := range hubSealedColumns {
+		if ok, err := hasColumn(c.table, c.column); err != nil {
+			return nil, err
+		} else if !ok {
+			continue
+		}
+		var sealed bool
+		if err := conn.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+c.table+` WHERE `+c.column+` <> '')`).Scan(&sealed); err != nil {
+			return nil, err
+		}
+		if sealed {
+			places = append(places, c.table+"."+c.column)
+		}
+	}
+	shared, err := BackupSealedValues(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+	if len(shared) > 0 {
+		places = append(places, HubSharedManagerSecrets)
+	}
+	return places, nil
 }
 
 type sealedReader interface {

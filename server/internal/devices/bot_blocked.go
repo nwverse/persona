@@ -4,7 +4,7 @@ import (
 	"context"
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -95,7 +95,7 @@ func (d *Devices) heldEndedByBlock(machine string) (sessions []string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, r := range h.rows[machine] {
-		if r.State == db.HeldFailed && r.Error == reason {
+		if r.State == heldstore.HeldFailed && r.Error == reason {
 			sessions = append(sessions, r.SessionID)
 		}
 	}
@@ -127,7 +127,7 @@ func (d *Devices) heldBlock(ctx context.Context, m *Machine) {
 	h.mu.Lock()
 	var waiting []heldRow
 	for _, r := range h.rows[machine] {
-		if r.State == db.HeldWaiting && !r.taken() {
+		if r.State == heldstore.HeldWaiting && !r.taken() {
 			waiting = append(waiting, *r)
 		}
 	}
@@ -137,12 +137,12 @@ func (d *Devices) heldBlock(ctx context.Context, m *Machine) {
 		if st == nil || !m.blockedBotChat(ctx, r.SessionID) {
 			continue
 		}
-		failure, reason := db.HeldRefused, i18n.T(i18n.Default, "rpc-errors.bot_blocked")
-		if r.Failure == db.HeldUnclear {
-			failure, reason = db.HeldUnclear, ""
+		failure, reason := heldstore.HeldRefused, i18n.T(i18n.Default, "rpc-errors.bot_blocked")
+		if r.Failure == heldstore.HeldUnclear {
+			failure, reason = heldstore.HeldUnclear, ""
 		}
 		sctx, cancel := heldStoreCtx(ctx)
-		ok, err := st.SettleHeldOperation(sctx, r.Seq, db.HeldWaiting, db.HeldFailed, failure, reason)
+		ok, err := st.SettleHeldOperation(sctx, r.Seq, heldstore.HeldWaiting, heldstore.HeldFailed, failure, reason)
 		cancel()
 		if err != nil {
 			d.logf("[%s] %s: a held message for a blocked bot not ended: %v", machine, r.SessionID, err)
@@ -153,8 +153,8 @@ func (d *Devices) heldBlock(ctx context.Context, m *Machine) {
 			continue
 		}
 		h.mu.Lock()
-		if row := h.rowLocked(machine, r.Seq); row != nil && row.State == db.HeldWaiting {
-			row.State, row.Failure, row.Error, changed = db.HeldFailed, failure, reason, true
+		if row := h.rowLocked(machine, r.Seq); row != nil && row.State == heldstore.HeldWaiting {
+			row.State, row.Failure, row.Error, changed = heldstore.HeldFailed, failure, reason, true
 		}
 		h.mu.Unlock()
 	}

@@ -145,7 +145,7 @@ func (r *Registry) adoptDormant(ctx context.Context, held Record, pv *Preview, m
 	}
 	if auto {
 		orphan.Full = &builtin
-		if !held.Enabled || AutoUpgradeNeedsConsent(orphan, m) {
+		if !held.Enabled || AutoUpgradeNeedsConsent(orphan, m) || RetiredBuiltinRequiresConsent(held.ID) {
 			return ErrIdentity
 		}
 		if err := r.checkRetainedSlotCollision(ctx, &held); err != nil {
