@@ -257,7 +257,7 @@ func TestClaudeFastSpeedAllowsFunctionWithoutSettings(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("ZDOTDIR", home)
 	startSpeedFunction(t, "speedplain", `claude "$@"`)
-	path, err := n.claudeFastModeSettings(context.Background(), "speedplain", "", home)
+	path, err := n.launcherConfig(context.Background()).ClaudeFastModeSettings(context.Background(), "speedplain", "", home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,7 @@ func TestClaudeFastSpeedFunctionWithoutZsh(t *testing.T) {
 		t.Setenv("HOME", home)
 		t.Setenv("ZDOTDIR", home)
 		startSpeedFunction(t, "speedplain", `claude "$@"`)
-		path, err := n.claudeFastModeSettings(context.Background(), "speedplain", "", home)
+		path, err := n.launcherConfig(context.Background()).ClaudeFastModeSettings(context.Background(), "speedplain", "", home)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -304,7 +304,7 @@ func TestClaudeFastSpeedFunctionWithoutZsh(t *testing.T) {
 		t.Setenv("HOME", home)
 		t.Setenv("ZDOTDIR", home)
 		startSpeedFunction(t, "speedwork", `claude --settings "$HOME/work-settings.json" "$@"`)
-		_, err := n.claudeFastModeSettings(context.Background(), "speedwork", "", home)
+		_, err := n.launcherConfig(context.Background()).ClaudeFastModeSettings(context.Background(), "speedwork", "", home)
 		if err == nil {
 			t.Fatal("expected refusal for hidden --settings")
 		}
@@ -321,7 +321,7 @@ func TestClaudeFastSpeedFunctionWithoutZsh(t *testing.T) {
 		t.Setenv("HOME", home)
 		t.Setenv("ZDOTDIR", home)
 		shellLaunchers(t, "speedmissing")
-		_, err := n.claudeFastModeSettings(context.Background(), "speedmissing", "", home)
+		_, err := n.launcherConfig(context.Background()).ClaudeFastModeSettings(context.Background(), "speedmissing", "", home)
 		if !errors.Is(err, usagequota.ErrProbeUnseen) {
 			t.Fatalf("error = %v, want usagequota.ErrProbeUnseen", err)
 		}

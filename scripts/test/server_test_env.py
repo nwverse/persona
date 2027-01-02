@@ -235,7 +235,10 @@ def run_tests(config_file, command, environment=None):
     if not isinstance(goflags, str):
         raise ValueError("invalid Go build flags")
     environment["GOFLAGS"] = with_trimpath(goflags)
-    temp_dir = "/tmp" if os.path.isdir("/tmp") else None
+    # Honor the executor TMPDIR (a tmpfs root on contended CI hosts) instead of always using the runner disk.
+    temp_dir = tempfile.gettempdir()
+    if not os.path.isdir(temp_dir):
+        temp_dir = "/tmp" if os.path.isdir("/tmp") else None
     # Go makes t.TempDir()'s directories, its build directory and the test binary with the process's umask. Under 002
     # (Ubuntu's default for a user with their own group) they are group-writable, and node's external adapter refuses
     # its own test fixtures there (external_adapter_unix.go). The tests run as on a 022 host (#10280).

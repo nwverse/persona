@@ -31,7 +31,7 @@ func inboxRetryEvent(todo, key string) supervisequeue.Signal {
 	}}
 }
 
-func inboxRetryService(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
+func inboxRetryService(t *testing.T, st Store) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, st)
 	f.inbox = newFakeInbox()
@@ -338,7 +338,7 @@ func TestInboxNoOutputRetryRespectsAnOwnerWait(t *testing.T) {
 	f.setItems(page...)
 	f.setSessions("box", turnRow(proto.StatusWorking, 10, ""))
 	s.taskWorking(context.Background(), "box", "s1", turns.StartRow{})
-	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewNeedsUser
 		return true
 	}); err != nil {
@@ -485,9 +485,7 @@ func TestInboxNoOutputEscalationDoesNotBlameReplacementAgent(t *testing.T) {
 		t.Errorf("unhandled source lost its original recipient: %+v", failure)
 	}
 	inboxRetryPeer(t, s, todo, "replacement")
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Agents[0].ReleasedAt = &now
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Agents[0].ReleasedAt = &now })
 	replacement := turnRow(proto.StatusDone, 100, "I handled the review after a manual handoff.")
 	replacement.SessionID = "replacement"
 	f.setSessions("box", replacement)
@@ -609,9 +607,7 @@ func TestInboxNoOutputEscalationDedupPrunesClosedTasks(t *testing.T) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[failure.Todo] = &Todo{ID: failure.Todo, DoneAt: &now}
-	s.todos.mu.Unlock()
+	putTodoAt(s, failure.Todo, todobook.Todo{ID: failure.Todo, DoneAt: &now})
 	s.pruneAllStoppedDedup(ctx)
 	var history map[string]superviseFingerprint
 	if _, err := s.store().Setting(ctx, superviseDedupKey, &history); err != nil {
@@ -747,7 +743,7 @@ func TestInboxNoOutputUnconfirmedNoticeSurvivesAnOwnerWait(t *testing.T) {
 		t.Fatalf("the expired unconfirmed send lost its default-urgency source: %+v", pending)
 	}
 	failure := pending[0]
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewNeedsUser
 		return true
 	}); err != nil {
@@ -757,7 +753,7 @@ func TestInboxNoOutputUnconfirmedNoticeSurvivesAnOwnerWait(t *testing.T) {
 	if len(f.notices()) != 0 {
 		t.Fatal("the unconfirmed event bypassed the owner's decision wait")
 	}
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.State = ""
 		return true
 	}); err != nil {
@@ -781,7 +777,7 @@ func TestInboxNoOutputUnconfirmedNoticeSurvivesAnOwnerWait(t *testing.T) {
 	}
 }
 
-func inboxRetryPeer(t *testing.T, s *Service, todo Todo, sid string) Todo {
+func inboxRetryPeer(t *testing.T, s *Service, todo todobook.Todo, sid string) todobook.Todo {
 	t.Helper()
 	if err := s.linkTodoAgent(context.Background(), todo.ID, "box", sid, "Peer", "/code/app", "codex"); err != nil {
 		t.Fatal(err)

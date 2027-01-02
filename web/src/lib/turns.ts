@@ -1018,7 +1018,13 @@ export interface ForegroundTurn {
 export function foregroundTurnOf(seg: Segment | undefined): ForegroundTurn | undefined {
   if (!seg) return undefined;
   const boundary = seg.foregroundBoundary;
-  if (!boundary) return { input: seg.user, steps: seg.steps, answer: seg.answer };
+  if (!boundary) {
+    const answer = seg.answer;
+    // A non-empty thinking block after the answer means the turn is still live in the same segment.
+    const answerSettled = Boolean(answer && !seg.steps.some((step) =>
+      step.kind === "thinking" && step.item.text?.trim() && blockOrder(step.item, answer) > 0));
+    return { input: seg.user, steps: seg.steps, answer: answerSettled ? answer : undefined };
+  }
 
   const steps = seg.steps.filter((step) => blockOrder(step.kind === "tool" ? step.use : step.item, boundary) > 0);
   const firstWork = steps.find((step) => step.kind === "tool" || step.kind === "thinking");

@@ -57,6 +57,12 @@ RECORDS = [
     "function coreProjectTimeRule(input: string): string",
     "function coreProjectInputClip(input: string): string",
     "function coreProjectRewindEdit(input: string): string",
+    "function coreProjectGraphLayout(input: string): string",
+    "function coreProjectMinutesWait(input: string): string",
+    "function coreProjectPromptCache(input: string): string",
+    "function coreProjectSessionInfo(input: string): string",
+    "function coreProjectProviderImportLink(input: string): string",
+    "function coreProjectInboxSources(input: string): string",
     "function coreProjectTodoCounts(input: string): string",
     "function coreProjectPrefScope(input: string): string",
     "function coreProjectFileTypesExt(input: string): string",
@@ -71,6 +77,8 @@ RECORDS = [
     "function coreProjectTaskIndex(input: string): string",
     "function coreProjectTurns(input: string): string",
     "function coreProjectMarkdown(input: string): string",
+    "function coreProjectAgentBots(input: string): string",
+    "function coreProjectAttention(input: string): string",
 ]
 
 

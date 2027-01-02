@@ -3,10 +3,11 @@ package assistant
 import (
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/models"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/models"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/authrelay"

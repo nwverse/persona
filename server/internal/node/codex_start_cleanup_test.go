@@ -5,7 +5,6 @@ package node
 import (
 	"context"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -122,18 +121,5 @@ func TestCodexTimeoutWithoutAgentKeepsGenericFailure(t *testing.T) {
 	var coded *rpc.Error
 	if err == nil || errors.As(err, &coded) {
 		t.Fatalf("timeout without an agent should remain a launcher failure: %v", err)
-	}
-}
-
-func TestCodexStalledCodeSurvivesStartLog(t *testing.T) {
-	var starts startLog
-	rec := &startRec{done: make(chan struct{})}
-	starts.add("pending", rec)
-	starts.finish("pending", fmt.Errorf("start failed: %w", &rpc.Error{Code: proto.CodeAgentStartStalled, Message: "stalled"}))
-	if rec.session.StartErrorCode != proto.CodeAgentStartStalled {
-		t.Fatalf("session lost code: %+v", rec.session)
-	}
-	if code, _ := refusalOf(t, starts.Wait(context.Background(), "pending")); code != proto.CodeAgentStartStalled {
-		t.Fatalf("wait lost code: %s", code)
 	}
 }

@@ -207,9 +207,11 @@ func (n *Node) WatchFirst(pane, id, prompt string, since time.Time) termflow.Att
 
 func (a *claudeAttempt) Next() { a.draft = &firstDraft{} }
 
+var goalVerdictWait = 5 * time.Second
+
 func (n *Node) opening() termflow.First {
 	input := n.terminalInput()
-	return termflow.NewFirst(input, n, n.state, switchConnection{n}, &n.firstWait, &n.dialogWait, n.firstPromptParent, firstPromptWait, firstPromptRecover, firstAfterDialogWait, firstAfterDialogPoll)
+	return termflow.NewFirst(input, n.cli("claude"), claude.GoalOutcome, goalVerdictWait, n, n.state, switchConnection{n}, &n.firstWait, &n.dialogWait, n.firstPromptParent, firstPromptWait, firstPromptRecover, firstAfterDialogWait, firstAfterDialogPoll)
 }
 
 const lostDraft = "首条消息停在输入框里没有发出去，Agent 还没开始：在电脑上按回车，或者清空输入框后在这里重发。"

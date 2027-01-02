@@ -18,4 +18,10 @@ object RustCoreProjections {
     fun navigation(input: String): String = NativeBridge.projectNavigation(input)
     fun usageWindows(input: String): String = NativeBridge.projectUsageWindows(input)
     fun replyLanguage(input: String): String = NativeBridge.projectReplyLanguage(input)
+    fun injected(input: String): String = NativeBridge.projectInjected(input)
+    fun starPrompt(input: String): String = NativeBridge.projectStarPrompt(input)
+    fun agentNames(input: String): String = NativeBridge.projectAgentNames(input)
+    fun rewindEdit(input: String): String = NativeBridge.projectRewindEdit(input)
+    fun forward(input: String): String = NativeBridge.projectForward(input)
+    fun timeRule(input: String): String = NativeBridge.projectTimeRule(input)
 }

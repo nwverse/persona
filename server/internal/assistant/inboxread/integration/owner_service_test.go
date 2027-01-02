@@ -167,8 +167,8 @@ func TestHTTPItemReadIsIndependentAndSideEffectFree(t *testing.T) {
 	seedItem(t, st, &record.InboxItem{
 		ID: "r1", Source: "lark", Kind: assistant.KindDM, Title: "Title",
 		Tier: record.TierAction, UpdatedAt: at, Last: "m1",
-		Handling: &assistant.InboxHandling{State: record.HandlingWaiting},
-		Follow:   &assistant.InboxFollow{Who: "w", CheckAt: &at},
+		Handling: &assistantwire.InboxHandling{State: record.HandlingWaiting},
+		Follow:   &assistantwire.InboxFollow{Who: "w", CheckAt: &at},
 		Agent:    &record.InboxAgent{SessionID: "sess-1", MachineID: "mac"},
 	})
 
@@ -229,7 +229,7 @@ func TestWorkbenchReadSnapshotIndependent(t *testing.T) {
 	seedItem(t, st, &record.InboxItem{
 		ID: "wb1", Source: "lark", Kind: assistant.KindGroup, Title: "Group",
 		UpdatedAt: at, Last: "m1", Tier: record.TierAction,
-		Follow: &assistant.InboxFollow{Who: "owner", CheckAt: &at},
+		Follow: &assistantwire.InboxFollow{Who: "owner", CheckAt: &at},
 	})
 	// The workbench item is reached through the lark host; exercise the same owner via
 	// the HTTP item route and assert pointer independence there.
@@ -251,7 +251,7 @@ func TestConcurrentReadsAndMutationRace(t *testing.T) {
 	seedItem(t, st, &record.InboxItem{
 		ID: "race1", Source: "lark", Kind: assistant.KindDM, Title: "Race",
 		Tier: record.TierAction, UpdatedAt: at, Last: "m1",
-		Follow: &assistant.InboxFollow{Who: "w", CheckAt: &at},
+		Follow: &assistantwire.InboxFollow{Who: "w", CheckAt: &at},
 		Agent:  &record.InboxAgent{SessionID: "s1", MachineID: "mac"},
 		Chain:  []record.InboxChainEntry{{Kind: "received"}},
 	})
@@ -469,7 +469,7 @@ func TestConcurrentListTreeAndBoundaryWritesRace(t *testing.T) {
 				Thread: "t-" + id,
 				Tags:   []connector.Tag{{Key: connector.TagRepo, Name: "repo", Value: "nwverse/persona"}},
 			},
-			Follow: &assistant.InboxFollow{Who: "owner", CheckAt: &at},
+			Follow: &assistantwire.InboxFollow{Who: "owner", CheckAt: &at},
 			Chain:  []record.InboxChainEntry{{ID: "c1", Kind: record.ChainReceived, Link: &record.InboxChainLink{Type: record.LinkSource, URL: "https://example.com"}}},
 		})
 	}

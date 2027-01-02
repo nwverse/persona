@@ -2,6 +2,7 @@ package logicalhistory
 
 import (
 	"context"
+
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )

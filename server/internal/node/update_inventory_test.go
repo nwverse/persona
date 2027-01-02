@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/proto"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
@@ -44,7 +46,7 @@ func TestUpdateInventoryReadsThisNodesOwners(t *testing.T) {
 		"state loading":    func(n *Node) { n.state.BeginLoad() },
 		"state never came": func(n *Node) { n.stateReady = make(chan struct{}) },
 		"scoped":           func(n *Node) { n.sessionScope = &nodeSessionScope{} },
-		"starting":         func(n *Node) { n.starts.m = map[string]*startRec{"s": {}} },
+		"starting":         func(n *Node) { _, _ = n.sessionLaunch.Track(proto.Session{SessionID: "s"}) },
 		"runtime":          func(n *Node) { n.runtimes.Open(runtimeowner.OpenConn{}) },
 		"no runtimes":      func(n *Node) { n.runtimes = nil },
 		"no hosts":         func(n *Node) { n.hosts = nil },

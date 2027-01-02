@@ -3,11 +3,12 @@ package channelpace_test
 import (
 	"context"
 	"errors"
-	"pgregory.net/rapid"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"

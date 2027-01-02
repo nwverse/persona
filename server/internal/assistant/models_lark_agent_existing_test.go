@@ -5,12 +5,13 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"strings"
+	"testing"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
-	"strings"
-	"testing"
 )
 
 func TestLarkAgentExistingConversationFollowsModelChanges(t *testing.T) {

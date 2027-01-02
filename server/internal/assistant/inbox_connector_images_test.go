@@ -4,9 +4,10 @@ package assistant
 
 import (
 	"fmt"
-	"github.com/nwverse/persona/server/internal/connectorwire"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
 
 func TestConnectorSameMoveGainsPreviewImageWithoutRecount(t *testing.T) {

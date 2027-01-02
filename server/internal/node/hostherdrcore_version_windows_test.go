@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
@@ -31,7 +33,7 @@ func TestHerdrCoreNativeVersionCacheIgnoresShellRefresh(t *testing.T) {
 				return tc.native
 			}
 			n := &Node{dir: t.TempDir(), home: t.TempDir()}
-			ctx := withStartHost(context.Background(), host.HerdrCore)
+			ctx := startflow.WithHost(context.Background(), host.HerdrCore)
 			for i := 0; i < 2; i++ {
 				n.claudeV.set(tc.shell) // the node.info write, including a fresh empty result
 				plugins := n.claudeLoadsPlugins(ctx)

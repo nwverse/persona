@@ -5,6 +5,7 @@ package node
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 
 	"context"
 	"io"
@@ -75,4 +76,17 @@ func TestServeWithoutResidentKeeperReturnsAfterItsConversations(t *testing.T) {
 		t.Fatal("Serve did not return after EOF")
 	}
 	allExited(t, "Serve returned", stubborn, polite, spare)
+}
+
+// exitSignal is the signal that ended p, or 0 if it exited on its own; p has exited.
+func exitSignal(t *testing.T, p *nodeassistant.Process) syscall.Signal {
+	t.Helper()
+	ws, ok := nowOf(p).Cmd.ProcessState.Sys().(syscall.WaitStatus)
+	if !ok {
+		t.Fatalf("%s: no wait status", p.ID())
+	}
+	if !ws.Signaled() {
+		return 0
+	}
+	return ws.Signal()
 }

@@ -222,23 +222,25 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return err
 	}
-	defer s.todos.window.Pin()()
 	cfg, _ := s.settingsLastGood(ctx)
 	now, loc := s.viewBook.Now(), cfg.Zone.Location()
 	lister, _ := s.store().(traytell.CanonicalLifecycleLister)
 	stateLister, _ := s.store().(traytell.TodoStateLister)
 	nonClosed, err := traytell.LoadNonClosedLifecycles(ctx, lister, stateLister, func() []string {
-		return s.todos.coldCandidates(now)
+		return s.book().ColdCandidates(now)
 	})
 	if err != nil {
 		return err
 	}
-	live := s.todos.liveTodos(now, nonClosed)
-	list, liveIDs := live.rows, live.ids
-	absent, err := live.countAbsent(ctx)
+	live, absent, err := s.book().CountLightLive(ctx, now, nonClosed)
 	if err != nil {
 		return err
 	}
+	list := make([]listedTodo, 0, len(live.Rows()))
+	for _, row := range live.Rows() {
+		list = append(list, listedTodo{Todo: formatOwnedTodo(row.Todo()), hasChildren: row.HasChildren()})
+	}
+	liveIDs := live.IDs()
 	list, err = s.hydrateTodoReadRows(ctx, list, false, true, true, liveIDs, loc)
 	if err != nil {
 		return err
@@ -259,7 +261,7 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 		})
 		counts := p.counts()
 		// Every excluded cold row is closed-for-good beyond LiveWindow with no live parent/dep/agent link, so it belongs strictly to Sections.Done.
-		counts.Sections.Done += live.coldDone + absent
+		counts.Sections.Done += live.ColdDone() + absent
 		s.todosCountedWith(gen, writes, counts, p, list, now)
 	}
 	return nil

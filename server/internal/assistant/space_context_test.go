@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/spaceanchor"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofileadapt/spacetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -18,18 +19,18 @@ func TestAnchorTodoSpaceChecksConversationSources(t *testing.T) {
 	s := newTestService(t, newFakeHub())
 	s.convSpaces.learnLocked("a", "space-a")
 	s.convSpaces.learnLocked("b", "space-b")
-	check := func(id string, todo Todo, want string, wantOK bool) {
+	check := func(id string, todo todobook.Todo, want string, wantOK bool) {
 		t.Helper()
 		putTodo(s, todo)
 		if got, ok := s.anchorTodoSpace(context.Background(), id); got != want || ok != wantOK {
 			t.Errorf("%s: got %q,%v want %q,%v", id, got, ok, want, wantOK)
 		}
 	}
-	check("t1", Todo{ID: "t1", ConversationID: "a", Origin: "a", Supervision: &Supervision{Supervisor: "a"}, Spaces: []TodoSpace{{Space: "space-b"}}}, "space-a", true)
-	check("t2", Todo{ID: "t2", ConversationID: "a", Origin: "b"}, "", false)
-	check("t3", Todo{ID: "t3", Supervision: &Supervision{Supervisor: "a"}}, "space-a", true)
-	check("t4", Todo{ID: "t4", ConversationID: "a", Supervision: &Supervision{Supervisor: "b"}}, "", false)
-	check("t5", Todo{ID: "t5", Origin: "missing"}, "", false)
+	check("t1", todobook.Todo{ID: "t1", ConversationID: "a", Origin: "a", Supervision: &todobook.Supervision{Supervisor: "a"}, Spaces: []todobook.TodoSpace{{Space: "space-b"}}}, "space-a", true)
+	check("t2", todobook.Todo{ID: "t2", ConversationID: "a", Origin: "b"}, "", false)
+	check("t3", todobook.Todo{ID: "t3", Supervision: &todobook.Supervision{Supervisor: "a"}}, "space-a", true)
+	check("t4", todobook.Todo{ID: "t4", ConversationID: "a", Supervision: &todobook.Supervision{Supervisor: "b"}}, "", false)
+	check("t5", todobook.Todo{ID: "t5", Origin: "missing"}, "", false)
 }
 
 func TestContextInjectsAnchorOnlyInMatchingSpace(t *testing.T) {

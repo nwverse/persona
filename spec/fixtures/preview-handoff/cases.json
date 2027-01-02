@@ -1,0 +1,604 @@
+{
+  "version": 1,
+  "description": "Remote browser app-link and device-bound SSO handoff rules (RFC #51948 Stage A1 Slice 4, T8). Go replays blocked and page classification in server/internal/node/preview/local/handoff_rules_test.go; Web replays the additive event parsing and open-url preconditions in web/src/lib/preview-handoff.test.ts. Expected values are authored policy, never generated from either implementation.",
+  "cases": [
+    {
+      "name": "blocked_lark_scheme_with_https_origin",
+      "description": "An allowlisted lark custom scheme is blocked and offers handoff of the tab's current https origin.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "lark://applink/client/open?url=https%3A%2F%2Fexample.com%2Fdoc",
+        "origin": "https://docs.example.com/page?q=1#top",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": true,
+        "handoff_reason": "custom_scheme",
+        "handoff_url": "https://docs.example.com/page?q=1#top"
+      }
+    },
+    {
+      "name": "blocked_feishu_scheme_uppercase_with_private_origin",
+      "description": "Scheme matching is case-insensitive and an allowed private origin can be handed off.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "FEISHU://open?x=1",
+        "origin": "http://localhost:5173/app",
+        "allow_private": true
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": true,
+        "handoff_reason": "custom_scheme",
+        "handoff_url": "http://localhost:5173/app"
+      }
+    },
+    {
+      "name": "blocked_slack_scheme_without_origin",
+      "description": "An allowlisted scheme without a current page URL stays ineligible and omits handoff_url.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "slack://channel?team=T1&id=C1",
+        "origin": "",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": false,
+        "handoff_reason": "custom_scheme",
+        "handoff_url": ""
+      }
+    },
+    {
+      "name": "blocked_vscode_scheme_with_custom_scheme_origin",
+      "description": "A non-http(s) origin is never placed in handoff_url.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "vscode://file/tmp/a.txt",
+        "origin": "lark://applink/client/open",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": false,
+        "handoff_reason": "custom_scheme",
+        "handoff_url": ""
+      }
+    },
+    {
+      "name": "blocked_vscode_insiders_scheme",
+      "description": "vscode-insiders is allowlisted.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "vscode-insiders://file/tmp/a.txt",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": true,
+        "handoff_reason": "custom_scheme",
+        "handoff_url": "https://docs.example.com/a"
+      }
+    },
+    {
+      "name": "blocked_zoommtg_scheme",
+      "description": "zoommtg is allowlisted.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "zoommtg://zoom.us/join?confno=123",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": true,
+        "handoff_reason": "custom_scheme",
+        "handoff_url": "https://docs.example.com/a"
+      }
+    },
+    {
+      "name": "blocked_teams_scheme",
+      "description": "teams is allowlisted.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "teams://example.test/meeting",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": true,
+        "handoff_reason": "custom_scheme",
+        "handoff_url": "https://docs.example.com/a"
+      }
+    },
+    {
+      "name": "blocked_msteams_scheme",
+      "description": "msteams is allowlisted.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "msteams://example.test/meeting",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": true,
+        "handoff_reason": "custom_scheme",
+        "handoff_url": "https://docs.example.com/a"
+      }
+    },
+    {
+      "name": "blocked_notion_scheme",
+      "description": "notion is allowlisted.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "notion://www.notion.so/example",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": true,
+        "handoff_reason": "custom_scheme",
+        "handoff_url": "https://docs.example.com/a"
+      }
+    },
+    {
+      "name": "blocked_linear_scheme",
+      "description": "linear is allowlisted.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "linear://issue/example",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": true,
+        "handoff_reason": "custom_scheme",
+        "handoff_url": "https://docs.example.com/a"
+      }
+    },
+    {
+      "name": "blocked_figma_scheme",
+      "description": "figma is allowlisted.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "figma://file/example",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": true,
+        "handoff_reason": "custom_scheme",
+        "handoff_url": "https://docs.example.com/a"
+      }
+    },
+    {
+      "name": "blocked_javascript_scheme_is_denied",
+      "description": "javascript is dangerous and never eligible.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "javascript:alert(1)",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": ""
+      }
+    },
+    {
+      "name": "blocked_file_scheme_is_denied",
+      "description": "file is dangerous and never eligible.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "file:///etc/passwd",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": ""
+      }
+    },
+    {
+      "name": "blocked_data_scheme_is_denied",
+      "description": "data is dangerous and never eligible.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "data:text/html,<p>x</p>",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": ""
+      }
+    },
+    {
+      "name": "blocked_chrome_scheme_is_denied",
+      "description": "chrome is dangerous and never eligible.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "chrome://settings",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": ""
+      }
+    },
+    {
+      "name": "blocked_chrome_extension_scheme_is_denied",
+      "description": "chrome-extension is dangerous and never eligible.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "chrome-extension://abcdefghijklmnop/page.html",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": ""
+      }
+    },
+    {
+      "name": "blocked_vbscript_scheme_is_denied",
+      "description": "vbscript is dangerous and never eligible.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "vbscript:msgbox(1)",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": ""
+      }
+    },
+    {
+      "name": "blocked_about_scheme_is_denied",
+      "description": "about is dangerous and never eligible.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "about:settings",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": ""
+      }
+    },
+    {
+      "name": "blocked_blob_scheme_is_denied",
+      "description": "blob is dangerous and never eligible.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "blob:https://docs.example.com/id",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": ""
+      }
+    },
+    {
+      "name": "blocked_unknown_scheme_fails_closed",
+      "description": "An unknown custom scheme fails closed and is never eligible.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "exampleapp://open/item",
+        "origin": "https://docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": ""
+      }
+    },
+    {
+      "name": "blocked_custom_scheme_with_userinfo_origin",
+      "description": "A userinfo origin is not a valid handoff_url.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "lark://applink/client/open",
+        "origin": "https://user:pass@docs.example.com/a",
+        "allow_private": false
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": false,
+        "handoff_reason": "custom_scheme",
+        "handoff_url": ""
+      }
+    },
+    {
+      "name": "blocked_custom_scheme_with_metadata_origin",
+      "description": "A cloud metadata origin is never a valid handoff_url.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyBlockedHandoff",
+      "input": {
+        "kind": "blocked",
+        "url": "lark://applink/client/open",
+        "origin": "http://169.254.169.254/latest/meta-data/",
+        "allow_private": true
+      },
+      "expected": {
+        "include_eligible": true,
+        "handoff_eligible": false,
+        "handoff_reason": "custom_scheme",
+        "handoff_url": ""
+      }
+    },
+    {
+      "name": "page_applink_larkoffice",
+      "description": "A normal http(s) navigation to applink.larkoffice.com carries non-blocking app_link handoff metadata.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "https://applink.larkoffice.com/client/moments/detail?postId=7000000000000000001",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": true,
+        "handoff_reason": "app_link",
+        "handoff_url": "https://applink.larkoffice.com/client/moments/detail?postId=7000000000000000001",
+        "handoff_host": "applink.larkoffice.com"
+      }
+    },
+    {
+      "name": "page_applink_feishu",
+      "description": "applink.feishu.cn is a known sibling app-link redirector host.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "http://applink.feishu.cn/client/chat/open?openId=ou_example",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": true,
+        "handoff_reason": "app_link",
+        "handoff_url": "http://applink.feishu.cn/client/chat/open?openId=ou_example",
+        "handoff_host": "applink.feishu.cn"
+      }
+    },
+    {
+      "name": "page_applink_larksuite",
+      "description": "applink.larksuite.com is the international sibling app-link redirector host.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "https://applink.larksuite.com/client/moments/detail?postId=7000000000000000002",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": true,
+        "handoff_reason": "app_link",
+        "handoff_url": "https://applink.larksuite.com/client/moments/detail?postId=7000000000000000002",
+        "handoff_host": "applink.larksuite.com"
+      }
+    },
+    {
+      "name": "page_applink_subdomain",
+      "description": "A subdomain of a known app-link host matches at a dot boundary.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "https://open.applink.larkoffice.com/client/open",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": true,
+        "handoff_reason": "app_link",
+        "handoff_url": "https://open.applink.larkoffice.com/client/open",
+        "handoff_host": "open.applink.larkoffice.com"
+      }
+    },
+    {
+      "name": "page_applink_uppercase_trailing_dot",
+      "description": "Host matching is case-insensitive and ignores a trailing DNS dot.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "https://AppLink.LarkOffice.com./client/open",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": true,
+        "handoff_reason": "app_link",
+        "handoff_url": "https://AppLink.LarkOffice.com./client/open",
+        "handoff_host": "applink.larkoffice.com"
+      }
+    },
+    {
+      "name": "page_applink_spoof_suffix",
+      "description": "applink.larkoffice.com.evil.example must not match by substring.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "https://applink.larkoffice.com.evil.example/client/open",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": "",
+        "handoff_host": ""
+      }
+    },
+    {
+      "name": "page_applink_spoof_prefix",
+      "description": "evilapplink.larkoffice.com must not match without a dot boundary.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "https://evilapplink.larkoffice.com/client/open",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": "",
+        "handoff_host": ""
+      }
+    },
+    {
+      "name": "page_applink_userinfo_spoof",
+      "description": "A userinfo authority does not make evil.example an app-link host.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "https://applink.larkoffice.com@evil.example/client/open",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": "",
+        "handoff_host": ""
+      }
+    },
+    {
+      "name": "page_sso_microsoftonline",
+      "description": "A device-bound Microsoft sign-in host carries sso_device_binding handoff metadata.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=example",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": true,
+        "handoff_reason": "sso_device_binding",
+        "handoff_url": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?client_id=example",
+        "handoff_host": "login.microsoftonline.com"
+      }
+    },
+    {
+      "name": "page_sso_okta_subdomain",
+      "description": "An Okta tenant subdomain carries sso_device_binding handoff metadata.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "https://example.okta.com/app/sso/saml",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": true,
+        "handoff_reason": "sso_device_binding",
+        "handoff_url": "https://example.okta.com/app/sso/saml",
+        "handoff_host": "example.okta.com"
+      }
+    },
+    {
+      "name": "page_sso_spoof_suffix",
+      "description": "login.microsoftonline.com.evil.example must not match by substring.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "https://login.microsoftonline.com.evil.example/",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": "",
+        "handoff_host": ""
+      }
+    },
+    {
+      "name": "page_generic_https",
+      "description": "An ordinary https page carries no handoff metadata.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "https://docs.example.com/guide",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": "",
+        "handoff_host": ""
+      }
+    },
+    {
+      "name": "page_custom_scheme_is_not_page_handoff",
+      "description": "A custom scheme page URL never carries non-blocking page handoff metadata.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "lark://applink/client/open",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": "",
+        "handoff_host": ""
+      }
+    },
+    {
+      "name": "page_userinfo_on_applink_host",
+      "description": "A userinfo URL is never a valid handoff page URL.",
+      "source": "server/internal/node/preview/local/handoff_rules.go classifyPageHandoff",
+      "input": {
+        "kind": "page",
+        "url": "https://user:@applink.larkoffice.com/client/open",
+        "allow_private": false
+      },
+      "expected": {
+        "handoff_eligible": false,
+        "handoff_reason": "",
+        "handoff_url": "",
+        "handoff_host": ""
+      }
+    }
+  ]
+}

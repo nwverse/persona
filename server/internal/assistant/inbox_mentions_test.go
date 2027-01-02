@@ -60,7 +60,7 @@ func TestInboxSuggestMentionsValidation(t *testing.T) {
 	h.Service.inbox.Hold()
 	listed := it.Listed()
 	h.Service.inbox.Release()
-	want := []InboxMention{{ID: "101", Name: "Alice"}, {ID: "202", Name: "Bob"}}
+	want := []connector.InboxMention{{ID: "101", Name: "Alice"}, {ID: "202", Name: "Bob"}}
 	if listed.Suggestion == nil || !slices.Equal(listed.Suggestion.Mentions, want) {
 		t.Fatalf("listed mentions = %+v, want %+v", listed.Suggestion, want)
 	}
@@ -144,7 +144,7 @@ func TestInboxSuggestionConfirmForwardsAndPrunesMentions(t *testing.T) {
 			Text:        "@Alice still in text",
 			Mentions:    nil,
 			MentionsSet: true,
-			Proposal:    &record.InboxSuggestion{Kind: record.SuggestReply, Text: "@Alice", Mentions: []InboxMention{{ID: "101", Name: "Alice"}}},
+			Proposal:    &record.InboxSuggestion{Kind: record.SuggestReply, Text: "@Alice", Mentions: []connector.InboxMention{{ID: "101", Name: "Alice"}}},
 		}
 		if got := explicitEmpty.Actual(); got == nil || len(got.Mentions) != 0 {
 			t.Fatalf("actualReply with MentionsSet=true fell back to proposal: %+v", got)
@@ -153,9 +153,9 @@ func TestInboxSuggestionConfirmForwardsAndPrunesMentions(t *testing.T) {
 		legacy := &record.InboxSuggestionAttempt{
 			Version:  1,
 			Text:     "@Alice legacy",
-			Proposal: &record.InboxSuggestion{Kind: record.SuggestReply, Text: "@Alice", Mentions: []InboxMention{{ID: "101", Name: "Alice"}}},
+			Proposal: &record.InboxSuggestion{Kind: record.SuggestReply, Text: "@Alice", Mentions: []connector.InboxMention{{ID: "101", Name: "Alice"}}},
 		}
-		wantLegacy := []InboxMention{{ID: "101", Name: "Alice"}}
+		wantLegacy := []connector.InboxMention{{ID: "101", Name: "Alice"}}
 		if got := legacy.Actual(); got == nil || !slices.Equal(got.Mentions, wantLegacy) {
 			t.Fatalf("legacy actualReply mentions = %+v, want %+v", got, wantLegacy)
 		}
@@ -164,11 +164,11 @@ func TestInboxSuggestionConfirmForwardsAndPrunesMentions(t *testing.T) {
 
 func TestInboxReplyPolicyConfigReadRetryPreservesMentions(t *testing.T) {
 	const draft = "@Alice and @Bob, please review."
-	all := []InboxMention{{ID: "101", Name: "Alice"}, {ID: "202", Name: "Bob"}}
+	all := []connector.InboxMention{{ID: "101", Name: "Alice"}, {ID: "202", Name: "Bob"}}
 	for _, tc := range []struct {
 		name     string
 		text     string
-		mentions []InboxMention
+		mentions []connector.InboxMention
 	}{
 		{name: "unedited", text: draft, mentions: all},
 		{name: "one mention removed", text: "@Alice, please review.", mentions: all[:1]},
@@ -206,7 +206,7 @@ func TestInboxReplyPolicyConfigReadRetryPreservesMentions(t *testing.T) {
 				t.Fatalf("first confirmation reached the connector during the outage: %+v", lark.got)
 			}
 			attempt := recoveryAttempt(t, h, it, request.Version)
-			if attempt.Status != suggestionFailed || !attempt.Retryable {
+			if attempt.Status != record.SuggestionFailed || !attempt.Retryable {
 				t.Fatalf("configuration outage did not retain a retryable failure: %+v", attempt)
 			}
 			if !attempt.MentionsSet || !slices.Equal(attempt.Mentions, tc.mentions) {
@@ -230,7 +230,7 @@ func TestInboxReplyPolicyConfigReadRetryPreservesMentions(t *testing.T) {
 func TestInboxHandoffCardIncludesMentions(t *testing.T) {
 	h, lark, it := handledHub(t)
 	h.Service.inbox.Hold()
-	it.Handoffs = []InboxHandoff{{MachineID: "server", SessionID: "main"}}
+	it.Handoffs = []assistantwire.InboxHandoff{{MachineID: "server", SessionID: "main"}}
 	h.Service.inbox.Release()
 
 	args, _ := json.Marshal(map[string]any{
@@ -238,7 +238,7 @@ func TestInboxHandoffCardIncludesMentions(t *testing.T) {
 		"kind":     "reply",
 		"recap":    "Root cause confirmed",
 		"text":     "@Alice looks good",
-		"mentions": []InboxMention{{ID: "101", Name: "Alice"}},
+		"mentions": []connector.InboxMention{{ID: "101", Name: "Alice"}},
 	})
 	if _, err := h.Service.runTool(context.Background(), "server", "main", "inbox_suggest", args); err != nil {
 		t.Fatalf("handoff suggest: %v", err)
@@ -261,7 +261,7 @@ func TestInboxHandoffCardIncludesMentions(t *testing.T) {
 	if !found {
 		t.Fatal("expected inbox_suggestion feed card")
 	}
-	want := []InboxMention{{ID: "101", Name: "Alice"}}
+	want := []connector.InboxMention{{ID: "101", Name: "Alice"}}
 	if !slices.Equal(card.Mentions, want) {
 		t.Fatalf("handoff card mentions = %+v, want %+v", card.Mentions, want)
 	}

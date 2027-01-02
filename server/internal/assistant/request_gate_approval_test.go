@@ -15,12 +15,12 @@ import (
 
 func TestRequestGateKeepsApprovedEdgesAndChecksNewEdges(t *testing.T) {
 	var s Service
-	s.todos.todos = map[string]*Todo{
+	seedTodoMap(&s, map[string]*todobook.Todo{
 		"request":  {ID: "request", RequireAcceptedAfter: true},
 		"piece":    {ID: "piece", PartOf: "request", After: []string{"new"}},
 		"approved": {ID: "approved", PartOf: "request"},
 		"new":      {ID: "new", PartOf: "request"},
-	}
+	})
 	task := PlanTask{TodoID: "piece", RequestGate: "request", After: []string{"approved"}}
 	if got := s.requestBlockers(t.Context(), task); !slices.Equal(got, []string{"approved", "new"}) {
 		t.Fatalf("after an edge edit, blockers = %v", got)
@@ -31,9 +31,9 @@ func TestRequestGateOwnerReplyRound(t *testing.T) {
 	closed := time.Now().UTC()
 	asked, answered := closed.Add(-time.Minute), closed.Add(time.Minute)
 	var s Service
-	dep := &Todo{ID: "dep", PartOf: "root", DoneAt: &closed, DoneBy: db.DoneByReview,
-		Supervision: &Supervision{State: todobook.ReviewAccepted, Reviews: []TaskReview{{Verdict: todobook.ReviewAccepted, UserCheck: true}}}}
-	s.todos.todos = map[string]*Todo{"root": {ID: "root", RequireAcceptedAfter: true}, "piece": {ID: "piece", PartOf: "root", After: []string{"dep"}}, "dep": dep}
+	dep := &todobook.Todo{ID: "dep", PartOf: "root", DoneAt: &closed, DoneBy: db.DoneByReview,
+		Supervision: &todobook.Supervision{State: todobook.ReviewAccepted, Reviews: []todobook.TaskReview{{Verdict: todobook.ReviewAccepted, UserCheck: true}}}}
+	seedTodoMap(&s, map[string]*todobook.Todo{"root": {ID: "root", RequireAcceptedAfter: true}, "piece": {ID: "piece", PartOf: "root", After: []string{"dep"}}, "dep": dep})
 	task := PlanTask{TodoID: "piece", RequestGate: "root"}
 	for _, tc := range []struct {
 		name        string
@@ -47,7 +47,7 @@ func TestRequestGateOwnerReplyRound(t *testing.T) {
 		{"card from before reopen", acceptance.Ask{AskedAt: asked, AcceptedAt: answered}, &closed, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dep.ReopenedAt = tc.reopen
+			bookEditFull(&s, "dep", func(t *todobook.Todo) { t.ReopenedAt = tc.reopen })
 			s.accept = newAcceptance(&s)
 			acceptancetest.PutAll(s.accept, map[string]*acceptance.Ask{"dep": &tc.ask})
 			if got := s.requestBlockers(t.Context(), task); (len(got) > 0) != tc.wantBlocked {

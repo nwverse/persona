@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"slices"
 	"strings"
@@ -14,6 +13,9 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -228,9 +230,7 @@ func TestAsyncAskAnswersCannotCloseAReopenedRound(t *testing.T) {
 				t.Fatal(err)
 			}
 			if kind == "lark" {
-				e.s.todos.mu.Lock()
-				e.s.todos.todos[todo.ID].DoneAt = new(time.Time) // a stale reader can look done while the DB is reopened
-				e.s.todos.mu.Unlock()
+				bookEditRow(e.s, todo.ID, func(t *todobook.Todo) { t.DoneAt = new(time.Time) }) // a stale reader can look done while the DB is reopened
 			}
 			finish()
 			waitFor(t, "the stale delivery to finish", func() bool {

@@ -122,7 +122,7 @@ func (c *Component) auditTick(ctx context.Context, now time.Time) (time.Time, er
 		return now.Add(time.Hour), nil
 	}
 	retry := now.Add(time.Minute)
-	if !c.host.StoreInstalled() {
+	if !c.storeInstalled() {
 		return retry, nil
 	}
 	interval := time.Duration(a.cfg.IntervalMinutes) * time.Minute
@@ -135,7 +135,7 @@ func (c *Component) auditTick(ctx context.Context, now time.Time) (time.Time, er
 	if !ok {
 		return retry, errors.New("direction inventory unavailable")
 	}
-	ids = append(slices.Clone(ids), c.host.MainConversation(ctx))
+	ids = append(slices.Clone(ids), c.host.Settings(ctx).main)
 	slices.Sort(ids)
 	ids = slices.DeleteFunc(slices.Compact(ids), func(id string) bool { return id == "" || len(id) > 256 })
 	var session string
@@ -174,11 +174,11 @@ func (c *Component) auditTick(ctx context.Context, now time.Time) (time.Time, er
 func (c *Component) target(ctx context.Context, session string) (auditTarget, bool) {
 	a := c.advisor
 	t := auditTarget{Machine: a.machine(ctx, session), Session: session}
-	if t.Machine == "" || len(t.Machine) > 256 || !c.host.OwnerReader(ctx, t.Machine, session) || a.outward(ctx, t.Machine, session) {
+	if t.Machine == "" || len(t.Machine) > 256 || !c.ownerReader(ctx, t.Machine, session) || a.outward(ctx, t.Machine, session) {
 		return t, false
 	}
-	if session != c.host.MainConversation(ctx) {
-		if _, open := c.host.DirectionProject(ctx, session); !open || !c.host.IsLeader(ctx, session) {
+	if session != c.host.Settings(ctx).main {
+		if _, open := c.directionProject(ctx, session); !open || !c.host.IsLeader(ctx, session) {
 			return t, false
 		}
 		t.Direction = session
@@ -190,18 +190,23 @@ func (c *Component) target(ctx context.Context, session string) (auditTarget, bo
 // Apply the audience and reply timestamp before spending the evaluator's budget.
 // A reminder only checks the sampled IDs against current visibility.
 func (c *Component) auditRules(ctx context.Context, t auditTarget, now, asOf time.Time, findings []finding) (map[assistantwire.LedgerEntryID]string, error) {
-	personal := t.Machine == c.host.OwnMachine(ctx)
+	snap := c.host.Settings(ctx)
+	personal := t.Machine == snap.ownMachine
 	project := ""
 	if t.Direction != "" {
 		var open bool
-		project, open = c.host.DirectionProject(ctx, t.Direction)
+		project, open = c.directionProject(ctx, t.Direction)
 		if !open {
 			return nil, nil
 		}
 	}
 	rules := map[assistantwire.LedgerEntryID]string{}
 	budget := 24000
-	for _, b := range c.LoadRulebooks(ctx) {
+	var books []assistantwire.RulebookConfig
+	if c.storeInstalled() {
+		books = filterValidRulebooks(snap.rulebooks)
+	}
+	for _, b := range books {
 		if t.Direction == "" {
 			if b.Audience.Project != "" || !slices.Contains(b.Audience.Roles, "main") {
 				continue

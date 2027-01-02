@@ -30,12 +30,12 @@ func TestCriterionLegacyEvidenceWithoutRevisionNeverExpires(t *testing.T) {
 		{"unversioned file", []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindFile, Path: "/tmp/report.html", Stale: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			task := Todo{CriterionObservations: []assistantwire.CriterionArtifact{
+			task := todobook.Todo{CriterionObservations: []assistantwire.CriterionArtifact{
 				{Kind: assistantwire.CriterionArtifactKindPr, URL: ref, CurrentHeadOid: "new-head", ObservedState: "review", ObservedAt: at.Format(time.RFC3339Nano), VersionChangedAt: at.Format(time.RFC3339Nano)},
 				{Kind: assistantwire.CriterionArtifactKindDeploy, CurrentBuild: "new-build", ObservedState: "not_in", ObservedAt: at.Format(time.RFC3339Nano), VersionChangedAt: at.Format(time.RFC3339Nano)},
 			}}
 			original := db.TodoCriterion{Criterion: "Delivery verified", State: "met", Evidence: "PR merged; merge commit included in old-build; screenshot reviewed", At: &proofAt, EvidenceAt: &proofAt, Artifacts: tc.artifacts, By: "supervisor:example"}
-			got := criterionView(task, original)
+			got := todobook.CriterionView(task, original)
 			if got.State != "met" || slices.ContainsFunc(got.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale }) {
 				t.Fatalf("unversioned proof expired: %+v", got)
 			}
@@ -54,13 +54,13 @@ func TestCriterionMergedReferenceWithCheckedMergeCommitRemainsMet(t *testing.T) 
 	const originalHead = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	s.setTaskStage(context.Background(), task.ID, "deploy", delivery)
 	at := time.Now().UTC().Add(-time.Hour)
-	_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *todobook.Supervision) bool {
 		checks := completeReviewChecks(task)
 		checks[1].Evidence = "Both PRs merged; checked merge commit is in old-build; screenshot reviewed"
 		checks[1].Artifacts = []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: reference, HeadOid: merge}, {Kind: assistantwire.CriterionArtifactKindImage, Path: "/tmp/preview.png", MachineID: "box"}}
 		v.ApplyChecks(checks, at, "supervisor:conv1")
 		v.State = todobook.ReviewUserCheck
-		v.Reviews = []TaskReview{{At: at, Verdict: todobook.ReviewAccepted, Checks: checks}}
+		v.Reviews = []todobook.TaskReview{{At: at, Verdict: todobook.ReviewAccepted, Checks: checks}}
 		return true
 	})
 	if err != nil {

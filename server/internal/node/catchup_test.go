@@ -166,10 +166,10 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	n.initFileEngines()
 	t.Cleanup(n.listPush.Drain)
 	t.Cleanup(n.resumeWait.Wait)
-	t.Cleanup(n.starts.close)
+	t.Cleanup(n.sessionLaunch.Close)
 	// Runners survive a node restart. Stop them before the test removes home.
 	t.Cleanup(func() {
-		n.cacheWarmPool().Close()
+		n.processes.WarmPool().Close()
 		n.stopHostedAssistants()
 	})
 	return n, home
@@ -197,7 +197,7 @@ func (n *Node) stopHostedAssistants() {
 		}
 		return true
 	})
-	if left := stopAndWait(procs); left > 0 {
+	if left := nodeassistant.StopAndWait(procs, keeperStopGrace, keeperKillWait); left > 0 {
 		n.logf("test teardown: %d runner-hosted conversations still running after SIGKILL", left)
 	}
 }

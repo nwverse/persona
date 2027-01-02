@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -63,7 +63,7 @@ func (h *styleHub) VisibilityProviderAllowed(*assistantwire.InboxVisibilityConfi
 // sentLedger is the assistant's store with an empty sent-as-user ledger: nothing was sent in the owner's name.
 type sentLedger struct{ *platformtest.MemStore }
 
-func (sentLedger) SentAsUsersForArchive(context.Context, string, time.Time, time.Time) ([]db.SentAsUser, error) {
+func (sentLedger) SentAsUsersForArchive(context.Context, string, time.Time, time.Time) ([]connectorwire.SentAsUser, error) {
 	return nil, nil
 }
 

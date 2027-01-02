@@ -13,12 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
@@ -190,7 +188,7 @@ func TestCodexAppSettingsFailureRetriesOnCreatedSession(t *testing.T) {
 		t.Fatalf("unconfirmed settings were reported as applied: %+v", s)
 	}
 	// The shared creation response and a node restart must keep setup intent on this native ID.
-	_, _ = n.creationResultWithTodo(s, err, "", "creation", "incarnation", "")
+	_, _ = n.startCommit().Result(s, err, "", "creation", "incarnation", "")
 	var saved recordtest.Row
 	if err := json.Unmarshal(persisted, &saved); err != nil {
 		t.Fatal(err)
@@ -376,7 +374,7 @@ func TestTheCodexAppLauncherIsOfferedWhereTheAppRuns(t *testing.T) {
 		t.Error("offered with the App not running")
 	}
 	shellLaunchers(t, "codex-app")
-	if isCodexAppLauncher("codex-app") {
+	if codexAppLauncher("codex-app") {
 		t.Error("the login shell's codex-app is not the App's")
 	}
 }

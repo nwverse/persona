@@ -148,7 +148,7 @@ func (x externalWatchRoutes) pause(rw http.ResponseWriter, r *http.Request, stor
 			x.writeStoreError(rw, err)
 			return
 		}
-		x.service.host.WatchesChanged(ctx)
+		x.service.watchesChanged(ctx)
 	}
 	rw.Header().Set("Cache-Control", "private, no-store")
 	apierr.WriteJSON(rw, assistantwire.ExternalWatchResponse{Watch: x.service.externalWatchView(ctx, x.service.host.RequestLang(r), saved)})
@@ -181,7 +181,7 @@ func (x externalWatchRoutes) resume(rw http.ResponseWriter, r *http.Request, sto
 			x.writeStoreError(rw, err)
 			return
 		}
-		x.service.host.WatchesChanged(ctx)
+		x.service.watchesChanged(ctx)
 	}
 	rw.Header().Set("Cache-Control", "private, no-store")
 	apierr.WriteJSON(rw, assistantwire.ExternalWatchResponse{Watch: x.service.externalWatchView(ctx, x.service.host.RequestLang(r), saved)})
@@ -198,7 +198,7 @@ func (x externalWatchRoutes) delete(rw http.ResponseWriter, r *http.Request, sto
 		x.writeStoreError(rw, err)
 		return
 	}
-	x.service.host.WatchesChanged(ctx)
+	x.service.watchesChanged(ctx)
 	rw.WriteHeader(http.StatusNoContent)
 }
 

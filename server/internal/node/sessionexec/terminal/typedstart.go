@@ -36,21 +36,16 @@ type Shell interface {
 	Prepare(cmd, anchor, root, scope string, shells ...string) (line, path string, content []byte, err error)
 }
 
-type WorkspaceLaunch interface {
-	Root() string
-	BeforeDispatch(string) error
-}
-
 // Starter is bound to the launcher and workspace selected at admission.
 type Starter struct {
 	launch  host.Launcher
 	site    StartSite
 	shell   Shell
-	backend WorkspaceLaunch
+	backend sessionexec.WorkspaceLaunch
 	adopted bool
 }
 
-func NewStarter(launch host.Launcher, site StartSite, shell Shell, backend WorkspaceLaunch, adopted bool) Starter {
+func NewStarter(launch host.Launcher, site StartSite, shell Shell, backend sessionexec.WorkspaceLaunch, adopted bool) Starter {
 	return Starter{launch, site, shell, backend, adopted}
 }
 

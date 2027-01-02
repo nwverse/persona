@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -202,7 +203,7 @@ func TestSupervisionDigestWaitsForIneligibleSideConversation(t *testing.T) {
 			}
 			f.setSessions("server",
 				proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, c)
-			putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{Supervisor: "side1", SupervisorSource: tc.source}})
+			putTodo(s, todobook.Todo{ID: "todo_side", Origin: "side1", Supervision: &todobook.Supervision{Supervisor: "side1", SupervisorSource: tc.source}})
 			cfg := s.settings(ctx)
 			for _, kind := range []string{supervisequeue.SigAllStopped, supervisequeue.SigOverdue, supervisequeue.SigOwnerPresent} {
 				g := supervisequeue.Signal{Todo: "todo_side", Kind: kind, Key: "legacy-" + kind}
@@ -242,7 +243,7 @@ func TestMainRoutedDigestWaitsForUnknownSideOrigin(t *testing.T) {
 				proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 				proto.Session{SessionID: "side1", MachineID: "server", Assistant: true, Status: proto.StatusIdle,
 					SourceKind: proto.SourceRuntime, Capabilities: &proto.SessionCapabilities{SupervisionPolicy: true}})
-			putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{Supervisor: "side1", SupervisorSource: tc.source}})
+			putTodo(s, todobook.Todo{ID: "todo_side", Origin: "side1", Supervision: &todobook.Supervision{Supervisor: "side1", SupervisorSource: tc.source}})
 			cfg := s.settings(ctx)
 			g := supervisequeue.Signal{Todo: "todo_side", Kind: tc.kind, Key: "main-routed"}
 			checks := []struct {

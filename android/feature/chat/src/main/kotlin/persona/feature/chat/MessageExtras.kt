@@ -13,6 +13,8 @@ import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.stringResource
 import persona.core.contracts.Item
 import persona.core.contracts.Session
+import persona.core.data.ProjectionAdapters
+import java.util.concurrent.TimeUnit
 import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -66,11 +68,26 @@ internal fun relativeTime(time: Instant, now: Instant, resources: Resources, zon
     val locale = resources.configuration.locales[0]
     val yesterday = time.atZone(zone).toLocalDate() == now.atZone(zone).toLocalDate().minusDays(1)
     return when {
-        seconds < 60 -> resources.getString(R.string.chat_time_just_now)
-        seconds < 3600 -> (seconds / 60).toInt().let { resources.getQuantityString(R.plurals.chat_time_minutes_ago, it, it) }
-        seconds < 86_400 -> (seconds / 3600).toInt().let { resources.getQuantityString(R.plurals.chat_time_hours_ago, it, it) }
-        yesterday -> resources.getString(R.string.chat_time_yesterday, LocalizedFormats.format(time, LocalizedFormats.TIME, locale, zone))
-        else -> LocalizedFormats.format(time, LocalizedFormats.MONTH_DAY, locale, zone)
+        seconds < 60 -> {
+            if (ProjectionAdapters.enabled) ProjectionAdapters.chatTime(time, now, zone, TimeUnit.SECONDS, 0)
+            resources.getString(R.string.chat_time_just_now)
+        }
+        seconds < 3600 -> (seconds / 60).toInt().let {
+            if (ProjectionAdapters.enabled) ProjectionAdapters.chatTime(time, now, zone, TimeUnit.MINUTES, it)
+            resources.getQuantityString(R.plurals.chat_time_minutes_ago, it, it)
+        }
+        seconds < 86_400 -> (seconds / 3600).toInt().let {
+            if (ProjectionAdapters.enabled) ProjectionAdapters.chatTime(time, now, zone, TimeUnit.HOURS, it)
+            resources.getQuantityString(R.plurals.chat_time_hours_ago, it, it)
+        }
+        yesterday -> {
+            if (ProjectionAdapters.enabled) ProjectionAdapters.chatTime(time, now, zone, TimeUnit.DAYS, 1)
+            resources.getString(R.string.chat_time_yesterday, LocalizedFormats.format(time, LocalizedFormats.TIME, locale, zone))
+        }
+        else -> {
+            if (ProjectionAdapters.enabled) ProjectionAdapters.chatTime(time, now, zone, null, 0)
+            LocalizedFormats.format(time, LocalizedFormats.MONTH_DAY, locale, zone)
+        }
     }
 }
 

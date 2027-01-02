@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -359,7 +360,7 @@ func TestRecoveredHeldTodoWorkIgnoresCorruptEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := st.PutSetting(ctx, outcomeLinesHeldKey, []savedOutcomeLine{
-		{Todo: Todo{ID: ""}},
+		{Todo: todobook.Todo{ID: ""}},
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -27,7 +27,7 @@ func TestTodoViewRoutesKeepCloseoutAndAcceptanceSeparate(t *testing.T) {
 			}
 			e.f.listSession("server", status)
 			e.must("PUT", "/api/v1/todos/"+id+"/agents/server/"+status, "")
-			if _, _, err := e.s.updateSupervision(ctx, id, func(v *Supervision) bool {
+			if _, _, err := e.s.updateSupervision(ctx, id, func(v *todobook.Supervision) bool {
 				v.State = todobook.ReviewPending
 				return true
 			}); err != nil {
@@ -71,7 +71,7 @@ func TestTodoViewRoutesKeepCloseoutAndAcceptanceSeparate(t *testing.T) {
 		}
 		read()
 		now := time.Now().UTC()
-		if _, _, err := e.s.updateSupervision(ctx, "closeout-not_done", func(v *Supervision) bool {
+		if _, _, err := e.s.updateSupervision(ctx, "closeout-not_done", func(v *todobook.Supervision) bool {
 			v.FollowedUpAt = &now
 			return true
 		}); err != nil {

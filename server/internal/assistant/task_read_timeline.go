@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/events"
 	"github.com/nwverse/persona/server/internal/assistant/task/events/eventsadapt"
@@ -41,7 +42,7 @@ func (s *Service) readTaskTimeline(w http.ResponseWriter, r *http.Request) {
 	apierr.WriteJSON(w, result)
 }
 
-func (s *Service) taskTimeline(ctx context.Context, t Todo, includeLineage, forExtension bool) (assistantwire.TaskTimeline, error) {
+func (s *Service) taskTimeline(ctx context.Context, t todobook.Todo, includeLineage, forExtension bool) (assistantwire.TaskTimeline, error) {
 	id := t.ID
 	t = s.withBrief(t)
 	feed, err := s.todoFeed(ctx, id, forExtension)

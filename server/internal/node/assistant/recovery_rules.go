@@ -158,6 +158,18 @@ type failureVerdictDeps interface {
 	NoteToolSearchRefused(launcher, model, endpoint string) bool
 }
 
+// RecoveryVerdict classifies the turn against the process that ran it.
+// Explicit adapters never enter automatic model recovery.
+func (o *Owner) RecoveryVerdict(d failureVerdictDeps, p *Process, result string, failed bool, kinds []string) (assistantrecovery.Verdict, bool, bool) {
+	s := p.StartedWith()
+	if proto.IsExternalLauncher(s.Launcher) {
+		return assistantrecovery.Verdict{}, true, false
+	}
+	unavailable := failed && assistantrecovery.ModelRouteUnavailable(result) && o.Recoveries().Switched(p.ID(), nil)
+	asked, ran, _ := p.TurnAsked()
+	return FailureVerdict(d, p.ID(), s.Launcher, p.RunningModel(), s.Endpoint, result, failed, unavailable, ProtectedExecution(ran), ran.Strict, s.ToolSearchOff, s.Agent, asked.ReplyModel, asked.RepliedAt, kinds)
+}
+
 // FailureVerdict classifies a failed turn and performs the tool-search
 // memory write. stop is true when the caller must not enter the recovery
 // chain (scheduler deferral, protected owner, or no recovery applies).

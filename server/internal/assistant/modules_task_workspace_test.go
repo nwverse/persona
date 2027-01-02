@@ -255,7 +255,7 @@ func TestTaskWorkspaceBoardRepositoryUnionPostgres(t *testing.T) {
 		}
 		if seed.needsDecision {
 			asks[seed.id] = acceptance.Ask{AskedAt: now, Conclusion: true, Outcome: acceptance.OutcomeDecide,
-				Reason: "When should we ship?", Options: []DecisionOption{{Label: "Friday"}, {Label: "Monday"}}}
+				Reason: "When should we ship?", Options: []todobook.DecisionOption{{Label: "Friday"}, {Label: "Monday"}}}
 			mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{
 				TodoID: seed.id, State: todobook.ReviewNeedsUser, UpdatedAt: now,
 			}))

@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxfollow"
 	"github.com/nwverse/persona/server/internal/assistant/inboxfollow/inboxfollowadapt"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -356,7 +357,7 @@ func TestPersonalTaskEndToEndReconcileRace(t *testing.T) {
 	createPersonalTodo := func(title string) string {
 		t.Helper()
 		resp := httpJSON[struct {
-			Todo assistant.Todo `json:"todo"`
+			Todo todobook.Todo `json:"todo"`
 		}](t, svc, http.MethodPost, "/api/v1/todos", map[string]any{
 			"title":     title,
 			"item_type": db.ItemTypePersonal,

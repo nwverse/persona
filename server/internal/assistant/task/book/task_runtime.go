@@ -1,13 +1,16 @@
 package book
 
 import (
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -26,6 +29,21 @@ func RuntimeWaitSource(t Todo, w *assistantwire.TaskWaitState) string {
 }
 
 func (t Todo) HasTaskRuntime() bool { return t.Phase != "" || t.WaitState != nil }
+
+// SortByDue orders tool rows by open state, due moment and owner priority.
+func SortByDue(list []Todo, loc *time.Location, boost bool) {
+	slices.SortStableFunc(list, func(a, b Todo) int {
+		ad, aok := a.DueBy(loc)
+		bd, bok := b.DueBy(loc)
+		return tododir.CompareByDueWithOwnerPriority(boost, a.DoneAt != nil, b.DoneAt != nil, ad, bd, aok, bok,
+			a.OwnerRequested, a.OwnerPriorityOverride, a.Priority, b.OwnerRequested, b.OwnerPriorityOverride, b.Priority, a.CreatedAt, b.CreatedAt)
+	})
+}
+
+// TaskState is the snapshot state derived from the row and its live Agent sessions.
+func (t Todo) TaskState(agents []proto.Session) string {
+	return livesnapshot.TaskStatus(t.FailedStart() && !t.HasPriorAgentRound(), t.ClosedForGood(), t.Cancelled(), t.Supervision.StateOf(t), ReviewTimedOut, agents, time.Now())
+}
 
 func (t Todo) WaitReportedInTurn(items []proto.Item) bool {
 	_, last := turnread.SplitLastTurn(items)

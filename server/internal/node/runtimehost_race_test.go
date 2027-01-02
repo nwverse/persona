@@ -548,13 +548,14 @@ func TestRuntimeHostListenFailureAndHubHoldCoalescing(t *testing.T) {
 // accessors on the wire paths; must stay race-free under -race.
 func TestRuntimeHostBridgeRegistryConcurrentCalls(t *testing.T) {
 	rh := testRuntimeHost(t, "test", "runtime.sock")
+	keys := rh.bridges.Keys()
 	var wg sync.WaitGroup
 	for w := 0; w < 8; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 300; i++ {
-				e, err := rh.bridges.Resolve(bridgehub.LocalKey(bridgeDrivers[i%len(bridgeDrivers)].family))
+				e, err := rh.bridges.Resolve(keys[i%len(keys)])
 				if err != nil {
 					t.Errorf("resolve: %v", err)
 					return

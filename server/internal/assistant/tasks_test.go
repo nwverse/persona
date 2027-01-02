@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"os"
 	"reflect"
@@ -16,6 +14,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
@@ -164,7 +165,7 @@ func TestTodayCard(t *testing.T) {
 		t.Fatalf("body = %+v", body)
 	}
 	if len(body.Waiting) != 1 || body.Waiting[0].ID.String() != todo.ID || body.Waiting[0].At.IsZero() {
-		t.Fatalf("waiting = %+v (state %s)", body.Waiting, taskState(todo, s.taskAgents(ctx, todo)))
+		t.Fatalf("waiting = %+v (state %s)", body.Waiting, todo.TaskState(s.taskAgents(ctx, todo)))
 	}
 	loc := s.location(ctx)
 	now := time.Now().In(loc)
@@ -389,10 +390,10 @@ func TestAutoFinishLeavesAReopenedTask(t *testing.T) {
 	s, f := newTaskService(t)
 	f.judge = `{"verdict":"done","reason":"做完了"}`
 	reopened := time.Now().Add(-time.Minute)
-	putTodo(s, Todo{ID: "todo_r", Title: "修", Origin: "conv1", ReopenedAt: &reopened, CreatedAt: reopened.Add(-time.Hour), Agents: []TodoAgent{{MachineID: "box", SessionID: "s9"}}})
+	putTodo(s, todobook.Todo{ID: "todo_r", Title: "修", Origin: "conv1", ReopenedAt: &reopened, CreatedAt: reopened.Add(-time.Hour), Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s9"}}})
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s9", Status: proto.StatusDone})
 	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant", Text: "全部做完了，PR 已合并"})
-	putTodo(s, Todo{ID: "todo_h", Title: "自己记的事", CreatedAt: reopened})
+	putTodo(s, todobook.Todo{ID: "todo_h", Title: "自己记的事", CreatedAt: reopened})
 	s.autoFinishTask(todoNow(s, "todo_r"), reopened.Add(-time.Second), true)
 	s.autoFinishTask(todoNow(s, "todo_r"), time.Time{}, false)
 	s.autoFinishTask(todoNow(s, "todo_h"), time.Now(), true)
@@ -481,54 +482,54 @@ func TestClosedTaskReopensWhenItsAgentWorksAgain(t *testing.T) {
 func TestWhichClosedTaskReopens(t *testing.T) {
 	done := time.Now().Add(-time.Hour)
 	released := done.Add(time.Minute)
-	task := func(doneBy string, a TodoAgent) Todo {
-		return Todo{ID: "todo_a", Title: "a", Origin: "conv1", CreatedAt: done, DoneAt: &done, DoneBy: doneBy, Agents: []TodoAgent{a}}
+	task := func(doneBy string, a todobook.TodoAgent) todobook.Todo {
+		return todobook.Todo{ID: "todo_a", Title: "a", Origin: "conv1", CreatedAt: done, DoneAt: &done, DoneBy: doneBy, Agents: []todobook.TodoAgent{a}}
 	}
-	s1 := TodoAgent{MachineID: "box", SessionID: "s1"}
+	s1 := todobook.TodoAgent{MachineID: "box", SessionID: "s1"}
 	failed := task(db.DoneByAuto, s1)
 	failed.StartError = "no such launcher"
 	accepted := task(db.DoneByReview, s1)
-	accepted.Supervision = &Supervision{State: todobook.ReviewAccepted}
+	accepted.Supervision = &todobook.Supervision{State: todobook.ReviewAccepted}
 	legacyCancelled := task(db.DoneByReview, s1)
-	legacyCancelled.Supervision = &Supervision{State: todobook.ReviewCancelled}
+	legacyCancelled.Supervision = &todobook.Supervision{State: todobook.ReviewCancelled}
 	handedOn := task(db.DoneByReview, s1) // its supervision moved to conv2
-	handedOn.Supervision = &Supervision{Supervisor: "conv2", State: todobook.ReviewAccepted}
+	handedOn.Supervision = &todobook.Supervision{Supervisor: "conv2", State: todobook.ReviewAccepted}
 	planned := task(db.DoneByReview, s1) // its plan started the agent
-	planned.PlanID, planned.Supervision = "plan_1", &Supervision{State: todobook.ReviewAccepted}
+	planned.PlanID, planned.Supervision = "plan_1", &todobook.Supervision{State: todobook.ReviewAccepted}
 	for _, c := range []struct {
 		name  string
-		todos []Todo
+		todos []todobook.Todo
 		from  string // the conversation that last sent the agent text ("": none)
 		early bool   // that send went before the acceptance
 		// reopens: the turn opens it again
 		reopens bool
 		owner   string // "view": the owner has the agent's page open; "message": they messaged it just now (#6819)
 	}{
-		{"judged done", []Todo{task(db.DoneByAuto, s1)}, "", false, true, ""},
-		{"accepted, its plan started the agent", []Todo{planned}, "", false, false, ""},
-		{"accepted, its plan started the agent, its conversation sent more", []Todo{planned}, "conv1", false, true, ""},
-		{"accepted, its plan started the agent, sent before the acceptance", []Todo{planned}, "conv1", true, false, ""},
-		{"accepted, its plan started the agent, the owner chats on its page", []Todo{planned}, "", false, false, "view"},
-		{"accepted, its plan started the agent, the owner just messaged it", []Todo{planned}, "", false, false, "message"},
-		{"accepted, its plan started the agent, its conversation sent more while the owner looks", []Todo{planned}, "conv1", false, true, "view"},
-		{"accepted, its plan started the agent, its conversation sent more while the owner messages it", []Todo{planned}, "conv1", false, true, "message"},
-		{"accepted, the owner chats on its page", []Todo{accepted}, "", false, false, "view"},
-		{"judged done, the owner chats on its page", []Todo{task(db.DoneByAuto, s1)}, "", false, true, "view"},
-		{"reviewed, other work", []Todo{task(db.DoneByReview, s1)}, "", false, false, ""},
-		{"accepted, other work", []Todo{accepted}, "", false, false, ""},
-		{"accepted, its conversation sent more", []Todo{accepted}, "conv1", false, true, ""},
-		{"reviewed, its conversation sent more", []Todo{task(db.DoneByReview, s1)}, "conv1", false, true, ""},
-		{"accepted, its supervisor sent more", []Todo{handedOn}, "conv2", false, true, ""},
-		{"accepted, another conversation sent", []Todo{accepted}, "conv9", false, false, ""},
-		{"accepted, sent before the acceptance", []Todo{accepted}, "conv1", true, false, ""},
-		{"cancelled", []Todo{task(db.DoneByCancelled, s1)}, "", false, false, ""},
-		{"legacy cancelled", []Todo{legacyCancelled}, "", false, false, ""},
-		{"closed by the user", []Todo{task("", s1)}, "", false, false, ""},
-		{"start failed", []Todo{failed}, "", false, false, ""},
-		{"released", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s1", ReleasedAt: &released})}, "", false, false, ""},
-		{"dismissed", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s1", DismissedAt: &released})}, "", false, false, ""},
-		{"works for an open todo", []Todo{task(db.DoneByAuto, s1), {ID: "todo_h", Title: "自己记的事", CreatedAt: done, Agents: []TodoAgent{s1}}}, "", false, false, ""},
-		{"another agent", []Todo{task(db.DoneByAuto, TodoAgent{MachineID: "box", SessionID: "s2"})}, "", false, false, ""},
+		{"judged done", []todobook.Todo{task(db.DoneByAuto, s1)}, "", false, true, ""},
+		{"accepted, its plan started the agent", []todobook.Todo{planned}, "", false, false, ""},
+		{"accepted, its plan started the agent, its conversation sent more", []todobook.Todo{planned}, "conv1", false, true, ""},
+		{"accepted, its plan started the agent, sent before the acceptance", []todobook.Todo{planned}, "conv1", true, false, ""},
+		{"accepted, its plan started the agent, the owner chats on its page", []todobook.Todo{planned}, "", false, false, "view"},
+		{"accepted, its plan started the agent, the owner just messaged it", []todobook.Todo{planned}, "", false, false, "message"},
+		{"accepted, its plan started the agent, its conversation sent more while the owner looks", []todobook.Todo{planned}, "conv1", false, true, "view"},
+		{"accepted, its plan started the agent, its conversation sent more while the owner messages it", []todobook.Todo{planned}, "conv1", false, true, "message"},
+		{"accepted, the owner chats on its page", []todobook.Todo{accepted}, "", false, false, "view"},
+		{"judged done, the owner chats on its page", []todobook.Todo{task(db.DoneByAuto, s1)}, "", false, true, "view"},
+		{"reviewed, other work", []todobook.Todo{task(db.DoneByReview, s1)}, "", false, false, ""},
+		{"accepted, other work", []todobook.Todo{accepted}, "", false, false, ""},
+		{"accepted, its conversation sent more", []todobook.Todo{accepted}, "conv1", false, true, ""},
+		{"reviewed, its conversation sent more", []todobook.Todo{task(db.DoneByReview, s1)}, "conv1", false, true, ""},
+		{"accepted, its supervisor sent more", []todobook.Todo{handedOn}, "conv2", false, true, ""},
+		{"accepted, another conversation sent", []todobook.Todo{accepted}, "conv9", false, false, ""},
+		{"accepted, sent before the acceptance", []todobook.Todo{accepted}, "conv1", true, false, ""},
+		{"cancelled", []todobook.Todo{task(db.DoneByCancelled, s1)}, "", false, false, ""},
+		{"legacy cancelled", []todobook.Todo{legacyCancelled}, "", false, false, ""},
+		{"closed by the user", []todobook.Todo{task("", s1)}, "", false, false, ""},
+		{"start failed", []todobook.Todo{failed}, "", false, false, ""},
+		{"released", []todobook.Todo{task(db.DoneByAuto, todobook.TodoAgent{MachineID: "box", SessionID: "s1", ReleasedAt: &released})}, "", false, false, ""},
+		{"dismissed", []todobook.Todo{task(db.DoneByAuto, todobook.TodoAgent{MachineID: "box", SessionID: "s1", DismissedAt: &released})}, "", false, false, ""},
+		{"works for an open todo", []todobook.Todo{task(db.DoneByAuto, s1), {ID: "todo_h", Title: "自己记的事", CreatedAt: done, Agents: []todobook.TodoAgent{s1}}}, "", false, false, ""},
+		{"another agent", []todobook.Todo{task(db.DoneByAuto, todobook.TodoAgent{MachineID: "box", SessionID: "s2"})}, "", false, false, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -589,12 +590,10 @@ func TestAcceptedTaskReopensOnlyForItsOwnWork(t *testing.T) {
 	}
 	accept := func() {
 		done := time.Now()
-		putTodo(s, Todo{ID: "todo_a", Title: "写方案", Origin: "conv1", CreatedAt: done.Add(-time.Hour), DoneAt: &done,
-			DoneBy: db.DoneByReview, Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewAccepted},
-			Agents: []TodoAgent{{MachineID: "box", SessionID: sid}}})
-		s.todos.mu.Lock()
-		delete(s.todos.activeBySession, [2]string{"box", sid}) // closed again: as setTodoRow does
-		s.todos.mu.Unlock()
+		putTodo(s, todobook.Todo{ID: "todo_a", Title: "写方案", Origin: "conv1", CreatedAt: done.Add(-time.Hour), DoneAt: &done,
+			DoneBy: db.DoneByReview, Supervision: &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewAccepted},
+			Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: sid}}})
+		bookDeleteActiveSession(s, "box", sid) // closed again: as setTodoRow does
 		turn(proto.StateIdle)
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -640,7 +639,7 @@ func TestAcceptedTaskReopensOnlyForItsOwnWork(t *testing.T) {
 // of its own progress, never instead of it.
 func TestSnapshotTaskFollowsTheAgent(t *testing.T) {
 	now := time.Date(2026, 11, 4, 11, 52, 0, 0, time.UTC)
-	todo := Todo{ID: "todo_1", Title: "hub 重启无感"}
+	todo := todobook.Todo{ID: "todo_1", Title: "hub 重启无感"}
 	started := now.Add(-3*time.Minute - 10*time.Second)
 	lead := proto.Session{MachineID: "mac-a", SessionID: "b00502b8-82a3", State: proto.StateWorking, UpdatedAt: now,
 		Activity: "在跑测试", ActivityAt: &started}
@@ -663,7 +662,7 @@ func TestSnapshotTaskFollowsTheAgent(t *testing.T) {
 	}
 	golden(t, "assistant_snapshot.tasks", prompts.RenderSnapshot(prompts.Snapshot{Now: now, Zone: "UTC",
 		Tasks: []prompts.SnapshotTask{
-			snapshotTask(Todo{ID: "todo_2", Title: "只跑工具"}, "working", []proto.Session{{MachineID: "mac-a",
+			snapshotTask(todobook.Todo{ID: "todo_2", Title: "只跑工具"}, "working", []proto.Session{{MachineID: "mac-a",
 				SessionID: "c1", State: proto.StateWorking, UpdatedAt: now, Activity: "在读 tasks.go", ActivityAt: &started}}, now),
 			got,
 		}}))
@@ -675,7 +674,7 @@ func TestSnapshotTaskFollowsTheAgent(t *testing.T) {
 				Phase: "Verify", PhaseIndex: 2, AgentsStarted: 185, AgentsDone: 169, StartedAt: now.Add(-14 * time.Minute)},
 			{TaskID: "w0", Name: "早就停了的", Status: proto.WorkflowKilled},
 		}}
-	wfTask := snapshotTask(Todo{ID: "todo_3", Title: "各端对齐审计"}, "working", []proto.Session{wfLead}, now)
+	wfTask := snapshotTask(todobook.Todo{ID: "todo_3", Title: "各端对齐审计"}, "working", []proto.Session{wfLead}, now)
 	if len(wfTask.Workflows) != 1 || wfTask.Workflows[0].For != "14 分钟" {
 		t.Fatalf("task workflows: %+v", wfTask.Workflows)
 	}
@@ -708,7 +707,7 @@ func TestSnapshotTaskFollowsTheAgent(t *testing.T) {
 // the user and what it said, not another one that moved later; so do "interrupted", "done" and "in progress". Stopped: the latest.
 func TestSnapshotTaskShowsTheAgentItsStateIsAbout(t *testing.T) {
 	now := time.Date(2026, 11, 6, 21, 0, 0, 0, time.UTC)
-	todo := Todo{ID: "todo_1", Title: "两台电脑一起改"}
+	todo := todobook.Todo{ID: "todo_1", Title: "两台电脑一起改"}
 	asking := proto.Session{MachineID: "mac-a", SessionID: "aaaa1111-0001", State: proto.StateNeedsYou, PendingInteractions: 1,
 		UpdatedAt: now.Add(-10 * time.Minute), LastText: "要不要把旧接口一起删掉？"}
 	cut := proto.Session{MachineID: "mac-a", SessionID: "cccc3333-0003", State: proto.StateIdle, TurnError: "API Error: 529 overloaded",
@@ -739,7 +738,7 @@ func TestSnapshotTaskShowsTheAgentItsStateIsAbout(t *testing.T) {
 		if c.state == "followup" { // the agents as they were, all stopped now
 			c.agents[0].State, c.agents[0].PendingInteractions = proto.StateIdle, 0
 		}
-		if st := taskState(todo, c.agents); st != c.state {
+		if st := todo.TaskState(c.agents); st != c.state {
 			t.Fatalf("%s: state %s, want %s", c.name, st, c.state)
 		}
 		got := snapshotTask(todo, c.state, c.agents, now)
@@ -857,7 +856,7 @@ func TestTaskFinishedWhileItsAgentStarts(t *testing.T) {
 	if got.StartError != "" {
 		t.Fatalf("the task the user finished shows a start error: %q", got.StartError)
 	}
-	if st := taskState(got, nil); st != "done" {
+	if st := got.TaskState(nil); st != "done" {
 		t.Fatalf("the task the user finished reads as %q", st)
 	}
 	if len(got.Agents) != 1 || got.Agents[0].SessionID != "s1" || got.Agents[0].MachineID != "box" || got.Agents[0].ReleasedAt != nil {
@@ -1443,22 +1442,22 @@ func TestSnapshotShowsTheAgentsPlan(t *testing.T) {
 	planAt := now.Add(-10 * time.Minute)
 	lead := proto.Session{MachineID: "mac-a", SessionID: "e1f2a3b4-1", State: proto.StateWorking, UpdatedAt: now,
 		LastText: "先复现", Plan: &proto.PlanInfo{Done: 3, Total: 5, Current: "Reproducing the crash in landscape", At: planAt}}
-	planned := snapshotTask(Todo{ID: "todo_1", Title: "修横屏崩溃"}, "working", []proto.Session{lead}, now)
+	planned := snapshotTask(todobook.Todo{ID: "todo_1", Title: "修横屏崩溃"}, "working", []proto.Session{lead}, now)
 	if p := planned.Plan; p == nil || p.Done != 3 || p.Total != 5 || p.Current != "Reproducing the crash in landscape" {
 		t.Fatalf("task plan: %+v", p)
 	}
 	older := planned
 	older.ID, older.Title = "todo_4", "修横屏布局"
-	reported(&older, &TaskProgress{Kind: "progress", Text: "在找视图", At: planAt.Add(-time.Minute)}, lead, now.Location())
+	reported(&older, &todobook.TaskProgress{Kind: "progress", Text: "在找视图", At: planAt.Add(-time.Minute)}, lead, now.Location())
 	if older.Plan == nil || older.Reported == nil {
 		t.Fatalf("an older report hides the plan: %+v", older)
 	}
-	newer := snapshotTask(Todo{ID: "todo_2", Title: "修竖屏"}, "working", []proto.Session{lead}, now)
-	reported(&newer, &TaskProgress{Kind: "progress", Step: 4, Steps: 5, Text: "崩溃复现了，在改", At: now.Add(-2 * time.Minute)}, lead, now.Location())
+	newer := snapshotTask(todobook.Todo{ID: "todo_2", Title: "修竖屏"}, "working", []proto.Session{lead}, now)
+	reported(&newer, &todobook.TaskProgress{Kind: "progress", Step: 4, Steps: 5, Text: "崩溃复现了，在改", At: now.Add(-2 * time.Minute)}, lead, now.Location())
 	if newer.Plan != nil || newer.Reported == nil {
 		t.Fatalf("a newer report stands alone: %+v", newer)
 	}
-	none := snapshotTask(Todo{ID: "todo_3", Title: "没有计划"}, "working", []proto.Session{{MachineID: "mac-a", SessionID: "c1", State: proto.StateWorking, UpdatedAt: now, LastText: "在看"}}, now)
+	none := snapshotTask(todobook.Todo{ID: "todo_3", Title: "没有计划"}, "working", []proto.Session{{MachineID: "mac-a", SessionID: "c1", State: proto.StateWorking, UpdatedAt: now, LastText: "在看"}}, now)
 	if none.Plan != nil {
 		t.Fatalf("no plan: %+v", none.Plan)
 	}

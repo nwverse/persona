@@ -19,6 +19,25 @@ import (
 
 var port = moduleswitch.NewPort[imessagewire.LocalConnector]("node/imessageport")
 
+type privacyContextKey struct{}
+
+type privacyAttribution struct {
+	via     string
+	program string
+}
+
+// WithPrivacy attaches the hosting node's macOS Full Disk Access attribution to ctx so the
+// in-process legacy Messages reader receives the same guidance inputs as spawned extension children.
+func WithPrivacy(ctx context.Context, via, program string) context.Context {
+	return context.WithValue(ctx, privacyContextKey{}, privacyAttribution{via: via, program: program})
+}
+
+// Privacy reads the node's macOS privacy attribution attached by WithPrivacy.
+func Privacy(ctx context.Context) (via, program string, ok bool) {
+	p, ok := ctx.Value(privacyContextKey{}).(privacyAttribution)
+	return p.via, p.program, ok
+}
+
 // Provide adapts the program's SDK errors to the node RPC transport. Older
 // managers rely on the error codes to distinguish a denial from a missing chat.
 func Provide(handler imessagewire.LocalConnector) {

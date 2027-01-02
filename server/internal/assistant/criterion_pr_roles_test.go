@@ -20,17 +20,17 @@ func TestCriterionReferencePRDoesNotHoldDeliveryOrLegacyPark(t *testing.T) {
 	const delivery = "https://github.com/example/demo/pull/12"
 	const reference = "https://github.com/example/demo/pull/99"
 	now := time.Now().UTC()
-	task := Todo{
+	task := todobook.Todo{
 		PRURL: delivery, PRs: []string{delivery},
 		PRStatus:    &stages.TodoPRStatus{URL: delivery, State: "merged", CheckedAt: now},
 		Delivery:    &stages.TodoDelivery{State: stages.DeliveryPR, At: now.Add(-time.Hour)},
-		Supervision: &Supervision{Criteria: []db.TodoCriterion{{Criterion: "Reference", Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: reference, HeadOid: "checked-head"}}}}},
+		Supervision: &todobook.Supervision{Criteria: []db.TodoCriterion{{Criterion: "Reference", Artifacts: []assistantwire.CriterionArtifact{{Kind: assistantwire.CriterionArtifactKindPr, URL: reference, HeadOid: "checked-head"}}}}},
 	}
 	if got := currentDelivery(task); got.State != stages.DeliveryMerged {
 		t.Errorf("criterion reference held merged delivery: %+v", got)
 	}
-	wait := &TaskReview{WaitingOn: todobook.ParkExternalEvent, Reason: "Waiting for #12", At: now.Add(-time.Minute)}
-	if !parkPRsResolved(task, wait, delivery, nil) {
+	wait := &todobook.TaskReview{WaitingOn: todobook.ParkExternalEvent, Reason: "Waiting for #12", At: now.Add(-time.Minute)}
+	if !todobook.ParkPRsResolved(task, wait, delivery, nil) {
 		t.Error("criterion reference prevented terminal legacy park from resolving")
 	}
 	if got := todobook.PolledPRs(task); !slices.Equal(got, []string{delivery}) {
@@ -163,7 +163,7 @@ func TestCriterionInboxEventUpdatesEvidenceWithoutPollingOrAgentDelivery(t *test
 
 	// A recheck newer than the queued event must not be rewritten by its late replay.
 	recheckedAt := eventAt.Add(2 * time.Minute)
-	_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervision(context.Background(), task.ID, func(v *todobook.Supervision) bool {
 		for i := range v.Criteria {
 			if v.Criteria[i].EvidenceAt != nil {
 				v.Criteria[i].EvidenceAt = &recheckedAt

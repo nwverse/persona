@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
-	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/isolatedreview"
@@ -98,11 +97,11 @@ func (p briefTaskPort) AskCopy(todoID, lang string) (modapi.BriefAsk, bool) {
 	}
 	l := i18n.Lang(lang)
 	var delivery *stages.TodoDelivery
-	if t, ok := p.s.todoNow(todoID); ok {
+	if t, ok := p.s.book().Now(todoID); ok {
 		delivery = currentDelivery(t)
 	}
 	return modapi.BriefAsk{
-		Links: append([]visualLink(nil), a.Links...), Changed: a.Changed, Conclusion: a.Conclusion,
+		Links: append([]todobook.VisualLink(nil), a.Links...), Changed: a.Changed, Conclusion: a.Conclusion,
 		Outcome: a.Outcome, Recommend: a.Recommend, Verdict: clip(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes),
 		RecommendText: recommendText(l, &a), Decide: a.IsDecision(), RecommendInApp: grantsByPress(a.Options, a.Recommend),
 	}, true
@@ -226,8 +225,12 @@ func (p briefTodoPort) Attention(ctx context.Context) assistantwire.Attention {
 func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodoProgress {
 	var out []modapi.BriefTodoProgress
 	lists := machineSessions{}
-	for _, t := range p.s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil }) {
-		st := taskState(t, p.s.taskAgentsIn(ctx, t, lists))
+	var openTasks []todobook.Todo
+	if p.s.ensureTodosLoaded(ctx) == nil {
+		openTasks = p.s.book().OpenTracked(ctx)
+	}
+	for _, t := range openTasks {
+		st := t.TaskState(p.s.taskAgentsIn(ctx, t, lists))
 		out = append(out, modapi.BriefTodoProgress{
 			Depth: t.Depth, ID: t.ID, Title: t.Title, Stage: t.DisplayStage(currentDelivery(t)), StageKind: t.StageKind,
 			CreatedAt: t.CreatedAt, Active: st == "working" || st == "waiting", // under way either way (#3274)
@@ -237,7 +240,7 @@ func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodo
 }
 
 func (p briefTodoPort) TodoTitle(id string) (string, bool) {
-	t, ok := p.s.todoNow(id)
+	t, ok := p.s.book().Now(id)
 	if !ok {
 		return "", false
 	}
@@ -279,7 +282,7 @@ func (p briefTodoPort) StalePRFollowups(ctx context.Context, at time.Time, lang 
 	out := make([]modapi.BriefPRFollowup, 0, len(fups))
 	for _, fup := range fups {
 		title := fup.TodoID
-		if t, ok := p.s.todoNow(fup.TodoID); ok {
+		if t, ok := p.s.book().Now(fup.TodoID); ok {
 			title = t.Title
 		}
 		row := modapi.BriefPRFollowup{
@@ -372,7 +375,7 @@ func (h secondOpinionHost) LoadDecision(ctx context.Context, id wireids.TodoID, 
 	if err := h.s.ensureTodosLoaded(ctx); err != nil && scope != nil {
 		return assistantwire.SecondOpinionDecisionInput{}, false, err
 	}
-	t, ok := h.s.todoNow(string(id))
+	t, ok := h.s.book().Now(string(id))
 	if !ok || scope != nil && (!taskOpen(t) || !scope.AllowsDecision(t.Origin, func(machine, session string) bool {
 		_, guest, err := h.s.guestOf(ctx, machine, session)
 		return err == nil && !guest && h.s.canonical(machine) != "" && h.s.todoHasDeliveryAgent(t, machine, session)
@@ -435,7 +438,7 @@ func (s *Service) secondOpinionPlanInput(p *TaskPlan) assistantwire.SecondOpinio
 	}
 	return in
 }
-func (s *Service) secondOpinionDecisionInput(ctx context.Context, t Todo) assistantwire.SecondOpinionDecisionInput {
+func (s *Service) secondOpinionDecisionInput(ctx context.Context, t todobook.Todo) assistantwire.SecondOpinionDecisionInput {
 	in := assistantwire.SecondOpinionDecisionInput{TodoID: wireids.TodoID(t.ID), Title: t.Title, Notes: t.Notes}
 	if dirID, d, ok := s.directionForTodo(ctx, t); ok {
 		in.DirectionID = assistantwire.SecondOpinionDirectionID(dirID)
@@ -464,7 +467,7 @@ func (s *Service) recordSecondOpinionPlanOutcome(ctx context.Context, p *TaskPla
 	}
 }
 func (s *Service) secondOpinionDecisionSnapshot(ctx context.Context, todoID string) (string, string) {
-	if t, found := s.todoNow(todoID); found {
+	if t, found := s.book().Now(todoID); found {
 		in := s.secondOpinionDecisionInput(ctx, t)
 		return secondopinionadapt.DecisionContentHash(in), in.Recommend
 	}
@@ -603,35 +606,13 @@ func (briefPromptPort) Translate(lang, key string, args map[string]any) string {
 
 type webPublishHost struct {
 	platform.Base
-	platform.Routes
-	platform.SessionLookup
 	s *Service
 }
 
-func (h webPublishHost) AssistantID() string { return h.s.id }
-
 func (h webPublishHost) CanonicalMachine(machine string) string { return h.s.canonical(machine) }
-
-func (h webPublishHost) OutwardReader(ctx context.Context, machine, session string) bool {
-	return h.s.outwardReader(ctx, machine, session)
-}
-
-func (h webPublishHost) PageRoutineOf(ctx context.Context, machine, session string) (string, string, bool, error) {
-	return h.s.pageRoutine().Of(ctx, machine, session)
-}
-
-func (h webPublishHost) IsBackground(ctx context.Context, id string) bool {
-	return h.s.isBackground(ctx, id)
-}
-
-func (h webPublishHost) SupervisionHoldKey(ctx context.Context, self string) string {
-	return h.s.supervisionHoldKey(ctx, self)
-}
-
 func (h webPublishHost) ConfirmOutboundOrErr(ctx context.Context, machine, self, targetMachine, targetSession, tool, text, summary string, args json.RawMessage, nothing string) error {
 	return h.s.confirmOutboundOrErr(ctx, machine, self, targetMachine, targetSession, tool, text, summary, args, nothing)
 }
-
 func (h webPublishHost) ExecutionMachine(ctx context.Context, machine, session string, assistant bool) string {
 	return h.s.fileTransferCallerMachine(ctx, machine, session, assistant)
 }
@@ -651,26 +632,72 @@ func (h webPublishHost) Session(ctx context.Context, machine, id string) (proto.
 	return proto.Session{}, false
 }
 
-func (h webPublishHost) GuestOf(ctx context.Context, machine, session string) ([]string, bool, error) {
-	if machine != "" || session == "" {
-		return h.s.guestOf(ctx, machine, session)
+func (h webPublishHost) SessionOriginTrust(ctx context.Context, machine, session string, assistant, inferAssistant, checkExternalAgent bool) (webpublishadapt.SessionOriginTrust, error) {
+	o, err := h.s.origins().On(ctx, machine, session)
+	if err != nil {
+		return webpublishadapt.SessionOriginTrust{}, err
 	}
-	// An empty machine names a session globally; the resident book keys guests by session id alone.
-	return h.s.meetingSession().GuestTools(ctx, session)
+	effMachine := machine
+	if effMachine == "" && strings.TrimSpace(o.Machine()) != "" {
+		m := strings.TrimSpace(o.Machine())
+		effMachine = cmp.Or(strings.TrimSpace(h.s.canonical(m)), m)
+	}
+	makeTrust := func(guest, inboxLinked, rep, pageRoutine, extAgent bool) webpublishadapt.SessionOriginTrust {
+		return webpublishadapt.NewSessionOriginTrust(o.Machine(), o.Kind(), o.Extension(), o.Noted(), guest, inboxLinked, rep, pageRoutine, extAgent)
+	}
+	if o.Noted() && (o.Extension() != "" || !webpublishadapt.IsAllowedOrigin(o.Kind())) {
+		return makeTrust(false, false, false, false, false), nil
+	}
+	var guest bool
+	if effMachine != "" || session == "" {
+		_, guest, err = h.s.guestOf(ctx, effMachine, session)
+	} else {
+		_, guest, err = h.s.meetingSession().GuestTools(ctx, session)
+	}
+	if err != nil || guest {
+		return makeTrust(guest, false, false, false, false), err
+	}
+	if linked, ierr := h.s.inboxSessionLinked(ctx, effMachine, session, assistant || (inferAssistant && o.Noted())); ierr != nil || linked {
+		return makeTrust(false, linked, false, false, false), ierr
+	}
+	if rep, rerr := h.s.isReporterChecked(ctx, session); rerr != nil || rep {
+		return makeTrust(false, false, rep, false, false), rerr
+	}
+	if _, _, pr, perr := h.s.pageRoutine().Of(ctx, effMachine, session); perr != nil || pr {
+		return makeTrust(false, false, false, pr, false), perr
+	}
+	var extAgent bool
+	if checkExternalAgent {
+		_, _, extAgent, err = h.s.externalAgentOriginOf(ctx, h.s.canonical(strings.TrimSpace(effMachine)), session)
+	}
+	return makeTrust(false, false, false, false, extAgent), err
 }
 
-func (h webPublishHost) ConversationOrigin(ctx context.Context, machine, session string) (string, string, string, string, bool, error) {
-	o, err := h.s.origins().On(ctx, machine, session)
-	return o.Machine(), o.Kind(), o.Ref(), o.Extension(), o.Noted(), err
-}
-func (h webPublishHost) IsReporter(ctx context.Context, session string) (bool, error) {
-	return h.s.isReporterChecked(ctx, session)
-}
-func (h webPublishHost) ExternalAgentOrigin(ctx context.Context, machine, session string) (string, string, bool, error) {
-	return h.s.externalAgentOriginOf(ctx, h.s.canonical(strings.TrimSpace(machine)), session)
-}
-func (h webPublishHost) InboxSessionLinked(ctx context.Context, machine, session string, assistant bool) (bool, error) {
-	return h.s.inboxSessionLinked(ctx, machine, session, assistant)
+func (h webPublishHost) AssistantActivity(ctx context.Context, machine, session string) (outward, routine, background bool, err error) {
+	if h.s.outwardReader(ctx, machine, session) {
+		return true, false, false, nil
+	}
+	background = h.s.isBackground(ctx, h.s.supervisionHoldKey(ctx, session))
+	if machine != "" || session == "" {
+		routine, err = h.s.pageRoutine().RoutineConversation(ctx, machine, session)
+		return false, routine, background, err
+	}
+	tasks, runs, _, err := h.s.schedule().PeekSchedule(ctx)
+	if err != nil {
+		return false, false, background, err
+	}
+	for _, t := range tasks {
+		if t.RunSessionID == session || (t.SessionID == "" && t.LastSessionID == session) {
+			return false, true, background, nil
+		}
+	}
+	for i := len(runs) - 1; i >= 0; i-- {
+		if runs[i].Conversation != "source" && runs[i].SessionID == session {
+			return false, true, background, nil
+		}
+	}
+	_, isTask, _ := h.s.originTaskRefChecked(ctx, "", session)
+	return false, isTask, background, nil
 }
 
 func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cwd string) ([]webpublishadapt.TodoOriginInfo, error) {
@@ -680,7 +707,7 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 	if err := h.s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
-	todos, active := h.s.todos.linkedTodos(machine, session, h.s.sameMachine)
+	todos, active := h.s.book().LinkedTodos(machine, session, h.s.sameMachine)
 	if cwd != "" && machine != "" {
 		if td, ok := h.s.dedicatedTaskWorkspaceTodo(ctx, machine, cwd); ok && todos[td.ID].ID == "" {
 			todos[td.ID], active[td.ID] = td, td.DoneAt == nil
@@ -704,12 +731,6 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 		out = append(out, webpublishadapt.NewTodoOriginInfo(t.ID, t.Title, t.DoneAt == nil && t.CancelledAt == nil, active[id], t.UpdatedAt, t.InboxItem, t.Origin, t.ConversationID, sup, planConv))
 	}
 	return out, nil
-}
-
-func (b *todoBook) linkedTodos(machine, session string, sameMachine func(string, string) bool) (map[string]Todo, map[string]bool) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.LinkedTodos(b.todos, machine, session, sameMachine)
 }
 
 func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session string) (string, string, string, bool, error) {
@@ -744,39 +765,11 @@ func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session
 	return parentMachine, parentSession, origin, ok && parentSession != "", nil
 }
 
-func (h webPublishHost) RoutineConversation(ctx context.Context, machine, session string) (bool, error) {
-	if machine != "" || session == "" {
-		return h.s.pageRoutine().RoutineConversation(ctx, machine, session)
-	}
-	tasks, runs, _, err := h.s.schedule().PeekSchedule(ctx)
-	if err != nil {
-		return false, err
-	}
-	for _, t := range tasks {
-		if t.RunSessionID == session || (t.SessionID == "" && t.LastSessionID == session) {
-			return true, nil
-		}
-	}
-	for i := len(runs) - 1; i >= 0; i-- {
-		if runs[i].Conversation != "source" && runs[i].SessionID == session {
-			return true, nil
-		}
-	}
-	_, isTask, _ := h.s.originTaskRefChecked(ctx, "", session)
-	return isTask, nil
-}
-
 func (h webPublishHost) ReadViewHTML(ctx context.Context, machine, session, viewID string, version int64) (string, string, error) {
 	return h.s.viewsComp().ReadViewHTML(ctx, machine, session, viewID, version)
 }
-func (h webPublishHost) PhysicalDevices() filetransfer.Physical {
-	return h.s.logicalHistory().PhysicalDevices()
-}
 func (h webPublishHost) MachineTrust(ctx context.Context, id string) error {
 	return h.s.machineTrust(ctx, id)
-}
-func (h webPublishHost) HubClient() webpublishadapt.HubClient {
-	return webpublishadapt.BusHubClientFrom(h.s.hub)
 }
 func (h webPublishHost) AskQuestion(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	return h.s.Ask(ctx, ix)
@@ -785,4 +778,3 @@ func (h webPublishHost) DismissQuestion(ctx context.Context, interactionID strin
 	raw, _ := json.Marshal(proto.Resolution{Dismiss: true})
 	_, _ = h.s.Action(ctx, Action{Op: "answer", InteractionID: interactionID, Answer: raw})
 }
-func (h webPublishHost) Now() time.Time { return time.Now() }

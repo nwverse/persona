@@ -88,15 +88,12 @@ func TestRuntimeLauncherInboxPolicyGating(t *testing.T) {
 		if edit != nil {
 			edit(&hello)
 		}
-		var h *runtimeowner.Conn
+		spec := runtimeowner.NewOpenConn(nil)
 		if daemon != "" {
 			hello.Runtime = daemon
-			h = linkDaemon(t, b, nil, daemon, hello)
-		} else {
-			h = linkRuntime(t, b, nil, 0, hello)
+			spec = spec.WithDaemon(daemon)
 		}
-		h.MarkAgy(builtin, false)
-		return h
+		return linkRuntimeSpec(t, b, spec, hello, builtin)
 	}
 	l := runtimewire.Launcher{Name: agyAgent, Agent: agyAgent}
 	if h := makeConn(true, "", nil); !h.InboxPolicy() {

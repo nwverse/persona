@@ -136,9 +136,9 @@ func newIdleFixture(store platform.Store, rows ...proto.Session) *fixture {
 		}
 		return time.Now()
 	})
-	h.openReason = o.OpenReason
+	h.openReason = o.openReason
 	h.reserve = func(mid string, ids []string) (func(), string, bool) {
-		if reason := o.OpenReason(mid, ids); reason != "" {
+		if reason := o.openReason(mid, ids); reason != "" {
 			return nil, reason, false
 		}
 		var keys [][2]string
@@ -236,3 +236,17 @@ func archivedIDs(t *testing.T, o *agentarchive.Owner) map[string]bool {
 }
 
 var _ = assistantwire.RoleHeader
+
+// openReason is the task book's answer over the fixture's facts.
+func (svc *Owner) openReason(mid string, candidates []string) string {
+	links := agentarchive.SessionLinks(svc.host)
+	for _, id := range candidates {
+		if open, _, _, _ := links.Link(mid, id); open {
+			return "session is linked to an open to-do"
+		}
+	}
+	if svc.HasOpenResponsibleTodo(mid, candidates) {
+		return "session is responsible for an open to-do"
+	}
+	return ""
+}

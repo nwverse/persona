@@ -68,14 +68,42 @@ type policyFile struct {
 	AllowedSites  []string `json:"allowed_sites,omitempty"`
 }
 
+// Revocation reasons accepted by the active task-space cleanup hook.
+const (
+	RevokeReasonKillSwitch      = "kill_switch"
+	RevokeReasonGateOff         = "gate_off"
+	RevokeReasonPolicyDowngrade = "policy_downgrade"
+	RevokeReasonSessionClosed   = "session_closed"
+	RevokeReasonMachineDisabled = "machine_disabled"
+)
+
+// revocation notifies the Hub to actively close tracked agent-<hash>-<slot> task spaces.
+type revocation struct {
+	reason     string
+	sessionID  string
+	runtimeID  string
+	machine    string
+	taskSpaces []string
+}
+
+type activeSpace struct {
+	sessionID string
+	runtimeID string
+	machine   string
+	taskSpace string
+}
+
 // Gate is the owner-controlled opt-in toggle and kill switch for one node data directory.
 type Gate struct {
-	mu     sync.Mutex
-	dir    string
-	loaded bool
-	state  State
-	err    error
-	now    func() time.Time
+	mu         sync.Mutex
+	dir        string
+	loaded     bool
+	state      State
+	err        error
+	now        func() time.Time
+	active     map[string]activeSpace
+	revoker    func(ctx context.Context, reason, sessionID, runtimeID, machine string, taskSpaces []string) error
+	lastReason string
 }
 
 var gates sync.Map // cleaned data dir -> *Gate
@@ -96,6 +124,170 @@ func (g *Gate) clock() time.Time {
 		return g.now().UTC()
 	}
 	return time.Now().UTC()
+}
+
+// TaskSpaceName is the isolated browser task-space name for one standalone Agent session slot.
+func TaskSpaceName(sessionID, slot string) string {
+	sum := sha256.Sum256([]byte(sessionID))
+	return "agent-" + hex.EncodeToString(sum[:12]) + "-" + slot
+}
+
+// SetRevoker registers the active task-space cleanup callback used on revocation events.
+func (g *Gate) SetRevoker(fn func(ctx context.Context, reason, sessionID, runtimeID, machine string, taskSpaces []string) error) {
+	g.mu.Lock()
+	g.revoker = fn
+	g.mu.Unlock()
+}
+
+func (g *Gate) snapshotActiveLocked(match func(activeSpace) bool) ([]string, []activeSpace) {
+	var spaces []activeSpace
+	for key, sp := range g.active {
+		if match(sp) {
+			spaces = append(spaces, sp)
+			delete(g.active, key)
+		}
+	}
+	slices.SortFunc(spaces, func(a, b activeSpace) int {
+		if a.machine != b.machine {
+			return strings.Compare(a.machine, b.machine)
+		}
+		return strings.Compare(a.taskSpace, b.taskSpace)
+	})
+	names := make([]string, 0, len(spaces))
+	for _, sp := range spaces {
+		names = append(names, sp.taskSpace)
+	}
+	return names, spaces
+}
+
+func (g *Gate) notifyRevocation(revoker func(ctx context.Context, reason, sessionID, runtimeID, machine string, taskSpaces []string) error, ev revocation) error {
+	if revoker == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return revoker(ctx, ev.reason, ev.sessionID, ev.runtimeID, ev.machine, ev.taskSpaces)
+}
+
+func (g *Gate) trackActive(sessionID, runtimeID, machine, slot string, expectGen uint64) bool {
+	if sessionID == "" || machine == "" {
+		return false
+	}
+	if slot == "" {
+		slot = "main"
+	}
+	if !validSlot(slot) {
+		return false
+	}
+	taskSpace := TaskSpaceName(sessionID, slot)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := g.loadLocked(); err != nil || !g.state.enabled || g.state.revocationGen != expectGen {
+		return false
+	}
+	if g.active == nil {
+		g.active = map[string]activeSpace{}
+	}
+	g.active[machine+"\x00"+taskSpace] = activeSpace{sessionID: sessionID, runtimeID: runtimeID, machine: machine, taskSpace: taskSpace}
+	return true
+}
+
+func (g *Gate) liveGen(expectGen uint64) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := g.loadLocked(); err != nil {
+		return false
+	}
+	return g.state.enabled && g.state.revocationGen == expectGen
+}
+
+// reclaimFencedCall re-checks the revocation generation after an in-flight Hub call returns. If
+// a revocation advanced the generation or disabled the gate meanwhile, it removes the local
+// active entry and actively asks the Hub to close the task space again.
+func (g *Gate) reclaimFencedCall(ctx context.Context, sessionID, runtimeID, machine, slot string, expectGen uint64, tracked bool) error {
+	if slot == "" {
+		slot = "main"
+	}
+	g.mu.Lock()
+	if err := g.loadLocked(); err != nil {
+		g.mu.Unlock()
+		return err
+	}
+	if g.state.enabled && g.state.revocationGen == expectGen {
+		g.mu.Unlock()
+		return nil
+	}
+	taskSpace := TaskSpaceName(sessionID, slot)
+	if tracked {
+		delete(g.active, machine+"\x00"+taskSpace)
+	}
+	reason := g.lastReason
+	if reason == "" {
+		reason = RevokeReasonSessionClosed
+	}
+	revoker := g.revoker
+	g.mu.Unlock()
+	if !tracked {
+		return errors.New("agent browser request was revoked")
+	}
+	if err := g.notifyRevocation(revoker, revocation{
+		reason: reason, sessionID: sessionID, runtimeID: runtimeID, machine: machine, taskSpaces: []string{taskSpace},
+	}); err != nil {
+		return err
+	}
+	return errors.New("agent browser request was revoked")
+}
+
+func (g *Gate) hasActiveSession(sessionID string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, sp := range g.active {
+		if sp.sessionID == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Gate) revokeMatching(ctx context.Context, reason string, match func(activeSpace) bool, sessionID, machine string) error {
+	g.mu.Lock()
+	if err := g.loadLocked(); err != nil {
+		g.mu.Unlock()
+		return err
+	}
+	g.state.revocationGen++
+	g.lastReason = reason
+	g.err = nil
+	taskSpaces, spaces := g.snapshotActiveLocked(match)
+	persistErr := g.persistLocked()
+	revoker := g.revoker
+	var runtimeID string
+	if len(spaces) > 0 {
+		runtimeID = spaces[0].runtimeID
+	}
+	g.mu.Unlock()
+	ev := revocation{reason: reason, sessionID: sessionID, runtimeID: runtimeID, machine: machine, taskSpaces: taskSpaces}
+	revokeErr := g.notifyRevocation(revoker, ev)
+	if persistErr != nil {
+		return persistErr
+	}
+	return revokeErr
+}
+
+// RevokeSession bumps revocation_gen and actively closes one session's tracked task spaces.
+func (g *Gate) RevokeSession(ctx context.Context, sessionID, reason string) error {
+	if reason == "" {
+		reason = RevokeReasonSessionClosed
+	}
+	return g.revokeMatching(ctx, reason, func(sp activeSpace) bool { return sp.sessionID == sessionID }, sessionID, "")
+}
+
+// RevokeMachine bumps revocation_gen and actively closes tracked task spaces on one machine.
+func (g *Gate) RevokeMachine(ctx context.Context, machineID, reason string) error {
+	if reason == "" {
+		reason = RevokeReasonMachineDisabled
+	}
+	return g.revokeMatching(ctx, reason, func(sp activeSpace) bool { return sp.machine == machineID || strings.EqualFold(sp.machine, machineID) }, "", machineID)
 }
 
 func (g *Gate) policyPath() string { return filepath.Join(g.dir, policyFileName) }
@@ -202,45 +394,97 @@ func (g *Gate) State() (State, error) {
 // tickets fail closed immediately.
 func (g *Gate) SetEnabled(enabled bool) error {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if err := g.loadLocked(); err != nil {
+		g.mu.Unlock()
 		return err
 	}
-	if g.state.enabled && !enabled {
+	var taskSpaces []string
+	var revoker func(ctx context.Context, reason, sessionID, runtimeID, machine string, taskSpaces []string) error
+	revoking := g.state.enabled && !enabled
+	if revoking {
 		g.state.revocationGen++
+		g.lastReason = RevokeReasonGateOff
+		taskSpaces, _ = g.snapshotActiveLocked(func(activeSpace) bool { return true })
+		revoker = g.revoker
 	}
 	g.state.enabled = enabled
 	g.err = nil
-	return g.persistLocked()
+	persistErr := g.persistLocked()
+	g.mu.Unlock()
+	var revokeErr error
+	if revoking && len(taskSpaces) > 0 {
+		revokeErr = g.notifyRevocation(revoker, revocation{reason: RevokeReasonGateOff, taskSpaces: taskSpaces})
+	}
+	if persistErr != nil {
+		return persistErr
+	}
+	return revokeErr
 }
 
 // KillSwitch turns the feature off and bumps revocation_gen immediately.
 func (g *Gate) KillSwitch() error {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if err := g.loadLocked(); err != nil {
+		g.mu.Unlock()
 		return err
 	}
 	g.state.enabled = false
 	g.state.revocationGen++
+	g.lastReason = RevokeReasonKillSwitch
+	taskSpaces, _ := g.snapshotActiveLocked(func(activeSpace) bool { return true })
+	revoker := g.revoker
 	g.err = nil
-	return g.persistLocked()
+	persistErr := g.persistLocked()
+	g.mu.Unlock()
+	var revokeErr error
+	if len(taskSpaces) > 0 {
+		revokeErr = g.notifyRevocation(revoker, revocation{reason: RevokeReasonKillSwitch, taskSpaces: taskSpaces})
+	}
+	if persistErr != nil {
+		return persistErr
+	}
+	return revokeErr
 }
 
 // SetAllowedSites replaces the owner's canonical HTTPS site allowlist.
 func (g *Gate) SetAllowedSites(sites []string) error {
 	g.mu.Lock()
-	defer g.mu.Unlock()
 	if err := g.loadLocked(); err != nil {
+		g.mu.Unlock()
 		return err
 	}
 	normalized, err := normalizeSites(sites)
 	if err != nil {
+		g.mu.Unlock()
 		return err
+	}
+	downgraded := false
+	for _, old := range g.state.allowedSites {
+		if !slices.Contains(normalized, old) {
+			downgraded = true
+			break
+		}
+	}
+	var taskSpaces []string
+	var revoker func(ctx context.Context, reason, sessionID, runtimeID, machine string, taskSpaces []string) error
+	if downgraded {
+		g.state.revocationGen++
+		g.lastReason = RevokeReasonPolicyDowngrade
+		taskSpaces, _ = g.snapshotActiveLocked(func(activeSpace) bool { return true })
+		revoker = g.revoker
 	}
 	g.state.allowedSites = normalized
 	g.err = nil
-	return g.persistLocked()
+	persistErr := g.persistLocked()
+	g.mu.Unlock()
+	var revokeErr error
+	if downgraded && len(taskSpaces) > 0 {
+		revokeErr = g.notifyRevocation(revoker, revocation{reason: RevokeReasonPolicyDowngrade, taskSpaces: taskSpaces})
+	}
+	if persistErr != nil {
+		return persistErr
+	}
+	return revokeErr
 }
 
 func readLaunchKey(path string) (string, error) {
@@ -433,7 +677,7 @@ func toolList() []proto.Tool {
 	return []proto.Tool{
 		{
 			Name:        permissionmodel.AgentBrowserToolMachines,
-			Description: "List the user's computers that are enabled for read-only browser inspection. Changes nothing.",
+			Description: "List the user's computers that are enabled for agent browser access. Changes nothing.",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
 		},
 		{
@@ -441,7 +685,39 @@ func toolList() []proto.Tool {
 			Description: "Read the current page snapshot, address and title on one enabled computer in this session's isolated browser task space. Changes nothing.",
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"machine":{"type":"string","description":"machine id or name from agent_browser_machines"},"slot":{"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,31}$","description":"optional task-space slot"},"full":{"type":"boolean","description":"read the whole page, not just the viewport"}},"required":["machine"],"additionalProperties":false}`),
 		},
+		{
+			Name:        permissionmodel.AgentBrowserToolRun,
+			Description: "Run a bounded browser script in this session's isolated browser task space on one enabled computer. Read-only and mutating scripts are classified separately; mutating runs need an owner-approved policy.",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"machine":{"type":"string","description":"machine id or name from agent_browser_machines"},"slot":{"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,31}$","description":"optional task-space slot"},"script":{"type":"string","maxLength":65536,"description":"async function body with task and page at hand; raw CDP, cookies and secret fill are refused"},"timeout_ms":{"type":"integer","minimum":0,"maximum":120000,"description":"bounded script timeout in milliseconds"}},"required":["machine","script"],"additionalProperties":false}`),
+		},
+		{
+			Name:        permissionmodel.AgentBrowserToolFetchDownload,
+			Description: "Copy one exact filename from the target computer's isolated agent task-space download folder into this session's authorized workspace with size and SHA-256 verification.",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"machine":{"type":"string","description":"machine id or name from agent_browser_machines"},"slot":{"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,31}$","description":"optional task-space slot"},"filename":{"type":"string","description":"exact filename in the agent task-space downloads, without a directory"}},"required":["machine","filename"],"additionalProperties":false}`),
+		},
 	}
+}
+
+func validDownloadFilename(filename string) bool {
+	if filename == "" || filename == "." || filename == ".." || strings.ContainsAny(filename, "/\\\x00") || filepath.Base(filename) != filename {
+		return false
+	}
+	for i := 0; i < len(filename); i++ {
+		if filename[i] < 0x20 || filename[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func forbiddenRunScript(script string) bool {
+	lower := strings.ToLower(script)
+	for _, token := range []string{"op://", "browser.cookies", "document.cookie", ".cdp(", "[\"cdp\"]", "takeovertaskspace", "claimtaskspace", "http://", "file://", "javascript:", "data:text", "data:image", "data:application"} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasArg(raw json.RawMessage, key string) bool {
@@ -509,6 +785,9 @@ func (g *Gate) Serve(ctx context.Context, in Incoming, host Host) any {
 		exists, daemon, owns, known = runtimeState(host.runtimes, ticket.runtimeID, in.sessionID)
 	}
 	if !exists || daemon || known && !owns || !list && (!known || !owns) {
+		if g.hasActiveSession(in.sessionID) && (!exists || !known || !owns) {
+			_ = g.RevokeSession(ctx, in.sessionID, RevokeReasonSessionClosed)
+		}
 		return Unavailable(list)
 	}
 	if in.guest || host.guest == nil || host.guest(in.sessionID) {
@@ -534,6 +813,7 @@ func (g *Gate) Serve(ctx context.Context, in Incoming, host Host) any {
 		"action": action, "session_id": in.sessionID, "runtime_id": ticket.runtimeID,
 		"allowed_sites": slices.Clone(st.allowedSites),
 	}
+	machine, slot := "", ""
 	switch action {
 	case permissionmodel.AgentBrowserActionMachines:
 		var p struct{}
@@ -557,7 +837,70 @@ func (g *Gate) Serve(ctx context.Context, in Incoming, host Host) any {
 		if p.Slot != "" && !validSlot(p.Slot) {
 			return proto.TextResult("slot must match [a-z0-9][a-z0-9_-]{0,31}", true)
 		}
+		machine, slot = p.Machine, p.Slot
 		meta["machine"], meta["slot"], meta["full"] = p.Machine, p.Slot, p.Full
+	case permissionmodel.AgentBrowserActionRun:
+		var p struct {
+			Machine   string `json:"machine"`
+			Slot      string `json:"slot"`
+			Script    string `json:"script"`
+			TimeoutMS int    `json:"timeout_ms"`
+		}
+		if err := decodeStrict(in.args, &p); err != nil {
+			return proto.TextResult("bad arguments: "+err.Error(), true)
+		}
+		p.Machine = strings.TrimSpace(p.Machine)
+		p.Slot = strings.TrimSpace(p.Slot)
+		if p.Machine == "" {
+			return proto.TextResult("give the machine id or name from agent_browser_machines", true)
+		}
+		if p.Slot != "" && !validSlot(p.Slot) {
+			return proto.TextResult("slot must match [a-z0-9][a-z0-9_-]{0,31}", true)
+		}
+		if strings.TrimSpace(p.Script) == "" {
+			return proto.TextResult("give script: the body of an async function, with task and page at hand", true)
+		}
+		if len(p.Script) > 64<<10 {
+			return proto.TextResult("script is too large", true)
+		}
+		if p.TimeoutMS < 0 || p.TimeoutMS > 120000 {
+			return proto.TextResult("timeout_ms must be between 0 and 120000", true)
+		}
+		if forbiddenRunScript(p.Script) {
+			return proto.TextResult("raw CDP commands, browser cookies, op:// secret fill and disallowed URL schemes are not available to agents", true)
+		}
+		machine, slot = p.Machine, p.Slot
+		meta["machine"], meta["slot"], meta["script"], meta["timeout_ms"] = p.Machine, p.Slot, p.Script, p.TimeoutMS
+	case permissionmodel.AgentBrowserActionDownload:
+		var p struct {
+			Machine  string `json:"machine"`
+			Slot     string `json:"slot"`
+			Filename string `json:"filename"`
+		}
+		if err := decodeStrict(in.args, &p); err != nil {
+			return proto.TextResult("bad arguments: "+err.Error(), true)
+		}
+		p.Machine = strings.TrimSpace(p.Machine)
+		p.Slot = strings.TrimSpace(p.Slot)
+		if p.Machine == "" {
+			return proto.TextResult("give the machine id or name from agent_browser_machines", true)
+		}
+		if p.Slot != "" && !validSlot(p.Slot) {
+			return proto.TextResult("slot must match [a-z0-9][a-z0-9_-]{0,31}", true)
+		}
+		if !validDownloadFilename(p.Filename) {
+			return proto.TextResult("give the exact filename in the agent task space, without a directory", true)
+		}
+		machine, slot = p.Machine, p.Slot
+		meta["machine"], meta["slot"], meta["filename"] = p.Machine, p.Slot, p.Filename
+	}
+	tracked := action == permissionmodel.AgentBrowserActionLook || action == permissionmodel.AgentBrowserActionRun || action == permissionmodel.AgentBrowserActionDownload
+	if tracked {
+		if !g.trackActive(in.sessionID, ticket.runtimeID, machine, slot, st.revocationGen) {
+			return proto.TextResult("agent browser request was revoked", true)
+		}
+	} else if !g.liveGen(st.revocationGen) {
+		return proto.TextResult("agent browser request was revoked", true)
 	}
 	call := host.callHub
 	if call == nil && host.peer != nil {
@@ -570,8 +913,31 @@ func (g *Gate) Serve(ctx context.Context, in Incoming, host Host) any {
 		return proto.TextResult("agent browser is temporarily unavailable", true)
 	}
 	var res proto.ToolResult
-	if err := call(ctx, meta, &res); err != nil {
+	err = call(ctx, meta, &res)
+	if fenceErr := g.reclaimFencedCall(ctx, in.sessionID, ticket.runtimeID, machine, slot, st.revocationGen, tracked); fenceErr != nil {
+		return proto.TextResult("agent browser request was revoked", true)
+	}
+	if err != nil {
 		return proto.TextResult("agent browser is temporarily unavailable", true)
 	}
 	return res
+}
+
+// ServeNode answers a node runtime's scoped browser MCP request, binding the Hub revocation
+// callback so kill-switch, gate-off and policy-downgrade cleanups reach the Hub tracker.
+func ServeNode(ctx context.Context, g *Gate, runtimes *runtimeowner.Directory, guest func(string) bool, loaded func(context.Context) error, peer *rpc.Peer, in Incoming) any {
+	if peer != nil {
+		g.SetRevoker(func(ctx context.Context, reason, sessionID, runtimeID, machine string, taskSpaces []string) error {
+			meta := map[string]any{
+				"action": "agent.browser.revoke", "session_id": sessionID, "runtime_id": runtimeID,
+				"reason": reason, "task_spaces": taskSpaces,
+			}
+			if machine != "" {
+				meta["machine"] = machine
+			}
+			var res proto.ToolResult
+			return peer.Call(ctx, NodeMethod, meta, &res)
+		})
+	}
+	return g.Serve(ctx, in, NewHost(nil, runtimes, guest, loaded, peer, nil))
 }

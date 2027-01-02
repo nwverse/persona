@@ -1,7 +1,9 @@
 package conversationtopicsadapt_test
 
-import "testing"
+import (
+	"testing"
 
-import "github.com/nwverse/persona/server/internal/archguard/domainrules"
+	"github.com/nwverse/persona/server/internal/archguard/domainrules"
+)
 
 func TestDomainRules(t *testing.T) { domainrules.Check(t) }

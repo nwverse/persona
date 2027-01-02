@@ -111,10 +111,26 @@ const treeAgentWorks = (row: DirectionAgentState) => row.state === "working" && 
 const hasWorkingTreeAgent = (agents: readonly DirectionAgent[] | undefined): boolean =>
   Boolean(agents?.some((a) => treeAgentWorks(a) || hasWorkingTreeAgent(a.children)));
 
-const hasActiveBackgroundWork = (s: Session): boolean => Boolean(
-  (s.children?.working ?? 0) > 0 || (s.running_subagents ?? 0) > 0 || (s.running_workflows ?? 0) > 0 ||
-  s.subagents?.some((a) => a.running) || s.workflows?.some((w) => w.running),
-);
+const hasActiveBackgroundWork = (s: Session): boolean => {
+  const childrenWorking = (s.children?.working ?? 0) > 0;
+  const runningSubagents = (s.running_subagents ?? 0) > 0;
+  const runningWorkflows = (s.running_workflows ?? 0) > 0;
+  const retainedDetails = Boolean(
+    s.subagents?.some((a) => a.running) || s.workflows?.some((w) => w.running),
+  );
+  if (typeof s.waiting !== "boolean") {
+    return childrenWorking || runningSubagents || runningWorkflows || retainedDetails;
+  }
+  // New compact summaries always include background_tasks_count, including zero. Their scalar agent/workflow counts
+  // win over stale arrays retained from an earlier complete row.
+  if (s.background_tasks_count !== undefined) {
+    return childrenWorking || runningSubagents || runningWorkflows;
+  }
+  // Older summaries omit the independent counters. background_count is a generic active-work total, and retained
+  // detail arrays may still be valid; fail closed during rolling upgrades instead of treating omitted fields as zero.
+  return childrenWorking || runningSubagents || runningWorkflows ||
+    (s.background_count ?? 0) > 0 || retainedDetails;
+};
 
 export const isPureBackgroundWait = (s: Session): boolean => backgroundWaiting(s) && !hasActiveBackgroundWork(s);
 

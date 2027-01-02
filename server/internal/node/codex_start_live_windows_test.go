@@ -26,6 +26,10 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
@@ -423,14 +427,14 @@ func archiveLiveCodex(t *testing.T, n *Node, id string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	var res nativeArchiveResult
+	var res inputwire.ArchiveResult
 	var err error
 	// The closed process releases its rollout a moment later: until then the archive refuses it as still open.
 	waitWithin(t, time.Minute, "the archive of "+id, func() bool {
-		res, err = n.nativeArchive(ctx, id, true)
+		res, err = n.archives().Native(ctx, id, true)
 		return err == nil
 	})
-	if res.Native != nativeArchiveDone {
+	if res.Native != startflow.NativeArchiveDone {
 		t.Fatalf("archive of %s: %+v", id, res)
 	}
 	t.Logf("archived %s: %+v", id, res)

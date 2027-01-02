@@ -170,7 +170,7 @@ func TestServeOwnsConnectionTunnels(t *testing.T) {
 	t.Setenv("PATH", os.Getenv("PATH")) // New puts ~/.local/bin and the like in front
 	n, err := New("test")
 	mustErr(t, err)
-	t.Cleanup(n.starts.close)
+	t.Cleanup(n.sessionLaunch.Close)
 	n.logger.SetOutput(io.Discard)
 	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 	setProcesses(n, func() []codexdiscovery.Process { return nil })

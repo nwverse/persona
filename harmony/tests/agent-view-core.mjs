@@ -118,6 +118,30 @@ export function hostRewindEdit(input) {
   return project(12, 'rewind_edit', input);
 }
 
+export function hostGraphLayout(input) {
+  return project(12, 'graph_layout', input);
+}
+
+export function hostMinutesWait(input) {
+  return project(12, 'minutes_wait', input);
+}
+
+export function hostPromptCache(input) {
+  return project(12, 'prompt_cache', input);
+}
+
+export function hostSessionInfo(input) {
+  return project(12, 'session_info', input);
+}
+
+export function hostProviderImportLink(input) {
+  return project(12, 'provider_import_link', input);
+}
+
+export function hostInboxSources(input) {
+  return project(12, 'inbox_sources', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);
@@ -170,4 +194,12 @@ function send(command, payload) {
   const body = result.stdout.subarray(5, 4 + size).toString('utf8');
   if (size < 1 || result.stdout[4] !== 1) throw new Error('core rejected the input: ' + body);
   return body;
+}
+
+export function hostAgentBots(input) {
+  return project(12, 'agent_bots', input);
+}
+
+export function hostAttention(input) {
+  return project(12, 'attention', input);
 }

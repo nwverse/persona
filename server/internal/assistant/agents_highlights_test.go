@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/domainkit/clock/clocktest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -196,16 +197,16 @@ func TestAgentsHighlightsHTTPEndpoint(t *testing.T) {
 		{MachineID: "box", SessionID: "s-own-todo", Title: "My To-do", Cwd: "/workspace/mine", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: now.Add(-59 * time.Hour)},
 		{MachineID: "box", SessionID: "s-own", Title: "My Session", Cwd: "/workspace/mine", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: now.Add(-59 * time.Hour)},
 	})
-	agents := func(ids ...string) (out []TodoAgent) {
+	agents := func(ids ...string) (out []todobook.TodoAgent) {
 		for _, id := range ids {
-			out = append(out, TodoAgent{MachineID: "box", SessionID: id})
+			out = append(out, todobook.TodoAgent{MachineID: "box", SessionID: id})
 		}
 		return out
 	}
 	done := time.Now().Add(-24 * time.Hour) // todoReport keeps a done task's agents supervised for quietKeep
-	putTodo(s, Todo{ID: "td-task", Title: "Task", Origin: "conv-1", Supervision: &Supervision{Supervisor: "conv-1"}, Agents: agents("s-task-work", "s-task")})
-	putTodo(s, Todo{ID: "td-done", Title: "Done", Origin: "conv-1", Supervision: &Supervision{Supervisor: "conv-1"}, DoneAt: &done, Agents: agents("s-task-done")})
-	putTodo(s, Todo{ID: "td-own", Title: "Mine", Supervision: &Supervision{Supervisor: "conv-1"}, Agents: agents("s-own-todo")})
+	putTodo(s, todobook.Todo{ID: "td-task", Title: "Task", Origin: "conv-1", Supervision: &todobook.Supervision{Supervisor: "conv-1"}, Agents: agents("s-task-work", "s-task")})
+	putTodo(s, todobook.Todo{ID: "td-done", Title: "Done", Origin: "conv-1", Supervision: &todobook.Supervision{Supervisor: "conv-1"}, DoneAt: &done, Agents: agents("s-task-done")})
+	putTodo(s, todobook.Todo{ID: "td-own", Title: "Mine", Supervision: &todobook.Supervision{Supervisor: "conv-1"}, Agents: agents("s-own-todo")})
 
 	s.fleet.list.Opened(t.Context(), activityHost{s}, "box", "s-pin", now.Add(-12*time.Hour))
 	s.fleet.list.Opened(t.Context(), activityHost{s}, "box", "s-quiet", now.Add(-24*time.Hour))

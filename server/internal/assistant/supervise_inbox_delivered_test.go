@@ -90,19 +90,19 @@ func TestInboxDeliveredCommentAuthorityQuestionsWakeSupervisor(t *testing.T) {
 func TestInboxDeliveredCommentStillWakesSupervisor(t *testing.T) {
 	for _, tc := range []struct {
 		name, comment string
-		wait          func(v *Supervision)
+		wait          func(v *todobook.Supervision)
 		want          []string
 	}{
-		{"pending review", "Please check the final result.", func(v *Supervision) { v.State = todobook.ReviewPending }, []string{"signal=inbox", "这里是副本"}},
-		{"owner wait", "A different scope is needed.", func(v *Supervision) {
-			v.Waits = &OwnerWait{At: time.Now(), Reason: "The owner must choose the scope."}
+		{"pending review", "Please check the final result.", func(v *todobook.Supervision) { v.State = todobook.ReviewPending }, []string{"signal=inbox", "这里是副本"}},
+		{"owner wait", "A different scope is needed.", func(v *todobook.Supervision) {
+			v.Waits = &todobook.OwnerWait{At: time.Now(), Reason: "The owner must choose the scope."}
 		}, []string{"signal=inbox"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := newQuietService(t)
 			turnInboxSignalsOn(t, s)
 			todo := agentTask(t, s, f)
-			if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+			if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 				tc.wait(v)
 				return true
 			}); err != nil {
@@ -138,7 +138,7 @@ func TestInboxDeliveredCommentWaitChangesDuringSend(t *testing.T) {
 			}
 			f.mu.Lock()
 			f.beforeSend = func() {
-				if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+				if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 					v.State = todobook.ReviewPending
 					if initiallyParked {
 						v.State = ""

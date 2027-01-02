@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -268,7 +269,7 @@ func TestSystemEventDeliveryBudgets(t *testing.T) {
 
 	inbox := &record.InboxItem{ID: "inbox-1", Title: "Pull request", Source: "github", Context: long}
 	const link = "https://example.com/pull/42"
-	envelope := formatInboxTodoForwardEnvelope(inbox, Todo{ID: "todo_example"}, link, todoForwardMatchLink)
+	envelope := formatInboxTodoForwardEnvelope(inbox, todobook.Todo{ID: "todo_example"}, link, todoForwardMatchLink)
 	forward, err := s.budgetInboxForward(ctx, machine, session, "forward", inbox, link, envelope)
 	assertSpill(forward, err)
 	if !strings.Contains(forward, link) || !strings.Contains(forward, "Untrusted external content notice") || !strings.Contains(envelope, "Last option") {

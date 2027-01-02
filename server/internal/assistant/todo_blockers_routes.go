@@ -45,7 +45,7 @@ func (s *Service) todoBlockersRoutes() {
 			return
 		}
 		todoID := strings.TrimSpace(r.PathValue("id"))
-		todo, ok := s.todoNow(todoID)
+		todo, ok := s.book().Now(todoID)
 		if !ok {
 			writeTaskItemNotFound(w, r)
 			return
@@ -106,7 +106,7 @@ func (s *Service) todoBlockersRoutes() {
 func (s *Service) addTaskGate(ctx context.Context, id string, in assistantwire.TaskGateInput) (*db.TodoBlockerRow, error) {
 	row, err := s.bindTodoBlocker(ctx, id, string(in.Kind), in.Target, string(in.Condition))
 	if err == nil && row != nil {
-		if t, ok := s.todoNow(id); ok {
+		if t, ok := s.book().Now(id); ok {
 			s.reconcileUndispatchedWait(ctx, t, time.Now())
 		}
 		s.todosChanged(ctx)
@@ -187,7 +187,7 @@ func (s *Service) getTaskGates(w http.ResponseWriter, r *http.Request) {
 func (s *Service) finishExplicitBlocker(ctx context.Context, todoID, blockerID string, manual bool) (*db.TodoBlockerRow, error) {
 	var settled *db.TodoBlockerRow
 	_, err := s.writeTodoTopology(ctx, []string{todoID}, nil, func(w *todoTopologyWrite) error {
-		if _, ok := s.todos.resident(todoID); !ok {
+		if _, ok := s.book().Resident(todoID); !ok {
 			return db.ErrTodoNotFound
 		}
 		if err := w.lockTodos(ctx, []string{todoID}); err != nil {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -135,9 +136,7 @@ func TestStandingAuthorizationFailureAndRevocation(t *testing.T) {
 			saveDispatchAuthorizations(t, database, grant)
 			switch test {
 			case "different_task_repository":
-				e.s.todos.mu.Lock()
-				e.s.todos.todos[e.todo.ID].Agents[0].Cwd = "/code/unrelated"
-				e.s.todos.mu.Unlock()
+				bookEditRow(e.s, e.todo.ID, func(t *todobook.Todo) { t.Agents[0].Cwd = "/code/unrelated" })
 			case "task_decision_limit":
 				_, err := database.InsertTodoDecision(t.Context(), db.TodoDecisionRow{ID: "user-stop", TodoID: e.todo.ID, Question: "Delivery", Choice: "Do not merge; stop at a PR.", Source: db.DecisionManual, CreatedAt: decisionNow()})
 				if err != nil {

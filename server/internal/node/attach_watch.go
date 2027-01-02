@@ -39,7 +39,7 @@ var connectionWouldCut = func(ctx context.Context, n *Node) bool {
 	}
 	isStarting := func(s proto.Session) bool { return s.Starting }
 	return slices.ContainsFunc(n.sessionList(ctx, true), isStarting) ||
-		slices.ContainsFunc(n.starts.listed(nil), isStarting)
+		slices.ContainsFunc(n.sessionLaunch.Listed(nil), isStarting)
 }
 
 // residentListening says whether a resident node accepts on path. The dial is closed before anything is written: a

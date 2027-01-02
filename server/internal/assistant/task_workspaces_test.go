@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -147,7 +148,7 @@ func TestBackendWorkspaceManagerRecoveryAndLegacyCompatibility(t *testing.T) {
 	catalog := savedRepository(t, s, `{"url":"https://github.com/example/web"}`)
 	payload := fmt.Sprintf(`{"title":"Example","repository_bindings":{"catalog_revision":1,"repositories":[{"repo_id":%q}]}}`, catalog.ID)
 	w := placeDo(s, "", "POST", "/api/v1/todos", payload)
-	var createdTodo struct{ Todo Todo }
+	var createdTodo struct{ Todo todobook.Todo }
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &createdTodo) != nil {
 		t.Fatal(w.Code, w.Body)
 	}
@@ -282,7 +283,7 @@ func TestBackendWorkspaceManagerRecoveryAndLegacyCompatibility(t *testing.T) {
 		t.Fatal("unsettled correction", w.Code, w.Body)
 	}
 	// Metadata edits do not invalidate the physical workspace or change task stage.
-	todo, _ := restarted.todoNow(id)
+	todo, _ := restarted.book().Now(id)
 	stage := todo.Stage
 	if w = placeDo(restarted, "", "PATCH", "/api/v1/todos/"+id, `{"notes":"Old client edit"}`); w.Code != 200 {
 		t.Fatal(w.Code, w.Body)
@@ -290,7 +291,7 @@ func TestBackendWorkspaceManagerRecoveryAndLegacyCompatibility(t *testing.T) {
 	if w = placeDo(restarted, "", "PUT", "/api/v1/todos/"+id+"/repositories", `{"expected_revision":1,"expected_catalog_revision":1,"repositories":[]}`); w.Code != 200 {
 		t.Fatal(w.Code, w.Body)
 	}
-	if got, _ := restarted.todoNow(id); got.Stage != stage {
+	if got, _ := restarted.book().Now(id); got.Stage != stage {
 		t.Fatal("preparation changed task stage", got)
 	}
 	use, err := restarted.managedWorkspace().Acquire(t.Context(), id, corrected.OperationID, "session_example")
@@ -314,7 +315,7 @@ func TestBackendWorkspaceManagerRecoveryAndLegacyCompatibility(t *testing.T) {
 	for _, action := range []string{"complete", "cancel"} {
 		t.Run("late ready after "+action, func(t *testing.T) {
 			w := placeDo(restarted, "", "POST", "/api/v1/todos", payload)
-			var created struct{ Todo Todo }
+			var created struct{ Todo todobook.Todo }
 			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &created) != nil {
 				t.Fatal(w.Code, w.Body)
 			}
@@ -347,7 +348,7 @@ func TestBackendWorkspaceManagerRecoveryAndLegacyCompatibility(t *testing.T) {
 	}
 	t.Run("owner starts a manual todo and replays the same request", func(t *testing.T) {
 		w := placeDo(restarted, "", "POST", "/api/v1/todos", payload)
-		var created struct{ Todo Todo }
+		var created struct{ Todo todobook.Todo }
 		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &created) != nil {
 			t.Fatal(w.Code, w.Body)
 		}
@@ -417,7 +418,7 @@ func TestBackendWorkspaceManagerRecoveryAndLegacyCompatibility(t *testing.T) {
 			firstPlan = result.Plan.ID
 		}
 		waitFor(t, "manual task agent link", func() bool {
-			todo, _ := restarted.todoNow(id)
+			todo, _ := restarted.book().Now(id)
 			return len(todo.Agents) == 1 && todo.Agents[0].SessionID == "manual_session"
 		})
 		if dispatched != 2 {

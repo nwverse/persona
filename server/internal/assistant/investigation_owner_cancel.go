@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -30,7 +29,7 @@ func followUpSourceRows(s *Service, id string) ([]db.TodoSupervisionRow, bool) {
 	}
 	missing := false
 	sources := lifecycleapi.CollectUniqueSourceRows(pids, func(pid string) (db.TodoSupervisionRow, bool) {
-		if p, ok := s.todoNow(pid); ok && p.Supervision != nil {
+		if p, ok := s.book().Now(pid); ok && p.Supervision != nil {
 			return p.Supervision.Row(p.ID), true
 		}
 		missing = true
@@ -53,7 +52,7 @@ func verifyOwnerCancelIntentScope(s *Service, childID string, d db.TodoDecisionR
 // ownerCancellationDecision verifies an existing owner answer. The supervisor
 // supplies the exact decision it interprets as cancelling this follow-up; notes
 // and agent-created decisions cannot substitute for the owner's recorded choice.
-func (s *Service) ownerCancellationDecision(ctx context.Context, t Todo, id string) (db.TodoDecisionRow, error) {
+func (s *Service) ownerCancellationDecision(ctx context.Context, t todobook.Todo, id string) (db.TodoDecisionRow, error) {
 	rows, err := listTodoDecisions(ctx, s, t.ID)
 	if err != nil {
 		return db.TodoDecisionRow{}, err
@@ -74,7 +73,7 @@ func (s *Service) ownerCancellationDecision(ctx context.Context, t Todo, id stri
 	return db.TodoDecisionRow{}, errors.New("owner_cancel_decision_id needs a current owner answer on this follow-up; an agent note or an unverified manual entry is not an owner cancellation")
 }
 
-func (s *Service) ownerAbandonedFollowUp(ctx context.Context, target Todo, f recordedFinding) bool {
+func (s *Service) ownerAbandonedFollowUp(ctx context.Context, target todobook.Todo, f todobook.RecordedFinding) bool {
 	if d, ok := f.OwnerAbandonments[target.ID]; ok {
 		rows, err := listTodoDecisions(ctx, s, target.ID)
 		return err == nil && taskapp.OwnerAbandonedDecisionActive(d, rows, f.ReportedAt, target.ReopenedAt)
@@ -82,40 +81,39 @@ func (s *Service) ownerAbandonedFollowUp(ctx context.Context, target Todo, f rec
 	return false
 }
 
-// setDeletedFollowUpAbandonmentsLocked archives (mark=true) or clears (mark=false) owner abandonment markers under todos.writing and supervise.writeMu.
-func setDeletedFollowUpAbandonmentsLocked(ctx context.Context, s *Service, child Todo, mark bool, parents ...string) ([]string, error) {
-	if mark {
-		for _, r := range s.investigationReceivedFindings(child.ID) {
-			parents = append(parents, r.ParentID())
-		}
+type deletedAbandonmentHost struct{ s *Service }
+
+func (h deletedAbandonmentHost) DeletedAbandonmentParents(childID string) []string {
+	var parents []string
+	for _, r := range h.s.investigationReceivedFindings(childID) {
+		parents = append(parents, r.ParentID())
 	}
-	load := func() ([]db.TodoDecisionRow, error) { return listTodoDecisions(ctx, s, child.ID) }
-	return lifecycleapi.ArchiveDeletedFollowUpAbandonments(parents, func(pid string, now time.Time) (bool, error) {
-		parentTodo, _ := s.todoNow(pid)
-		var verifyErr error
-		_, changed, err := s.updateSupervisionGuardedLockedAt(ctx, pid, now, nil, func(v *Supervision) bool {
-			if v.Investigation == nil {
-				return false
-			}
-			var mutated bool
-			for i := range v.Investigation.Items {
-				if f := &v.Investigation.Items[i]; slices.Contains(f.Disposition.FollowUpIDs(), child.ID) {
-					did, aerr := taskapp.UpdateDeletedOwnerAbandonment(&f.DeletedAbandonments, child.ID, mark, f.OwnerAbandonments[child.ID], f.ReportedAt, child.ReopenedAt, findingActionMet(child.Supervision, f.Next) || followUpFact(s, parentTodo, child).CompletedMet(f.Next), load)
-					if aerr != nil {
-						verifyErr = aerr
-						return false
-					}
-					mutated = mutated || did
-				}
-			}
-			return mutated
-		}, nil)
-		return changed, cmp.Or(verifyErr, err)
-	})
+	return parents
 }
 
-func (s *Service) recordFollowUpAbandonment(ctx context.Context, self string, t Todo, decisionID string) error {
-	current, ok := s.todoNow(t.ID)
+func (h deletedAbandonmentHost) DeletedAbandonmentDecisions(ctx context.Context, childID string) ([]db.TodoDecisionRow, error) {
+	return listTodoDecisions(ctx, h.s, childID)
+}
+
+func (h deletedAbandonmentHost) DeletedAbandonmentAllowed(parent, child todobook.Todo, finding todobook.RecordedFinding) bool {
+	return findingActionMet(child.Supervision, finding.Next) || followUpFact(h.s, parent, child).CompletedMet(finding.Next)
+}
+
+type followUpAbandonmentHost struct{ s *Service }
+
+func (h followUpAbandonmentHost) CheckFollowUpAbandonment(parent, child todobook.Todo, self, takeoverSupervisor string, decision db.TodoDecisionRow, _ time.Time) (bool, error) {
+	if verifyOwnerCancelIntentScope(h.s, child.ID, decision) != nil {
+		return false, nil
+	}
+	parentAllowed := h.s.canReviewLedger(context.Background(), self, parent, parent.Supervision) ||
+		parent.DoneAt != nil && h.s.canReviewLedger(context.Background(), self, child, child.Supervision) ||
+		takeoverSupervisor != "" && h.s.isMain(context.Background(), self) && parent.Supervision != nil && parent.Supervision.Supervisor == takeoverSupervisor
+	return h.s.canReviewLedger(context.Background(), self, child, child.Supervision) &&
+		(child.ReopenedAt == nil || !decision.CreatedAt.Before(child.ReopenedAt.Truncate(time.Microsecond))) && parentAllowed, nil
+}
+
+func (s *Service) recordFollowUpAbandonment(ctx context.Context, self string, t todobook.Todo, decisionID string) error {
+	current, ok := s.book().Now(t.ID)
 	if !ok || !s.canReviewLedger(ctx, self, current, current.Supervision) {
 		return errors.New("only the follow-up's current supervisor may record owner cancellation")
 	}
@@ -151,7 +149,7 @@ func (s *Service) recordFollowUpAbandonment(ctx context.Context, self string, t 
 	}
 	takeoverParents := map[string]string{}
 	for _, r := range received {
-		parent, ok := s.todoNow(r.ParentID())
+		parent, ok := s.book().Now(r.ParentID())
 		if !ok {
 			return fmt.Errorf("only the supervisor of source to-do %s may record owner abandonment", r.ParentID())
 		}
@@ -167,136 +165,105 @@ func (s *Service) recordFollowUpAbandonment(ctx context.Context, self string, t 
 		}
 	}
 	for _, r := range received {
-		var changed bool
 		takeoverSup := takeoverParents[r.ParentID()]
-		_, _, err := s.updateSupervisionGuarded(ctx, r.ParentID(), func(parent Todo) bool {
-			child, ok := s.todoNow(t.ID)
-			if verifyOwnerCancelIntentScope(s, t.ID, d) != nil {
-				return false
-			}
-			parentAllowed := s.canReviewLedger(ctx, self, parent, parent.Supervision) || parent.DoneAt != nil && s.canReviewLedger(ctx, self, child, child.Supervision) ||
-				takeoverSup != "" && s.isMain(ctx, self) && parent.Supervision != nil && parent.Supervision.Supervisor == takeoverSup
-			return ok && s.canReviewLedger(ctx, self, child, child.Supervision) && (child.ReopenedAt == nil || !d.CreatedAt.Before(child.ReopenedAt.Truncate(time.Microsecond))) && parentAllowed
-		}, func(v *Supervision) bool {
-			if v.Investigation == nil {
-				return false
-			}
-			for i := range v.Investigation.Items {
-				if f := &v.Investigation.Items[i]; f.ID == r.Finding().ID && f.ReportedAt.Equal(r.Finding().ReportedAt) && f.BindingVersion == r.Finding().BindingVersion && f.InvestigationFinding == r.Finding().InvestigationFinding && slices.Equal(f.Disposition.FollowUpIDs(), r.Finding().Disposition.FollowUpIDs()) {
-					if f.OwnerAbandonments == nil {
-						f.OwnerAbandonments = map[string]db.TodoDecisionRow{}
-					}
-					f.OwnerAbandonments[t.ID], changed = d, true
-					delete(f.DeletedAbandonments, t.ID)
-					return true
-				}
-			}
-			return false
-		})
+		out, _, changed, err := s.book().RecordFollowUpAbandonment(ctx, r.ParentID(), d, r, self, t, takeoverSup,
+			followUpAbandonmentHost{s: s}, s.supervisionDB(), s.todoDB() != nil)
 		if err != nil {
 			return err
 		}
 		if !changed {
 			return errors.New("the source finding changed; read its current binding before cancelling")
 		}
+		s.ledgerCommitEffects(ctx, r.ParentID(), out)
+		s.notifyLedgerProgress(out.Progress())
 	}
 	return nil
 }
 
-func recoverOwnerCancelTodo(ctx context.Context, s *Service, id, reason string, expectedVersion *int64, decisionID string, remove, checkManualClose bool) (Todo, error) {
-	var staleChecked []TodoAgent
-	var staleGone bool
-	return lifecycleapi.RunOwnerCancelRecovery(ctx, s.store(), s.todoDB() != nil, id, reason, expectedVersion, decisionID, askDecisionPrefix, timeKeyLayout, remove, checkManualClose,
-		func() (Todo, func(), func(context.Context) error, func(context.Context), func(context.Context), error) {
-			if err := cmp.Or(s.ensureTodosLoaded(ctx), s.todos.warm(ctx, id)); err != nil {
-				return Todo{}, nil, nil, nil, nil, err
-			}
-			cur, rel, com, rb, not, err := prepareOutsideCancel(ctx, s, id, remove)
-			if err == nil && remove {
-				staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, cur)
-			}
-			return cur, rel, com, rb, not, err
-		},
-		func() (func(), func()) {
-			s.todos.writing.Lock()
-			s.supervise.writeMu.Lock()
-			return s.supervise.writeMu.Unlock, s.todos.writing.Unlock
-		},
-		func() (Todo, int64, bool, bool, bool) {
-			b, ok := s.todoNow(id)
-			return b, b.StateRevision, b.IsConcern(), b.DoneAt == nil, ok
-		},
-		func(base Todo) (string, bool, error) { return evalManualClose(ctx, s, id, base, false) },
-		func(base Todo) error {
-			if err := s.investigationParentDeleteError(ctx, base); err != nil {
-				return err
-			}
-			if base.Supervision != nil && base.Supervision.Investigation != nil && base.Supervision.Investigation.Version != 0 {
-				return s.investigationTransitionErrorWithProbe(ctx, base, base.Supervision, nil, staleChecked, staleGone)
-			}
-			return nil
-		},
-		func(base Todo) (db.TodoRow, *db.TodoSupervisionRow, []db.TodoDecisionRow, json.RawMessage, []db.TodoSupervisionRow, error) {
-			decisions, err := listTodoDecisions(ctx, s, id)
-			if err != nil {
-				return db.TodoRow{}, nil, nil, nil, nil, err
-			}
-			ask, askOK := s.accept.Ask(id)
-			askRaw, err := lifecycleapi.MarshalOptionalJSON(ask, askOK)
-			if err != nil {
-				return db.TodoRow{}, nil, nil, nil, nil, err
-			}
-			var childSup *db.TodoSupervisionRow
-			if base.Supervision != nil {
-				r := base.Supervision.Row(id)
-				childSup = &r
-			}
-			sources, ok := followUpSourceRows(s, id)
-			if !ok {
-				return db.TodoRow{}, nil, nil, nil, nil, db.ErrTodoSupervisionChanged
-			}
-			return todoRowOf(base), childSup, decisions, askRaw, sources, nil
-		},
-		func(cur Todo, row *db.TodoRow, updatedSources []db.TodoSupervisionRow, finalReason string, now time.Time, unlockSup, unlockWrite func()) (Todo, error) {
-			mutatedIDs := make([]string, 0, len(updatedSources))
-			s.todos.mu.Lock()
-			for _, srcRow := range updatedSources {
-				if parent := s.todos.todos[srcRow.TodoID]; parent != nil {
-					next := todobook.SupervisionFromRow(srcRow)
-					// The audit projection predates the private assignment identity.
-					if prior := parent.Supervision; prior != nil && prior.Supervisor == next.Supervisor && prior.SupervisorSource == next.SupervisorSource {
-						next.TransferID = prior.TransferID
-					}
-					if s.todos.history.Cold(srcRow.TodoID) {
-						s.todos.history.SetHandoff(srcRow.TodoID, next.HandoffOnly())
-					} else {
-						if parent.Supervision != nil {
-							next.Progress = todobook.OwnCopy(parent.Supervision.Progress)
-						}
-						parent.Supervision = next
-						parent.ResetReopenedUserCheck(time.Time{})
-					}
-					mutatedIDs = append(mutatedIDs, srcRow.TodoID)
-				}
-			}
-			if remove {
-				goneSnap := evictDeletedTodoLocked(s, id)
-				s.todos.unlockMutated(mutatedIDs...)
-				unlockSup()
-				s.deleteRolePipeline(ctx, id)
-				unlockWrite()
-				afterDeletedTodo(ctx, s, goneSnap, id, true)
-				afterTodoRemoved(ctx, s, cur)
-				return cur, nil
-			}
-			s.todos.unlockMutated(mutatedIDs...)
-			wasOpen := false
-			out, doneKeys, applied := s.setTodoRow(id, *row, func(live *Todo) bool { wasOpen = live.DoneAt == nil; return true })
-			unlockSup()
-			unlockWrite()
-			s.todosChanged(ctx)
-			finishCancelledTodo(ctx, s, cur, out, *row, finalReason, doneKeys, applied, wasOpen, now)
-			return out, nil
-		},
-	)
+func recoverOwnerCancelTodo(ctx context.Context, s *Service, id, reason string, expectedVersion *int64, decisionID string, remove, checkManualClose bool) (todobook.Todo, error) {
+	h := &ownerCancelRecoveryHost{ctx: ctx, s: s, id: id, remove: remove}
+	return s.book().RecoverOwnerCancel(ctx, todobook.NewOwnerCancelRequest(todobook.WithOwnerCancelRequestID(id), todobook.WithOwnerCancelRequestReason(reason), todobook.WithOwnerCancelRequestExpectedVersion(expectedVersion), todobook.WithOwnerCancelRequestDecisionID(decisionID), todobook.WithOwnerCancelRequestAskPrefix(askDecisionPrefix), todobook.WithOwnerCancelRequestTimeLayout(timeKeyLayout), todobook.WithOwnerCancelRequestRemove(remove), todobook.WithOwnerCancelRequestCheckManualClose(checkManualClose), todobook.WithOwnerCancelRequestStore(s.store()), todobook.WithOwnerCancelRequestHasDB(s.todoDB() != nil)),
+		h)
+}
+
+// ownerCancelRecoveryHost keeps the root's acceptance, investigation and notification facts out of the book's lock.
+type ownerCancelRecoveryHost struct {
+	ctx          context.Context
+	s            *Service
+	id           string
+	remove       bool
+	staleChecked []todobook.TodoAgent
+	staleGone    bool
+}
+
+func (h *ownerCancelRecoveryHost) PrepareOutsideCancel(ctx context.Context, id string, remove bool) (todobook.Todo, func(), func(context.Context) error, func(context.Context), func(context.Context), error) {
+	s := h.s
+	if err := cmp.Or(s.ensureTodosLoaded(ctx), s.book().Warm(ctx, id)); err != nil {
+		return todobook.Todo{}, nil, nil, nil, nil, err
+	}
+	cur, rel, com, rb, not, err := prepareOutsideCancel(ctx, s, id, remove)
+	if err == nil && remove {
+		h.staleChecked, h.staleGone = s.probeConfirmedStaleWorkers(ctx, cur)
+	}
+	return cur, rel, com, rb, not, err
+}
+
+func (h *ownerCancelRecoveryHost) EvalManualClose(base todobook.Todo) (string, bool, error) {
+	return evalManualClose(h.ctx, h.s, h.id, base, false)
+}
+
+func (h *ownerCancelRecoveryHost) CheckOutward(base todobook.Todo) error {
+	s := h.s
+	if err := s.investigationParentDeleteError(h.ctx, base); err != nil {
+		return err
+	}
+	if base.Supervision != nil && base.Supervision.Investigation != nil && base.Supervision.Investigation.Version != 0 {
+		return s.investigationTransitionErrorWithProbe(h.ctx, base, base.Supervision, nil, h.staleChecked, h.staleGone)
+	}
+	return nil
+}
+
+func (h *ownerCancelRecoveryHost) LoadCancelRows(base todobook.Todo) (db.TodoRow, *db.TodoSupervisionRow, []db.TodoDecisionRow, json.RawMessage, []db.TodoSupervisionRow, error) {
+	ctx, s, id := h.ctx, h.s, h.id
+	decisions, err := listTodoDecisions(ctx, s, id)
+	if err != nil {
+		return db.TodoRow{}, nil, nil, nil, nil, err
+	}
+	ask, askOK := s.accept.Ask(id)
+	askRaw, err := lifecycleapi.MarshalOptionalJSON(ask, askOK)
+	if err != nil {
+		return db.TodoRow{}, nil, nil, nil, nil, err
+	}
+	var childSup *db.TodoSupervisionRow
+	if base.Supervision != nil {
+		r := base.Supervision.Row(id)
+		childSup = &r
+	}
+	sources, ok := followUpSourceRows(s, id)
+	if !ok {
+		return db.TodoRow{}, nil, nil, nil, nil, db.ErrTodoSupervisionChanged
+	}
+	return todobook.RowFromTodo(base), childSup, decisions, askRaw, sources, nil
+}
+
+func (h *ownerCancelRecoveryHost) DeleteRolePipeline(ctx context.Context, id string) {
+	h.s.deleteRolePipeline(ctx, id)
+}
+
+func (h *ownerCancelRecoveryHost) AfterCancel(ctx context.Context, cur todobook.Todo, row *db.TodoRow, reason string, now time.Time, published todobook.OwnerCancelPublishResult, remove bool) todobook.Todo {
+	s, id := h.s, h.id
+	if remove {
+		afterDeletedTodo(ctx, s, published.Gone(), id, true)
+		afterTodoRemoved(ctx, s, cur)
+		return cur
+	}
+	effects, out := published.Row(), todobook.Todo{}
+	if published.Applied() {
+		out = formatOwnedTodo(effects.Out())
+		effects.SetOut(out)
+		s.runTodoRowEffects(effects)
+	}
+	s.todosChanged(ctx)
+	finishCancelledTodo(ctx, s, cur, out, *row, reason, effects.DoneKeys(), published.Applied(), published.Applied() && effects.Before().DoneAt == nil, now)
+	return out
 }

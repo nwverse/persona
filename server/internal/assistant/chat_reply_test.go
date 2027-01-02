@@ -19,7 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -64,15 +64,15 @@ func replyConv(id string) proto.Session {
 
 // wrote records a message conversation session of machine wrote into chat feed as the user at at, through the node's
 // gate (extmgr RecordNodeSent).
-func (h *chatReplyHarness) wrote(t *testing.T, machine, session, feed string, at time.Time) *db.SentAsUser {
+func (h *chatReplyHarness) wrote(t *testing.T, machine, session, feed string, at time.Time) *connectorwire.SentAsUser {
 	t.Helper()
 	path := "/conversations/" + feed + "/messages"
-	return h.add(db.SentAsUser{At: at, Connector: connector.Lark, Action: "POST " + path,
+	return h.add(connectorwire.SentAsUser{At: at, Connector: connector.Lark, Action: "POST " + path,
 		Target: replyJSON(t, map[string]string{"method": "POST", "path": path, "command": "ol", "conversation": feed}),
 		Origin: replyJSON(t, map[string]string{"machine_id": machine, "session_id": session})})
 }
 
-func (h *chatReplyHarness) add(r db.SentAsUser) *db.SentAsUser {
+func (h *chatReplyHarness) add(r connectorwire.SentAsUser) *connectorwire.SentAsUser {
 	h.st.mu.Lock()
 	defer h.st.mu.Unlock()
 	r.ID = int64(len(h.st.rows) + 1)
@@ -171,7 +171,7 @@ func TestChatReplyOnlyWhereAndWhenItWrote(t *testing.T) {
 			}},
 		{name: "a connector's send that names the chat", told: true,
 			setup: func(t *testing.T, h *chatReplyHarness) {
-				h.add(db.SentAsUser{At: now.Add(-time.Hour), Connector: connector.Lark, Action: "send",
+				h.add(connectorwire.SentAsUser{At: now.Add(-time.Hour), Connector: connector.Lark, Action: "send",
 					Target: replyJSON(t, map[string]string{"chat": replyChat}),
 					Origin: replyJSON(t, map[string]string{"machine_id": "server", "session_id": "conv-a"})})
 			}},
@@ -199,7 +199,7 @@ func TestChatReplyOnlyWhereAndWhenItWrote(t *testing.T) {
 		{name: "a reaction, not a message",
 			setup: func(t *testing.T, h *chatReplyHarness) {
 				path := "/conversations/" + replyChat + "/messages/m0/reactions"
-				h.add(db.SentAsUser{At: now.Add(-time.Hour), Connector: connector.Lark, Action: "POST " + path,
+				h.add(connectorwire.SentAsUser{At: now.Add(-time.Hour), Connector: connector.Lark, Action: "POST " + path,
 					Target: replyJSON(t, map[string]string{"method": "POST", "path": path, "conversation": replyChat, "message": "m0"}),
 					Origin: replyJSON(t, map[string]string{"machine_id": "server", "session_id": "conv-a"})})
 			}},
@@ -710,7 +710,7 @@ func TestChatReplyAutoStopOnOwnerTakeover(t *testing.T) {
 		h.wrote(t, "server", "conv-b", replyChat, sendAt.Add(2*time.Minute)).MessageRef = "m-asst-b"
 		// Assistant reply via /messages/<id>/replies (MessageRef empty).
 		replyActionPath := "/messages/m-peer-0/replies"
-		h.add(db.SentAsUser{
+		h.add(connectorwire.SentAsUser{
 			At:        sendAt.Add(3 * time.Minute),
 			Connector: connector.Lark,
 			Action:    "POST " + replyActionPath,
@@ -855,7 +855,7 @@ func TestChatReplyAutoStopOnOwnerTakeover(t *testing.T) {
 		sendAt := now.Add(-time.Hour)
 		h.wrote(t, "server", "conv-a", replyChat, sendAt).MessageRef = "m-asst"
 		replyActionPath := "/messages/m-peer-0/replies"
-		h.add(db.SentAsUser{
+		h.add(connectorwire.SentAsUser{
 			At:        sendAt.Add(10 * time.Second),
 			Connector: connector.Lark,
 			Action:    "POST " + replyActionPath,
@@ -864,7 +864,7 @@ func TestChatReplyAutoStopOnOwnerTakeover(t *testing.T) {
 			Origin:    replyJSON(t, map[string]string{"machine_id": "server", "session_id": "conv-a"}),
 		})
 		// Non-Lark ledger row sharing same text must not exclude Lark owner messages.
-		h.add(db.SentAsUser{
+		h.add(connectorwire.SentAsUser{
 			At:        sendAt.Add(30 * time.Second),
 			Connector: "mail",
 			Action:    "mail_send",

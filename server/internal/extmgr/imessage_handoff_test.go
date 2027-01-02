@@ -42,6 +42,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector/conformance/imessagetest"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
@@ -54,7 +55,7 @@ import (
 // fallback see it, as in production).
 func imessageCutoverHub(t *testing.T, managerMachine string) (*Manager, string) {
 	t.Helper()
-	h := newTestManager(t)
+	h := legacyIMessageManager(t)
 	h.store = &marketTestStore{extensionStore: newExtensionStore()}
 	if managerMachine != "" {
 		h.cfg.IMessage = &imessagewire.Config{Machine: managerMachine}
@@ -138,6 +139,17 @@ func stageOfficialIMessageMarket(t *testing.T, h *Manager, phone, dir string) st
 	return markets[0]["id"].(string)
 }
 
+// Turning off Hand to Persona releases the connector's process asynchronously.
+// The RPC session can already be gone while the host still reports "running".
+func waitIMessageReaderStopped(t *testing.T, h *Manager) {
+	t.Helper()
+	reader := h.extensions.get(imessagewire.ID).proc
+	waitLong(t, "the old Messages reader to stop", func() bool {
+		state, _ := reader.Status()
+		return state == host.StateStopped
+	})
+}
+
 // handoffIMessage confirms the catalog preview as the built-in imessage's upgrade and waits for the operation to settle.
 func handoffIMessage(t *testing.T, h *Manager, phone, mid string) {
 	t.Helper()
@@ -214,11 +226,14 @@ func imessageOneConnectorIs(h *Manager, installed bool) bool {
 // connector; it returns the built-in row's record as it was just before the upgrade.
 func handoffIMessageToOfficial(t *testing.T, ai bool) (*Manager, string, extension.Record) {
 	t.Helper()
-	needsIMessageModule(t)
 	h, phone := imessageCutoverHub(t, "")
 	setUpBuiltinIMessageRow(t, h, []string{"mac"}, true)
+	waitConnectorOK(t, h, imessagewire.ID)
 	if code, out := imessagePutAI(t, h, ai); code != 200 {
 		t.Fatalf("set Hand to Persona %v: %d %+v", ai, code, out)
+	}
+	if !ai {
+		waitIMessageReaderStopped(t, h)
 	}
 	before := h.extensions.reg.SnapshotExact(imessageExtensionID).Record
 	mid := stageOfficialIMessageMarket(t, h, phone, imessagePackageDir(t, imessageTestVersion))
@@ -231,7 +246,6 @@ func handoffIMessageToOfficial(t *testing.T, ai bool) (*Manager, string, extensi
 
 // (a) The built-in Messages extension hands off to the official package through the real catalog preview/upgrade.
 func TestIMessageBuiltinMarketHandoff(t *testing.T) {
-	needsIMessageModule(t)
 	ctx := context.Background()
 	h, phone := imessageCutoverHub(t, "")
 	reg := h.extensions.reg
@@ -242,10 +256,12 @@ func TestIMessageBuiltinMarketHandoff(t *testing.T) {
 	if !imessageOneConnectorIs(h, false) {
 		t.Fatal("the configured built-in row must register the built-in connector as the one imessage connector")
 	}
+	waitConnectorOK(t, h, imessagewire.ID)
 	// Hand to Persona is off before the hand-off; the stored truth must survive the row swap.
 	if code, out := imessagePutAI(t, h, false); code != 200 {
 		t.Fatalf("PUT imessage settings ai=false: %d %+v", code, out)
 	}
+	waitIMessageReaderStopped(t, h)
 	var aiBefore bool
 	if ok, err := h.store.Setting(ctx, imessageAIKey, &aiBefore); err != nil || !ok || aiBefore {
 		t.Fatalf("imessage.ai before the hand-off: ok=%v err=%v value=%v", ok, err, aiBefore)
@@ -376,7 +392,6 @@ func TestIMessageHandoffShape(t *testing.T) {
 // (b) Through the real offer decision, the good staged package is upgradable and each malformed parsed manifest is
 // rejected even though it comes from the official market.
 func TestIMessageHandoffShapeGateDecision(t *testing.T) {
-	needsIMessageModule(t)
 	h, phone := imessageCutoverHub(t, "")
 	setUpBuiltinIMessageRow(t, h, []string{"mac"}, true)
 	mid := stageOfficialIMessageMarket(t, h, phone, imessagePackageDir(t, imessageTestVersion))
@@ -416,7 +431,6 @@ func TestIMessageHandoffShapeGateDecision(t *testing.T) {
 // (c) While the built-in reads manager.json's imessage.machine and its own row has no picked Mac (the migration could
 // not move that name), the official package is not offered: it has no manager.json fallback to carry the Mac from.
 func TestIMessageHandoffNotOfferedWithManagerJSONMachine(t *testing.T) {
-	needsIMessageModule(t)
 	h, phone := imessageCutoverHub(t, "legacy-living-room-mac")
 	old := h.extensions.reg.SnapshotExact(imessageExtensionID)
 	if old == nil || old.Record.Source != extension.SourceBuiltin {
@@ -506,7 +520,6 @@ func mustIMessageMachinesJSON(t *testing.T, machines ...string) json.RawMessage 
 // revive that reader even before the migration marker is written. With no legacy reader left to preserve, the
 // hand-off decision no longer withholds the package.
 func TestIMessageExplicitOffDoesNotKeepLegacyReaderForHandoff(t *testing.T) {
-	needsIMessageModule(t)
 	const managerMachine = "legacy-manager-mac"
 	h, phone := imessageCutoverHub(t, managerMachine)
 	ctx := context.Background()
@@ -676,7 +689,7 @@ func TestIMessageSameSourcePostgres(t *testing.T) {
 			if err := store.PutExtension(ctx, before); err != nil {
 				t.Fatal(err)
 			}
-			subs := subscriptions.NewDBStore(store)
+			subs := subscriptions.NewDBStoreOf(store)
 			sub := subscriptions.Subscription{ID: "messages", Connector: before.ID, Source: "read", ToKB: true, Revision: 1,
 				CreatedAt: before.InstalledAt, UpdatedAt: before.UpdatedAt}
 			if err := subs.CreateSubscription(ctx, sub); err != nil {
@@ -1192,8 +1205,7 @@ func TestIMessageReaderMatrix(t *testing.T) {
 				h, mac, _ = imessageAIHoldHub(t, imessageHistoryAnswer)
 				waitConnectorOK(t, h, id)
 			} else {
-				needsIMessageModule(t)
-				h, _ = imessageMarketHub(t)
+				h = legacyIMessageMarketHub(t)
 				mac, _ = imessageNodeWithProgram(t, h, mode == "builtin", imessageHistoryAnswer)
 				if mode == "legacy" {
 					// A Mac still served from manager.json before the one-time migration.
@@ -1377,11 +1389,10 @@ func (s *imessageMigrationFaultStore) Setting(ctx context.Context, key string, o
 	return s.marketTestStore.Setting(ctx, key, out)
 }
 
-// imessageMigrationHub is a manager with the built-in Messages row the migration works on, so its tests need the module.
+// imessageMigrationHub is a manager with the built-in Messages row that the migration works on.
 func imessageMigrationHub(t *testing.T) (*Manager, *imessageMigrationFaultStore) {
 	t.Helper()
-	needsIMessageModule(t)
-	h := newTestManager(t)
+	h := legacyIMessageManager(t)
 	store := &imessageMigrationFaultStore{marketTestStore: &marketTestStore{extensionStore: newExtensionStore()}}
 	h.store = store
 	_, _ = imessageNode(t, h, imessageConnectorAnswer)
@@ -1457,7 +1468,7 @@ func TestIMessageMigrationLeavesUninstallStopShellUntouched(t *testing.T) {
 		}
 	}
 	assertStopped(t, h.imessageRow())
-	h2 := newTestManager(t)
+	h2 := legacyIMessageManager(t)
 	h2.store, h2.cfg.IMessage = store, &imessagewire.Config{Machine: "mac"}
 	_, _ = imessageNode(t, h2, imessageConnectorAnswer)
 	startTestExtensions(t, h2)
@@ -1822,7 +1833,7 @@ func TestIMessageMigrationCommittedRowSurvivesRestart(t *testing.T) {
 	store.failSetting = ""
 	store.mu.Unlock()
 
-	h2 := newTestManager(t)
+	h2 := legacyIMessageManager(t)
 	h2.store = store
 	h2.cfg.IMessage = &imessagewire.Config{Machine: "mac"}
 	_, _ = imessageNode(t, h2, imessageConnectorAnswer)

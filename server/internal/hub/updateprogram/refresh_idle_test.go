@@ -85,11 +85,11 @@ func TestVerifyRefreshIdleAsksOnlyWhatTheReplacementCuts(t *testing.T) {
 				Owner:        func(string) string { return "assistant" },
 				Source: func(id string) IdleSource {
 					m := find(id)
-					return NewIdleSource(peer, connected, m.Info, "assistant", id, m.Sessions, nil, !m.Offline, true)
+					return NewIdleSource(peer, connected, "assistant", m, nil, !m.Offline, true, false)
 				},
 				Activity: find,
 				Fleet: func() BusyFleet {
-					return BusyFleet{Machines: append([]MachineActivity(nil), c.computers...), LocalSlot: true}
+					return BusyFleet{Machines: append([]MachineActivity(nil), c.computers...)}
 				},
 			}
 			for _, reserve := range []bool{false, true} {
@@ -109,5 +109,84 @@ func TestVerifyRefreshIdleAsksOnlyWhatTheReplacementCuts(t *testing.T) {
 				t.Errorf("the last question kept new work away %d times, want once", reserved)
 			}
 		})
+	}
+}
+
+// The Hub update switch, a controlled migration and the front-process
+// refresh treat resident sessions differently. The update switch carries a
+// deadline and exempts hosted nodes; migration passes zero and still requires
+// proof; refresh filters by restartCuts and names the computer it cuts.
+func TestSwitchMigrationAndRefreshModes(t *testing.T) {
+	working := []proto.Session{{SessionID: "s", Status: proto.StatusWorking, Assistant: true}}
+	computer := func(id string, caps []string) MachineActivity {
+		return MachineActivity{ID: id, Info: proto.NodeInfo{MachineUID: id, Protocol: nodeproto.Version, Capabilities: append([]string{nodeproto.NativeIdle}, caps...)}, Sessions: working}
+	}
+	resident := computer("box", []string{nodeproto.NodeResume})
+	cut := computer("studio", nil)
+	connected := time.Now()
+	peer := &switchProbePeer{check: func(map[string]string) map[string]any {
+		return map[string]any{"proof": "quiet"}
+	}}
+	source := func(m MachineActivity, hubSwitch bool) IdleSource {
+		return NewIdleSource(peer, connected, "assistant", m, nil, !m.Offline, true, hubSwitch)
+	}
+
+	// Ordinary update: the resident node's hosted session needs no proof.
+	if src := source(resident, true); src.refusal != "" {
+		t.Fatalf("update hosted source refused: %q", src.refusal)
+	}
+	// Migration (zero deadline / no hosted exemption) must still ask.
+	if src := source(resident, false); src.refusal != "session_busy_or_unknown" {
+		t.Fatalf("migration source refusal=%q, want session_busy_or_unknown", src.refusal)
+	}
+	// The front-process refresh keeps only the computer it cuts and names it.
+	fleet := IdleFleet[string]{
+		Machines:     func() []string { return []string{"box", "studio"} },
+		MissingEntry: func() (string, bool) { return "", false },
+		DevicesOwner: func() string { return "assistant" },
+		DevicesUp:    func() bool { return true },
+		BuiltinUp:    func() bool { return true },
+		Owner:        func(string) string { return "assistant" },
+		Activity: func(id string) MachineActivity {
+			if id == "box" {
+				return resident
+			}
+			return cut
+		},
+		Source: func(id string) IdleSource {
+			if id == "box" {
+				return source(resident, false)
+			}
+			return source(cut, false)
+		},
+		Fleet: func() BusyFleet {
+			return BusyFleet{Machines: []MachineActivity{resident, cut}}
+		},
+	}
+	err := VerifyRefreshIdle(fleet, true)
+	device, reason, ok := IdleRefusalParts(err)
+	if !ok || device != "studio" || reason != BusyConversationTurn {
+		t.Fatalf("refresh err=%v (%q,%q), want studio/%s", err, device, reason, BusyConversationTurn)
+	}
+}
+
+// An empty first entry in the missing-machine scan keeps the empty device id
+// in the refusal, even when later entries are missing too.
+func TestVerifyIdleMissingEntryKeepsEmptyID(t *testing.T) {
+	fleet := IdleFleet[string]{
+		Machines:     func() []string { return []string{"present"} },
+		MissingEntry: func() (string, bool) { return "", true },
+		DevicesOwner: func() string { return "assistant" },
+		BuiltinUp:    func() bool { return true },
+		Owner:        func(string) string { return "assistant" },
+		Source: func(string) IdleSource {
+			return IdleSource{device: "present", peer: &switchProbePeer{}, uid: "present"}
+		},
+		Fleet: func() BusyFleet { return BusyFleet{} },
+	}
+	device, reason, ok := IdleRefusalParts(VerifyIdleOf(time.Time{}, fleet, func(string) bool { return true }, true))
+	if !ok || device != "" || reason != "missing_from_device_roster" {
+		t.Fatalf("refusal=%v ok=%v device=%q reason=%q, want empty device and %q",
+			device, ok, device, reason, "missing_from_device_roster")
 	}
 }

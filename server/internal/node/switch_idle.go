@@ -21,14 +21,9 @@ func (n *Node) switchSourcesQuiet() bool {
 	default:
 		return false
 	}
-	n.starts.mu.Lock()
-	for _, r := range n.starts.m {
-		if r.ended.IsZero() {
-			n.starts.mu.Unlock()
-			return false
-		}
+	if n.sessionLaunch.Busy() {
+		return false
 	}
-	n.starts.mu.Unlock()
 	_, starting := n.panes.View().Counts()
 	return starting == 0 && n.runtimes.SwitchPeers() != nil
 }

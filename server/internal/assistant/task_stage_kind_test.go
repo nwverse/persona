@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -84,7 +85,7 @@ func TestTaskStageKindKeepsReadonly(t *testing.T) {
 	if brief, ok := s.tbriefs.OfTodo(s, todo.ID); !ok || brief.WorkModeNow != assistantwire.WorkModeResearch {
 		t.Fatalf("read-only brief = %+v, want research", brief)
 	}
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool {
 		v.DoneWhen = []string{"Fix the crash and open a PR"}
 		return true
 	}); err != nil {
