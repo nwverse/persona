@@ -69,6 +69,13 @@ const press = async (el: HTMLElement) => {
 };
 const menuItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')]
   .find((el) => el.textContent?.includes(label));
+// Resolving the held chunk only releases the mock factory: the real chunk module still has to finish its dynamic
+// import and Suspense has to redraw. Settle that inside act with an explicit timeout (the default 1s races loaded CI).
+const menuReady = (label: string) => vi.waitFor(async () => {
+  await act(async () => { await vi.dynamicImportSettled(); });
+  await flush();
+  expect(menuItem(label)).toBeDefined();
+}, { timeout: 5000 });
 
 beforeEach(() => {
   localStorage.clear();
@@ -112,7 +119,7 @@ describe("the deferred conversation-row menu chunk", () => {
       rowMenuChunk.resolve();
     }
 
-    await vi.waitFor(() => expect(menuItem(t("conversation-menu.rename"))).toBeDefined());
+    await menuReady(t("conversation-menu.rename"));
     for (const label of ["rename", "archive", "copy_id", "end"]) {
       expect(menuItem(t(`conversation-menu.${label}`)), label).toBeDefined();
     }
@@ -123,7 +130,7 @@ describe("the deferred conversation-row menu chunk", () => {
     expect(document.activeElement).toBe(button);
 
     await press(button!);
-    await vi.waitFor(() => expect(menuItem(t("conversation-menu.end"))).toBeDefined());
+    await menuReady(t("conversation-menu.end"));
     act(() => menuItem(t("conversation-menu.end"))!.click());
     await flush();
     expect(menuItem(t("conversation-menu.end_confirm"))).toBeDefined();
