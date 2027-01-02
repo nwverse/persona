@@ -438,8 +438,8 @@ func (p channelPorts) AskInChannel(ctx context.Context, id string, ix proto.Inte
 	p.s.channels().Ask(ctx, p, id, ix)
 }
 func (p channelPorts) Logf(format string, args ...any) { p.s.logf(format, args...) }
-func (p channelPorts) PrefTarget(ctx context.Context, id string, m channel.Message, followReply bool) (channel.Target, bool) {
-	return p.s.channels().MessageTarget(ctx, id, m, followReply)
+func (p channelPorts) PrefTarget(ctx context.Context, id string, v channel.View, m channel.Message, followReply bool) (channel.Target, bool, error) {
+	return p.s.channels().MessageTarget(ctx, id, v, m, followReply)
 }
 func (p channelPorts) NewTarget(ctx context.Context, id string, m channel.Message) (channelpace.Target, error) {
 	rt, err := p.s.newChannelTarget(ctx, id, m)

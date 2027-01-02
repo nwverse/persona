@@ -28,15 +28,6 @@ func (d *aliasDevices) Follow(_ context.Context, machine, session string, _ bool
 	return nil
 }
 
-type aliasHost struct {
-	fakeHost
-	conv *db.LogicalConversation
-}
-
-func (h aliasHost) LogicalConversation(context.Context, ports.LogicalConversationStore, string, string) (*db.LogicalConversation, error) {
-	return h.conv, nil
-}
-
 type deviceServices struct {
 	DeviceServices
 	devices ports.Devices
@@ -51,7 +42,7 @@ func TestAliasFollowsAndLinksTheSameRoot(t *testing.T) {
 			{Ordinal: 1, ID: "one", State: "active", MachineID: "current", SessionID: "active"}}}
 		base.SetStore(&readStore{MemStore: base.MemStore(), inputStore: inputStore{conv: conv}})
 		raw := &aliasDevices{}
-		s := New(aliasHost{fakeHost{base}, conv}, WithDeviceServices(deviceServices{devices: raw}))
+		s := New(fakeHost{base}, WithDeviceServices(deviceServices{devices: raw}))
 		d := NewLogicalDevices(raw, s)
 		for _, machine := range []string{"former", "current"} {
 			raw.followed = nil

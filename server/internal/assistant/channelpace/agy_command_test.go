@@ -34,6 +34,7 @@ type agyCommandBook struct {
 	threadCwd  string
 
 	bindingStale bool
+	prefErr      error
 }
 
 func (b *agyCommandBook) ThreadBinding(Binding) (string, string, bool) {
@@ -54,11 +55,14 @@ func (b *agyCommandBook) BotLang(context.Context) i18n.Lang { return i18n.En }
 func (b *agyCommandBook) PluginView(context.Context, string) (channel.View, bool, error) {
 	return b.view, true, nil
 }
-func (b *agyCommandBook) PrefTarget(_ context.Context, _ string, m channel.Message, followReply bool) (channel.Target, bool) {
-	if followReply && b.replyFound && m.ReplyTo != "" {
-		return channel.Target{Kind: channel.TargetConversation, MachineID: b.replyMach, SessionID: b.replySess}, true
+func (b *agyCommandBook) PrefTarget(_ context.Context, _ string, _ channel.View, m channel.Message, followReply bool) (channel.Target, bool, error) {
+	if followReply && m.ReplyTo != "" && b.prefErr != nil {
+		return channel.Target{}, false, b.prefErr
 	}
-	return channel.Target{}, false
+	if followReply && b.replyFound && m.ReplyTo != "" {
+		return channel.Target{Kind: channel.TargetConversation, MachineID: b.replyMach, SessionID: b.replySess}, true, nil
+	}
+	return channel.Target{}, false, nil
 }
 func (b *agyCommandBook) MainTarget(context.Context) (Target, error) { return b.main, nil }
 func (b *agyCommandBook) StartRun(_ Binding, r *channel.Run)         { b.runs = append(b.runs, r) }
@@ -471,5 +475,74 @@ func TestReplyTargetAbortsOnStaleBinding(t *testing.T) {
 	}
 	if !errors.Is(err, botcard.ErrCommandAborted) || !errors.Is(err, ErrAdmissionChanged) {
 		t.Fatalf("err=%v, want ErrCommandAborted wrapping ErrAdmissionChanged", err)
+	}
+}
+
+func TestReplyRoutePropagatesUnreadState(t *testing.T) {
+	book := &agyCommandBook{
+		view:    channel.View{ID: channel.Feishu, Kind: channel.KindIM},
+		prefErr: ErrStateUnread,
+	}
+	_, found, err := ReplyRoute(t.Context(), book, NewBinding(channel.Feishu, "", 0, 0, 0), book.view,
+		channel.Message{ReplyTo: "om-1"})
+	if !errors.Is(err, ErrStateUnread) || found {
+		t.Fatalf("found=%v err=%v, want ErrStateUnread", found, err)
+	}
+}
+
+func TestReplyTargetUnreadStateAbortsWithRetry(t *testing.T) {
+	book := &agyCommandBook{
+		view:    channel.View{ID: channel.Feishu, Kind: channel.KindIM},
+		prefErr: ErrStateUnread,
+	}
+	m := &pluginMessage{
+		p:       book,
+		binding: NewBinding(channel.Feishu, "", 0, 0, 0),
+		message: channel.Message{ReplyTo: "om-a"},
+		plugin:  func() (channel.View, error) { return book.view, nil },
+	}
+	_, _, found, err := m.ReplyTarget(t.Context())
+	if found || err == nil {
+		t.Fatalf("found=%v err=%v, want abort error", found, err)
+	}
+	if !errors.Is(err, botcard.ErrCommandAborted) || !errors.Is(err, ErrStateUnread) {
+		t.Fatalf("err=%v, want ErrCommandAborted wrapping ErrStateUnread", err)
+	}
+	var retry *Retry
+	if !errors.As(err, &retry) {
+		t.Fatalf("err=%v, want a Retry", err)
+	}
+}
+
+// Unreadable reply state makes /agy retry without a checkpoint, model apply or agent start: it must not fall back to
+// the current route.
+func TestReceiveAgyUnreadReplyStateRetriesWithoutStart(t *testing.T) {
+	data := &agyCommandData{}
+	book := &agyCommandBook{
+		view:    channel.View{ID: channel.Feishu, Kind: channel.KindIM},
+		prefErr: ErrStateUnread,
+	}
+	var replies []string
+	checkpoints := 0
+	hooks := ReceiveHooks{
+		commandReply:      func(text string) { replies = append(replies, text) },
+		commandCheckpoint: func() error { checkpoints++; return nil },
+	}
+	msg := agyTestMessage("/agy fix it", false)
+	msg.ReplyTo = "om-1"
+
+	_, _, err := Receive(t.Context(), book, data, NewBinding(channel.Feishu, "", 0, 0, 0), msg, "", hooks)
+	if err == nil {
+		t.Fatal("expected a retry error for unreadable reply state")
+	}
+	var retry *Retry
+	if !errors.As(err, &retry) {
+		t.Fatalf("err=%v, want a Retry", err)
+	}
+	if checkpoints != 0 || data.applyCalls != 0 || len(data.starts) != 0 {
+		t.Fatalf("checkpoints=%d apply=%d starts=%d, want no launch side effects", checkpoints, data.applyCalls, len(data.starts))
+	}
+	if len(replies) != 0 {
+		t.Fatalf("retry must not answer unavailable: %q", replies)
 	}
 }

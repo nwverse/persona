@@ -114,10 +114,6 @@ func (h *fakeHost) FindAgent(ctx context.Context, machine, id string) (assistant
 	return assistantwire.Device{}, proto.Session{}, errors.New("no such agent")
 }
 
-func (h *fakeHost) DecoratedSession(machine, sid string) (proto.Session, bool) {
-	return h.Session(context.Background(), machine, sid)
-}
-
 func (h *fakeHost) PendingInteractions() []proto.Interaction {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -881,6 +877,126 @@ func TestQueuedLimitContinueWrapsSideConversation(t *testing.T) {
 				"message_source": &proto.MessageSource{Kind: proto.SourceAutoContinue},
 			}},
 		})
+	})
+}
+
+// Missing or nil collaborators (host, queue, outbound gate, launcher scope, nil options) must never panic and must
+// fail closed at every security boundary without touching the node or mutating the switch queue.
+func TestNilCollaboratorsFailClosed(t *testing.T) {
+	ctx := context.Background()
+	singleIn := args(t, map[string]any{"machine": "mac", "session_id": "s1", "launcher": "work", "text": "go on"})
+	batchIn := args(t, map[string]any{"launcher": "work"})
+	previewIn := args(t, map[string]any{"launcher": "work", "preview": true})
+
+	t.Run("nil host", func(t *testing.T) {
+		var q Queue
+		c := New(nil, &q, nil, WithOutboundGate(nil), WithLauncherScope(nil))
+		if got, err := c.AgentSwitch(ctx, "server", "conv1", singleIn); err == nil || got != "" {
+			t.Fatalf("AgentSwitch(nil host) = %q, %v; want fail-closed error", got, err)
+		}
+		if got, err := c.AgentsSwitch(ctx, "server", "conv1", batchIn); err == nil || got != "" {
+			t.Fatalf("AgentsSwitch(nil host) = %q, %v; want fail-closed error", got, err)
+		}
+		if refused, why := c.SwitchPlanForTest(ctx, mac, agent("s1", "sub", proto.StatusIdle), "work"); !refused || why == "" {
+			t.Fatalf("SwitchPlanForTest(nil host) = (%v, %q); want refused", refused, why)
+		}
+		if !c.switchAwaitsOwner(agent("s1", "sub", proto.StatusIdle)) {
+			t.Fatal("switchAwaitsOwner(nil host) must fail closed as true")
+		}
+		if c.limitQuestionOnly(agent("s1", "sub", proto.StatusBlocked)) {
+			t.Fatal("limitQuestionOnly(nil host) must fail closed as false")
+		}
+		c.Listed("mac")
+		c.LoadQueueForTest(ctx)
+		c.SaveQueueForTest(ctx)
+		if got := c.QueueSwitchForTest(ctx, mac, agent("s1", "sub", proto.StatusWorking), "work", "conv1"); got != switchRefused {
+			t.Fatalf("QueueSwitchForTest(nil host) = %q, want %q", got, switchRefused)
+		}
+		if got := c.QueuedLauncher("mac", "s1"); got != "" {
+			t.Fatalf("QueuedLauncher = %q, want empty", got)
+		}
+	})
+
+	t.Run("nil queue", func(t *testing.T) {
+		h := newHost(t)
+		h.SetSessions("mac", agent("s1", "sub", proto.StatusWorking))
+		c := New(h, nil, WithOutboundGate(h), WithLauncherScope(h))
+		c.Listed("mac")
+		c.LoadQueueForTest(ctx)
+		c.SaveQueueForTest(ctx)
+		c.RunQueueForTest(ctx, "mac")
+		if got := c.QueueSwitchForTest(ctx, mac, agent("s1", "sub", proto.StatusWorking), "work", "conv1"); got != switchRefused {
+			t.Fatalf("QueueSwitchForTest(nil queue) = %q, want %q", got, switchRefused)
+		}
+		if got := c.QueuedLauncher("mac", "s1"); got != "" {
+			t.Fatalf("QueuedLauncher(nil queue) = %q, want empty", got)
+		}
+		if calls := h.nodeCalls(); len(calls) != 0 {
+			t.Fatalf("node calls: %+v", calls)
+		}
+	})
+
+	t.Run("nil outbound gate via omitted or explicit nil option", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts func(h *fakeHost) []Option
+		}{
+			{"omitted", func(h *fakeHost) []Option { return []Option{nil, WithLauncherScope(h)} }},
+			{"explicit nil", func(h *fakeHost) []Option { return []Option{WithLauncherScope(h), WithOutboundGate(nil)} }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newHost(t)
+				h.SetSessions("mac", agent("s1", "sub", proto.StatusIdle))
+				var q Queue
+				c := New(h, &q, tc.opts(h)...)
+				if got, err := c.AgentSwitch(ctx, "server", "conv1", singleIn); err == nil || !strings.Contains(err.Error(), "outbound confirmation gate unavailable") || got != "" {
+					t.Fatalf("AgentSwitch = %q, %v; want outbound gate error", got, err)
+				}
+				if got, err := c.AgentsSwitch(ctx, "server", "conv1", batchIn); err == nil || !strings.Contains(err.Error(), "outbound confirmation gate unavailable") || got != "" {
+					t.Fatalf("AgentsSwitch = %q, %v; want outbound gate error", got, err)
+				}
+				if loaded, items, _, _ := q.QueueStateForTest(); loaded || len(items) != 0 || len(h.nodeCalls()) != 0 {
+					t.Fatalf("queued %v %+v, calls %+v", loaded, items, h.nodeCalls())
+				}
+			})
+		}
+	})
+
+	t.Run("nil launcher scope fails closed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			opts func(h *fakeHost) []Option
+		}{
+			{"omitted", func(h *fakeHost) []Option { return []Option{nil, WithOutboundGate(h)} }},
+			{"explicit nil", func(h *fakeHost) []Option { return []Option{WithOutboundGate(h), WithLauncherScope(nil)} }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newHost(t)
+				h.SetSessions("mac", agent("s1", "sub", proto.StatusIdle))
+				var q Queue
+				c := New(h, &q, tc.opts(h)...)
+				if got, err := c.AgentSwitch(ctx, "server", "conv1", singleIn); err == nil || !strings.Contains(err.Error(), "launcher scope checker unavailable") || got != "" {
+					t.Fatalf("AgentSwitch = %q, %v; want launcher scope error", got, err)
+				}
+				if refused, why := c.SwitchPlanForTest(ctx, mac, agent("s1", "sub", proto.StatusIdle), "work"); !refused || !strings.Contains(why, "launcher scope checker unavailable") {
+					t.Fatalf("SwitchPlanForTest = (%v, %q); want launcher scope refusal", refused, why)
+				}
+				got, err := c.AgentsSwitch(ctx, "server", "conv1", previewIn)
+				if err != nil || !strings.Contains(got, "1 refused") || !strings.Contains(got, "launcher scope checker unavailable") {
+					t.Fatalf("AgentsSwitch(preview) = %q, %v; want refused on missing scope checker", got, err)
+				}
+				got, err = c.AgentsSwitch(ctx, "server", "conv1", batchIn)
+				if err != nil || !strings.Contains(got, "Nothing could be moved") || !strings.Contains(got, "launcher scope checker unavailable") {
+					t.Fatalf("AgentsSwitch(batch) = %q, %v; want nothing moved on missing scope checker", got, err)
+				}
+				if len(h.confirms) != 0 || len(h.nodeCalls()) != 0 {
+					t.Fatalf("nil scope checker must fail before confirmation or node call: confirms=%+v calls=%+v", h.confirms, h.nodeCalls())
+				}
+				if loaded, items, _, _ := q.QueueStateForTest(); loaded || len(items) != 0 {
+					t.Fatalf("queued %v %+v", loaded, items)
+				}
+			})
+		}
 	})
 }
 

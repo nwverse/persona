@@ -189,7 +189,7 @@ func BenchmarkTodoChangedFlush(b *testing.B) {
 				ids = append(ids, rows[i].ID)
 			}
 			slices.Sort(ids)
-			s.todoMarksBaseline(s.book().TodoMarks())
+			s.tevents.MarksBaseline(s.book().TodoMarks())
 			round := 0
 			b.ReportAllocs()
 			for b.Loop() {
@@ -197,7 +197,7 @@ func BenchmarkTodoChangedFlush(b *testing.B) {
 				for _, id := range ids[:c.changed] {
 					bookEditRow(s, id, func(t *todobook.Todo) { t.Title = fmt.Sprintf("fix the login crash, round %d", round) })
 				}
-				s.todoChangedFlush()
+				s.tevents.ChangedFlush()
 			}
 		})
 	}

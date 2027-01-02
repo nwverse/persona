@@ -62,7 +62,7 @@ type lateHost struct {
 	devices ports.Devices
 }
 
-func (h *lateHost) PhysicalDevices() ports.Devices { return h.devices }
+func (h *lateHost) DeviceLayer() ports.Devices { return h.devices }
 
 // A rewind to the first message starts the conversation anew with the message that waited, at once. What went, the last words of the
 // stopped turn too, is one branch all the same: the manager's, or, when it never heard the answer, the one the computer lists.
@@ -80,7 +80,8 @@ func TestARewindToTheFirstMessageKeepsWhatWent(t *testing.T) {
 			host := &branchesHost{FakeBase: platformtest.NewBase(t), c: c}
 			went := func() { c.got("the running question", "the one that waits") }
 			late := &readsLate{Devices: c.remote.(managed).d, lost: lost, before: went}
-			_, err := logicalhistory.New(&lateHost{host, late}).Rewind(t.Context(), machine, devicewire.NodeCall{MachineID: machine, Method: assistantwire.DeviceSessionRewind,
+			lhHost := &lateHost{host, late}
+			_, err := logicalhistory.New(lhHost, logicalhistory.WithDeviceServices(lhHost)).Rewind(t.Context(), machine, devicewire.NodeCall{MachineID: machine, Method: assistantwire.DeviceSessionRewind,
 				Params: json.RawMessage(`{"session_id":"` + conversation + `","target_item_id":"u1#0","restore":"conversation","reason":"rewind","stop":true}`)})
 			if (err != nil) != lost {
 				t.Fatal(err)
@@ -94,9 +95,9 @@ func TestARewindToTheFirstMessageKeepsWhatWent(t *testing.T) {
 
 			c.restart() // whoever reads it next knows the store and the files
 			c.until("the new conversation", func() bool { return len(c.lines()) == 2 })
-			lh := logicalhistory.New(host)
+			lh := logicalhistory.New(host, logicalhistory.WithDeviceServices(host))
 			params := json.RawMessage(`{"session_id":"` + conversation + `","limit":80}`)
-			page, err := host.PhysicalDevices().CallNode(t.Context(), machine, assistantwire.DeviceSessionItems, params)
+			page, err := host.DeviceLayer().CallNode(t.Context(), machine, assistantwire.DeviceSessionItems, params)
 			if err != nil {
 				t.Fatal(err)
 			}

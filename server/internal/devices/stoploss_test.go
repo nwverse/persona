@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -274,12 +274,12 @@ func TestStopLossDevicesStateLoadBroadcastAndHeldEnforcement(t *testing.T) {
 	ncDrain := heldSend("mac-n", "s1", "msg-drain", "hello")
 	ncDrain.Hold, ncDrain.Ordered, ncDrain.TimeoutMS, ncDrain.Request = nil, false, 0, ""
 	callDrain, _ := json.Marshal(ncDrain)
-	if _, _, err := st.HoldOperation(context.Background(), db.HeldOperation{
-		Kind:      db.HeldKindMessage,
+	if _, _, err := st.HoldOperation(context.Background(), heldstore.HeldOperation{
+		Kind:      heldstore.HeldKindMessage,
 		MachineID: "mac-n",
 		SessionID: "s1",
 		OpID:      "msg-drain",
-		State:     db.HeldWaiting,
+		State:     heldstore.HeldWaiting,
 		Call:      callDrain,
 		SentAt:    time.Now().UTC(),
 		HeldAt:    time.Now().UTC(),
@@ -294,7 +294,7 @@ func TestStopLossDevicesStateLoadBroadcastAndHeldEnforcement(t *testing.T) {
 	heldIdle(t, d)
 
 	rows := st.all()
-	if len(rows) != 1 || rows[0].State != db.HeldWaiting {
+	if len(rows) != 1 || rows[0].State != heldstore.HeldWaiting {
 		t.Fatalf("under drain, held message must stay waiting: %+v", rows)
 	}
 	syncMu.Lock()
@@ -319,12 +319,12 @@ func TestStopLossDevicesStateLoadBroadcastAndHeldEnforcement(t *testing.T) {
 
 	// Under cancel, waiting held messages are settled as HeldFailed/HeldRefused.
 	callCancel, _ := json.Marshal(heldSend("mac-n", "s1", "msg-cancel", "do not run"))
-	if _, _, err := st.HoldOperation(context.Background(), db.HeldOperation{
-		Kind:      db.HeldKindMessage,
+	if _, _, err := st.HoldOperation(context.Background(), heldstore.HeldOperation{
+		Kind:      heldstore.HeldKindMessage,
 		MachineID: "mac-n",
 		SessionID: "s1",
 		OpID:      "msg-cancel",
-		State:     db.HeldWaiting,
+		State:     heldstore.HeldWaiting,
 		Call:      callCancel,
 		SentAt:    time.Now().UTC(),
 		HeldAt:    time.Now().UTC(),
@@ -344,13 +344,13 @@ func TestStopLossDevicesStateLoadBroadcastAndHeldEnforcement(t *testing.T) {
 	if n := d.CancelHeldForStopLoss(context.Background()); n != 1 {
 		t.Fatalf("CancelHeldForStopLoss = %d, want 1", n)
 	}
-	var cancelledRow db.HeldOperation
+	var cancelledRow heldstore.HeldOperation
 	for _, r := range st.all() {
 		if r.OpID == "msg-cancel" {
 			cancelledRow = r
 		}
 	}
-	if cancelledRow.State != db.HeldFailed || cancelledRow.Failure != db.HeldRefused || cancelledRow.Error != "emergency stop" {
+	if cancelledRow.State != heldstore.HeldFailed || cancelledRow.Failure != heldstore.HeldRefused || cancelledRow.Error != "emergency stop" {
 		t.Fatalf("cancelled held row mismatch: %+v", cancelledRow)
 	}
 }

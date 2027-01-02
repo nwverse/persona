@@ -69,15 +69,19 @@ func (s Settings) TargetOverride(v channel.View, overrides map[string]*channel.T
 // channel used for the first time gets the usual features. When followReply is set (the /agy reply-target path) and m
 // quotes a delivered bot message or anchor, that conversation wins; the caller validates its machine/session and
 // fails closed if it is gone. Ordinary routing leaves followReply false and is unchanged.
-func (b *Book) MessageTarget(ctx context.Context, id string, m channel.Message, followReply bool) (channel.Target, bool) {
+func (b *Book) MessageTarget(ctx context.Context, id string, v channel.View, m channel.Message, followReply bool) (channel.Target, bool, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if followReply && m.ReplyTo != "" {
 		b.loadStateLocked(ctx)
-		if b.stLoaded {
-			if machine, session, ok := b.replyTargetLocked(id, m.ChatID, m.ReplyTo); ok {
-				return channel.Target{Kind: channel.TargetConversation, MachineID: machine, SessionID: session}, true
-			}
+		if !b.stLoaded {
+			// The quoted reply cannot be resolved while durable state is unreadable: do not fall back to the
+			// configured current target, which could start /agy in the wrong conversation.
+			return channel.Target{}, false, channelpace.ErrStateUnread
+		}
+		private := channel.PrivateReply(m.PluginRunExt(v))
+		if machine, session, ok := b.replyTargetLocked(id, m.ChatID, m.ReplyTo, private); ok {
+			return channel.Target{Kind: channel.TargetConversation, MachineID: machine, SessionID: session}, true, nil
 		}
 	}
 	b.loadPrefsLocked(ctx)
@@ -90,9 +94,9 @@ func (b *Book) MessageTarget(ctx context.Context, id string, m channel.Message, 
 		p.Features = maps.Clone(channel.DefaultFeatures)
 	}
 	if p.Target == nil {
-		return channel.Target{}, false
+		return channel.Target{}, false, nil
 	}
-	return *p.Target, true
+	return *p.Target, true, nil
 }
 
 // WhileSettled runs change while no settings snapshot or write but its own can run: what it reads and what it has the

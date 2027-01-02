@@ -57,6 +57,18 @@ final class HostKeyCheck: NIOSSHClientServerAuthenticationDelegate, @unchecked S
     }
 }
 
+/// Runs before the SSH decoder. Any inbound traffic, including flow-control
+/// acknowledgements for an upload on another channel, invalidates a silence probe.
+final class SessionActivity: ChannelInboundHandler {
+    typealias InboundIn = ByteBuffer
+    var pendingProbe: UUID?
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        pendingProbe = nil
+        context.fireChannelRead(data)
+    }
+}
+
 /// Completes `ready` once the server accepted the login, fails it with the first error, or when the connection ends
 /// before that. After login: a connection the network says is no longer usable is closed (the next request dials
 /// again instead of waiting on a dead socket).

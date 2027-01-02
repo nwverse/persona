@@ -316,13 +316,13 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 	// The models are counted per lane run (kb_lanes.go: kbCounted, through the run's context).
 	// Retries: the steps' backoffs carry over to the engine after this one (the hub's settings changed; #4247).
 	e := &kb.Engine{Store: k.store, Retries: &k.retries, Model: kbCounted("kb", c.kbModel("kb")), ModelFor: func(id string) kb.Model { return kbCounted(id, c.kbModel(id)) },
-		Owner: c.ownerName(ctx), Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, HandleKey: k.key, Index: c.kbIndexEntity, Unindex: c.kbUnindex, RecordingDaysFunc: c.recordingTextDaysNow, AudioDaysFunc: c.recordingAudioDaysNow, MinutesDaysFunc: c.minutesDaysNow, TranscriptionReady: c.host.TranscriptionReadyCached, EarlierMeetingsInAnswers: true, Changed: c.kbChanged, MineObserved: c.kbObserveOwner,
+		Owner: c.ownerName(ctx), Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, HandleKey: k.key, Index: c.kbIndexEntity, Unindex: c.kbUnindex, RecordingDaysFunc: c.recordingTextDaysNow, AudioDaysFunc: c.recordingAudioDaysNow, MinutesDaysFunc: c.minutesDaysNow, TranscriptionReady: c.transcriptionReadyCached, EarlierMeetingsInAnswers: true, Changed: c.kbChanged, MineObserved: c.kbObserveOwner,
 		Selection: c.kbSelectionNow, ConsentSelection: c.historySelection, TopicsOn: c.topicsOn, AliasExpand: set.AliasExpand, LexiconDir: c.kb.dir,
 		ProjectsExistingOnly: func() bool { return set.ProjectsExistingOnly },
 		Pacing:               c.kbPacingNow, // how often the steps may rewrite (kb_pacing.go)
 		// All-day recordings: the recap time from the evening routine's; their names and the day's
 		// push are the recording module's (hookRecording below).
-		DayRecapClock: c.host.EveningClock,
+		DayRecapClock: c.eveningClock,
 		// A recording that says no language has its minutes, summary and recap in the owner's.
 		OwnerLanguage: c.ownerLanguage}
 	// The recording module's: the minutes' push, the live log's and meeting.json's changes, the day recordings' names
@@ -605,8 +605,7 @@ func (c *Component) loop(ctx context.Context) {
 	}
 	// The foreground the process's host pressure sampler grades while the loop runs (extension/hostpressure).
 	defer hostpressure.ProvideForeground(c.hostPressureForeground)()
-	ctx = ai.Background(ctx)   // its model calls give their turn back when queued under a connection's cap (ai/limit.go)
-	go c.host.FinalPasses(ctx) // hub transcription's final passes (meeting_transcribe_final.go)
+	ctx = ai.Background(ctx) // its model calls give their turn back when queued under a connection's cap (ai/limit.go)
 	var r Rounds
 	lanes := c.LaneSet(&r)
 	var debounce <-chan time.Time // a kick's round, kbDebounce after it

@@ -165,8 +165,14 @@ describe("isInboxAutoForward & parseInboxAutoForward (#19486)", () => {
       ...forwardItem("legacy-missing", "todo-alpha", "", "CI", "github:1", 1),
       body: { from: "assistant", text: "Inbox auto-forward (): legacy receipt without a verdict" },
     };
+    const externalDelivery: FeedItem = {
+      id: "external-delivery", conversation: "main", at: iso(1), kind: "routed", ref: "todo-alpha",
+      body: { from: "assistant", inbox_item: "github:external-1", text: "External review note from reviewer" },
+    };
     expect(isInboxAutoForward(missingStatus)).toBe(true);
     expect(isAutomatedBackgroundFeed(missingStatus)).toBe(false);
+    // Ordinary external Inbox deliveries carry inbox_item without todo_forward_status and must stay on SentLine, not InboxForwardLine.
+    expect(isInboxAutoForward(externalDelivery)).toBe(false);
     expect(isAutomatedBackgroundFeed({
       id: "ordinary", conversation: "main", at: iso(1), kind: "routed",
       body: { from: "assistant", text: "Automated PR event" },

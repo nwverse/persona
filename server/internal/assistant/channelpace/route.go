@@ -48,8 +48,9 @@ func (t Target) IsNew() bool { return t.isNew }
 // map[string]any crosses into this package).
 type RoutePort interface {
 	// PrefTarget reads the channel's persisted explicit target under the book lock. When followReply is true and m
-	// quotes a delivered message, the component resolves that conversation first.
-	PrefTarget(ctx context.Context, id string, m channel.Message, followReply bool) (channel.Target, bool)
+	// quotes a delivered message, the component resolves that conversation first; an unreadable reply state is an
+	// error (ErrStateUnread) instead of a missing target.
+	PrefTarget(ctx context.Context, id string, v channel.View, m channel.Message, followReply bool) (channel.Target, bool, error)
 	// NewTarget resolves a brand-new conversation target for the message.
 	NewTarget(ctx context.Context, id string, m channel.Message) (Target, error)
 	// MainTarget resolves the channel's default main-chat bot target.
@@ -151,7 +152,11 @@ func TargetFor(ctx context.Context, p RoutePort, id string, v channel.View, m ch
 	if v.Kind == channel.KindMention {
 		t.Kind = channel.TargetNew
 	}
-	if pref, ok := p.PrefTarget(ctx, id, m, followReply); ok {
+	pref, ok, err := p.PrefTarget(ctx, id, v, m, followReply)
+	if err != nil {
+		return Target{}, err
+	}
+	if ok {
 		t = pref
 	}
 	return resolveTarget(ctx, p, id, t, m)
@@ -204,7 +209,10 @@ func ReplyRoute(ctx context.Context, p RoutePort, b Binding, v channel.View, m c
 		rt, err := threadTarget(ctx, p, b, m)
 		return rt, true, err
 	}
-	pref, ok := p.PrefTarget(ctx, b.Channel(), m, true)
+	pref, ok, err := p.PrefTarget(ctx, b.Channel(), v, m, true)
+	if err != nil {
+		return Target{}, false, err
+	}
 	if !ok {
 		return Target{}, false, nil
 	}

@@ -545,6 +545,67 @@ func TestReplyTargetFallsBackToConversationAnchor(t *testing.T) {
 	}
 }
 
+func TestMessageTargetReplyPrivateAnchorWithoutChatID(t *testing.T) {
+	ctx := t.Context()
+	view := channel.View{ID: im, Kind: channel.KindIM}
+	seed := func(anchor assistantwire.ChannelAnchor) *Book {
+		b := New(&host{ctx: ctx, store: &platformtest.ChannelStore{}}, time.Now)
+		b.mu.Lock()
+		b.stLoaded = true
+		b.st.ChannelAnchor = channel.Anchors{}.With("server", "s9", anchor)
+		b.mu.Unlock()
+		return b
+	}
+	look := func(b *Book, m channel.Message) (channel.Target, bool, error) {
+		return b.MessageTarget(ctx, im, view, m, true)
+	}
+
+	// A private-only message (no chat id) matches the recorded private anchor that omits the chat id.
+	b := seed(assistantwire.ChannelAnchor{Contribution: im, ReplyTo: "root-1", Private: true, Sequence: 1})
+	target, ok, err := look(b, channel.Message{ReplyTo: "root-1"})
+	if err != nil || !ok || target.MachineID != "server" || target.SessionID != "s9" {
+		t.Fatalf("private anchor target=%+v ok=%v err=%v", target, ok, err)
+	}
+	// A classified group message is not private, even with the same empty incoming chat id.
+	b = seed(assistantwire.ChannelAnchor{Contribution: im, ReplyTo: "root-1", Private: true, Sequence: 1})
+	if _, ok, err := look(b, channel.Message{ReplyTo: "root-1", ChatKind: channel.ChatKindGroup}); err != nil || ok {
+		t.Fatalf("group message must not match a private anchor: ok=%v err=%v", ok, err)
+	}
+	// A legacy anchor without the Private marker fails closed.
+	b = seed(assistantwire.ChannelAnchor{Contribution: im, ReplyTo: "root-1", Sequence: 1})
+	if _, ok, err := look(b, channel.Message{ReplyTo: "root-1"}); err != nil || ok {
+		t.Fatalf("legacy anchor must not match: ok=%v err=%v", ok, err)
+	}
+	// An anchor naming a chat id cannot serve a private-only message with no chat id.
+	b = seed(assistantwire.ChannelAnchor{
+		Contribution: im, ReplyTo: "root-1", ChatID: "group-1", Private: true, Sequence: 1,
+	})
+	if _, ok, err := look(b, channel.Message{ReplyTo: "root-1"}); err != nil || ok {
+		t.Fatalf("identified anchor must not match an empty chat id: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestMessageTargetReplyStateUnreadFailsClosed(t *testing.T) {
+	ctx := t.Context()
+	b := New(&host{ctx: ctx, store: &platformtest.ChannelStore{}}, time.Now)
+	// An uncertain settlement keeps the state unreadable, as after an invalidated transfer.
+	b.settlement, b.stLoaded = &settlement{before: 1}, false
+	view := channel.View{ID: im, Kind: channel.KindIM}
+
+	target, ok, err := b.MessageTarget(ctx, im, view, channel.Message{ReplyTo: "om-1"}, true)
+	if !errors.Is(err, channelpace.ErrStateUnread) || ok || target.Kind != "" {
+		t.Fatalf("unread quote state: target=%+v ok=%v err=%v, want ErrStateUnread", target, ok, err)
+	}
+	// No quoted reply: the ordinary target path neither reads state nor errors.
+	if _, ok, err := b.MessageTarget(ctx, im, view, channel.Message{Text: "hi"}, true); err != nil || ok {
+		t.Fatalf("followReply without ReplyTo must use the normal path: ok=%v err=%v", ok, err)
+	}
+	// Ordinary routing (followReply false) does not read state and keeps the current-target semantics.
+	if _, ok, err := b.MessageTarget(ctx, im, view, channel.Message{ReplyTo: "om-1"}, false); err != nil || ok {
+		t.Fatalf("ordinary routing must ignore unread reply state: ok=%v err=%v", ok, err)
+	}
+}
+
 func TestSetExtCardSentinelIsNotIndexed(t *testing.T) {
 	ctx := t.Context()
 	b := New(&host{ctx: ctx, store: &platformtest.ChannelStore{}}, time.Now)

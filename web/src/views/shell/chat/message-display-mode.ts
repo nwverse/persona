@@ -13,19 +13,23 @@ interface ConversationDisplay {
   assistantInfo: AssistantInfo | null;
   sid: string;
   isMain: boolean;
+  assistant?: boolean;
 }
 
 export function projectMessageDisplayMode(
-  { assistantInfo: rawAssistantInfo, sid, isMain: rawIsMain }: ConversationDisplay,
+  { assistantInfo: rawAssistantInfo, sid, isMain: rawIsMain, assistant = true }: ConversationDisplay,
   fullLog: boolean,
   placementFolded?: boolean,
 ) {
+  const isAssistant = assistant !== false;
   const assistantInfo =
-    rawAssistantInfo && placementFolded !== undefined
-      ? { ...rawAssistantInfo, main_background_folded: placementFolded }
-      : rawAssistantInfo;
-  const isMain = rawIsMain && placementFolded !== false;
-  // Before the hub replies, the cached main conversation already folds background rounds. Main and direction
+    !isAssistant
+      ? null
+      : rawAssistantInfo && placementFolded !== undefined
+        ? { ...rawAssistantInfo, main_background_folded: placementFolded }
+        : rawAssistantInfo;
+  const isMain = isAssistant && (rawIsMain || Boolean(sid)) && placementFolded !== false;
+  // Before the hub replies, assistant conversations default to folding background rounds. All assistant
   // conversations share one default-fold model; `core/message.background-activity` (falling back to
   // `main_background_folded` on older hubs) is the single master switch. The session-temporary full-log override
   // disables folding for this troubleshooting view only.

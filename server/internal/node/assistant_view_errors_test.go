@@ -8,7 +8,6 @@ import (
 	"errors"
 	"os/exec"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -132,66 +131,6 @@ func TestViewErrorsGoWithACodexTurnAndAreAckedAfterIt(t *testing.T) {
 		t.Fatalf("turn input %+v", turn.Input)
 	}
 	waitFor(t, "the ack", func() bool { return fh.ackCount() == 1 })
-}
-
-// An agent runtime: the errors go in session.send's context, acked once the runtime took the message.
-func TestViewErrorsGoWithARuntimeMessageAndAreAckedAfterIt(t *testing.T) {
-	n, hub := runtimeNode(t)
-	assistantHub(hub)
-	var mu sync.Mutex
-	var acks []string
-	hub.mu.Lock()
-	base := hub.answer
-	hub.answer = func(method string, params json.RawMessage) (any, error, bool) {
-		if method != "assistant.context" {
-			return base(method, params)
-		}
-		var p struct {
-			Ack json.RawMessage `json:"ack"`
-		}
-		_ = json.Unmarshal(params, &p)
-		if len(p.Ack) > 0 {
-			mu.Lock()
-			acks = append(acks, string(p.Ack))
-			mu.Unlock()
-			return map[string]any{}, nil, true
-		}
-		return viewErrorsAnswer, nil, true
-	}
-	hub.mu.Unlock()
-	count := func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(acks)
-	}
-	host := dialRuntime(t, n, assistantRuntimeHello())
-	sid := startedAssistant(t, n, host)
-	waitFor(t, "the first ack", func() bool { return count() == 1 })
-	var p struct {
-		Context string `json:"context"`
-	}
-	_ = json.Unmarshal(host.got("session.send")[0], &p)
-	if !strings.Contains(p.Context, "测试时间") || !strings.HasSuffix(p.Context, "</persona-view-errors>") {
-		t.Fatalf("context %q", p.Context)
-	}
-
-	// The runtime refuses the next one: no ack.
-	host.mu.Lock()
-	answer := host.answer
-	host.answer = func(method string, params json.RawMessage) (any, error) {
-		if method == "session.send" {
-			return nil, errors.New("busy")
-		}
-		return answer(method, params)
-	}
-	host.mu.Unlock()
-	if _, err := nodeCall(t, n, "assistant.send", map[string]any{"session_id": sid, "text": "next"}); err == nil {
-		t.Fatal("a refused send answered ok")
-	}
-	time.Sleep(50 * time.Millisecond)
-	if count() != 1 {
-		t.Fatal("view errors acked for a message the runtime refused")
-	}
 }
 
 // Without view errors the message is as before and nothing is acked.

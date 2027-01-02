@@ -153,6 +153,9 @@ type MentionTarget = interface {
 	PairedAt() time.Time
 	Blocked(chatID string) bool
 	Topic(chatID string) bool
+	// SourceName is the trusted display name of the installed extension that owns the wake
+	// connector, resolved by the manager from its installed manifest; the wake request cannot set it.
+	SourceName() string
 }
 
 // OwnerTokenGrants is the owner grant holder the history lookup refreshes.

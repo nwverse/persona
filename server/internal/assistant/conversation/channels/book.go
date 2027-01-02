@@ -520,18 +520,18 @@ func (b *Book) ReplyTarget(ctx context.Context, channelID, chatID, replyTo strin
 	if !b.stLoaded {
 		return "", "", false
 	}
-	return b.replyTargetLocked(channelID, chatID, replyTo)
+	return b.replyTargetLocked(channelID, chatID, replyTo, false)
 }
 
 // replyTargetLocked is ReplyTarget's lock-held body.
-func (b *Book) replyTargetLocked(channelID, chatID, replyTo string) (machine, session string, found bool) {
+func (b *Book) replyTargetLocked(channelID, chatID, replyTo string, private bool) (machine, session string, found bool) {
 	for i := len(b.st.ReplyMessages[channelID]) - 1; i >= 0; i-- {
 		e := b.st.ReplyMessages[channelID][i]
 		if e.MessageID == replyTo && e.MachineID != "" && e.SessionID != "" {
 			return e.MachineID, e.SessionID, true
 		}
 	}
-	return b.st.ChannelAnchor.ConversationForRoot(channelID, chatID, replyTo)
+	return b.st.ChannelAnchor.ConversationForReply(channelID, chatID, replyTo, private)
 }
 
 // WithTransfer serializes a whole-channel migration with admission, delivery

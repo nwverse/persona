@@ -37,9 +37,6 @@ func relayedDecisionRef(ctx context.Context) SessionRef {
 // (checkDecided), and the tool's reply says so. Option "" is the owner's own words, with a verified quote (#33302).
 
 func manualDecisionError(a *acceptance.Ask, label string) error {
-	if a.IsFindingDrop() {
-		return errFindingDropOwnerRequired
-	}
 	// Free text cannot distinguish a decline from an attempt to grant execution.
 	for _, option := range a.Options {
 		if option.GrantsExecute && (label == "" || label == option.Label) {

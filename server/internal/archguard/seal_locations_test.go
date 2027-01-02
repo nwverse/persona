@@ -9,7 +9,8 @@ import (
 
 // Every place in the server that seals, or makes a key box, counted per file (package secretkey itself aside). A new
 // one fails here: if it seals with the manager's secret.key, put where it keeps what it seals into db.sealedTables or
-// db.sealedSettings (the key rotation re-seals only those, then deletes the old key), and then the count. Values that
+// db.sealedSettings (the key rotation re-seals only those, then deletes the old key), and then the count. What the
+// hub's secret.key seals goes into db.hubSealedColumns instead (a backup without that key looks there). Values that
 // never reach the database count too (the mail OAuth state in a URL).
 func TestPlacesThatSealAreKnown(t *testing.T) {
 	t.Parallel()
@@ -89,7 +90,7 @@ func TestPlacesThatSealAreKnown(t *testing.T) {
 	for f, n := range got {
 		if want[f] != n {
 			t.Errorf("%s seals in %d places, %d known: if with the manager's secret.key, add where it keeps them to "+
-				"db.sealedTables or db.sealedSettings; then the count here", f, n, want[f])
+				"db.sealedTables or db.sealedSettings (with the hub's: db.hubSealedColumns); then the count here", f, n, want[f])
 		}
 	}
 	for f := range want {

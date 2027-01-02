@@ -181,8 +181,8 @@ func acceptVerificationErrCode(err error) string {
 		return "todo_accept_round_changed"
 	case errors.Is(err, db.ErrTodoDeliveryChanged), errors.Is(err, db.ErrTodoRepositoryRevision):
 		return "todo_accept_delivery_changed"
-	case isInvestigationGuardError(err), errors.Is(err, errOutsideDecisionPending):
-		return "investigation_findings_pending"
+	case errors.Is(err, errOutsideDecisionPending):
+		return "outside_decision_pending"
 	case errors.Is(err, errCloseNotConfirmed):
 		return "todo_close_not_confirmed"
 	}

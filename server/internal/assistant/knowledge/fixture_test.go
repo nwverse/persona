@@ -271,7 +271,7 @@ func (f *fakeHub) OpenTodoProjects(context.Context) ([]string, error) {
 	return slices.Clone(f.openWork), f.workErr
 }
 
-func (f *fakeHub) InboxOfKBChat(context.Context, *kb.Chat) []ChatInboxItem { return nil }
+func (f *fakeHub) OfChat(context.Context, *kb.Chat) []ChatInboxItem { return nil }
 
 func (f *fakeHub) daySent(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
 	f.mu.Lock()
@@ -285,9 +285,8 @@ func (f *fakeHub) daySent(ctx context.Context, e *kb.Engine, p assistantwire.KBD
 	}
 	return daySent(p)
 }
-func (f *fakeHub) EveningClock() (int, int)       { return 21, 0 }
-func (f *fakeHub) FinalPasses(context.Context)    {}
-func (f *fakeHub) TranscriptionReadyCached() bool { return false }
+func (f *fakeHub) EveningClock(context.Context) (int, int) { return 21, 0 }
+func (f *fakeHub) TranscriptionReadyCached() bool          { return false }
 
 // TaskLessonSources answers the owner switch and source titles from test fields.
 func (f *fakeHub) TaskLessonSources(_ context.Context, ids []string) (bool, map[string]string) {
@@ -464,6 +463,21 @@ func newComponent(t *testing.T, h interface {
 	}
 	if o.Connected == nil {
 		o.Connected = f.Connected
+	}
+	if o.Models == nil {
+		o.Models = func() PurposeModeler { return f }
+	}
+	if o.InboxChats == nil {
+		o.InboxChats = func() ChatInboxLookup { return f }
+	}
+	if o.EveningClockProvider == nil {
+		o.EveningClockProvider = func() EveningClocker { return f }
+	}
+	if o.TranscriptionReady == nil {
+		o.TranscriptionReady = f.TranscriptionReadyCached
+	}
+	if o.ExtensionGrant == nil {
+		o.ExtensionGrant = f.ExtensionGrant
 	}
 	if len(o.ModuleSwitch.IDs()) == 0 && len(f.modules.IDs()) > 0 {
 		o.ModuleSwitch = f.modules

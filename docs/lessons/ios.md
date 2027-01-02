@@ -2,6 +2,26 @@
 
 Pitfalls, odd behavior and the decisions made at the time (formerly "Lessons" in `CLAUDE.md`; index in `docs/lessons/README.md`). Add new lessons to the relevant section, or create one if none fits.
 
+## A cached projection must stay valid through the scroll that reads it (#53195)
+
+Production samples of `chat.scroll` showed `ChatView.currentLines` projecting the whole transcript in chats where nothing
+had arrived. Its cache compared the right inputs; the key was wrong in three ways.
+
+- **A key read before work that moves it on is stale when it is stored.** `LinesKey.feedU7Version` was read, then
+  `U7.LiveTimeline.project` took in the transcript and advanced that version, then the lines were kept under the old one: a
+  conversation opened for the first time was projected twice. Keep the result under the version the work left, and check that the same input projected again
+  gives the same result (`projectingTheSameInputAgainGivesTheSameOrder`).
+- **A state that means "keep what is drawn" is not a new input.** A finger on the list sets `frozen`, which is in the key,
+  so every drag projected twice to draw what was on screen. When the chat freezes with its lines up to date they are moved
+  to the frozen chat's key (`ChatScratch.holdDrawnLines`), and back when it lets go with nothing changed.
+- **"Nothing may be shown yet" is not a new input either.** Each message that arrives unsettles the feed until its rows are
+  built, which projected the old rows once more before the new ones. Lines made while it was settled stand when it no longer
+  is (`LinesKey.stands`), because what settling let show stays.
+
+Count projections, not hits, in a test that goes through the gesture (`draggingAChatWhereNothingArrivedProjectsNothing`).
+Work out a profile's percentages against all main-thread samples before choosing what to fix: a frame timer reported at
+6.9% of a scroll was 0.04% of them, the projections were 0.88%.
+
 ## What the Persona page read and landed while parked (#51159)
 
 A Core Task's to-do view is derived on the device (`CoreTaskViewBuilder`) and carries `next_change_at` over from an

@@ -49,5 +49,5 @@ func (c *Component) kbRPCReaderGrant(ctx context.Context) DocGrant {
 	if ext == "" {
 		return nil
 	}
-	return c.host.ExtensionGrant(ctx, ext)
+	return c.extensionGrant(ctx, ext)
 }

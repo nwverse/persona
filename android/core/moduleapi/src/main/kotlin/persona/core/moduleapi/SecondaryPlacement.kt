@@ -63,6 +63,7 @@ enum class SecondaryAction(
     override val defaultVisibility: UIPlacementVisibility = Hidden,
 ) : PlacementAction {
     ConversationDirectionMark(SecondaryPlacementRegion.SidebarConversations, "conversation-row-direction-badge", Hidden),
+    ConversationOriginMark(SecondaryPlacementRegion.SidebarConversations, "conversation-row-origin", Hidden),
     SidebarSearch(SecondaryPlacementRegion.SidebarHeader, "search-chats", Hidden),
     MainEditTags(SecondaryPlacementRegion.SidebarConversationMenu, "main-edit-tags", Hidden),
     InboxFilters(SecondaryPlacementRegion.InboxList, "filters", Pinned),

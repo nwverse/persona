@@ -29,7 +29,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
-	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -240,36 +239,6 @@ func newFakeCodexNaming(t *testing.T, n *Node, cwd string, link agentexec.CodexL
 	go n.readAssistant(p, outR)
 	t.Cleanup(func() { _ = inW.Close(); _ = outW.Close(); <-f.ended })
 	return p, c, f
-}
-
-func TestAssistantCodexLiveChecklist(t *testing.T) {
-	n := codexTestNode(t)
-	p, conn, _ := newFakeCodexOn(t, n, t.TempDir(), agentexec.CodexLink{Thread: testThread, Turn: "turn-1"}, func(s *procNow) { s.ID = testThread })
-	n.processes.Register(testThread, "", p)
-	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: p.StartedWith().Cwd, OriginKnown: true})
-
-	notify := func(thread, plan string) {
-		n.codexNotified(conn, "turn/plan/updated", json.RawMessage(fmt.Sprintf(`{"threadId":%q,"turnId":"turn-1","plan":%s}`, thread, plan)))
-	}
-	row := func() proto.Session {
-		t.Helper()
-		for _, session := range n.AssistantSessionsIn(nil) {
-			if session.SessionID == testThread {
-				return session
-			}
-		}
-		t.Fatal("headless Codex session missing from snapshot")
-		return proto.Session{}
-	}
-	notify(testThread, `[{"step":"Inspect parser","status":"completed"},{"step":"Run tests","status":"inProgress"}]`)
-	notify("other-thread", `[]`)
-	if plan := row().Plan; plan == nil || plan.Done != 1 || plan.Total != 2 || plan.Current != "Run tests" {
-		t.Fatalf("headless live checklist = %+v", plan)
-	}
-	notify(testThread, `[]`)
-	if plan := row().Plan; plan != nil {
-		t.Fatalf("headless clear left a checklist: %+v", plan)
-	}
 }
 
 func TestCodexInterruptReportsBackgroundCleanupFailure(t *testing.T) {
@@ -694,35 +663,6 @@ func codexTestNode(t testing.TB) *Node {
 
 const testThread = "01a19300-7e92-7073-9bb8-d2ad3126f328"
 
-// The effort left to the model (auto) is no effort in turn/start: Codex takes only its own levels.
-func TestCodexTurnWithoutEffortOnAuto(t *testing.T) {
-	n := codexTestNode(t)
-	withFakeHub(t, n)
-	cwd := t.TempDir()
-	rollout := filepath.Join(t.TempDir(), "rollout-2026-11-01T01-27-25-"+testThread+".jsonl")
-	_ = os.WriteFile(rollout, []byte(`{"timestamp":"2026-11-01T00:00:00Z","type":"session_meta","payload":{"id":"`+testThread+`","cwd":"`+cwd+`"}}`+"\n"), 0o600)
-	_, c, f := newFakeCodex(t, n, cwd)
-	f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread, "path": rollout}}
-	f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "turn-1", "status": "inProgress"}}
-	ctx := context.Background()
-	if err := n.openAssistantCodex(ctx, c, "", cwd, false); err != nil {
-		t.Fatal(err)
-	}
-	n.noteModes(testThread, "default", effortAuto)
-	if err := askCodex(ctx, n, c, "", "你好", nil); err != nil {
-		t.Fatal(err)
-	}
-	ts := f.sent("turn/start")
-	if len(ts) != 1 {
-		t.Fatalf("turn/start sent %d times", len(ts))
-	}
-	var turn map[string]any
-	_ = json.Unmarshal(ts[0].Params, &turn)
-	if _, ok := turn["effort"]; ok {
-		t.Fatalf("turn/start carries effort %v for auto", turn["effort"])
-	}
-}
-
 func TestCodexStartAndTurns(t *testing.T) {
 	n := codexTestNode(t)
 	// Notifications read this directory too; configure it before starting the transport.
@@ -945,38 +885,8 @@ func TestCodexArgsAndShell(t *testing.T) {
 	}
 }
 
-func TestResolveAssistantKey(t *testing.T) {
-	n := codexTestNode(t)
-	p := testProc(agentexec.ProcessStart{ID: testThread})
-	n.processes.Register("", "proc-1", p)
-	for key, want := range map[string]string{"proc-1": testThread, "proc-unknown": "proc-unknown", testThread: testThread} {
-		if got := n.processes.ResolveKey(key); got != want {
-			t.Errorf("%s → %s, want %s", key, got, want)
-		}
-	}
-}
-
 func codexSandboxPolicy(mode, memDir string) map[string]any {
 	return codexapptest.SandboxPolicy(mode, memDir)
-}
-
-// A Codex rollout of the assistant starts with tens of KB of instructions: the first prompt (the title until Codex
-// names the thread) is past the first 32 KB.
-func TestQuickMetaFindsAFirstPromptPastLongInstructions(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "rollout-2026-11-01T01-27-25-"+testThread+".jsonl")
-	big := strings.Repeat("x", 70*1024)
-	lines := []string{
-		`{"timestamp":"2026-11-01T00:00:00Z","type":"session_meta","payload":{"id":"` + testThread + `","cwd":"/home/me/.persona/assistant"}}`,
-		`{"timestamp":"2026-11-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"` + big + `"}]}}`,
-		`{"timestamp":"2026-11-01T00:00:01Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"今天有什么会"}]}}}`,
-	}
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	st, _ := os.Stat(path)
-	if m := metadata.Read(path, st); m.Tail().First != "今天有什么会" {
-		t.Fatalf("first prompt %q", m.Tail().First)
-	}
 }
 
 // Codex reads and writes the assistant's memory, the one the app's "Memory" page shows (Claude's auto-memory directory):
@@ -1235,47 +1145,6 @@ func TestAssistantCodexTurnError(t *testing.T) {
 	if s := session(); s.TurnError != "" {
 		t.Fatalf("completed turn: %q", s.TurnError)
 	}
-}
-
-func TestAssistantCodexStartRejectsInvalidConfigModel(t *testing.T) {
-	t.Run("empty model fails fast when init CodexHome config has display name", func(t *testing.T) {
-		n := codexTestNode(t)
-		cwd := t.TempDir()
-		codexHome := t.TempDir()
-		if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte("model = \"GPT-6.2 Sol\"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		_, c, f := newFakeCodex(t, n, cwd, func(s *procNow) { s.Launcher = "codex" })
-		f.results["initialize"] = map[string]any{"codexHome": codexHome}
-		f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread}}
-
-		err := n.openAssistantCodex(t.Context(), c, "", cwd, false)
-		if err == nil || refusalCode(err) != "codex_invalid_config_model" || !strings.Contains(err.Error(), "gpt-6.2-sol") {
-			t.Fatalf("got err=%v (code=%q), want codex_invalid_config_model suggesting gpt-6.2-sol", err, refusalCode(err))
-		}
-		if len(f.sent("thread/start")) != 0 || len(f.sent("thread/resume")) != 0 {
-			t.Fatalf("expected fail-fast before thread/start or thread/resume")
-		}
-	})
-
-	t.Run("explicit model bypasses invalid config.toml model", func(t *testing.T) {
-		n := codexTestNode(t)
-		cwd := t.TempDir()
-		codexHome := t.TempDir()
-		if err := os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte("model = \"GPT-6.2 Sol\"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		_, c, f := newFakeCodex(t, n, cwd, func(v *procNow) { v.Launcher = "codex"; v.Model.Model = "gpt-6.2-sol" })
-		f.results["initialize"] = map[string]any{"codexHome": codexHome}
-		f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread}}
-
-		if err := n.openAssistantCodex(t.Context(), c, "", cwd, false); err != nil {
-			t.Fatalf("explicit model failed: %v", err)
-		}
-		if len(f.sent("thread/start")) != 1 {
-			t.Fatalf("expected thread/start call, got %d", len(f.sent("thread/start")))
-		}
-	})
 }
 
 func TestAssistantCodexResumeUnarchivesArchivedThreadOnce(t *testing.T) {

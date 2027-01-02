@@ -1100,10 +1100,6 @@
                 ],
                 "description": "explicit mode; empty: default"
               },
-              "multi_issue_report": {
-                "type": "boolean",
-                "description": "Only for a report investigating several issues; requires a findings list before park or close."
-              },
               "readonly": {
                 "type": "boolean",
                 "description": "true when the worker only reads (no project file edits), whatever access is named; false when it writes files"
@@ -1302,10 +1298,6 @@
                 ],
                 "description": "explicit mode; empty: default"
               },
-              "multi_issue_report": {
-                "type": "boolean",
-                "description": "Only for a report investigating several issues; requires a findings list before park or close."
-              },
               "readonly": {
                 "type": "boolean",
                 "description": "true when the worker only reads (no project file edits), whatever access is named; false when it writes files"
@@ -1503,10 +1495,6 @@
                   "plan"
                 ],
                 "description": "explicit mode; empty: default"
-              },
-              "multi_issue_report": {
-                "type": "boolean",
-                "description": "Only for a report investigating several issues; requires a findings list before park or close."
               },
               "readonly": {
                 "type": "boolean",
@@ -1938,9 +1926,6 @@
                   "goal",
                   "teamwork"
                 ]
-              },
-              "multi_issue_report": {
-                "type": "boolean"
               },
               "readonly": {
                 "type": "boolean"
@@ -2500,9 +2485,6 @@
                   "teamwork"
                 ]
               },
-              "multi_issue_report": {
-                "type": "boolean"
-              },
               "readonly": {
                 "type": "boolean"
               },
@@ -3060,9 +3042,6 @@
                   "goal",
                   "teamwork"
                 ]
-              },
-              "multi_issue_report": {
-                "type": "boolean"
               },
               "readonly": {
                 "type": "boolean"

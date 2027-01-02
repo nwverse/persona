@@ -2,6 +2,7 @@ package channelpace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -70,6 +71,10 @@ func (m *pluginMessage) ReplyTarget(ctx context.Context) (assistantwire.ChatTarg
 			fmt.Errorf("%w: %w", botcard.ErrCommandAborted, ErrAdmissionChanged)
 	}
 	if err != nil {
+		if errors.Is(err, ErrStateUnread) {
+			return assistantwire.ChatTarget{}, assistantwire.ChatResolved{}, false,
+				fmt.Errorf("%w: %w", botcard.ErrCommandAborted, NewRetry(err))
+		}
 		return assistantwire.ChatTarget{}, assistantwire.ChatResolved{}, found, err
 	}
 	if !found {
