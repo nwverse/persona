@@ -126,7 +126,7 @@ func (s *Component) writeJudge(sample db.JudgeSample) {
 		return
 	}
 	at := time.Now()
-	s.host.StartEventWrite(func() {
+	s.startEventWrite(func() {
 		ctx, cancel := context.WithTimeout(s.host.RunCtx(), db.BackgroundWriteTimeout)
 		defer cancel()
 		if st.AddJudgeOutcome(ctx, at, sample) != nil {

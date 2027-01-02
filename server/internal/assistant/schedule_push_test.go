@@ -5,8 +5,10 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -799,4 +801,38 @@ func TestAgyRoutinePushAskedZeroNoiseContract(t *testing.T) {
 			t.Fatal("interactive user turn in leader session must not be suppressed")
 		}
 	})
+}
+
+// flakyScheduleStore keeps settings in memory; reads fail while failRead is set.
+type flakyScheduleStore struct {
+	noPlans
+	mu       sync.Mutex
+	failRead bool
+	data     map[string][]byte
+	puts     int
+}
+
+func (s *flakyScheduleStore) Setting(_ context.Context, key string, out any) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failRead {
+		return false, errors.New("database unavailable")
+	}
+	b, ok := s.data[key]
+	if !ok {
+		return false, nil
+	}
+	return true, json.Unmarshal(b, out)
+}
+
+func (s *flakyScheduleStore) PutSetting(_ context.Context, key string, v any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	s.data[key] = b
+	s.puts++
+	return nil
 }

@@ -374,7 +374,7 @@ func (c *Component) runTimelineImportanceJob(job timelineImportanceJob) {
 
 // TimelineImportanceTurnSettled runs after an assistant turn finishes and settles.
 func (c *Component) TimelineImportanceTurnSettled(ctx context.Context, machine, sid string) {
-	if !c.host.ViewSettings(ctx).timelineHighlightsOn() {
+	if !c.viewSettings(ctx).timelineHighlightsOn() {
 		return
 	}
 	if _, durable := c.host.Store().(timelineTurnJudgmentStore); !durable {
@@ -399,7 +399,7 @@ func (c *Component) TimelineImportanceTurnSettled(ctx context.Context, machine, 
 // first is the conversation's first visible turn. Returns true if backfill is currently active (already running or just
 // enqueued).
 func (c *Component) maybeEnqueueTimelineBackfill(ctx context.Context, machine, sid, history string, first proto.UserInputItemID, missing []proto.UserInputItemID, recover []db.TimelineTurnJudgmentWindow) bool {
-	if len(missing) == 0 && len(recover) == 0 || history == "" || !c.host.ViewSettings(ctx).timelineHighlightsOn() {
+	if len(missing) == 0 && len(recover) == 0 || history == "" || !c.viewSettings(ctx).timelineHighlightsOn() {
 		return false
 	}
 	if _, durable := c.host.Store().(timelineTurnJudgmentStore); !durable {
@@ -443,7 +443,7 @@ func (c *Component) maybeEnqueueTimelineBackfill(ctx context.Context, machine, s
 
 func (c *Component) executeTimelineImportanceJob(ctx context.Context, job timelineImportanceJob) {
 	jst, ok := c.host.Store().(timelineTurnJudgmentStore)
-	if !ok || ctx.Err() != nil || !c.host.ViewSettings(ctx).timelineHighlightsOn() {
+	if !ok || ctx.Err() != nil || !c.viewSettings(ctx).timelineHighlightsOn() {
 		return
 	}
 	c.maybePruneTimelineJudgments(ctx, jst)
@@ -672,7 +672,7 @@ func (c *Component) timelineHighlightsChanged(session string) {
 		b.mu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		c.host.ConversationEvent(ctx, session, assistantwire.TimelineHighlightsEvent{
+		c.conversationEvent(ctx, session, assistantwire.TimelineHighlightsEvent{
 			Type:         assistantwire.TimelineHighlightsChanged,
 			Conversation: wireids.ConversationID(session),
 		})

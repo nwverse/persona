@@ -306,6 +306,9 @@ impl TryFrom<Fields> for Extra {
     type Error = &'static str;
 
     fn try_from(raw: Fields) -> Check<Self> {
+        if raw.is_empty() {
+            return Ok(Self(raw));
+        }
         let mut row = Selection::new(&raw);
         row.strings(&[
             "manager",

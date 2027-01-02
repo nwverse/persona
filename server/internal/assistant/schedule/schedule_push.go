@@ -91,7 +91,7 @@ func (c *Component) QuietTaskOwnFinish(ctx context.Context, sess proto.Session) 
 	if !c.quietConversation(ctx, sess.SessionID) {
 		return false
 	}
-	main, known := c.host.KnownMain(ctx)
+	main, known := c.knownMain(ctx)
 	if !known {
 		return false // which conversation is the main one is not known: mirrored/pushed as ever
 	}
@@ -105,7 +105,7 @@ func (c *Component) QuietScheduledInput(ctx context.Context, machine string, ses
 	if !sess.Assistant || !c.askedTaskPostsInto(ctx, sess.SessionID) {
 		return false
 	}
-	main, known := c.host.KnownMain(ctx)
+	main, known := c.knownMain(ctx)
 	if !known || !assistantwire.QuietTaskFinish(sess, main) {
 		return false
 	}
@@ -161,6 +161,6 @@ func (c *Component) MayBeMain(ctx context.Context, session string) bool {
 
 // mayBeMainNow is mayBeMain with the settings read once, for a caller about to hold the schedule's lock.
 func (c *Component) mayBeMainNow(ctx context.Context) func(string) bool {
-	main, known := c.host.KnownMain(ctx)
+	main, known := c.knownMain(ctx)
 	return func(session string) bool { return !known || session == main }
 }

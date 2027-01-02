@@ -133,10 +133,20 @@ func (fallbackModelsHost) Call(context.Context, string, string, any, any) error 
 func newFallbackHarness(t *testing.T, on bool, runCtx context.Context) (*Component, *fallbackHost) {
 	t.Helper()
 	_, th, base := newTransientHarness(t, "job", runCtx)
-	th.models = models.New(fallbackModelsHost{&busyModelsHost{store: base.MemStore(), taskID: "job"}, base})
+	fmh := fallbackModelsHost{&busyModelsHost{store: base.MemStore(), taskID: "job"}, base}
+	th.models = models.New(fmh, models.WithSchedule(func() models.ScheduleCollaborator { return fmh }))
 	h := &fallbackHost{transientTestHost: th, on: on, starts: map[string]error{},
 		launchers: []assistantwire.ModelBinding{{Provider: "launcher.claude"}, {Provider: "launcher.codex"}}}
-	c := NewWithFeatures(h, nil, nil, h.PushRoutine, WithTestPorts())
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine,
+		WithTestPorts(),
+		WithModels(h.Models),
+		WithTaskKnowledge(h.TaskKnowledge),
+		WithWorkoutCollaborators(nil, h.PrepareWorkoutRun),
+		WithRuntimeCallbacks(h.Muted, h.PublishSessions, h.SnapshotOld, h.LoadWork, h.WorkEntry, h.TransientTriageOn, h.RetargetFormerMainTask),
+		WithSpacePrivacy(nil, nil, h.ExitRedact, nil, nil),
+		WithSpaceWorkspace(h.PrepareSpace, nil, nil),
+		WithSettingsQueries(h.SettingsMachineID, h.KnownMain, h.DefaultPermissionMode, h.MissingAssistantMachine, h.ScheduleFailureTarget),
+	)
 	c.stopping = &h.stopping
 	c.lastTurnFn = h.LastTurnItems
 	c.taskOriginFn = h.TaskOwnOrigin
@@ -1208,7 +1218,7 @@ func TestFallbackLaunchersPrefersAssistantDefaultForNonTierAndKeepsTierOrder(t *
 				{Launcher: "codex", Model: "gpt-5"},
 			}},
 		}, nil)
-		c.host.Models().RecordHealth(ctx, "server", "agy", models.HealthResult{
+		c.modelsComp().RecordHealth(ctx, "server", "agy", models.HealthResult{
 			Err: "API Error: 401 invalid api key", Source: models.HealthSourceCheck, Kind: string(assistantwire.LauncherErrorAuth),
 		})
 
@@ -1370,12 +1380,16 @@ func (outdatedModelsHost) PhysicalDeviceLayer() models.DeviceLayer { return outd
 // recovery fallback, and the start then says to update the computer.
 func TestTaskModelKeepsAnOutdatedComputersLocalLauncher(t *testing.T) {
 	_, th, base := newTransientHarness(t, "job", context.Background())
-	th.models = models.New(outdatedModelsHost{fallbackModelsHost{&busyModelsHost{store: base.MemStore(), taskID: "job"}, base}})
+	omh := outdatedModelsHost{fallbackModelsHost{&busyModelsHost{store: base.MemStore(), taskID: "job"}, base}}
+	th.models = models.New(omh,
+		models.WithSchedule(func() models.ScheduleCollaborator { return omh }),
+		models.WithLogicalHistory(nil, omh.PhysicalDeviceLayer),
+	)
 	if err := base.MemStore().PutSetting(t.Context(), models.LaunchersManagedKey, []models.StoredLauncher{{
 		ManagedLauncher: proto.ManagedLauncher{Name: "mycc", Agent: "claude", Local: true}, Share: models.ShareAll}}); err != nil {
 		t.Fatal(err)
 	}
-	c := NewWithFeatures(th, nil, nil, th.PushRoutine, WithTestPorts())
+	c := NewWithFeatures(th, nil, nil, th.PushRoutine, WithTestPorts(), WithModels(th.Models))
 	want := assistantwire.ModelBinding{Provider: "launcher.mycc", Model: "opus", Effort: "high"}
 	got, err := c.TaskModelOn(t.Context(), "mac", want)
 	if err != nil || got != want {
@@ -1411,7 +1425,7 @@ func TestFallbackLaunchersPreservesHealthyAgyModelWhenSiblingQuotaExhausted(t *t
 	}, nil)
 
 	reset := time.Now().UTC().Add(72 * time.Hour)
-	c.host.Models().RecordHealth(ctx, "server", "agy", models.HealthResult{
+	c.modelsComp().RecordHealth(ctx, "server", "agy", models.HealthResult{
 		Agent:    "agy",
 		Model:    "claude-opus-4-6-thinking",
 		Kind:     models.ErrKindUsageLimit,

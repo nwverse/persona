@@ -524,6 +524,29 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
             return persona_core::agent_highlights::project_json(frame.input.get()).map_err(str::to_owned);
         }
         "todo_push" => return persona_core::todo_push::project_json(frame.input.get()).map_err(str::to_owned),
+        "people_lookup_bounds" => {
+            return persona_core::people_lookup_bounds::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "main_chat_background" => {
+            return persona_core::main_chat_background::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "onboard_presets" => {
+            return persona_core::onboard_presets::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "preview_handoff" => {
+            return persona_core::preview_handoff::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "plan_continuation" => {
+            return persona_core::plan_continuation::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "persona_cards" => return persona_core::persona_cards::project_json(frame.input.get()).map_err(str::to_owned),
+        "port_halfclose" => {
+            return persona_core::port_halfclose::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "handoff_todo_sync" => {
+            return persona_core::handoff_todo_sync::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "plan_snapshot" => return persona_core::plan_snapshot::project_json(frame.input.get()).map_err(str::to_owned),
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }

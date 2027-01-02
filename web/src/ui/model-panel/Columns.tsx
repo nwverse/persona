@@ -15,6 +15,8 @@ import { PriceDetails } from "./Price";
 import { DirectApiTag } from "./DirectApiTag";
 import { isDirectApiEngine, ProviderMark } from "./ProviderMark";
 import { isAgyAccount } from "../../lib/agy-account-group";
+import { maskUsageAccountText, useUsageAccountsHidden } from "../../lib/usage-account-mask";
+import { UsageAccountText } from "../../views/UsageAccountText";
 import { SpeedMark } from "./SpeedMark";
 
 /** The left column's entry for the saved setups (favorites, then recent) and the presets. */
@@ -23,9 +25,9 @@ export const SAVED_SIDE = "\nsaved";
 const ENTRY =
   "flex min-h-8 w-full min-w-0 shrink-0 items-center gap-2 rounded-control px-2.5 py-1 text-left text-meta outline-none transition-colors duration-150 enabled:hover:bg-hover-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed";
 
-function formatPoolSummaries(pools: readonly QuotaPoolSummary[] | undefined): string {
+function formatPoolSummaries(pools: readonly QuotaPoolSummary[] | undefined, accountsHidden = false): string {
   if (!pools || pools.length <= 1) return "";
-  return pools.map((pool) => t("ui-modelpanel.weekly_left", { label: pool.name, percent: pool.remaining })).join(" · ");
+  return pools.map((pool) => t("ui-modelpanel.weekly_left", { label: maskUsageAccountText(pool.name, accountsHidden), percent: pool.remaining })).join(" · ");
 }
 
 /** Compact trigger + app menu to restore launchers hidden in this browser for the current machine. */
@@ -119,6 +121,7 @@ export function LauncherColumn({
   onRestoreAll?: () => void;
 }) {
   const [inspectedId, setInspectedId] = useState<string | null>(null);
+  const accountsHidden = useUsageAccountsHidden();
   // Group configured launchers by engine when any engine has more than one launcher; single-launcher setups stay flat.
   const groups: { runtime: string; label: string; items: PanelProvider[] }[] = [];
   for (const p of providers) {
@@ -141,7 +144,7 @@ export function LauncherColumn({
     const current = state.current?.provider === p.id;
     const answer = product ? undefined : quotas?.[p.id];
     const quota = weeklyQuota(answer);
-    const poolText = formatPoolSummaries(answer?.quota?.pool_summaries);
+    const poolText = formatPoolSummaries(answer?.quota?.pool_summaries, accountsHidden);
     const description = [why, poolText].filter(Boolean).join(" · ") || undefined;
     const titleText = [why ? `${named}: ${why}` : named, poolText].filter(Boolean).join(" · ");
     const chosen = side === p.id;
@@ -184,8 +187,8 @@ export function LauncherColumn({
         )}
         {quota && (
           <span
-            title={poolText || t("ui-modelpanel.weekly_left", { label: quota.window.label, percent: quota.remaining })}
-            aria-label={poolText || t("ui-modelpanel.weekly_left", { label: quota.window.label, percent: quota.remaining })}
+            title={poolText || t("ui-modelpanel.weekly_left", { label: maskUsageAccountText(quota.window.label, accountsHidden), percent: quota.remaining })}
+            aria-label={poolText || t("ui-modelpanel.weekly_left", { label: maskUsageAccountText(quota.window.label, accountsHidden), percent: quota.remaining })}
             className={cx("shrink-0 text-submeta tabular-nums", quota.tone === "red" ? "text-red" : quota.tone === "orange" ? "text-orange" : "text-ink-3")}
           >
             {quota.remaining}%
@@ -236,7 +239,7 @@ export function LauncherColumn({
         <div data-panel-quota-pools role="status" aria-live="polite" className="mt-auto shrink-0 border-t border-line px-2 pt-1.5 pb-1 text-submeta leading-[1.4] text-ink-3">
           {inspectedPools.map((pool) => (
             <div key={pool.name} className="flex items-center justify-between gap-1.5">
-              <span className="min-w-0 truncate">{pool.name}</span>
+              <span className="min-w-0 truncate"><UsageAccountText text={pool.name} hidden={accountsHidden} /></span>
               <span className="shrink-0 tabular-nums">{pool.remaining}%</span>
             </div>
           ))}

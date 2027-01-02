@@ -3,6 +3,7 @@ package schedule
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -139,15 +140,52 @@ func TestScheduleStateSetStateAliasHonoursByteLimit(t *testing.T) {
 		t.Fatalf("state alias at exactly %d bytes rejected: %v", TaskStateMaxBytes, err)
 	}
 
-	for name, value := range map[string]string{
-		"one byte over":  strings.Repeat("a", TaskStateMaxBytes+1),
-		"multibyte over": strings.Repeat("状", 1366), // 4098 UTF-8 bytes
+	for name, tc := range map[string]struct {
+		value string
+		bytes int
+	}{
+		"one byte over":  {strings.Repeat("a", TaskStateMaxBytes+1), TaskStateMaxBytes + 1},
+		"multibyte over": {strings.Repeat("状", 1366), 4098}, // 4098 UTF-8 bytes
 	} {
-		raw, _ := json.Marshal(map[string]string{"run_key": key, "state": value})
-		if _, err := s.ToolScheduleStateSet(ctx, "server", "scheduled", raw); err == nil ||
-			!strings.Contains(err.Error(), "at most 4096 bytes") {
-			t.Fatalf("%s: state alias bypassed the byte limit: %v", name, err)
+		raw, _ := json.Marshal(map[string]string{"run_key": key, "state": tc.value})
+		_, err := s.ToolScheduleStateSet(ctx, "server", "scheduled", raw)
+		if err == nil {
+			t.Fatalf("%s: state alias bypassed the byte limit", name)
 		}
+		for _, want := range []string{
+			"at most 4096 UTF-8 bytes",
+			fmt.Sprintf("got %d bytes", tc.bytes),
+			"keep only cursors and conclusions in the state note",
+			"store long lists in the project knowledge base",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s: rejection %q missing %q", name, err, want)
+			}
+		}
+	}
+}
+
+// TestValidateTaskStateReportsByteLength locks the standalone check's wording: an oversized note reports the limit
+// and the received UTF-8 byte count (not rune count) and guides long lists to the project knowledge base.
+func TestValidateTaskStateReportsByteLength(t *testing.T) {
+	for _, text := range []string{strings.Repeat("a", TaskStateMaxBytes+3), strings.Repeat("状", 1367)} {
+		err := validateTaskState(text)
+		if err == nil {
+			t.Fatalf("oversized note of %d bytes accepted", len(text))
+		}
+		for _, want := range []string{
+			"at most 4096 UTF-8 bytes",
+			fmt.Sprintf("got %d bytes", len(text)),
+			"keep only cursors and conclusions in the state note",
+			"store long lists in the project knowledge base",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("rejection %q missing %q", err, want)
+			}
+		}
+	}
+	if err := validateTaskState(strings.Repeat("状", 1365)); err != nil {
+		t.Fatalf("note at %d bytes rejected: %v", len(strings.Repeat("状", 1365)), err)
 	}
 }
 
@@ -195,13 +233,14 @@ func scheduledDraftText(t *testing.T, s *Component, key string) string {
 func TestTaskStateRunTailNamesTextParameter(t *testing.T) {
 	const key = "runkey123"
 	const wantLine = "（At the end of this run, if the task state changed, call schedule_state_set with run_key " + key +
-		" and text set to the updated state (the parameter is named text, not state; up to 4096 bytes). Keep cursors and what was already reported.）"
+		" and text set to the updated state (the parameter is named text, not state; up to 4096 UTF-8 bytes). Keep only cursors and conclusions in the state note; store long lists in the project knowledge base.）"
 	if got := TaskStatePrompt(Task{Repeat: RepeatInterval, StateRunKey: key}); got != "\n"+wantLine {
 		t.Fatalf("run prompt line drifted:\n got %q\nwant %q", got, "\n"+wantLine)
 	}
 	for _, wantSub := range []string{
 		"the parameter is named text, not state",
-		"Keep cursors and what was already reported.",
+		"up to 4096 UTF-8 bytes",
+		"Keep only cursors and conclusions in the state note; store long lists in the project knowledge base.",
 	} {
 		if !strings.Contains(taskStateRunTail, wantSub) {
 			t.Errorf("tail missing %q", wantSub)
@@ -212,26 +251,26 @@ func TestTaskStateRunTailNamesTextParameter(t *testing.T) {
 	}
 }
 
-// TestRunKeyInAcceptsLegacyTail keeps keys readable from prompts an older hub sent while a run is in flight (#33593).
+// TestRunKeyInAcceptsLegacyTail keeps keys readable from prompts an older hub sent while a run is in flight (#33593,
+// #53522).
 func TestRunKeyInAcceptsLegacyTail(t *testing.T) {
-	legacy := proto.Item{
-		Role:   "user",
-		Kind:   proto.KindText,
-		Source: &proto.MessageSource{Kind: proto.SourcePatrol},
-		Text:   taskStateRunHead + "legacykey" + taskStateRunTailLegacy,
-	}
-	if got := runKeyIn(legacy); got != "legacykey" {
-		t.Fatalf("legacy tail key = %q, want legacykey", got)
-	}
-
-	current := proto.Item{
-		Role:   "user",
-		Kind:   proto.KindText,
-		Source: &proto.MessageSource{Kind: proto.SourcePatrol},
-		Text:   taskStateRunHead + "currentkey" + taskStateRunTail,
-	}
-	if got := runKeyIn(current); got != "currentkey" {
-		t.Fatalf("current tail key = %q, want currentkey", got)
+	for name, tc := range map[string]struct {
+		tail string
+		want string
+	}{
+		"oldest wording":   {taskStateRunTailLegacy, "legacykey"},
+		"reported wording": {taskStateRunTailReported, "reportedkey"},
+		"current wording":  {taskStateRunTail, "currentkey"},
+	} {
+		item := proto.Item{
+			Role:   "user",
+			Kind:   proto.KindText,
+			Source: &proto.MessageSource{Kind: proto.SourcePatrol},
+			Text:   taskStateRunHead + tc.want + tc.tail,
+		}
+		if got := runKeyIn(item); got != tc.want {
+			t.Fatalf("%s tail key = %q, want %q", name, got, tc.want)
+		}
 	}
 
 	// The hand-typed legacy marker is not a hub prompt and must not hand out a key (#9043).

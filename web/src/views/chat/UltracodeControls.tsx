@@ -8,6 +8,7 @@ import {
   type UltracodeQuota,
 } from "../../lib/ultracode";
 import { useUsageWindows } from "../../lib/usage-windows";
+import { maskUsageAccountText, useUsageAccountsHidden } from "../../lib/usage-account-mask";
 import { cx, Spinner, Switch } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 
@@ -21,11 +22,13 @@ export function UltracodeQuotaLine({ warn = true, className }: { warn?: boolean;
 /** The line itself. Numbers the hub marked out of date fade and say so with their age, as the usage bars do (#1906):
  *  use only grows, so an old 62% may be past 80% by now. */
 export function QuotaLine({ quota, warn, className, now }: { quota: UltracodeQuota | null; warn: boolean; className?: string; now?: number }) {
+  const accountsHidden = useUsageAccountsHidden();
   if (!quota) return null;
   const age = quotaAge(quota, now);
+  const safeName = maskUsageAccountText(quota.name, accountsHidden);
   return (
     <div data-ultracode-quota className={cx("flex flex-col gap-0.5 text-[11px] leading-snug", className)}>
-      <span className={cx("truncate text-ink-3 tabular-nums", quota.stale && "opacity-70")}>{t("ultracode.quota", { name: quota.name, windows: quotaText(quota) })}</span>
+      <span className={cx("truncate text-ink-3 tabular-nums", quota.stale && "opacity-70")}>{t("ultracode.quota", { name: safeName, windows: quotaText(quota) })}</span>
       {age && <span data-ultracode-quota-stale className="truncate text-ink-3 opacity-70">{age}</span>}
       {warn && quota.warn && <span data-ultracode-quota-warn className="text-orange">{t("ultracode.quota_warn")}</span>}
     </div>

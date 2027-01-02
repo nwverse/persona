@@ -913,7 +913,8 @@ merges such a message into the turn with `turn/steer` ("Codex" below); a Claude 
   on `GET/PUT /api/v1/assistant`, stored as `assistant.interject_background` and initially false. The manager applies
   it to Assistant sends. Agent clients express the same preference or a one-message override with `steer` on
   `session.send` ([protocol.md](../protocol/protocol.md) "Follow-up delivery"). In a Codex Assistant chat, omitting
-  the field preserves the existing mid-turn merge. Explicit `false` queues the message instead.
+  the field preserves the existing mid-turn merge. Explicit `false` queues the message instead. So does omitting it
+  while earlier messages of the owner's wait there: the new one goes behind them, as the apps show it.
 - **While replying**, Codex can merge input into the running turn and Antigravity can steer an unchanged-option
   follow-up. The Assistant companion also receives a short context note while working. Ordinary Agent messages
   carry no Assistant note. Claude Code 2.1.139+ can move foreground work into the background. On other engines,
@@ -922,6 +923,12 @@ merges such a message into the turn with `turn/steer` ("Codex" below); a Claude 
 - **Waiting for a decision** takes precedence. A follow-up stays on the normal queue path while a question,
   approval, switch or compaction is pending. **Send now** on an already queued item (`session.queue.send_now`)
   remains a separate action.
+- **After Stop in a Codex chat**, messages still in its queue stay there, over a restart too. The owner's next
+  ordinary message goes behind them and sets the queue going again in the order it was sent, on the permission mode,
+  model and effort in effect now; its receipt says `queued`. A message that asks to go in at once (`steer: true`) and
+  **Send now** do what they always do. The node refuses Persona's own messages as `busy` meanwhile. The manager keeps
+  them, and a scheduled run waits as it does for a conversation that works (`node/assistant/codex_queue_resume.go`; what
+  Codex does is in `docs/lessons/agents.md`).
 - **Background work holding Antigravity's request** (#32474): when agy's turn is over but a background command keeps
   its request open, a message with other options cannot join it. The refusal says `reason: background_tasks` and the
   node lists the tasks. A Persona message is then kept by the hub and offers **Stop background tasks and send**; a
@@ -2277,7 +2284,7 @@ Tasks continuing original chats (`session_id`) also switch those chats to these 
 
 In the Web Scheduled tasks editor, expand **Run continuity** to edit a recurring task's state note or select **Start a new chat for each run**.
 The hub includes the last saved note in each run. Keep cursors and a short record of what has already been reported, up to 4,096 UTF-8 bytes.
-A run can stage a replacement with `schedule_state_set`, passing the run key from its own prompt; the hub checks it against the conversation's latest scheduled-task prompt, so a run in a reused chat cannot use an earlier run's key, while a background task's notice, a supervision message or another conversation's message that comes in during the run does not end it. Only a prompt the hub sent for a run hands out a key, on a line of its own: text the user typed, pasted or quoted, another conversation's message and the saved note quoted in the prompt do not, whatever they say (#9043). While the hub watches the run, the replacement is only staged: the hub saves it once it has tracked the run through a successful turn and written the note, and a run it saw fail saves nothing. A run the hub stopped watching without a verdict (it outlasted the 30-minute watch, paused for the owner, or the hub restarted after the watch's cap) can still save its state: the hub writes the note at once and the tool answers that it is saved. That holds while the run is the task's latest, its record is unconfirmed and less than 24 hours old, the call comes from the run's own computer and conversation, and nobody else changed the note since the run started; otherwise the tool answers that the state was not saved. State the run staged before its watch timed out, or before it paused for the owner, is saved the same way at that point (#42882). When the run's turn ends with nothing staged yet while work it sent to the background (a subagent launched async, a background command, a workflow) has not reported back, or while the conversation is still settling a merged/queued message or answering the run's prompt, the run's draft and live round stay open until it is idle, within the run's 30-minute watch (#8913, #21173). A run that staged before its turn ended, or sent nothing to the background, is saved when its turn ends. The replacement value is passed as the `text` parameter of `schedule_state_set`; the hub also accepts `state` as an alias for `text`, and still reads the run key from the older "updated state text" prompt wording while a hub upgrade rolls out (#33593).
+A run can stage a replacement with `schedule_state_set`, passing the run key from its own prompt; the hub checks it against the conversation's latest scheduled-task prompt, so a run in a reused chat cannot use an earlier run's key, while a background task's notice, a supervision message or another conversation's message that comes in during the run does not end it. Only a prompt the hub sent for a run hands out a key, on a line of its own: text the user typed, pasted or quoted, another conversation's message and the saved note quoted in the prompt do not, whatever they say (#9043). While the hub watches the run, the replacement is only staged: the hub saves it once it has tracked the run through a successful turn and written the note, and a run it saw fail saves nothing. A run the hub stopped watching without a verdict (it outlasted the 30-minute watch, paused for the owner, or the hub restarted after the watch's cap) can still save its state: the hub writes the note at once and the tool answers that it is saved. That holds while the run is the task's latest, its record is unconfirmed and less than 24 hours old, the call comes from the run's own computer and conversation, and nobody else changed the note since the run started; otherwise the tool answers that the state was not saved. State the run staged before its watch timed out, or before it paused for the owner, is saved the same way at that point (#42882). When the run's turn ends with nothing staged yet while work it sent to the background (a subagent launched async, a background command, a workflow) has not reported back, or while the conversation is still settling a merged/queued message or answering the run's prompt, the run's draft and live round stay open until it is idle, within the run's 30-minute watch (#8913, #21173). A run that staged before its turn ended, or sent nothing to the background, is saved when its turn ends. The replacement value is passed as the `text` parameter of `schedule_state_set`; the hub also accepts `state` as an alias for `text`, and still reads the run key from the previous prompt wordings while a hub upgrade rolls out (#33593, #53522).
 If the hub cannot register the dispatched run or monitor its conversation, it discards the draft and the next run reads the last saved note.
 
 When a recurring run asks the owner a question without holding the conversation, the scheduler can release its watch
@@ -4097,7 +4104,7 @@ Unlike iOS, Android can switch the assistant machine. Warn "Memory and chat hist
 
 ## Tests
 
-Running them is in `docs/operations/testing.md`; the scheduler's tests are in `server/internal/assistant/schedule_test.go`
+Running them is in `docs/operations/testing.md`; the scheduler's tests are in `server/internal/assistant/schedule/integration/schedule_test.go`
 (`TestNextRun`, `TestParseWhen`, `TestScheduleAcrossHubRestart`), the app's in `AssistantScheduleTests`, `AssistantRoutinesModelTests`
 and the UI suite `AssistantProfileTests`, and the 2026-10-26 to 2026-10-30 measurements in `docs/archive/assistant/assistant-records.md`.
 

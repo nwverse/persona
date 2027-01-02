@@ -15,7 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -90,18 +92,6 @@ func (*fakeHost) InternalFleetAutonomyCallerOK(context.Context, string, string) 
 
 func (*fakeHost) KnownSpace(context.Context, string) (string, error) { return "", nil }
 
-func (h *fakeHost) Leaders(context.Context) ([]string, bool) { return h.leaders, true }
-
-func (h *fakeHost) MainOn(_ context.Context, machine, session string) bool {
-	return h.main == [2]string{machine, session}
-}
-
-func (*fakeHost) TodoTitle(string) (string, bool) { return "", false }
-
-func (*fakeHost) TodosChanged(context.Context) {}
-
-func (*fakeHost) TrackTitle(context.Context, string) (string, bool) { return "", false }
-
 var _ Host = (*fakeHost)(nil)
 
 func (h *fakeHost) testOptions(t *testing.T) []Option {
@@ -115,6 +105,10 @@ func (h *fakeHost) testOptions(t *testing.T) []Option {
 		WithGuests(func() *meetingbook.Port { return guests }),
 		WithPageRoutine(func() PageRoutineChecker { return fakePageRoutine{} }),
 		WithPreparedCard(func() PreparedCardWaiter { return fakePreparedWaiter{} }),
+		WithMainOn(func(_ context.Context, machine, session string) bool {
+			return h.main == [2]string{machine, session}
+		}),
+		WithSavedLeaders(func(context.Context) ([]string, bool) { return h.leaders, true }),
 	}
 }
 
@@ -219,6 +213,106 @@ func TestNilCollaboratorsFailClosed(t *testing.T) {
 	New(h, WithWatchesChanged(func(context.Context) { notified++ })).watchesChanged(ctx)
 	if notified != 1 {
 		t.Fatalf("watchesChanged invoked %d times, want 1", notified)
+	}
+	// Nil todos-changed notifier is a safe no-op; wired notifier is invoked.
+	c.todosChanged(ctx)
+	todosNotified := 0
+	New(h, WithTodosChanged(func(context.Context) { todosNotified++ })).todosChanged(ctx)
+	if todosNotified != 1 {
+		t.Fatalf("todosChanged invoked %d times, want 1", todosNotified)
+	}
+	// Nil MainOn fails closed (no write/read tool access).
+	if c.ToolCaller(ctx, "server", "main") || c.ReadToolCaller(ctx, "server", "main") {
+		t.Fatal("nil mainOn collaborator must fail closed")
+	}
+	if tools := c.SourceTools(ctx, "server", "main"); len(tools) != 0 {
+		t.Fatalf("nil mainOn collaborator must deny SourceTools, got %+v", tools)
+	}
+	// Nil SavedLeaders fails closed with an error when the direction book does not already contain the id.
+	cNoLeaders := New(h, WithDirections(func() DirectionSnapshotter {
+		return &fakeDirections{directions: map[string]string{"dir_known": "Known"}}
+	}))
+	if exists, err := cNoLeaders.DirectionExists(ctx, "dir_known"); err != nil || !exists {
+		t.Fatalf("DirectionExists(dir_known) = %v, %v; want true, nil", exists, err)
+	}
+	if _, err := cNoLeaders.DirectionExists(ctx, "dir_a"); err == nil {
+		t.Fatal("nil savedLeaders collaborator must fail closed with an error")
+	}
+	// Nil TodoBook or nil-returning getter fails closed ("", false) and refuses todo target checks.
+	for _, tc := range []struct {
+		name string
+		comp *Component
+	}{
+		{"omitted", c},
+		{"nil_fn", New(h, WithTodoBook(nil))},
+		{"nil_book", New(h, WithTodoBook(func() *todobook.Book { return nil }))},
+	} {
+		if title, ok := tc.comp.todoTitle("todo_1"); ok || title != "" {
+			t.Fatalf("%s todoTitle = (%q, %v), want (\"\", false)", tc.name, title, ok)
+		}
+		if err := tc.comp.checkExternalTarget(ctx, assistantwire.ExternalTargetTodo, "todo_1"); !errors.Is(err, db.ErrTodoNotFound) {
+			t.Fatalf("%s checkExternalTarget(todo) err = %v, want db.ErrTodoNotFound", tc.name, err)
+		}
+	}
+	// Nil TrackTitle fails closed ("", false) and falls back to humanizing the slug in watch views.
+	if title, ok := c.trackTitle(ctx, "release_ops"); ok || title != "" {
+		t.Fatalf("nil trackTitle = (%q, %v), want (\"\", false)", title, ok)
+	}
+	if label := c.externalWatchSpaceLabel(ctx, i18n.Lang("en"), "release_ops"); label != "Release ops" {
+		t.Fatalf("nil trackTitle space label = %q, want %q", label, "Release ops")
+	}
+}
+
+func TestDirectCollaboratorWiring(t *testing.T) {
+	ctx := t.Context()
+	h := &fakeHost{FakeBase: platformtest.NewBase(t)}
+	book := todobook.New(todobook.NewConfig())
+	if _, err := book.LoadInventory(ctx, todobook.NewInventoryDeps()); err != nil {
+		t.Fatal(err)
+	}
+	book.AddRow(ctx, db.TodoRow{ID: "todo_42", Title: "Ship release"})
+
+	c := New(h,
+		WithTodoBook(func() *todobook.Book { return book }),
+		WithTrackTitle(func(_ context.Context, slug string) (string, bool) {
+			if slug == "ops" {
+				return "Operations", true
+			}
+			return "", false
+		}),
+		WithMainOn(func(_ context.Context, machine, session string) bool {
+			return machine == "box" && session == "main"
+		}),
+		WithSavedLeaders(func(context.Context) ([]string, bool) {
+			return []string{"dir_saved"}, true
+		}),
+		WithDirections(func() DirectionSnapshotter {
+			return &fakeDirections{directions: map[string]string{"dir_book": "Book"}}
+		}),
+	)
+
+	if err := c.checkExternalTarget(ctx, assistantwire.ExternalTargetTodo, "todo_42"); err != nil {
+		t.Fatalf("checkExternalTarget(existing todo) = %v, want nil", err)
+	}
+	if err := c.checkExternalTarget(ctx, assistantwire.ExternalTargetTodo, "todo_missing"); !errors.Is(err, db.ErrTodoNotFound) {
+		t.Fatalf("checkExternalTarget(missing todo) = %v, want db.ErrTodoNotFound", err)
+	}
+	label := c.externalBindingLabel(ctx, assistantwire.ExternalBindingInput{
+		ExternalRef: assistantwire.ExternalRef{Provider: "lark"},
+		TargetKind:  assistantwire.ExternalTargetTodo,
+		TargetID:    "todo_42",
+	})
+	if !strings.Contains(label, "Ship release") {
+		t.Fatalf("externalBindingLabel = %q, want to contain %q", label, "Ship release")
+	}
+	if got := c.externalWatchSpaceLabel(ctx, i18n.Lang("en"), "ops"); got != "Operations" {
+		t.Fatalf("externalWatchSpaceLabel(ops) = %q, want Operations", got)
+	}
+	if !c.ToolCaller(ctx, "box", "main") || c.ToolCaller(ctx, "box", "other") {
+		t.Fatal("WithMainOn did not govern ToolCaller")
+	}
+	if ok, err := c.DirectionExists(ctx, "dir_saved"); err != nil || !ok {
+		t.Fatalf("DirectionExists(dir_saved) = %v, %v; want true, nil", ok, err)
 	}
 }
 

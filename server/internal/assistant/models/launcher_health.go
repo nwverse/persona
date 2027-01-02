@@ -1448,7 +1448,7 @@ func (c *Component) launcherHealthWithSessionLimits(ctx context.Context, machine
 	r, ok := c.LauncherHealth(ctx, machine, launcher)
 	// A limit may predate this hub connection, so no turn-ended event will record it. Read only the cached
 	// matching sessions; a newer successful check must not be undone by an old stopped turn.
-	limited, _ := c.host.NodeSessionsWhere(machine, func(sess *proto.Session) bool {
+	limited := c.nodeSessionsWhere(machine, func(sess *proto.Session) bool {
 		agy := sess.Agent == "agy" || proto.IsAgyAccountLauncher(launcher)
 		return sess.Launcher == launcher && sess.TurnErrorKind == proto.TurnErrorUsageLimit && sess.TurnError != "" &&
 			(agy || sess.QuotaScope() == "" && sess.TurnErrorResetsAt != nil && sess.TurnErrorResetsAt.After(time.Now())) &&

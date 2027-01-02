@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -580,10 +579,12 @@ type createPageRoutines struct{ pagesHostRoutines }
 func (createPageRoutines) Rule(context.Context, string, i18n.Lang) string { return "" }
 
 func (h createHost) newComponent() *Component {
-	return New(h, WithPageRoutines(func() PageRoutines { return createPageRoutines{} }))
+	return New(h,
+		WithPageRoutines(func() PageRoutines { return createPageRoutines{} }),
+		WithViewSettings(h.ViewSettings),
+		WithConversationDelivery(nil, h.ConversationEvent, nil, nil),
+	)
 }
-
-func (createHost) BroadcastFeedItem(context.Context, string, assistantwire.FeedItem) {}
 
 func (createHost) ConversationEvent(context.Context, string, any) {}
 

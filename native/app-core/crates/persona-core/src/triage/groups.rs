@@ -2,7 +2,7 @@
 //! They share the keys, never the components: a plan edge must not leak into active replacement work.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use serde::Serialize;
 
@@ -10,6 +10,7 @@ use super::input::{Sessions, Todo, present};
 use super::{Decision, Projection, Rule, Section};
 use crate::ids_wire::TodoID;
 use crate::projection_input::Time;
+use crate::todo::components;
 
 #[derive(Debug, Default, Eq, PartialEq, Serialize)]
 pub struct Groups {
@@ -48,34 +49,6 @@ impl Decision {
             _ => Side::Open,
         }
     }
-}
-
-/// Union by shared keys, with iterative path compression so long chains cannot exhaust the stack.
-fn components(keys: &[Vec<String>], include_plan: bool, side: impl Fn(usize) -> Option<Side>) -> Vec<usize> {
-    fn root(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
-    }
-    let mut parent: Vec<_> = (0..keys.len()).collect();
-    let mut owner = HashMap::new();
-    for (i, row) in keys.iter().enumerate() {
-        let Some(side) = side(i) else { continue };
-        for key in row {
-            if !include_plan && key.starts_with("plan:") {
-                continue;
-            }
-            let other = *owner.entry((side, key)).or_insert(i);
-            let current = root(&mut parent, i);
-            parent[current] = root(&mut parent, other);
-        }
-    }
-    for i in 0..parent.len() {
-        parent[i] = root(&mut parent, i);
-    }
-    parent
 }
 
 /// An initial failure needs a replacement; it cannot be one. The legacy hub's projection.Facts

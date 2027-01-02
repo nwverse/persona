@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance/provenancestore"
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
@@ -55,7 +56,7 @@ func (m *memProvStore) VerifyWriterLease(context.Context) error {
 	return m.leaseErr
 }
 
-func (m *memProvStore) AppendArtifactProvenanceVersion(_ context.Context, in db.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error) {
+func (m *memProvStore) AppendArtifactProvenanceVersion(_ context.Context, in provenancestore.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceVersion, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.leaseErr != nil {
@@ -69,11 +70,11 @@ func (m *memProvStore) AppendArtifactProvenanceVersion(_ context.Context, in db.
 		prevDigest = list[n-1].ContentDigest
 	}
 	if in.ExpectedVersion > 0 && latestVer != in.ExpectedVersion {
-		return assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactVersionConflict
+		return assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactVersionConflict
 	}
-	digest := db.ArtifactContentDigest(in.ContentText)
+	digest := provenancestore.ArtifactContentDigest(in.ContentText)
 	if in.ContentDigest != "" && in.ContentDigest != digest {
-		return assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactDigestMismatch
+		return assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactDigestMismatch
 	}
 	v := assistantwire.ArtifactProvenanceVersion{
 		ArtifactID:          in.ArtifactID,
@@ -104,7 +105,7 @@ func (m *memProvStore) LatestArtifactProvenanceVersion(_ context.Context, id ass
 	defer m.mu.Unlock()
 	list := m.versions[id]
 	if len(list) == 0 {
-		return assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactProvenanceNotFound
+		return assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactProvenanceNotFound
 	}
 	return list[len(list)-1], nil
 }
@@ -117,10 +118,10 @@ func (m *memProvStore) GetArtifactProvenanceVersion(_ context.Context, id assist
 			return v, nil
 		}
 	}
-	return assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactProvenanceNotFound
+	return assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactProvenanceNotFound
 }
 
-func (m *memProvStore) ListArtifactProvenanceArtifacts(_ context.Context, filter db.ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error) {
+func (m *memProvStore) ListArtifactProvenanceArtifacts(_ context.Context, filter provenancestore.ArtifactProvenanceFilter) ([]assistantwire.ArtifactProvenanceVersion, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []assistantwire.ArtifactProvenanceVersion
@@ -158,7 +159,7 @@ func (m *memProvStore) ListArtifactProvenanceHistory(_ context.Context, id assis
 	return list, nil
 }
 
-func (m *memProvStore) CreateArtifactProvenanceStaged(_ context.Context, in db.ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error) {
+func (m *memProvStore) CreateArtifactProvenanceStaged(_ context.Context, in provenancestore.ArtifactProvenanceStageCreate) (assistantwire.ArtifactProvenanceStaged, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.leaseErr != nil {
@@ -186,7 +187,7 @@ func (m *memProvStore) CreateArtifactProvenanceStaged(_ context.Context, in db.A
 		Source:          in.Source,
 		BaseVersion:     in.BaseVersion,
 		BaseDigest:      in.BaseDigest,
-		ProposedDigest:  db.ArtifactContentDigest(in.ProposedContent),
+		ProposedDigest:  provenancestore.ArtifactContentDigest(in.ProposedContent),
 		ProposedContent: in.ProposedContent,
 		Author:          in.Author,
 		MachineID:       in.MachineID,
@@ -205,7 +206,7 @@ func (m *memProvStore) GetArtifactProvenanceStaged(_ context.Context, id assista
 	defer m.mu.Unlock()
 	st, ok := m.staged[id]
 	if !ok {
-		return assistantwire.ArtifactProvenanceStaged{}, db.ErrArtifactProvenanceNotFound
+		return assistantwire.ArtifactProvenanceStaged{}, provenancestore.ErrArtifactProvenanceNotFound
 	}
 	return st, nil
 }
@@ -235,10 +236,10 @@ func (m *memProvStore) DecideArtifactProvenanceStaged(_ context.Context, id assi
 	}
 	st, ok := m.staged[id]
 	if !ok {
-		return assistantwire.ArtifactProvenanceStaged{}, db.ErrArtifactProvenanceNotFound
+		return assistantwire.ArtifactProvenanceStaged{}, provenancestore.ErrArtifactProvenanceNotFound
 	}
 	if st.Status != expected {
-		return assistantwire.ArtifactProvenanceStaged{}, db.ErrArtifactStagedAlreadyDecided
+		return assistantwire.ArtifactProvenanceStaged{}, provenancestore.ErrArtifactStagedAlreadyDecided
 	}
 	st.Status = next
 	st.DecidedBy = by
@@ -247,7 +248,7 @@ func (m *memProvStore) DecideArtifactProvenanceStaged(_ context.Context, id assi
 	return st, nil
 }
 
-func (m *memProvStore) ApproveAndAppendArtifactProvenanceStaged(_ context.Context, id assistantwire.ProvenanceStageID, by string, in db.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceStaged, assistantwire.ArtifactProvenanceVersion, error) {
+func (m *memProvStore) ApproveAndAppendArtifactProvenanceStaged(_ context.Context, id assistantwire.ProvenanceStageID, by string, in provenancestore.ArtifactProvenanceAppend) (assistantwire.ArtifactProvenanceStaged, assistantwire.ArtifactProvenanceVersion, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.leaseErr != nil {
@@ -255,10 +256,10 @@ func (m *memProvStore) ApproveAndAppendArtifactProvenanceStaged(_ context.Contex
 	}
 	st, ok := m.staged[id]
 	if !ok {
-		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactProvenanceNotFound
+		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactProvenanceNotFound
 	}
 	if st.Status != assistantwire.ProvenanceStagePending {
-		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactStagedAlreadyDecided
+		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactStagedAlreadyDecided
 	}
 	list := m.versions[in.ArtifactID]
 	var latestVer int64
@@ -268,10 +269,10 @@ func (m *memProvStore) ApproveAndAppendArtifactProvenanceStaged(_ context.Contex
 		prevDigest = list[n-1].ContentDigest
 	}
 	if st.BaseVersion > 0 && (latestVer != st.BaseVersion || (st.BaseDigest != "" && prevDigest != st.BaseDigest)) {
-		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactVersionConflict
+		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactVersionConflict
 	}
 	if in.ExpectedVersion > 0 && latestVer != in.ExpectedVersion {
-		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, db.ErrArtifactVersionConflict
+		return assistantwire.ArtifactProvenanceStaged{}, assistantwire.ArtifactProvenanceVersion{}, provenancestore.ErrArtifactVersionConflict
 	}
 	st.Status = assistantwire.ProvenanceStageApproved
 	st.DecidedBy = by
@@ -291,7 +292,7 @@ func (m *memProvStore) ApproveAndAppendArtifactProvenanceStaged(_ context.Contex
 		SessionRef:    in.SessionRef,
 		LineageID:     in.LineageID,
 		PrevDigest:    prevDigest,
-		ContentDigest: db.ArtifactContentDigest(in.ContentText),
+		ContentDigest: provenancestore.ArtifactContentDigest(in.ContentText),
 		ContentText:   in.ContentText,
 		ContentBytes:  int64(len(in.ContentText)),
 		Note:          in.Note,
@@ -536,7 +537,7 @@ func openRealOrMemStore(t *testing.T) (platform.Store, provenance.Store, *db.DB)
 			t.Fatalf("TruncateForTest: %v", err)
 		}
 		t.Cleanup(d.Close)
-		return d, d, d
+		return d, provenancestore.NewFromDB(d), d
 	}
 	ms := newMemProvStore(t)
 	return ms, ms, nil
@@ -881,7 +882,7 @@ func TestProvenanceRollbackSkillResyncOfflineHonestyAndConcurrency(t *testing.T)
 	if rbRec.Code != http.StatusOK {
 		t.Fatalf("online rollback: status=%d body=%s", rbRec.Code, rbRec.Body.String())
 	}
-	if db.ArtifactContentDigest(h.memoryFiles["prefs.md"]) != db.ArtifactContentDigest(v1Body) {
+	if provenancestore.ArtifactContentDigest(h.memoryFiles["prefs.md"]) != provenancestore.ArtifactContentDigest(v1Body) {
 		t.Fatalf("restored disk content mismatch: got %q want %q", h.memoryFiles["prefs.md"], v1Body)
 	}
 	var rbResp assistantwire.ProvenanceRollbackResponse
@@ -1227,7 +1228,7 @@ func TestProvenanceConcurrentSerializationAndCASCompensation(t *testing.T) {
 	h.onWriteHook = func() {
 		if injected.CompareAndSwap(false, true) {
 			// Simulate external process advancing DB version to v3 right during applyTarget!
-			_, _ = pStore.AppendArtifactProvenanceVersion(context.Background(), db.ArtifactProvenanceAppend{
+			_, _ = pStore.AppendArtifactProvenanceVersion(context.Background(), provenancestore.ArtifactProvenanceAppend{
 				ArtifactID:   compID,
 				ArtifactKind: assistantwire.ArtifactKindMemoryFile,
 				Scope:        "default",
@@ -1281,7 +1282,7 @@ func TestProvenanceConcurrentSerializationAndCASCompensation(t *testing.T) {
 	h.mu.Lock()
 	h.onSkillHook = func() {
 		if skillInjected.CompareAndSwap(false, true) {
-			_, _ = pStore.AppendArtifactProvenanceVersion(context.Background(), db.ArtifactProvenanceAppend{
+			_, _ = pStore.AppendArtifactProvenanceVersion(context.Background(), provenancestore.ArtifactProvenanceAppend{
 				ArtifactID:   skillID,
 				ArtifactKind: assistantwire.ArtifactKindSharedSkill,
 				Scope:        "default",
@@ -1509,7 +1510,8 @@ func testPostgresForgetErasesHistoryAndBlocksRollback(t *testing.T, h *fakeHost,
 	}
 
 	// A pending staged proposal for the forgotten file must be erased too.
-	if _, err := realDB.CreateArtifactProvenanceStaged(ctx, db.ArtifactProvenanceStageCreate{
+	realProv := provenancestore.NewFromDB(realDB)
+	if _, err := realProv.CreateArtifactProvenanceStaged(ctx, provenancestore.ArtifactProvenanceStageCreate{
 		ArtifactID:      id,
 		ArtifactKind:    assistantwire.ArtifactKindMemoryFile,
 		Scope:           "default",
@@ -1595,15 +1597,16 @@ func testPostgresForgetErasesHistoryAndBlocksRollback(t *testing.T, h *fakeHost,
 func assertErasedForgottenHistory(t *testing.T, realDB *db.DB, id assistantwire.ProvenanceArtifactID, latestVersion int64) {
 	t.Helper()
 	ctx := t.Context()
+	realProv := provenancestore.NewFromDB(realDB)
 	for _, version := range []int64{1, 2} {
 		if latestVersion <= version {
 			continue
 		}
-		if _, err := realDB.GetArtifactProvenanceVersion(ctx, id, version); !errors.Is(err, db.ErrArtifactProvenanceNotFound) {
+		if _, err := realProv.GetArtifactProvenanceVersion(ctx, id, version); !errors.Is(err, provenancestore.ErrArtifactProvenanceNotFound) {
 			t.Fatalf("forgotten version %d still readable: err=%v", version, err)
 		}
 	}
-	latest, err := realDB.LatestArtifactProvenanceVersion(ctx, id)
+	latest, err := realProv.LatestArtifactProvenanceVersion(ctx, id)
 	if err != nil {
 		t.Fatalf("latest version after erase: %v", err)
 	}
@@ -1614,20 +1617,20 @@ func assertErasedForgottenHistory(t *testing.T, realDB *db.DB, id assistantwire.
 		latest.SessionRef != "" || latest.LineageID != "" || latest.RestoredFromVersion != 0 {
 		t.Fatalf("erased version still carries content: %+v", latest)
 	}
-	if latest.ContentDigest != db.ArtifactContentDigest("") {
+	if latest.ContentDigest != provenancestore.ArtifactContentDigest("") {
 		t.Fatalf("erased content digest = %q, want empty-content digest", latest.ContentDigest)
 	}
 	if latest.Note != "deleted:owner_tombstone" || latest.Source != assistantwire.ProvenanceSourceOwnerManual || !latest.PinnedOwner {
 		t.Fatalf("erased version marker/owner wrong: %+v", latest)
 	}
-	history, err := realDB.ListArtifactProvenanceHistory(ctx, id, 50)
+	history, err := realProv.ListArtifactProvenanceHistory(ctx, id, 50)
 	if err != nil {
 		t.Fatalf("list history after erase: %v", err)
 	}
 	if len(history) != 1 || history[0].Version != latestVersion {
 		t.Fatalf("history after erase = %d versions %+v, want only v%d", len(history), history, latestVersion)
 	}
-	staged, err := realDB.ListArtifactProvenanceStaged(ctx, "", 100)
+	staged, err := realProv.ListArtifactProvenanceStaged(ctx, "", 100)
 	if err != nil {
 		t.Fatalf("list staged after erase: %v", err)
 	}

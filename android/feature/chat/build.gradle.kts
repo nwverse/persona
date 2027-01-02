@@ -72,14 +72,16 @@ dependencies {
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
 }
 
-// Complementary, build-cacheable debug unit-test shards for CI (#51464, #52100, #53034):
-//   - testDebugUnitTestShots: include("**/*Shots*.class") (~134 classes / ~805 tests)
-//   - testDebugUnitTestCore:  exclude("**/*Shots*.class") (~377 classes / ~2,456 tests; kept for ad-hoc local runs)
+// Complementary, build-cacheable debug unit-test shards for CI (#51464, #52100, #53034, #53480):
+//   - testDebugUnitTestShotsA: include("**/[C..O]*Shots*.class") (~66 classes / ~422 tests, ~49.6%-51.2% CI time)
+//   - testDebugUnitTestShotsB: include("**/*Shots*.class") minus ShotsA (~68 classes / ~383 tests, ~48.8%-50.4% CI time)
+//   - testDebugUnitTestShots:  include("**/*Shots*.class") (~134 classes / ~805 tests; kept for ad-hoc local runs)
+//   - testDebugUnitTestCore:   exclude("**/*Shots*.class") (~377 classes / ~2,456 tests; kept for ad-hoc local runs)
 //   - testDebugUnitTestCoreA / testDebugUnitTestCoreB: strictly complementary split of Core by simple class-name
 //     prefix set P = ('C'..'L') (chosen from local + CI JUnit timings so CoreA ~50.5% / CoreB ~49.5%, 183 vs 194
 //     classes, separating heavy [C]/[D]/[F] tests from [A]/[B]/[M]/[P]/[S]/[T]). Registered here rather than in
 //     build-logic so the remote Android Gradle Build Cache stays valid.
-registerDebugUnitTestShotsShards()
+registerDebugUnitTestShotsShards(shotsShardAPrefixes = ('C'..'O').toList())
 
 val chatCoreShardAPrefixes = ('C'..'L').toList()
 

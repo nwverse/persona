@@ -119,6 +119,7 @@ func newQuietArchiveComponent(t *testing.T) (*Component, *quietArchiveTestHost, 
 	base := c.host.(*hostST)
 	h := &quietArchiveTestHost{hostST: base, changed: true}
 	c.host = h
+	WithQuietArchive(h.ArchiveQuietScheduledConversation)(c)
 	return c, h, f
 }
 

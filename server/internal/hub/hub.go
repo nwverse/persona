@@ -253,14 +253,6 @@ type Store interface {
 	CleanupClientOps(ctx context.Context, before time.Time) error
 	ReplacePhoneTools(ctx context.Context, registration db.PhoneToolRegistration) error
 	PhoneTools(ctx context.Context) ([]db.PhoneToolRegistration, error)
-	FindQueuedPhoneWrite(ctx context.Context, tool string, args json.RawMessage) (*db.PhoneWrite, error)
-	EnqueuePhoneWrite(ctx context.Context, id, tool string, args json.RawMessage) (*db.PhoneWrite, error)
-	PhoneWrites(ctx context.Context) ([]db.PhoneWrite, error)
-	QueuedPhoneWrites(ctx context.Context) ([]db.PhoneWrite, error)
-	ClaimPhoneWrite(ctx context.Context, id string) (bool, error)
-	FinishPhoneWrite(ctx context.Context, id, state string, result json.RawMessage) error
-	CancelPhoneWrite(ctx context.Context, id string) (*db.PhoneWrite, error)
-	RecoverPhoneWrites(ctx context.Context) error
 	ClaimSend(ctx context.Context, id, machine, session string) (string, error)
 	SettleSend(ctx context.Context, id, state string) error
 	UpsertDevice(ctx context.Context, d db.Device) error
@@ -729,9 +721,9 @@ func (h *Hub) callPhoneWithWaitAutonomousV2(ctx context.Context, name string, ar
 	if err != nil {
 		return phonefallback.Response(proto.TextResult(err.Error(), true), nil)
 	}
-	if queue && h.store != nil {
+	if st := h.phoneWriteStore(); queue && st != nil {
 		lookupCtx, cancel := context.WithTimeout(ctx, phoneToolsTimeout)
-		existing, err := h.store.FindQueuedPhoneWrite(lookupCtx, name, args)
+		existing, err := st.FindQueuedPhoneWrite(lookupCtx, name, args)
 		cancel()
 		if err != nil {
 			return phonefallback.Response(proto.TextResult(err.Error(), true), nil)

@@ -30,7 +30,7 @@ func newReviewPlanComponent(t *testing.T) (*Component, *reviewPlanHost) {
 	_, baseHost := newReviewCodeComponent(t)
 	h := &reviewPlanHost{reviewCodeHost: baseHost}
 	h.mux = http.NewServeMux()
-	c := New(h)
+	c := New(h, WithProfileChanged(h.ProfileChanged))
 	c.SetModelsSecret(secretkey.New(filepath.Join(t.TempDir(), "key")))
 	c.models.Zshrc = map[string][]proto.Launcher{"server": {}}
 	c.discoveredAllowAll = true

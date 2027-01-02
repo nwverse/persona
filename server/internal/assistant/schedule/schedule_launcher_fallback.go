@@ -225,7 +225,7 @@ func (c *Component) escalateFailure(ctx context.Context, h LauncherFallbackHost,
 	}
 	body := i18n.T(lang, "assistant-schedule.fallback_escalated_text", i18n.Args{"title": title, "task": t.ID, "run": run.ID,
 		"why": why, "error": textfmt.Clip(strings.TrimSpace(text), fallbackErrorMax)})
-	if main, known := c.host.KnownMain(ctx); known && main != "" {
+	if main, known := c.knownMain(ctx); known && main != "" {
 		if _, kept := c.keepNoticeLater(main, cardScheduleFailed, title, body); !kept {
 			c.host.Logf("task %s run %s: escalation not kept for the main conversation", t.ID, run.ID)
 		}
@@ -238,7 +238,10 @@ func (c *Component) escalateFailure(ctx context.Context, h LauncherFallbackHost,
 // configured order. When tier is empty, the assistant's current default launcher ("assistant" purpose) is preferred
 // first, followed by deduplicated candidates from the default collaboration role.
 func (c *Component) FallbackLaunchers(ctx context.Context, tier, machine string) []assistantwire.ModelBinding {
-	m := c.host.Models()
+	m := c.modelsComp()
+	if m == nil {
+		return nil
+	}
 	var candidates []models.TierCandidate
 	roleName := tier
 	if tier == "" {
@@ -250,7 +253,7 @@ func (c *Component) FallbackLaunchers(ctx context.Context, tier, machine string)
 					Effort:         b.Effort,
 					PermissionMode: b.PermissionMode,
 				}
-				if machine != "" && machine != c.host.SettingsMachineID(ctx) {
+				if machine != "" && machine != c.settingsMachineID(ctx) {
 					if managed, ok := m.ManagedNamed(ctx, launcher); !ok || !m.UsableOn(ctx, managed, machine) {
 						cand.Model = ""
 						cand.Effort = ""

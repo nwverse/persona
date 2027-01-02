@@ -11,7 +11,15 @@ mod frame_replay;
 mod go_unicode;
 mod hub_url;
 mod markdown_syntax;
-#[cfg_attr(any(feature = "chat-search", feature = "chat-replay"), macro_use)]
+#[cfg_attr(
+    any(
+        feature = "chat-search",
+        feature = "chat-replay",
+        feature = "lookup-background-presets",
+        feature = "halfclose-handoff-plan"
+    ),
+    macro_use
+)]
 mod projection_input;
 #[cfg(any(feature = "agent-bots", feature = "chat-search", feature = "session-search"))]
 mod search_card;
@@ -57,6 +65,8 @@ pub mod fold_changes;
 pub mod fold_sources;
 pub mod forward;
 pub mod graph_layout;
+#[cfg(feature = "halfclose-handoff-plan")]
+pub mod handoff_todo_sync;
 #[rustfmt::skip]
 pub mod ids_wire;
 pub mod inbox;
@@ -67,6 +77,8 @@ pub mod item;
 #[cfg(feature = "link-routing")]
 pub mod link_routing;
 pub mod look_colors;
+#[cfg(feature = "lookup-background-presets")]
+pub mod main_chat_background;
 pub mod map_tiles;
 #[cfg(feature = "markdown")]
 pub mod markdown;
@@ -78,10 +90,24 @@ pub mod minutes_wait;
 pub mod model_names;
 pub mod navigation;
 pub mod needs_you;
+#[cfg(feature = "lookup-background-presets")]
+pub mod onboard_presets;
 #[cfg(feature = "chat-replay")]
 pub mod passed_up_cards;
+#[cfg(feature = "lookup-background-presets")]
+pub mod people_lookup_bounds;
 pub mod permission_title;
+#[cfg(feature = "handoff-replay")]
+pub mod persona_cards;
+#[cfg(feature = "handoff-replay")]
+pub mod plan_continuation;
+#[cfg(feature = "halfclose-handoff-plan")]
+pub mod plan_snapshot;
+#[cfg(feature = "halfclose-handoff-plan")]
+pub mod port_halfclose;
 pub mod pref_scope;
+#[cfg(feature = "handoff-replay")]
+pub mod preview_handoff;
 pub mod prompt_cache;
 pub mod provider_import_link;
 pub mod recents;
