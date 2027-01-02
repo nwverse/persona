@@ -1192,7 +1192,8 @@ export class DeviceFeatures {
         if (!this.voiceActive) return;
         this.voiceInputLevel = inputLvl;
         this.voiceOutputLevel = outputLvl;
-        this.voiceSpeaking = this.voiceReplyActive || outputLvl > 0.04;
+        // A long reply plays on after reply{end}: its quiet parts are still the voice speaking (the interrupt button).
+        this.voiceSpeaking = this.voiceReplyActive || outputLvl > 0.04 || this.voiceAudio.hasQueuedPlayback();
         this.voiceHearing = !this.voiceMuted && inputLvl > 0.06 && outputLvl <= 0.04;
       });
       this.voiceAudioStarting = false;
@@ -1710,6 +1711,9 @@ export class DeviceFeatures {
         }
         this.voiceHeld = held;
         if (held) {
+          const queued = this.voiceAudio.queuedPlaybackSeconds();
+          this.voiceAudio.trimPlayback();
+          this.voicePlayout.trimmed(queued, this.voiceAudio.queuedPlaybackSeconds());
           this.stopVoicePlayoutTimer();
           this.voiceHearing = false;
           this.voiceInputLevel = 0;
@@ -1783,7 +1787,7 @@ export class DeviceFeatures {
         this.voiceSpeaking = true;
       } else if (stateVal === 'end') {
         this.voiceReplyActive = false;
-        this.voiceSpeaking = false;
+        this.voiceSpeaking = this.voiceAudio.hasQueuedPlayback();
         if (this.voicePlayout.active && this.voiceAudio.pendingPlaybackSeconds() <= 0) {
           this.reportVoicePlayout(0);
           this.stopVoicePlayoutTimer();
