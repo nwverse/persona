@@ -2139,6 +2139,19 @@ func ReadingFromEntriesResolved(src *ClaimsSource, id string, entries []*entry.E
 	return trimResolvedReadingInput(readingFromEntriesInternal(src, id, entries, base, true))
 }
 
+func skipSelfCorr(selectCorr func(string) []settle.ClaimsCorrection, rootID string) func(string) []settle.ClaimsCorrection {
+	rootID = strings.TrimSpace(rootID)
+	if selectCorr == nil || rootID == "" {
+		return selectCorr
+	}
+	return func(entryID string) []settle.ClaimsCorrection {
+		if strings.TrimSpace(entryID) == rootID {
+			return nil
+		}
+		return selectCorr(entryID)
+	}
+}
+
 func readingFromEntriesInternal(src *ClaimsSource, id string, entries []*entry.Entry, base settle.ClaimsContext, clearBaseCorrections bool) ResolvedReading {
 	if clearBaseCorrections {
 		base.Corrections = nil
@@ -2303,16 +2316,7 @@ func readingFromEntriesInternal(src *ClaimsSource, id string, entries []*entry.E
 			entryCtx.ID = id
 		}
 		if settle.EntryIsMemberContainer(e) && (rawLookup != nil || rawHotLookup != nil || src.coldClaimsReady(e)) {
-			var childCorr func(string) []settle.ClaimsCorrection
-			if selectCorr != nil {
-				rootID := strings.TrimSpace(e.ID)
-				childCorr = func(entryID string) []settle.ClaimsCorrection {
-					if rootID != "" && strings.TrimSpace(entryID) == rootID {
-						return nil
-					}
-					return selectCorr(entryID)
-				}
-			}
+			childCorr := skipSelfCorr(selectCorr, e.ID)
 			// A class/abstract container is read exclusively from its members
 			// (never from its own entry-level fields), using the same depth and
 			// cycle-detection contract as multi-entry carriers.
@@ -2340,7 +2344,7 @@ func readingFromEntriesInternal(src *ClaimsSource, id string, entries []*entry.E
 		ctx.Corrections = ownCorr
 	}
 	ctx.ID = id
-	members := settle.BuildContractMembersWithMemberSummary(live, rawLookup, rawHotLookup, msOf, selectCorr, entry.ClaimBirthChannel, true)
+	members := settle.BuildContractMembersWithMemberSummary(live, rawLookup, rawHotLookup, msOf, skipSelfCorr(selectCorr, id), entry.ClaimBirthChannel, true)
 	if len(deadMembers) > 0 {
 		members = append(members, deadMembers...)
 	}
@@ -3030,14 +3034,9 @@ func evaluateItem(it Item, opts Options, lang string) evaluatedItem {
 	}
 
 	if opts.Session != nil {
-		eff, blocked := settle.EffectiveClaimsReading(r)
-		mr := settle.MatchClaims(eff, *opts.Session)
-		if blocked || !mr.Shown {
-			if blocked {
-				ev.hideReason = settle.FoldNoSendExcludedEverywhere
-			} else {
-				ev.hideReason = string(mr.Reason)
-			}
+		mr := settle.MatchClaims(r, *opts.Session)
+		if !mr.Shown {
+			ev.hideReason = string(mr.Reason)
 			if !opts.KeepHidden {
 				ev.active = false
 				return ev
@@ -3052,7 +3051,7 @@ func evaluateItem(it Item, opts Options, lang string) evaluatedItem {
 
 		// Collect condition variants from the groups that count at this session.
 		var matchedGroups []settle.ClaimGroupReading
-		for _, g := range eff.Groups {
+		for _, g := range r.Groups {
 			gm := settle.Match(g.App, *opts.Session)
 			if !gm.Shown && !opts.KeepHidden {
 				continue
@@ -3679,7 +3678,6 @@ func splitClauseParts(s string) []string {
 }
 
 func liveClaimGroups(r settle.ClaimsReading) []settle.ClaimGroupReading {
-	r, _ = settle.EffectiveClaimsReading(r)
 	out := make([]settle.ClaimGroupReading, 0, len(r.Groups))
 	for _, g := range r.Groups {
 		if g.App.Place.ExcludeAll && len(g.App.Place.WidenedTo) == 0 {

@@ -593,9 +593,8 @@ func nucleus4KWhereUniversal(c Candidate, asOfDay string, opts ResidentOptions) 
 	if scopeField && !c.Pending {
 		return false, false
 	}
-	effReading, _ := settle.EffectiveClaimsReading(*c.ApplicabilityReading)
 	readingScoped := false
-	for _, g := range effReading.Groups {
+	for _, g := range c.ApplicabilityReading.Groups {
 		if g.App.Place.Value == settle.TriLimited && len(g.App.Place.LimitedTo) > 0 {
 			readingScoped = true
 		}

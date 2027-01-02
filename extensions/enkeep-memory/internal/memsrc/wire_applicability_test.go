@@ -3675,4 +3675,27 @@ func TestWireMemberInheritedExclusionEndToEnd(t *testing.T) {
 			t.Fatalf("HubPageWith leaked sole-restricted container %s", cSole.ID)
 		}
 	})
+
+	t.Run("session_recall_claims_drop_reason_matches_send", func(t *testing.T) {
+		sessGH := settle.SessionFacts{Place: settle.Place{System: settle.SystemPersona, Project: "project-greenhouse"}, Actor: settle.ActorMain, Now: now}
+		sessOther := settle.SessionFacts{Place: settle.Place{System: settle.SystemPersona, Project: "project-other"}, Actor: settle.ActorMain, Now: now}
+
+		rrRec := exitline.ReadingFromEntriesResolved(src, cRecovered.ID, []*entry.Entry{cRecovered}, settle.ClaimsContext{})
+		if drop := claimsDropReasonWithSource(src, rrRec, now, &sessGH, false, nil, cRecovered.ID); drop != "" {
+			t.Fatalf("session recall dropped recovered container at project-greenhouse: %q", drop)
+		}
+		if drop := claimsDropReasonWithSource(src, rrRec, now, &sessOther, false, nil, cRecovered.ID); drop == "" {
+			t.Fatal("session recall widened recovered container to project-other via stripped global member")
+		}
+
+		rrNonOwner := exitline.ReadingFromEntriesResolved(src, cNonOwner.ID, []*entry.Entry{cNonOwner}, settle.ClaimsContext{})
+		if drop := claimsDropReasonWithSource(src, rrNonOwner, now, &sessGH, false, nil, cNonOwner.ID); drop == "" {
+			t.Fatal("session recall leaked non-owner-backed restricted container")
+		}
+
+		rrSole := exitline.ReadingFromEntriesResolved(src, cSole.ID, []*entry.Entry{cSole}, settle.ClaimsContext{})
+		if drop := claimsDropReasonWithSource(src, rrSole, now, &sessGH, false, nil, cSole.ID); drop == "" {
+			t.Fatal("session recall leaked sole-restricted container")
+		}
+	})
 }

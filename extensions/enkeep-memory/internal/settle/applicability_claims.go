@@ -128,17 +128,18 @@ type ClaimGroupReading struct {
 	Group          entry.ClaimGroup
 	Input          ApplicabilityInput
 	App            Applicability
-	OwnerVerified  bool
-	MemberUserExcl uint8
+	ownerVerified  bool
+	memberUserExcl uint8
 }
 
 // NoGroupReason values explain why a claims reading produced no stored or
 // member applicability groups before synthesis or blocking.
 const (
-	NoGroupNone         = ""
-	NoGroupUnstated     = "no_group_unstated"      // live leaves/containers carry no structured applicability -> synthesize 1 unstated group
-	NoGroupUserRejected = "no_group_user_rejected" // any member marked wrong or deleted by user -> block (HideUserRejected / NoSend)
-	NoGroupExpired      = "no_group_expired"       // no user rejection, all dead members expired by valid-time -> HideExpired
+	NoGroupNone           = ""
+	NoGroupUnstated       = "no_group_unstated"        // live leaves/containers carry no structured applicability -> synthesize 1 unstated group
+	NoGroupUserRejected   = "no_group_user_rejected"   // any member marked wrong or deleted by user -> block (HideUserRejected / NoSend)
+	NoGroupExpired        = "no_group_expired"         // no user rejection, all dead members expired by valid-time -> HideExpired
+	NoGroupMemberExcluded = "no_group_member_excluded" // restricted member groups stripped with no verified owner group left -> block
 )
 
 // DeadCause values classify why a dead ClaimsMember is not live.
@@ -181,6 +182,8 @@ type ClaimsReading struct {
 	// the member still excludes, or one whose lift is already folded into the
 	// member's exclusions (for the exit audit's shadow comparison).
 	MemberWidensDropped []string
+	memberExclMask      uint8
+	memberExclRawGroups []ClaimGroupReading
 	supersede           bool
 }
 
@@ -518,10 +521,8 @@ func ensureClaimsContextSets(ctx *ClaimsContext) {
 	}
 }
 
-func anyVerifiedOwnerEvidence(evs []entry.Evidence) bool {
-	return slices.ContainsFunc(evs, func(ev entry.Evidence) bool {
-		return entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true)
-	})
+func isVerifiedOwnerEv(ev entry.Evidence) bool {
+	return entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true)
 }
 
 func claimGroupOwnerVerified(g entry.ClaimGroup, evs []entry.Evidence) bool {
@@ -531,75 +532,55 @@ func claimGroupOwnerVerified(g entry.ClaimGroup, evs []entry.Evidence) bool {
 	if len(g.P) == 0 {
 		return false
 	}
-	if len(evs) > 0 && len(g.U) > 0 {
-		matched := false
-		for _, ev := range evs {
+	if len(evs) > 0 {
+		return slices.ContainsFunc(evs, func(ev entry.Evidence) bool {
 			ref := strings.TrimSpace(ev.Ref)
-			if !slices.ContainsFunc(g.U, func(u entry.ClaimUnit) bool { return strings.TrimSpace(u.R) == ref }) {
-				continue
-			}
-			matched = true
-			if entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true) {
-				return true
-			}
-		}
-		if matched {
-			return false
-		}
+			return ref != "" && slices.ContainsFunc(g.U, func(u entry.ClaimUnit) bool { return strings.TrimSpace(u.R) == ref }) && isVerifiedOwnerEv(ev)
+		})
 	}
-	for i, p := range g.P {
-		if strings.EqualFold(strings.TrimSpace(p.RK), "agents") && p.Ow != entry.ClaimOwnerVerified {
+	for _, p := range g.P {
+		if !claimCoordCountsForPlace(p) {
 			continue
 		}
 		ref := claimCoordRef(p)
-		if ref == "" || strings.HasSuffix(ref, "/") {
-			if ui := slices.IndexFunc(g.U, func(u entry.ClaimUnit) bool {
-				return strings.TrimSpace(u.R) != "" && slices.ContainsFunc(u.X, func(x entry.ClaimUnitCoord) bool { return x.I == i })
-			}); ui >= 0 {
-				ref = g.U[ui].R
-			}
+		if ref == "" && p.RK != "" {
+			ref = p.RK + "/"
 		}
-		ev := entry.Evidence{
-			Source: p.S, Ref: ref, Space: p.Sp, Workspace: p.Ws,
-			SessionClass: entry.SessionClass(p.Cls), Authority: entry.SpeakerAuthority(p.Au),
-			Role: p.Ro, Era: p.Era, Who: entry.WhoSelf,
-		}
-		if entry.IsVerifiedOwnerEvidenceResolved(ev, entry.SessionQuoteHint{}, "", true) {
+		if ref != "" && isVerifiedOwnerEv(entry.Evidence{Source: p.S, Ref: ref, Space: p.Sp, Workspace: p.Ws, SessionClass: entry.SessionClass(p.Cls), Authority: entry.SpeakerAuthority(p.Au), Role: p.Ro, Era: p.Era, Who: entry.WhoSelf}) {
 			return true
 		}
 	}
 	return false
 }
 
-func EffectiveClaimsReading(r ClaimsReading) (eff ClaimsReading, blocked bool) {
-	eff, blocked, _ = effectiveClaimsReading(r)
-	return eff, blocked
-}
-
-func effectiveClaimsReading(r ClaimsReading) (eff ClaimsReading, blocked bool, strippedMask uint8) {
+func stripRestrictedMemberGroups(r ClaimsReading) ClaimsReading {
+	var mask uint8
 	for _, g := range r.Groups {
-		strippedMask |= g.MemberUserExcl
+		mask |= g.memberUserExcl
 	}
-	if strippedMask == 0 {
-		return r, false, 0
+	if mask == 0 {
+		return r
 	}
-	eff = r
-	eff.Groups = make([]ClaimGroupReading, 0, len(r.Groups))
+	kept := make([]ClaimGroupReading, 0, len(r.Groups))
 	anyOwner := false
 	for _, g := range r.Groups {
-		if g.MemberUserExcl != 0 {
+		if g.memberUserExcl != 0 {
 			continue
 		}
-		eff.Groups = append(eff.Groups, g)
-		if g.OwnerVerified && claimGroupLive(g) {
+		kept = append(kept, g)
+		if g.ownerVerified && claimGroupLive(g) {
 			anyOwner = true
 		}
 	}
 	if !anyOwner {
-		eff.Groups = nil
-		return eff, true, strippedMask
+		r.memberExclRawGroups = r.Groups
+		r.Groups = nil
+		r.NoGroupReason = NoGroupMemberExcluded
+		r.memberExclMask = mask
+		return r
 	}
-	return eff, false, 0
+	r.Groups = kept
+	return r
 }
 
 func readClaims(c *entry.Claims, ctx ClaimsContext, supersede bool) ClaimsReading {
@@ -614,7 +595,7 @@ func readClaimsWithEvidence(c *entry.Claims, evs []entry.Evidence, ctx ClaimsCon
 	ensureClaimsContextSets(&ctx)
 	for _, g := range c.G {
 		in := ClaimGroupInput(g, ctx)
-		r.Groups = append(r.Groups, ClaimGroupReading{Group: g, Input: in, App: ComputeApplicability(in), OwnerVerified: claimGroupOwnerVerified(g, evs)})
+		r.Groups = append(r.Groups, ClaimGroupReading{Group: g, Input: in, App: ComputeApplicability(in), ownerVerified: claimGroupOwnerVerified(g, evs)})
 	}
 	return r
 }
@@ -741,7 +722,7 @@ func readEntryClaimsRaw(e *entry.Entry, c *entry.Claims, born string, ctx Claims
 			in.MainSpaceNames = ctx.MainSpaceNames
 			in.MainSpaceNameSet = ctx.MainSpaceNameSet
 			r = ClaimsReading{ID: ctx.ID, supersede: supersede, Fallback: ClaimsFallbackEntryFields}
-			r.Groups = []ClaimGroupReading{{Input: in, App: ComputeApplicability(in), OwnerVerified: anyVerifiedOwnerEvidence(ev)}}
+			r.Groups = []ClaimGroupReading{{Input: in, App: ComputeApplicability(in), ownerVerified: slices.ContainsFunc(ev, isVerifiedOwnerEv)}}
 		} else {
 			r = readClaimsWithEvidence(lc, ev, ctx, supersede)
 			r.Fallback = why
@@ -975,8 +956,6 @@ func writeClaimGroupReadingKey(b *strings.Builder, g ClaimGroupReading) {
 	// Input fields consumed by claims reading and folding.
 	writeKeyBool(b, g.Input.PersonFact)
 	writeKeyStrings(b, g.Input.MainSpaceNames)
-	writeKeyBool(b, g.OwnerVerified)
-	writeKeyInt(b, int(g.MemberUserExcl))
 }
 
 // ClaimsReadingFoldDigest returns a canonical, collision-free digest string
@@ -991,6 +970,15 @@ func ClaimsReadingFoldDigest(r ClaimsReading) string {
 	writeKeyInt(&b, len(r.Groups))
 	for _, g := range r.Groups {
 		writeClaimGroupReadingKey(&b, g)
+	}
+	if r.memberExclMask != 0 {
+		writeKeyInt(&b, int(r.memberExclMask))
+	}
+	if len(r.memberExclRawGroups) > 0 {
+		writeKeyInt(&b, len(r.memberExclRawGroups))
+		for _, g := range r.memberExclRawGroups {
+			writeClaimGroupReadingKey(&b, g)
+		}
 	}
 	return b.String()
 }
@@ -1011,6 +999,10 @@ func visitedPathContains(path []string, id string) bool {
 }
 
 func ReadClaimsMembers(members []ClaimsMember, ctx ClaimsContext) ClaimsReading {
+	return stripRestrictedMemberGroups(readRawClaimsMembers(members, ctx))
+}
+
+func readRawClaimsMembers(members []ClaimsMember, ctx ClaimsContext) ClaimsReading {
 	ensureClaimsContextSets(&ctx)
 	r := ClaimsReading{ID: ctx.ID, supersede: ClaimsSupersession}
 	var stats memberCollectStats
@@ -1188,16 +1180,32 @@ func collectMembers(
 			r.Groups = append(r.Groups, groups...)
 		} else {
 			mst := replayApplicabilityCorrections(gradeEvents(own, false))
+			full := mst
+			if len(entryOwn) > 0 {
+				full = replayApplicabilityCorrections(gradeEvents(mctx.Corrections, false))
+			}
 			var mask uint8
-			if len(mst.placeExcluded) > 0 || mst.placeExcludeAll {
+			if (mst.placeExcludeAll || len(mst.placeExcluded) > 0) && full.placeExcludeAll {
 				mask |= memberExclWhere
 			}
-			if len(mst.actorExcluded) > 0 || mst.actorExcludeAll {
+			for k := range mst.placeExcluded {
+				if _, ok := full.placeExcluded[k]; ok {
+					mask |= memberExclWhere
+					break
+				}
+			}
+			if (mst.actorExcludeAll || len(mst.actorExcluded) > 0) && full.actorExcludeAll {
 				mask |= memberExclActor
+			}
+			for role := range mst.actorExcluded {
+				if full.actorExcluded[role] {
+					mask |= memberExclActor
+					break
+				}
 			}
 			for _, g := range groups {
 				g = memberWidenWithinRange(g, baseCtx, own)
-				g.MemberUserExcl |= mask
+				g.memberUserExcl |= mask
 				r.Groups = append(r.Groups, g)
 			}
 		}
@@ -1294,13 +1302,13 @@ func readColdClaimMember(cm *entry.ColdClaimMember, ctx ClaimsContext, supersede
 			MainSpaceNameSet:    ctx.MainSpaceNameSet,
 			Corrections:         allEvents(ctx.Corrections),
 		}
-		out = []ClaimGroupReading{{Input: in, App: ComputeApplicability(in), OwnerVerified: anyVerifiedOwnerEvidence(cm.Fallback.Evidence)}}
+		out = []ClaimGroupReading{{Input: in, App: ComputeApplicability(in), ownerVerified: slices.ContainsFunc(cm.Fallback.Evidence, isVerifiedOwnerEv)}}
 	} else if len(cm.Groups) > 0 {
 		ensureClaimsContextSets(&ctx)
 		out = make([]ClaimGroupReading, 0, len(cm.Groups))
 		for _, g := range cm.Groups {
 			in := ClaimGroupInput(g, ctx)
-			out = append(out, ClaimGroupReading{Group: g, Input: in, App: ComputeApplicability(in), OwnerVerified: claimGroupOwnerVerified(g, nil)})
+			out = append(out, ClaimGroupReading{Group: g, Input: in, App: ComputeApplicability(in), ownerVerified: claimGroupOwnerVerified(g, nil)})
 		}
 	}
 	if useCache {
@@ -1777,6 +1785,12 @@ func MatchClaims(r ClaimsReading, f SessionFacts) MatchResult {
 		return MatchResult{Shown: false, Reason: HideUserRejected, Detail: "supporting members were marked wrong or deleted by user", Citations: []Citation{}}
 	case NoGroupExpired:
 		return MatchResult{Shown: false, Reason: HideExpired, Detail: "supporting members expired", Citations: []Citation{}}
+	case NoGroupMemberExcluded:
+		reason := HidePlaceCorrected
+		if r.memberExclMask&memberExclWhere == 0 && r.memberExclMask&memberExclActor != 0 {
+			reason = HideActorCorrected
+		}
+		return MatchResult{Shown: false, Reason: reason, Detail: "remaining groups lack verified owner evidence after member exclusion", Citations: []Citation{}}
 	case NoGroupUnstated:
 		if len(r.Groups) == 0 {
 			r.Groups = []ClaimGroupReading{syntheticUnstatedGroup(ClaimsContext{ID: r.ID})}
@@ -2395,6 +2409,10 @@ func foldForWire(r ClaimsReading, corrections []ClaimsCorrection, now string, hu
 		w.NoSend = true
 		w.NoSendReason = NoGroupExpired
 		return w
+	case NoGroupMemberExcluded:
+		w.NoSend = true
+		w.NoSendReason = FoldNoSendExcludedEverywhere
+		return w
 	case NoGroupUnstated:
 		if len(r.Groups) == 0 {
 			r.Groups = []ClaimGroupReading{syntheticUnstatedGroup(ClaimsContext{ID: r.ID, Corrections: corrections})}
@@ -2403,13 +2421,6 @@ func foldForWire(r ClaimsReading, corrections []ClaimsCorrection, now string, hu
 	if len(r.Groups) == 0 {
 		w.NoSend = true
 		w.NoSendReason = FoldNoSendNoGroups
-		return w
-	}
-	var strippedBlocked bool
-	r, strippedBlocked, _ = effectiveClaimsReading(r)
-	if strippedBlocked {
-		w.NoSend = true
-		w.NoSendReason = FoldNoSendExcludedEverywhere
 		return w
 	}
 	live := claimLiveGroups(r)

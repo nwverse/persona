@@ -228,8 +228,6 @@ func (w *streamHasher) writeClaimGroupReading(g *ClaimGroupReading) {
 	// Input fields consumed by claims reading and folding.
 	w.writeBool(g.Input.PersonFact)
 	w.writeStrings(g.Input.MainSpaceNames)
-	w.writeBool(g.OwnerVerified)
-	w.writeInt(int(g.MemberUserExcl))
 }
 
 // ClaimsReadingFoldHash returns SHA-256 of the exact canonical byte stream
@@ -245,6 +243,15 @@ func ClaimsReadingFoldHash(r ClaimsReading) [32]byte {
 	w.writeInt(len(r.Groups))
 	for i := range r.Groups {
 		w.writeClaimGroupReading(&r.Groups[i])
+	}
+	if r.memberExclMask != 0 {
+		w.writeInt(int(r.memberExclMask))
+	}
+	if len(r.memberExclRawGroups) > 0 {
+		w.writeInt(len(r.memberExclRawGroups))
+		for i := range r.memberExclRawGroups {
+			w.writeClaimGroupReading(&r.memberExclRawGroups[i])
+		}
 	}
 	w.flush()
 	var sum [32]byte
@@ -453,8 +460,8 @@ func hashClaimGroupReading(g ClaimGroupReading) uint64 {
 	// Input fields consumed by claims reading and folding.
 	f.writeBool(g.Input.PersonFact)
 	f.writeStrings(g.Input.MainSpaceNames)
-	f.writeBool(g.OwnerVerified)
-	f.writeInt(int(g.MemberUserExcl))
+	f.writeBool(g.ownerVerified)
+	f.writeInt(int(g.memberUserExcl))
 	return f.h
 }
 
@@ -553,8 +560,8 @@ func claimGroupReadingsEqual(a, b ClaimGroupReading) bool {
 
 	// Input fields consumed by claims reading and folding.
 	return a.Input.PersonFact == b.Input.PersonFact &&
-		a.OwnerVerified == b.OwnerVerified &&
-		a.MemberUserExcl == b.MemberUserExcl &&
+		a.ownerVerified == b.ownerVerified &&
+		a.memberUserExcl == b.memberUserExcl &&
 		slices.Equal(a.Input.MainSpaceNames, b.Input.MainSpaceNames)
 }
 

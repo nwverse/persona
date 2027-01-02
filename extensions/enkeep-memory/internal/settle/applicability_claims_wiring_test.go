@@ -1,6 +1,7 @@
 package settle
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"reflect"
@@ -794,8 +795,8 @@ func TestReadingUserPartialExclusionMemberInheritance_OwnVsMember(t *testing.T) 
 		r := ReadClaimsMembers([]ClaimsMember{
 			{ID: "m-reading-only", Claims: cRestricted, Corrections: []ClaimsCorrection{readingOnly}},
 		}, ClaimsContext{ID: "c-m-reading-only"})
-		if len(r.Groups) != 1 || r.Groups[0].MemberUserExcl != 0 {
-			t.Fatalf("member with only by=reading exclusion must not set MemberUserExcl, got %+v", r.Groups)
+		if len(r.Groups) != 1 || r.Groups[0].memberUserExcl != 0 {
+			t.Fatalf("member with only by=reading exclusion must not set memberUserExcl, got %+v", r.Groups)
 		}
 		if reasons := ReadingUserPartialExclusionReasons(r, nil, now); len(reasons) != 0 {
 			t.Fatalf("member reading-only exclusion reasons = %v, want empty", reasons)
@@ -810,18 +811,24 @@ func TestReadingUserPartialExclusionMemberInheritance_OwnVsMember(t *testing.T) 
 			ID: "ac-m-reading-same", At: "2026-12-04T10:00:00Z", Type: ApplicabilityNotHere,
 			Place: &Place{System: SystemPersona},
 		}}
-		r := ReadClaimsMembers([]ClaimsMember{
+		members := []ClaimsMember{
 			{ID: "m-both", Claims: cRestricted, Corrections: []ClaimsCorrection{readingSame, exclPlace}},
 			{ID: "m-owner", Claims: cOwner},
-		}, ClaimsContext{ID: "c-m-both", KnownProjects: []string{"project-greenhouse"}})
+		}
+		ctx := ClaimsContext{ID: "c-m-both", KnownProjects: []string{"project-greenhouse"}}
+		raw := readRawClaimsMembers(members, ctx)
 		marked := 0
-		for _, g := range r.Groups {
-			if g.MemberUserExcl&memberExclWhere != 0 {
+		for _, g := range raw.Groups {
+			if g.memberUserExcl&memberExclWhere != 0 {
 				marked++
 			}
 		}
 		if marked != 1 {
-			t.Fatalf("expected exactly 1 group marked memberExclWhere, got %d in %+v", marked, r.Groups)
+			t.Fatalf("expected exactly 1 raw group marked memberExclWhere, got %d in %+v", marked, raw.Groups)
+		}
+		r := ReadClaimsMembers(members, ctx)
+		if len(r.Groups) != 1 || r.Groups[0].memberUserExcl != 0 {
+			t.Fatalf("effective reading must contain only surviving unrestricted group, got %+v", r.Groups)
 		}
 		w := FoldForWire(r, nil, now, true)
 		if w.NoSend || w.Where.Mode != WireModeLimited || len(w.Where.Places) != 1 || w.Where.Places[0].ID != "project-greenhouse" {
@@ -831,22 +838,28 @@ func TestReadingUserPartialExclusionMemberInheritance_OwnVsMember(t *testing.T) 
 
 	t.Run("parent_member_restricted_propagates_to_children_not_sibling", func(t *testing.T) {
 		cChild := makeMemberClaims(t, ownerKeyAny, "chats/synth-child", ownerChat)
-		r := ReadClaimsMembers([]ClaimsMember{
+		members := []ClaimsMember{
 			{
 				ID:          "parent-restricted",
 				Corrections: []ClaimsCorrection{exclPlace},
 				Members:     []ClaimsMember{{ID: "child-inherited", Claims: cChild}},
 			},
 			{ID: "sibling-clean", Claims: cOwner},
-		}, ClaimsContext{ID: "c-inherit-prop", KnownProjects: []string{"project-greenhouse"}})
-		if len(r.Groups) != 2 {
-			t.Fatalf("expected 2 groups (child + sibling), got %d", len(r.Groups))
 		}
-		if r.Groups[0].MemberUserExcl&memberExclWhere == 0 {
-			t.Fatalf("child under restricted parent must inherit memberExclWhere, got %d", r.Groups[0].MemberUserExcl)
+		ctx := ClaimsContext{ID: "c-inherit-prop", KnownProjects: []string{"project-greenhouse"}}
+		raw := readRawClaimsMembers(members, ctx)
+		if len(raw.Groups) != 2 {
+			t.Fatalf("expected 2 raw groups (child + sibling), got %d", len(raw.Groups))
 		}
-		if r.Groups[1].MemberUserExcl != 0 {
-			t.Fatalf("clean sibling next to restricted parent must keep MemberUserExcl=0, got %d", r.Groups[1].MemberUserExcl)
+		if raw.Groups[0].memberUserExcl&memberExclWhere == 0 {
+			t.Fatalf("child under restricted parent must inherit memberExclWhere, got %d", raw.Groups[0].memberUserExcl)
+		}
+		if raw.Groups[1].memberUserExcl != 0 {
+			t.Fatalf("clean sibling next to restricted parent must keep memberUserExcl=0, got %d", raw.Groups[1].memberUserExcl)
+		}
+		r := ReadClaimsMembers(members, ctx)
+		if len(r.Groups) != 1 || r.Groups[0].memberUserExcl != 0 {
+			t.Fatalf("effective reading must strip restricted child and keep clean sibling only, got %+v", r.Groups)
 		}
 		w := FoldForWire(r, nil, now, true)
 		if w.NoSend || w.Where.Mode != WireModeLimited || len(w.Where.Places) != 1 || w.Where.Places[0].ID != "project-greenhouse" {
@@ -856,14 +869,17 @@ func TestReadingUserPartialExclusionMemberInheritance_OwnVsMember(t *testing.T) 
 
 	t.Run("diamond_memo_hit_preserves_and_isolates_member_marks", func(t *testing.T) {
 		sharedLeaf := ClaimsMember{ID: "leaf-shared", Claims: cRestricted}
-		// Two restricted branches with the same own correction hit memo on the second visit
-		// and must keep the mark on the shared leaf (still blocked when no unrestricted copy exists).
-		rSameOwn := ReadClaimsMembers([]ClaimsMember{
+		sameMembers := []ClaimsMember{
 			{ID: "branch-a", Corrections: []ClaimsCorrection{exclPlace}, Members: []ClaimsMember{sharedLeaf}},
 			{ID: "branch-b", Corrections: []ClaimsCorrection{exclPlace}, Members: []ClaimsMember{sharedLeaf}},
-		}, ClaimsContext{ID: "c-memo-same"})
-		if len(rSameOwn.Groups) != 1 || rSameOwn.Groups[0].MemberUserExcl&memberExclWhere == 0 {
-			t.Fatalf("diamond memo hit under same own correction lost MemberUserExcl: %+v", rSameOwn.Groups)
+		}
+		rawSame := readRawClaimsMembers(sameMembers, ClaimsContext{ID: "c-memo-same"})
+		if len(rawSame.Groups) != 1 || rawSame.Groups[0].memberUserExcl&memberExclWhere == 0 {
+			t.Fatalf("diamond memo hit under same own correction lost memberUserExcl: %+v", rawSame.Groups)
+		}
+		rSameOwn := ReadClaimsMembers(sameMembers, ClaimsContext{ID: "c-memo-same"})
+		if rSameOwn.NoGroupReason != NoGroupMemberExcluded || len(rSameOwn.Groups) != 0 {
+			t.Fatalf("diamond restricted-only memo hit must return NoGroupMemberExcluded, got reason=%q groups=%d", rSameOwn.NoGroupReason, len(rSameOwn.Groups))
 		}
 		if w := FoldForWire(rSameOwn, nil, now, true); !w.NoSend {
 			t.Fatalf("diamond restricted-only memo hit must stay blocked, got %+v", w)
@@ -872,13 +888,15 @@ func TestReadingUserPartialExclusionMemberInheritance_OwnVsMember(t *testing.T) 
 		// One restricted branch and one clean branch sharing the same leaf have distinct
 		// mkey.ownCorr, so the clean copy survives without inheriting the restricted mark.
 		sharedOwnerLeaf := ClaimsMember{ID: "leaf-shared-owner", Claims: cOwner}
-		rMixedOwn := ReadClaimsMembers([]ClaimsMember{
+		mixedMembers := []ClaimsMember{
 			{ID: "branch-r", Corrections: []ClaimsCorrection{exclPlace}, Members: []ClaimsMember{sharedOwnerLeaf}},
 			{ID: "branch-clean", Members: []ClaimsMember{sharedOwnerLeaf}},
-		}, ClaimsContext{ID: "c-memo-mixed", KnownProjects: []string{"project-greenhouse"}})
+		}
+		mixedCtx := ClaimsContext{ID: "c-memo-mixed", KnownProjects: []string{"project-greenhouse"}}
+		rawMixed := readRawClaimsMembers(mixedMembers, mixedCtx)
 		var markedCount, cleanCount int
-		for _, g := range rMixedOwn.Groups {
-			if g.MemberUserExcl != 0 {
+		for _, g := range rawMixed.Groups {
+			if g.memberUserExcl != 0 {
 				markedCount++
 			} else {
 				cleanCount++
@@ -887,8 +905,88 @@ func TestReadingUserPartialExclusionMemberInheritance_OwnVsMember(t *testing.T) 
 		if markedCount != 1 || cleanCount != 1 {
 			t.Fatalf("diamond mixed branches: marked=%d clean=%d, want 1 and 1", markedCount, cleanCount)
 		}
+		rMixedOwn := ReadClaimsMembers(mixedMembers, mixedCtx)
+		if len(rMixedOwn.Groups) != 1 || rMixedOwn.Groups[0].memberUserExcl != 0 {
+			t.Fatalf("diamond mixed effective reading must keep only clean copy, got %+v", rMixedOwn.Groups)
+		}
 		if w := FoldForWire(rMixedOwn, nil, now, true); w.NoSend || w.Where.Mode != WireModeLimited || len(w.Where.Places) != 1 || w.Where.Places[0].ID != "project-greenhouse" {
 			t.Fatalf("diamond mixed branches FoldForWire = (NoSend=%v Where=%+v), want limited [project-greenhouse]", w.NoSend, w.Where)
+		}
+	})
+
+	t.Run("own_plus_restricted_member_plus_owner_sibling_keeps_own_exclusion", func(t *testing.T) {
+		ownExcl := ClaimsCorrection{Event: ApplicabilityCorrection{
+			ID: "ac-own-other", At: "2026-12-06T10:00:00Z", Type: ApplicabilityNotHere,
+			Place: &Place{System: SystemPersona, Project: "project-compost"}, DirectUser: true,
+		}}
+		cOwnerGlobal := makeMemberClaims(t, ownerKeyAny, "chats/synth-owner-glob", ownerChat)
+		own := []ClaimsCorrection{ownExcl}
+		r := ReadClaimsMembers([]ClaimsMember{
+			{ID: "m-r", Claims: cRestricted, Corrections: []ClaimsCorrection{exclPlace}},
+			{ID: "m-o", Claims: cOwnerGlobal},
+		}, ClaimsContext{ID: "c-own-member-owner", Corrections: own, KnownProjects: []string{"project-compost"}})
+		if r.NoGroupReason != NoGroupNone || len(r.Groups) != 1 {
+			t.Fatalf("own+member+owner must keep surviving owner group, got reason=%q groups=%d", r.NoGroupReason, len(r.Groups))
+		}
+		if m := MatchClaims(r, SessionFacts{Place: Place{System: SystemPersona, Project: "project-compost"}, Actor: ActorMain, Now: now}); m.Shown || m.Reason != HidePlaceCorrected {
+			t.Fatalf("own exclusion must still block project-compost: %+v", m)
+		}
+		if w := FoldForWire(r, own, now, true); w.NoSend || len(w.Where.Excluded) != 1 || w.Where.Excluded[0].ID != "project-compost" {
+			t.Fatalf("FoldForWire must preserve own exclusion on surviving owner group: %+v", w)
+		}
+	})
+
+	t.Run("raw_groups_isolated_from_send_and_covered_by_fold_hash", func(t *testing.T) {
+		exclPartial := ClaimsCorrection{Event: ApplicabilityCorrection{
+			ID: "ac-user-partial", At: "2026-12-05T10:00:00Z", Type: ApplicabilityNotHere,
+			Place: &Place{System: SystemPersona, Project: "project-compost"}, DirectUser: true,
+		}}
+		cBoundA := makeMemberClaims(t, entry.ClaimKey{
+			Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, D: true,
+			T: &entry.ClaimTime{F: "2026-12-01", U: "2026-12-10"},
+		}, "chats/synth-exp-a", ownerChat)
+		cBoundB := makeMemberClaims(t, entry.ClaimKey{
+			Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, D: true,
+			T: &entry.ClaimTime{F: "2026-12-01", U: "2026-12-12"},
+		}, "chats/synth-exp-b", ownerChat)
+		rA := ReadClaimsMembers([]ClaimsMember{{ID: "m-a", Claims: cBoundA, Corrections: []ClaimsCorrection{exclPartial}}}, ClaimsContext{ID: "c-raw-iso"})
+		rB := ReadClaimsMembers([]ClaimsMember{{ID: "m-b", Claims: cBoundB, Corrections: []ClaimsCorrection{exclPartial}}}, ClaimsContext{ID: "c-raw-iso"})
+		if rA.NoGroupReason != NoGroupMemberExcluded || len(rA.Groups) != 0 || len(rA.memberExclRawGroups) != 1 {
+			t.Fatalf("expected stripped reading with 1 memberExclRawGroups, got reason=%q groups=%d raw=%d", rA.NoGroupReason, len(rA.Groups), len(rA.memberExclRawGroups))
+		}
+		// Inject a synthetic live unrestricted group into memberExclRawGroups to prove
+		// MatchClaims, FoldForWire, CheckFoldNoSend, and ExportPrecheckReading NEVER read it.
+		poisoned := rA
+		poisoned.memberExclRawGroups = ReadClaims(cOwner, ClaimsContext{ID: "c-raw-iso", KnownProjects: []string{"project-greenhouse"}}).Groups
+		sess := SessionFacts{Place: Place{System: SystemPersona, Project: "project-greenhouse"}, Actor: ActorMain, Now: "2026-12-05"}
+		if m := MatchClaims(poisoned, sess); m.Shown || m.Reason != HidePlaceCorrected {
+			t.Fatalf("MatchClaims read memberExclRawGroups: %+v", m)
+		}
+		if w := FoldForWire(poisoned, nil, "2026-12-05", true); !w.NoSend || w.NoSendReason != FoldNoSendExcludedEverywhere {
+			t.Fatalf("FoldForWire read memberExclRawGroups: %+v", w)
+		}
+		if noSend, reason := CheckFoldNoSend(poisoned, nil, true); !noSend || reason != FoldNoSendExcludedEverywhere {
+			t.Fatalf("CheckFoldNoSend read memberExclRawGroups: (%v, %q)", noSend, reason)
+		}
+		if blocked, reason := ExportPrecheckReading(poisoned, nil, "2026-12-05"); !blocked || reason != FoldNoSendExcludedEverywhere {
+			t.Fatalf("ExportPrecheckReading read memberExclRawGroups: (%v, %q)", blocked, reason)
+		}
+		if allow, reason := ExportAllowsReadingAtSessionPrechecked(poisoned, nil, sess); allow || reason != FoldNoSendExcludedEverywhere {
+			t.Fatalf("ExportAllowsReadingAtSessionPrechecked read memberExclRawGroups: (%v, %q)", allow, reason)
+		}
+		// Only ClaimsEffectiveValidTime uses memberExclRawGroups for expiry.
+		if vt, exp, _ := ClaimsEffectiveValidTime(rA, nil, "2026-12-15"); !exp || vt == nil || vt.T != "2026-12-10" {
+			t.Fatalf("ClaimsEffectiveValidTime(rA) = (vt=%+v exp=%v), want T=2026-12-10 exp=true", vt, exp)
+		}
+		// Fast-path hash and digest stay exact and distinguish different memberExclRawGroups.
+		if got, want := ClaimsReadingFoldHash(rA), sha256.Sum256([]byte(ClaimsReadingFoldDigest(rA))); got != want {
+			t.Fatalf("ClaimsReadingFoldHash != sha256(ClaimsReadingFoldDigest) for NoGroupMemberExcluded")
+		}
+		if ClaimsReadingFoldHash(rA) == ClaimsReadingFoldHash(rB) {
+			t.Fatal("ClaimsReadingFoldHash collided for different memberExclRawGroups")
+		}
+		if ClaimsReadingFoldDigest(rA) == ClaimsReadingFoldDigest(rB) {
+			t.Fatal("ClaimsReadingFoldDigest collided for different memberExclRawGroups")
 		}
 	})
 }
@@ -947,6 +1045,30 @@ func TestReadingUserPartialExclusionMemberInheritance_NonOwnerSiblings(t *testin
 			name: "scheduled_ref",
 			member: ClaimsMember{ID: "m-sib", Claims: makeMemberClaims(t, keyAny, "scheduled/job-1",
 				entry.ClaimCoord{S: entry.SrcChat, RK: "scheduled", Cls: string(entry.SessionDirectHuman), Ro: "user"})},
+		},
+		{
+			name: "unitless_coord_cron_rk_with_source",
+			member: ClaimsMember{ID: "m-sib", Claims: func() *entry.Claims {
+				c := makeBareGroupClaims(t, entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, Ss: entry.ClaimStated, D: true}, 0)
+				c.G[0].P = []entry.ClaimCoord{{S: entry.SrcChat, RK: "cron", Cls: string(entry.SessionDirectHuman), Ro: "user"}}
+				return c
+			}()},
+		},
+		{
+			name: "unitless_coord_recordings_rk_with_source",
+			member: ClaimsMember{ID: "m-sib", Claims: func() *entry.Claims {
+				c := makeBareGroupClaims(t, entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, Ss: entry.ClaimStated, D: true}, 0)
+				c.G[0].P = []entry.ClaimCoord{{S: entry.SrcChat, RK: "recordings", Cls: string(entry.SessionDirectHuman), Ro: "user"}}
+				return c
+			}()},
+		},
+		{
+			name: "unitless_coord_empty_rk_and_empty_t",
+			member: ClaimsMember{ID: "m-sib", Claims: func() *entry.Claims {
+				c := makeBareGroupClaims(t, entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, Ss: entry.ClaimStated, D: true}, 0)
+				c.G[0].P = []entry.ClaimCoord{{S: entry.SrcChat, Cls: string(entry.SessionDirectHuman), Ro: "user"}}
+				return c
+			}()},
 		},
 		{
 			name: "unverified_empty_cls_and_au",

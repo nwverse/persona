@@ -603,3 +603,38 @@ func TestContainerAllMembersUserRejectedDoesNotResurrectLegacyScopes(t *testing.
 		}
 	}
 }
+
+func TestMultiEntryOwnExclusionNotStrippedAsMemberExclusion(t *testing.T) {
+	ownerEv := []entry.Evidence{{
+		Source: entry.SrcChat, Ref: "chats/synth-multi-own", Day: "2026-12-01",
+		Who: entry.WhoSelf, Role: "user", SessionClass: entry.SessionDirectHuman,
+	}}
+	eRoot := &entry.Entry{
+		ID: "synth-multi-root", Facet: entry.Workflow, Kind: entry.KindRule, Status: entry.Stable,
+		Origin: entry.SelfReport, Text: "Synthetic root rule.",
+		Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}, Evidence: ownerEv, Count: 1, First: "2026-12-01", Last: "2026-12-01",
+	}
+	eDead := &entry.Entry{ID: "synth-multi-dead", Status: entry.Retired, ValidTo: "2026-11-01"}
+	byID := map[string]*entry.Entry{eRoot.ID: eRoot, eDead.ID: eDead}
+	corr := []settle.ApplicabilityLogEvent{{
+		ID: "ac-multi-own", At: "2026-12-05T10:00:00Z", Group: eRoot.ID,
+		Type: settle.ApplicabilityNotHere, Place: &settle.Place{System: settle.SystemPersona, Project: "project-compost"},
+		By: settle.ApplicabilityByUser,
+	}}
+	src := &ClaimsSource{
+		Mode:              ClaimsReadOn,
+		Lookup:            func(id string) *entry.Entry { return byID[id] },
+		Corrections:       corr,
+		CorrectionIndex:   settle.NewApplicabilityCorrectionIndex(corr),
+		CorrectionsLoaded: true,
+		KnownProjects:     []string{"project-compost"},
+	}
+
+	rr := ReadingFromEntriesResolved(src, eRoot.ID, []*entry.Entry{eRoot, eDead}, settle.ClaimsContext{})
+	if rr.Reading.NoGroupReason == settle.NoGroupMemberExcluded {
+		t.Fatalf("own exclusion on multi-entry carrier must not be stripped as member exclusion: %+v", rr.Reading)
+	}
+	if w := settle.FoldForWire(rr.Reading, rr.Corrections, "2026-12-15", true); w.NoSend || len(w.Where.Excluded) != 1 || w.Where.Excluded[0].ID != "project-compost" {
+		t.Fatalf("FoldForWire = (NoSend=%v Where=%+v), want send with excluded [project-compost]", w.NoSend, w.Where)
+	}
+}

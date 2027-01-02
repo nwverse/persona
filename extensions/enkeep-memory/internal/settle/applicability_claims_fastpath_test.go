@@ -361,7 +361,7 @@ func readClaimsMembersUnmemoizedRef(members []ClaimsMember, ctx ClaimsContext) C
 			}
 			for _, g := range readMember(m, mctx, r.supersede) {
 				g = memberWidenWithinRange(g, baseCtx, own)
-				g.MemberUserExcl |= mask
+				g.memberUserExcl |= mask
 				r.Groups = append(r.Groups, g)
 			}
 			if len(m.Members) > 0 {
@@ -520,8 +520,9 @@ func TestBuildContractMembers_DiamondDAGMemoized(t *testing.T) {
 
 	sharedCtx := ClaimsContext{ID: "dag-shared-line", KnownProjects: []string{"project-build", "project-deploy"}}
 	gotShared := ReadClaimsMembers(sharedMembers, sharedCtx)
+	gotSharedRaw := readRawClaimsMembers(sharedMembers, sharedCtx)
 	refSharedMembers := buildContractMembersUnmemoizedRef([]*entry.Entry{parentA, parentB}, func(id string) *entry.Entry { return entries[id] }, parentCorr)
-	refShared := readClaimsMembersUnmemoizedRef(refSharedMembers, sharedCtx)
+	refShared := stripRestrictedMemberGroups(readClaimsMembersUnmemoizedRef(refSharedMembers, sharedCtx))
 
 	// Under parentA alone, project-build is excluded; under both parentA + parentB,
 	// parentB's unexcluded branch keeps project-build shown, matching the reference.
@@ -533,8 +534,11 @@ func TestBuildContractMembers_DiamondDAGMemoized(t *testing.T) {
 	if m := MatchClaims(gotShared, sessProject("project-build", now15)); !m.Shown {
 		t.Fatalf("parentA + parentB must keep project-build shown via parentB's unexcluded branch, got %+v", m)
 	}
-	if len(gotShared.Groups) != 4 {
-		t.Fatalf("parentA (2 excluded groups) + parentB (2 unexcluded groups) = %d groups, want 4", len(gotShared.Groups))
+	if len(gotSharedRaw.Groups) != 4 {
+		t.Fatalf("raw parentA (2 excluded groups) + parentB (2 unexcluded groups) = %d groups, want 4", len(gotSharedRaw.Groups))
+	}
+	if len(gotShared.Groups) != 2 {
+		t.Fatalf("effective reading strips parentA's 2 restricted groups, got %d groups, want 2", len(gotShared.Groups))
 	}
 	for _, f := range probes {
 		if got, want := MatchClaims(gotShared, f), MatchClaims(refShared, f); !reflect.DeepEqual(got, want) {
@@ -636,7 +640,7 @@ func TestReadClaimsMembers_CorrectionsDigestAllCrossDimension(t *testing.T) {
 	}
 
 	ctx := ClaimsContext{ID: "synth-crossdim-root", KnownProjects: []string{"project-build"}}
-	got := ReadClaimsMembers(members, ctx)
+	got := readRawClaimsMembers(members, ctx)
 	ref := readClaimsMembersUnmemoizedRef(members, ctx)
 	if !reflect.DeepEqual(got.Groups, ref.Groups) {
 		t.Fatalf("cross-dimension All:true memoized groups diverged from un-memoized reference:\ngot:  %+v\nwant: %+v", got.Groups, ref.Groups)
@@ -649,6 +653,10 @@ func TestReadClaimsMembers_CorrectionsDigestAllCrossDimension(t *testing.T) {
 	}
 	if got.Groups[1].App.Place.ExcludeAll || !got.Groups[1].App.Actor.ExcludeAll {
 		t.Fatalf("group 1 unexpected flags: place.ExcludeAll=%v actor.ExcludeAll=%v", got.Groups[1].App.Place.ExcludeAll, got.Groups[1].App.Actor.ExcludeAll)
+	}
+	eff := ReadClaimsMembers(members, ctx)
+	if eff.NoGroupReason != NoGroupMemberExcluded || len(eff.Groups) != 0 || !reflect.DeepEqual(eff.memberExclRawGroups, got.Groups) {
+		t.Fatalf("ReadClaimsMembers must strip both restricted branches into memberExclRawGroups: reason=%q groups=%d raw=%d", eff.NoGroupReason, len(eff.Groups), len(eff.memberExclRawGroups))
 	}
 }
 

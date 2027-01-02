@@ -314,7 +314,7 @@ func EntryToSettleRecordWithClaimsSource(
 	reading, ownCorr := ReadStateEntryClaimsWithSource(src, e)
 	claimsVt, expired, _ := settle.ClaimsEffectiveValidTime(reading, ownCorr, today)
 	noSend := settle.FoldForWire(reading, ownCorr, today, true).NoSend
-	if noSend && !expired && strings.TrimSpace(today) != "" {
+	if noSend && !(reading.NoGroupReason == settle.NoGroupMemberExcluded && expired) && strings.TrimSpace(today) != "" {
 		claimsVt = &entry.ValidTime{T: strings.TrimSpace(today), P: entry.VTPrecDay}
 	}
 	vtMismatch = !validTimeBoundsEqual(e.Vt, claimsVt)

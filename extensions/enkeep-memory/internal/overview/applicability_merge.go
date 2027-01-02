@@ -427,9 +427,8 @@ func entryPlaceUnlimitedClaims(st *store.State, e *entry.Entry, src *exitline.Cl
 		src = curate.BuildClaimsSource(st, curate.ClaimsReadOn, nil, nil, true, nil, nil)
 	}
 	reading, _ := curate.ReadStateEntryClaimsWithSource(src, e)
-	effReading, _ := settlepkg.EffectiveClaimsReading(reading)
 	unlimited := false
-	for _, g := range effReading.Groups {
+	for _, g := range reading.Groups {
 		if g.App.Place.Value == settlepkg.TriUnlimited {
 			unlimited = true
 			break

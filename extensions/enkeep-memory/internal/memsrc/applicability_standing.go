@@ -1099,8 +1099,7 @@ func applicabilityEvictionTierRaw(
 		}
 		return 3, 1, YieldTierEvidenceHere
 	}
-	rawReading := *c.ApplicabilityReading
-	r, _ := settle.EffectiveClaimsReading(rawReading)
+	r := *c.ApplicabilityReading
 
 	// Exact O(G) fast paths when no cached fold is already present.
 	if cachedFold == nil {
@@ -1167,7 +1166,7 @@ func applicabilityEvictionTierRaw(
 	} else if foldFn != nil {
 		w = foldFn()
 	} else {
-		w = memsrcFoldForWire(nil, c.ID, rawReading, c.ApplicabilityCorrections, asOfDay, false)
+		w = memsrcFoldForWire(nil, c.ID, r, c.ApplicabilityCorrections, asOfDay, false)
 	}
 
 	switch w.Where.Mode {
@@ -2103,14 +2102,16 @@ func applicabilityResident(cands []Candidate, total int, asOfDay string, wantTra
 // isExcludedEverywhereReading reports whether r folds to NoSend with
 // FoldNoSendExcludedEverywhere (all groups explicitly excluded everywhere).
 func isExcludedEverywhereReading(r *settle.ClaimsReading, _ []settle.ClaimsCorrection, _ string) bool {
-	if r == nil || len(r.Groups) == 0 {
+	if r == nil {
 		return false
 	}
-	if r.NoGroupReason == settle.NoGroupUserRejected || r.NoGroupReason == settle.NoGroupExpired {
+	if r.NoGroupReason == settle.NoGroupMemberExcluded {
+		return true
+	}
+	if len(r.Groups) == 0 || r.NoGroupReason == settle.NoGroupUserRejected || r.NoGroupReason == settle.NoGroupExpired {
 		return false
 	}
-	eff, _ := settle.EffectiveClaimsReading(*r)
-	for _, gr := range eff.Groups {
+	for _, gr := range r.Groups {
 		if claimGroupIsLive(gr) {
 			return false
 		}
@@ -2136,11 +2137,10 @@ func isForeignSystemOnlyReadingWithFold(
 	if r == nil || len(r.Groups) == 0 {
 		return false, settle.WireApplicability{}, false
 	}
-	eff, _ := settle.EffectiveClaimsReading(*r)
 	// Exact O(G) pre-filter: unless every live group is TriLimited solely to
 	// external systems, FoldForWire is never needed.
 	sawLiveGroup := false
-	for _, gr := range eff.Groups {
+	for _, gr := range r.Groups {
 		if !claimGroupIsLive(gr) {
 			continue
 		}
@@ -2298,8 +2298,7 @@ func readingHasLimitedProject(reading *settle.ClaimsReading) bool {
 	if reading == nil || len(reading.Groups) == 0 {
 		return false
 	}
-	eff, _ := settle.EffectiveClaimsReading(*reading)
-	for _, gr := range eff.Groups {
+	for _, gr := range reading.Groups {
 		for _, lp := range gr.App.Place.LimitedTo {
 			if strings.TrimSpace(lp.Project) != "" {
 				return true
@@ -2317,9 +2316,8 @@ func readingIsUniversalPlace(reading *settle.ClaimsReading) bool {
 	if reading == nil || len(reading.Groups) == 0 {
 		return false
 	}
-	eff, _ := settle.EffectiveClaimsReading(*reading)
 	hasUnlimited := false
-	for _, gr := range eff.Groups {
+	for _, gr := range reading.Groups {
 		if !claimGroupIsLive(gr) {
 			continue
 		}
@@ -2366,8 +2364,7 @@ func extractRecallProjectSubjectsWithIndex(reading *settle.ClaimsReading, idx *p
 	if reading == nil || len(reading.Groups) == 0 {
 		return nil, nil
 	}
-	eff, _ := settle.EffectiveClaimsReading(*reading)
-	for _, gr := range eff.Groups {
+	for _, gr := range reading.Groups {
 		for _, lp := range gr.App.Place.LimitedTo {
 			proj := strings.TrimSpace(lp.Project)
 			if proj == "" {

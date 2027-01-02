@@ -538,7 +538,6 @@ func ReadingHasUserPartialExclusion(r ClaimsReading, corrections []ClaimsCorrect
 // ReadingHasUserGradeDeadline reports whether any live group in r carries a
 // user-grade bounded time window (direct statement, about_me, or onboarding).
 func ReadingHasUserGradeDeadline(r ClaimsReading) bool {
-	r, _ = EffectiveClaimsReading(r)
 	live := claimLiveGroups(r)
 	for _, g := range live.Groups {
 		if claimGroupRestrictionGrade(g.Group, claimDimWhen) == claimGradeUser &&
@@ -564,9 +563,8 @@ func ReadingHasUserGradeDeadline(r ClaimsReading) bool {
 //     (differing windows that are all currently active at `now` can be decided
 //     locally by the extension and emit normally).
 func ReadingUserPartialExclusionReasons(r ClaimsReading, corrections []ClaimsCorrection, now string) []string {
-	eff, strippedBlocked, strippedMask := effectiveClaimsReading(r)
-	live := claimLiveGroups(eff)
-	if len(live.Groups) == 0 && !strippedBlocked {
+	live := claimLiveGroups(r)
+	if len(live.Groups) == 0 && r.NoGroupReason != NoGroupMemberExcluded {
 		return nil
 	}
 	var user, all correctionState
@@ -581,11 +579,11 @@ func ReadingUserPartialExclusionReasons(r ClaimsReading, corrections []ClaimsCor
 			reasons = append(reasons, reason)
 		}
 	}
-	if strippedBlocked {
-		if len(user.placeExcluded) > 0 || user.placeExcludeAll || strippedMask&memberExclWhere != 0 {
+	if r.NoGroupReason == NoGroupMemberExcluded {
+		if len(user.placeExcluded) > 0 || user.placeExcludeAll || r.memberExclMask&memberExclWhere != 0 {
 			addReason(UserPartialExclusionWhere)
 		}
-		if len(user.actorExcluded) > 0 || user.actorExcludeAll || strippedMask&memberExclActor != 0 {
+		if len(user.actorExcluded) > 0 || user.actorExcludeAll || r.memberExclMask&memberExclActor != 0 {
 			addReason(UserPartialExclusionWho)
 		}
 		return reasons
@@ -784,6 +782,8 @@ func ExportPrecheckReading(r ClaimsReading, corrections []ClaimsCorrection, now 
 		return true, NoGroupUserRejected
 	case NoGroupExpired:
 		return true, string(HideExpired)
+	case NoGroupMemberExcluded:
+		return true, FoldNoSendExcludedEverywhere
 	case NoGroupUnstated:
 		// Live reading with synthesized unstated group passes the no-group gate
 		// and still enforces entry-level wire exclusions via FoldForWire below.
@@ -807,8 +807,7 @@ func ExportPrecheckReading(r ClaimsReading, corrections []ClaimsCorrection, now 
 // ExportAllowsReadingAtSessionPrechecked evaluates the per-session part of
 // ExportAllowsReadingAtSession after ExportPrecheckReading returned blocked=false.
 func ExportAllowsReadingAtSessionPrechecked(r ClaimsReading, corrections []ClaimsCorrection, sess SessionFacts) (bool, string) {
-	r, blocked, _ := effectiveClaimsReading(r)
-	if blocked {
+	if r.NoGroupReason == NoGroupMemberExcluded {
 		return false, FoldNoSendExcludedEverywhere
 	}
 	m := MatchClaims(r, sess)
@@ -1602,8 +1601,9 @@ func newContractMemberBuilder(
 //     yet and at least one is waiting for its start date.
 func ClaimsEffectiveValidTime(r ClaimsReading, corrections []ClaimsCorrection, now string) (vt *entry.ValidTime, expired, notYetStarted bool) {
 	now = strings.TrimSpace(now)
-	if eff, blocked := EffectiveClaimsReading(r); !blocked {
-		r = eff
+	if r.NoGroupReason == NoGroupMemberExcluded && len(r.Groups) == 0 && len(r.memberExclRawGroups) > 0 {
+		r.Groups = r.memberExclRawGroups
+		r.NoGroupReason = NoGroupNone
 	}
 	if len(r.Groups) == 0 {
 		return nil, false, false
