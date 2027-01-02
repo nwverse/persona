@@ -88,18 +88,17 @@ func (c *Component) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Inter
 		}
 	}
 
-	var named []string // the directions, as the book and the card name them
+	var named []string // the conversations that lead the card's directions
 	todoID, project, supervisor, direction := c.cardTodoScope(ctx, interactionTodoID(ix), ix.MachineID, ix.SessionID)
 	if todoID != "" {
 		addTag(TodoTagPrefix + todoID)
 		addProject(project)
 		if sup := strings.TrimSpace(supervisor); sup != "" && c.isLeader(ctx, sup) {
-			direction = sup
+			named, direction = append(named, sup), ""
 			if len(projects) == 0 {
 				addProject(c.leaderBoundProjectSlug(ctx, sup))
 			}
 		}
-		named = append(named, strings.TrimSpace(direction))
 	}
 	if c.isLeader(ctx, ix.SessionID) {
 		named = append(named, ix.SessionID)
@@ -115,10 +114,13 @@ func (c *Component) cardDecisionScopeAndMeta(ctx context.Context, ix proto.Inter
 	if !baseAt.IsZero() {
 		expiresAt = baseAt.UTC().Truncate(time.Microsecond).Add(cardDecisionDefaultTTL)
 	}
-	if named = slices.DeleteFunc(named, func(id string) bool { return id == "" }); len(named) > 0 {
+	if direction = strings.TrimSpace(direction); direction != "" || len(named) > 0 {
 		ids, err := supervisionstore.ReadIdentities(ctx, c.host.Store())
 		if err != nil {
 			return nil, nil, time.Time{}, err
+		}
+		if direction != "" { // as the to-do keeps it
+			addTag(DirectionTagPrefix + ids.Stored(direction))
 		}
 		for _, id := range named {
 			addTag(DirectionTagPrefix + ids.Fixed(id))

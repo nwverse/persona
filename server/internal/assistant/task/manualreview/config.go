@@ -112,9 +112,9 @@ func Resolve(ctx context.Context, store Store, caller string, seats Seats) (poli
 	return p, nil
 }
 
-// For is the mode for a task of direction, which its entry can only make stricter.
-func (p policy) For(direction string) string {
-	m := p.Directions[p.ids.Fixed(strings.TrimSpace(direction))]
+// For is the mode for a task of the direction kept as key, which its entry can only make stricter.
+func (p policy) For(key string) string {
+	m := p.Directions[key]
 	if m == Enforce || m == Shadow && p.Mode == Off {
 		return m
 	}

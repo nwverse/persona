@@ -249,7 +249,7 @@ func (s *Service) taskDirectionAndProject(ctx context.Context, t *PlanTask) (dir
 			if todo.Supervision != nil {
 				sup = todo.Supervision.Supervisor
 			}
-			return todo.Project, sup, todo.DirectionID, true
+			return todo.Project, sup, s.supervisors(ctx).Filed(ctx, todo.DirectionID, s.logf), true
 		},
 		func(id string) (string, string, bool) {
 			dID, d, found := s.directionForTodo(ctx, todos[id])

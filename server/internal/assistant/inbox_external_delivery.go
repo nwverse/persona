@@ -45,7 +45,7 @@ func (s *Service) externalDirection(ctx context.Context, target externalTarget) 
 	if err != nil {
 		return "", directionowner.Direction{}, false, err
 	}
-	lead, ok := source.ResolveLead(ids, target, "")
+	lead, ok := source.ResolveLead(ids, target, "", "")
 	if !ok || lead == "" {
 		return "", directionowner.Direction{}, false, nil
 	}
@@ -162,10 +162,10 @@ func (s *Service) resolveExternalSupervisor(ctx context.Context, dest *externalD
 		return err
 	}
 	var (
-		t              todobook.Todo
-		todoFound      bool
-		supervisorLive bool
-		taskDirection  string
+		t                       todobook.Todo
+		todoFound               bool
+		supervisorLive          bool
+		taskDirection, taskLead string
 	)
 	if dest.Target.Kind == w.ExternalTargetTodo {
 		t, todoFound = s.book().Now(string(dest.Target.ID))
@@ -177,11 +177,11 @@ func (s *Service) resolveExternalSupervisor(ctx context.Context, dest *externalD
 			}
 			taskDirection = t.DirectionID
 			if id, _, ok := s.directionForTodo(ctx, t); ok {
-				taskDirection = id
+				taskLead = id
 			}
 		}
 	}
-	lead, leadOK := source.ResolveLead(ids, dest.Target, taskDirection)
+	lead, leadOK := source.ResolveLead(ids, dest.Target, taskDirection, taskLead)
 	var d directionowner.Direction
 	directionFound := false
 	if leadOK && lead != "" {

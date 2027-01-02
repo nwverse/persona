@@ -13,7 +13,7 @@ import (
 // A directive names a direction by the id it keeps (#52733), a task by the conversation that leads it.
 type StopLossTargets struct {
 	controller func() *stoploss.Controller
-	todoChain  func(id string) (partOf, direction string, found bool)
+	todoChain  func(id string) (partOf, kept, lead string, found bool)
 	taskOf     func(ctx context.Context, machine, session string) (todoID string, found bool)
 	directions func(context.Context) (supervisionstore.DirectionKeys, error)
 	canonical  func(string) string
@@ -26,7 +26,7 @@ type StopLossTargetOf func(todoID, fallback, machine, launcher, model, session s
 
 // NewStopLossTargets constructs the target resolver from the root's narrow reads.
 func NewStopLossTargets(controller func() *stoploss.Controller,
-	todoChain func(id string) (partOf, direction string, found bool),
+	todoChain func(id string) (partOf, kept, lead string, found bool),
 	taskOf func(ctx context.Context, machine, session string) (string, bool),
 	directions func(context.Context) (supervisionstore.DirectionKeys, error),
 	canonical func(string) string,
@@ -40,14 +40,20 @@ func NewStopLossTargets(controller func() *stoploss.Controller,
 func (t *StopLossTargets) Round(ctx context.Context) (StopLossTargetOf, error) {
 	directions, err := t.directions(ctx)
 	return func(todoID, fallback, machine, launcher, model, session string) stoploss.Target {
-		rootID, direction := ResolveStopLossRootTodo(todoID, t.todoChain)
-		if direction == "" {
-			direction = fallback
-		}
-		if err != nil {
-			direction = ""
-		} else if direction != "" {
-			direction = directions.Fixed(direction)
+		rootID, direction := ResolveStopLossRootTodo(todoID, func(id string) (string, string, bool) {
+			partOf, kept, lead, found := t.todoChain(id)
+			switch {
+			case err != nil:
+				return partOf, "", found
+			case kept != "":
+				return partOf, directions.Stored(kept), found
+			case lead != "":
+				return partOf, directions.Fixed(lead), found
+			}
+			return partOf, "", found
+		})
+		if direction == "" && err == nil && fallback != "" {
+			direction = directions.Fixed(fallback)
 		}
 		if machine != "" && t.canonical != nil {
 			machine = t.canonical(machine)

@@ -20,11 +20,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	"github.com/nwverse/persona/server/internal/assistant/task/book"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // handedOver is a manager whose directions changed hands, and the seats they left:
@@ -463,17 +465,19 @@ func TestDecisionIsTaggedWithItsDirection(t *testing.T) {
 	guests := meetingbook.NewPort(func() *meetingsessionapp.Service {
 		return meetingbook.New(meetingbook.NewDeps(&platformtest.MemStore{}, time.Now, func(m string) string { return m }, func(a, b string) bool { return a == b }, func(error) {}))
 	}, nil)
-	ledger := entrysources.New(ledgerCards{store: h.store}, entrysources.WithCollaborators(func() *meetingbook.Port { return &guests }, nil, nil, nil,
+	ledger := entrysources.New(ledgerCards{store: h.store}, entrysources.WithCollaborators(func() *meetingbook.Port { return &guests }, nil,
+		func() *book.Book { return labelled(t, "x", h.own, "c") }, nil,
 		func(context.Context) *supervisionstore.Directory {
 			seats := supervisionstore.Open(h.store, "main-0001", "", nil)
 			return &seats
 		}, nil, nil))
-	answer := func(card, session string) error {
-		ix := proto.Interaction{ID: card, Kind: proto.IxQuestion, MachineID: "mac", SessionID: session, CreatedAt: time.Now(),
+	answer := func(card, session, label string) error {
+		ix := proto.Interaction{ID: card, Kind: proto.IxQuestion, MachineID: "mac", SessionID: session, TodoID: wireids.TodoID(label), CreatedAt: time.Now(),
 			Questions: []proto.Question{{Question: "Ship it?", Options: []proto.QuestionOption{{Label: "Yes"}}}}}
 		return ledger.CardDecisions(t.Context(), ix, proto.Resolution{Answers: map[string]string{"Ship it?": "Yes"}}, "resolved")
 	}
-	for _, err := range []error{answer("of-y", "y"), answer("of-own", "x")} {
+	for _, err := range []error{answer("of-y", "y", ""), answer("of-own", "x", ""),
+		answer("to-do x", "main-0001", "of x"), answer("to-do own", "main-0001", "of "+h.own), answer("to-do c", "main-0001", "of c")} {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -490,9 +494,9 @@ func TestDecisionIsTaggedWithItsDirection(t *testing.T) {
 		}
 		return out
 	}
-	h.want("tags", tags(), byDirection{"of-y": "x", "of-own": h.own})
+	h.want("tags", tags(), byDirection{"of-y": "x", "of-own": h.own, "to-do x": "x", "to-do own": h.own, "to-do c": "c"})
 	h.unreadable()
-	if err := answer("unknown", "y"); err == nil || len(tags()) != 2 {
+	if err := answer("unknown", "y", ""); err == nil || len(tags()) != 5 {
 		t.Errorf("recorded without its direction: %v, %v", err, tags())
 	}
 }

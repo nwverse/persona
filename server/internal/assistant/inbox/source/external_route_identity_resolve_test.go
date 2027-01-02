@@ -22,11 +22,11 @@ func testIdentities(t *testing.T, known []string) supervisionstore.Identities {
 func TestResolveLeadFixedFirstAndUnknown(t *testing.T) {
 	ids := testIdentities(t, []string{"dir-x", "lead-y"})
 	target := w.ExternalInboxTarget{Kind: w.ExternalTargetDirection, ID: "dir-x"}
-	if lead, ok := ResolveLead(ids, target, ""); !ok || lead != "dir-x" {
+	if lead, ok := ResolveLead(ids, target, "", ""); !ok || lead != "dir-x" {
 		t.Fatalf("lead = %q %v, want dir-x (no takeover in this known list)", lead, ok)
 	}
 	// Unknown id resolves to no lead, so the caller keeps the main/feed fallback without an error.
-	if _, ok := ResolveLead(ids, w.ExternalInboxTarget{Kind: w.ExternalTargetDirection, ID: "missing"}, ""); ok {
+	if _, ok := ResolveLead(ids, w.ExternalInboxTarget{Kind: w.ExternalTargetDirection, ID: "missing"}, "", ""); ok {
 		t.Fatal("unknown direction must not resolve a lead")
 	}
 }

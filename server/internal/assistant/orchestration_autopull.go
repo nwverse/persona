@@ -156,7 +156,7 @@ func (s *Service) recordAutopullReplenishTodoDeleted(ctx context.Context, t todo
 		supUpdated = t.Supervision.UpdatedAt
 	}
 	ev := autopull.NewDeletedTodoEvent(
-		t.ID, t.Notes, ids.Fixed(t.DirectionID), ids.Fixed(supervisor), ids.Fixed(t.Origin),
+		t.ID, t.Notes, ids.Stored(t.DirectionID), ids.Fixed(supervisor), ids.Fixed(t.Origin),
 		t.DoneAt != nil && !t.Cancelled() && t.DoneBy != db.DoneByCancelled && t.StartError == "",
 		t.Cancelled() || t.CancelledAt != nil || t.DoneBy == db.DoneByCancelled || (t.Supervision != nil && t.Supervision.State == todobook.ReviewCancelled),
 		t.CancelledAt, t.DoneAt, supUpdated, t.UpdatedAt, t.CreatedAt,

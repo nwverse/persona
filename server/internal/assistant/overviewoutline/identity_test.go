@@ -14,8 +14,9 @@ type mapIdentities struct {
 	lead map[string]string
 }
 
-func (m mapIdentities) Known(id string) bool   { return m.of[id] != "" }
-func (m mapIdentities) Fixed(id string) string { return cmp.Or(m.of[id], id) }
+func (m mapIdentities) Known(id string) bool     { return m.of[id] != "" }
+func (m mapIdentities) Fixed(id string) string   { return cmp.Or(m.of[id], id) }
+func (m mapIdentities) Stored(key string) string { return m.Fixed(key) }
 func (m mapIdentities) Filed(id string) (string, bool) {
 	lead, ok := m.lead[id]
 	return lead, ok

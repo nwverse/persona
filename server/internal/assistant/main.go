@@ -725,6 +725,9 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	}
 	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(conversations map[string]string) map[string]string {
 		items := s.treeTodos()
+		for i := range items { // in the one spelling the answer is read by: who leads the direction
+			items[i].DirectionID, _ = keys.Filed(items[i].DirectionID)
+		}
 		return s.directionOwners(items, true).resolveEffectiveDirections(items, conversations)
 	}), nil
 }

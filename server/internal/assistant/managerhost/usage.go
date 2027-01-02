@@ -68,7 +68,7 @@ type usageLink struct {
 func NewUsageMembership(main string, special map[[2]string]bool, known map[string]bool, keys supervisionstore.DirectionKeys) *UsageMembership {
 	m := &UsageMembership{keys: keys, known: map[string]bool{}, leaders: map[[2]string]wireids.ConversationID{}, filed: map[[2]string]string{}}
 	for conversation := range known {
-		m.known[keys.Fixed(conversation)] = true
+		m.known[keys.Fixed(conversation)], m.known[keys.Stored(conversation)] = true, true // the one it leads, and the one named after it
 	}
 	for key := range special {
 		switch {
@@ -142,8 +142,8 @@ func (m *UsageMembership) Link(machine, session, task, direction string, stored 
 	if machine == "" || session == "" || direction == "" && (stored || task == "") {
 		return
 	}
-	if direction != "" {
-		direction = m.keys.Fixed(direction)
+	if direction != "" { // the to-do's label, whether or not the to-do also marks it as its own
+		direction = m.keys.Stored(direction)
 	}
 	link := usageLink{machine: machine, session: session, direction: direction, legacy: task, from: from}
 	for _, end := range ends {
@@ -195,7 +195,7 @@ func (m *UsageMembership) Lookup(canonical func(string) string, root conversatio
 	}
 	effective := sync.OnceValue(func() map[string]string {
 		// The workspace resolver checks supervisor/origin conversation ids; give it the conversations that lead
-		// known directions, then convert its answers back to stable ids here.
+		// known directions, then convert its answers, conversations all, back to stable ids here.
 		conversations := map[string]string{}
 		for key, id := range m.leaders {
 			if id != devicewire.UsageMain {

@@ -27,8 +27,9 @@ type host struct {
 // outlineIdentities is the unchanged (no handover) mapping: a direction id is its lead conversation.
 type outlineIdentities struct{}
 
-func (outlineIdentities) Known(string) bool      { return true }
-func (outlineIdentities) Fixed(id string) string { return id }
+func (outlineIdentities) Known(string) bool        { return true }
+func (outlineIdentities) Fixed(id string) string   { return id }
+func (outlineIdentities) Stored(key string) string { return key }
 func (outlineIdentities) Filed(id string) (string, bool) {
 	return id, id != ""
 }

@@ -24,6 +24,8 @@ func (s stopLossIDs) Known(id string) bool { return s.of[id] != "" }
 
 func (s stopLossIDs) Fixed(id string) string { return cmp.Or(s.of[id], id) }
 
+func (s stopLossIDs) Stored(key string) string { return s.Fixed(key) }
+
 func (s stopLossIDs) Filed(id string) (string, bool) {
 	if v, ok := s.lead[id]; ok {
 		return v, true

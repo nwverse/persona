@@ -80,6 +80,7 @@ func (i Identities) Known(id string) bool { return i.Of(id) != direction("") }
 type DirectionKeys interface {
 	Fixed(id string) string
 	Filed(key string) (conversation string, ok bool)
+	Stored(key string) string
 	Known(id string) bool
 }
 
@@ -103,6 +104,20 @@ func (d Directory) Fixed(ctx context.Context, id string) (string, error) {
 		return "", err
 	}
 	return ids.Fixed(id), nil
+}
+
+// Filed is Identities.Filed of one key, read for it alone. Unread it is logged, and the key stands for itself.
+func (d Directory) Filed(ctx context.Context, key string, logf func(string, ...any)) string {
+	if key == "" {
+		return ""
+	}
+	ids, err := d.Identities(ctx, nil)
+	if err != nil {
+		logf("the lead of direction %s: %v", key, err)
+		return key
+	}
+	conversation, _ := ids.Filed(key)
+	return conversation
 }
 
 // ReadIdentities reads them from the seats of store, for a component that holds the store and no Directory. A store

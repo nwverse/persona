@@ -182,13 +182,16 @@ func ExternalFeedConversation(target w.ExternalInboxTarget, todoOrigin string, l
 	return todoOrigin
 }
 
-// ResolveLead returns the current lead conversation for a bound direction id or a legacy task direction text.
-func ResolveLead(ids supervisionstore.Identities, target w.ExternalInboxTarget, taskDirection string) (string, bool) {
+// ResolveLead returns the current lead conversation for a bound direction id, or for a task: of the direction its
+// supervising conversation taskLead leads, else of the one its stored label taskDirection names.
+func ResolveLead(ids supervisionstore.Identities, target w.ExternalInboxTarget, taskDirection, taskLead string) (string, bool) {
 	var fixed directionid.ID
 	if target.Kind == w.ExternalTargetDirection {
 		fixed = ids.StoredID(string(target.ID))
-	} else if taskDirection != "" {
-		fixed = ids.Of(taskDirection)
+	} else if taskLead != "" {
+		fixed = ids.Of(taskLead)
+	} else {
+		fixed = ids.StoredID(taskDirection)
 	}
 	if directionidadapt.Store(fixed).ID == "" {
 		return "", false

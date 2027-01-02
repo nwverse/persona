@@ -122,8 +122,9 @@ func (m *memStore) byKey(key string) (db.OutlineNodeRow, bool) {
 // triggerIdentities keeps the no-handover mapping in trigger tests.
 type triggerIdentities struct{}
 
-func (triggerIdentities) Known(string) bool      { return true }
-func (triggerIdentities) Fixed(id string) string { return id }
+func (triggerIdentities) Known(string) bool        { return true }
+func (triggerIdentities) Fixed(id string) string   { return id }
+func (triggerIdentities) Stored(key string) string { return key }
 func (triggerIdentities) Filed(id string) (string, bool) {
 	return id, id != ""
 }

@@ -185,7 +185,8 @@ func (g Gate) Enforce(ctx context.Context, caller string, tasks []Task, starting
 			}
 			policy = &cfg
 		}
-		mode := policy.For(t.direction)
+		// A task names a direction as its caller or its supervisor does, in a plan too; a to-do keeps a stored label.
+		mode := policy.For(policy.ids.Fixed(strings.TrimSpace(t.direction)))
 		// A main-conversation dispatch may omit the parent's direction.
 		// Resolve its persisted label before considering ordinary takeover.
 		if t.explicit() && t.Parent != "" && len(policy.Directions) > 0 {
@@ -196,7 +197,7 @@ func (g Gate) Enforce(ctx context.Context, caller string, tasks []Task, starting
 			if found {
 				effective := *policy
 				effective.Mode = mode
-				mode = effective.For(parent.DirectionID)
+				mode = effective.For(policy.ids.Stored(strings.TrimSpace(parent.DirectionID)))
 			}
 		}
 		if mode == Off && !t.attached {

@@ -29,7 +29,7 @@ func TestStopLossWithoutTheSeatsStopsNoDirectionByItsLeadsName(t *testing.T) {
 				t.Fatal(err)
 			}
 			targets := NewStopLossTargets(func() *stoploss.Controller { return ctrl },
-				func(string) (string, string, bool) { return "", "A", true }, nil,
+				func(string) (string, string, string, bool) { return "", "A", "", true }, nil,
 				func(context.Context) (supervisionstore.DirectionKeys, error) { return nil, errors.New("seats unread") }, nil, nil)
 			targetOf, err := targets.Round(t.Context())
 			if err == nil {

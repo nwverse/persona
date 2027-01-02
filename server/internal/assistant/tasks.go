@@ -1641,18 +1641,15 @@ func stopLossCtrl(s *Service) *stoploss.Controller {
 func (s *Service) stopLossTargets() *taskapp.StopLossTargets {
 	return taskapp.NewStopLossTargets(
 		func() *stoploss.Controller { return stopLossCtrl(s) },
-		func(id string) (string, string, bool) {
+		func(id string) (partOf, kept, lead string, found bool) {
 			t, ok := s.book().Now(id)
 			if !ok {
-				return "", "", false
+				return "", "", "", false
 			}
-			direction := t.DirectionID
-			if direction == "" {
-				if foundID, _, found := s.directionForTodo(context.Background(), t); found {
-					direction = foundID
-				}
+			if t.DirectionID == "" {
+				lead, _, _ = s.directionForTodo(context.Background(), t)
 			}
-			return t.PartOf, direction, true
+			return t.PartOf, t.DirectionID, lead, true
 		},
 		func(ctx context.Context, machine, session string) (string, bool) {
 			t, ok := s.taskOf(ctx, machine, session)

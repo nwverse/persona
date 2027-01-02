@@ -277,6 +277,7 @@ type testKeys map[string]string
 
 func (k testKeys) Known(id string) bool            { return k[id] != "" }
 func (k testKeys) Fixed(id string) string          { return cmp.Or(k[id], id) }
+func (k testKeys) Stored(key string) string        { return k.Fixed(key) }
 func (k testKeys) Filed(key string) (string, bool) { return key, true }
 
 func newTestMembership(main string, special map[[2]string]bool, dirs map[string]string) *UsageMembership {
