@@ -927,6 +927,11 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		if err != nil {
 			return "", err
 		}
+		if !keyed { // a keyed edit was checked before its receipt (replayUserUpdate)
+			if err := e.Store.checkSummaryEdit(KindProject, p.Slug, u.Summary, uu.ConfirmShrink || writer != UserWriter); err != nil {
+				return "", err
+			}
+		}
 		// A refresh must not turn a non-owner or partitioned edit into shared material.
 		if (uu.LocalOnly || uu.NotOwner) && (u.Log != "" || u.Summary != "") {
 			p.LocalOnly = true
@@ -967,6 +972,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		tagUpdate(u, &p.Tagging)
 		applySensitiveCategories(uu.SensitiveCategories, &p.Tagging)
 		protectUpdate(u, &p.Tagging, le)
+		if uu.resumesSummary() && unlockSummary(&p.Tagging) {
+			p.markDirty() // rewrites made under the lock took the news in without writing it
+		}
 		p.Aliases = addUnique(p.Aliases, u.Aliases...)
 		p.Dirs = addProjectDirs(p.Dirs, u.Dirs)
 		if !keyed {
@@ -1081,6 +1089,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 	case KindChat:
 		var linked []*Project
 		if !keyed {
+			if err := e.Store.checkSummaryEdit(KindChat, id, u.Summary, uu.ConfirmShrink || writer != UserWriter); err != nil {
+				return "", err
+			}
 			for _, slug := range linkSlugs {
 				if pr, ok := e.Store.Project(slug); ok {
 					linked = append(linked, pr)
@@ -1148,6 +1159,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			tagUpdate(u, &c.Tagging)
 			applySensitiveCategories(uu.SensitiveCategories, &c.Tagging)
 			protectUpdate(u, &c.Tagging, le)
+			if uu.resumesSummary() {
+				unlockSummary(&c.Tagging)
+			}
 			if u.Name != "" {
 				c.Name = u.Name
 			}

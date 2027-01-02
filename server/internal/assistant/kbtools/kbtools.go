@@ -445,6 +445,9 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if retireReport != "" {
 			out = retireReport + "\n" + out
 		}
+		if a.Summary != "" && (a.Kind == kb.KindProject || a.Kind == kb.KindChat) {
+			out += summarySaved(e, a.Kind, id)
+		}
 		for _, f := range ignored { // said, so the model does not take a dropped field for written
 			out += "\nNot saved: " + f.Field + " (" + f.Reason + ")."
 		}
@@ -454,6 +457,19 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		return out, nil
 	}
 	return "", fmt.Errorf("unknown tool %s", name)
+}
+
+// summarySaved follows kb_update's "Saved" for a summary: that the page is now held against the automatic rewrite and
+// how to give it back, and where the version it replaced is.
+func summarySaved(e *kb.Engine, kind, id string) string {
+	out := ""
+	if e.Store.SummaryLocked(kind, id) {
+		out += "\nsummary.md is locked: automatic rewrites leave it alone until kb_update sets summary_policy=auto."
+	}
+	if path := e.Store.PreviousSummaryPath(kind, id); path != "" {
+		out += "\nThe version it last replaced is kept in the knowledge base as " + path + "."
+	}
+	return out
 }
 
 func canRetainSummary(ctx context.Context) bool {

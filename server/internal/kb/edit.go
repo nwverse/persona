@@ -705,7 +705,11 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 		}
 		next = clampSummaryBytes(next)
 	}
-	old, _, err := s.readSummaryBytes(kind, id)
+	readOld := s.readSummaryBytes
+	if len(writer) > 0 { // what it reads is kept as the previous version
+		readOld = s.readSummaryBytesStrict
+	}
+	old, _, err := readOld(kind, id)
 	if err != nil {
 		unlock()
 		return err
@@ -716,12 +720,21 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 		err = s.beginUnkeyedSummaryWrite(kind, id)
 	}
 	summaryCommitted := false
+	var prev stagedPreviousSummary
+	if err == nil && changed && len(writer) > 0 {
+		prev, err = s.stagePreviousSummary(kind, id, old)
+	}
 	if err == nil && changed {
 		err = s.writeSummaryBytes(kind, id, next)
 		if err == nil {
-			summaryCommitted = true
-			// Count the write while metaMu is held so readers observing the new summary also see a newer MutationVersion.
-			s.bumpMutationVersion()
+			err = prev.commit()
+			if err == nil {
+				summaryCommitted = true
+				// Count the write while metaMu is held so readers observing the new summary also see a newer MutationVersion.
+				s.bumpMutationVersion()
+			}
+		} else {
+			prev.abort()
 		}
 	}
 	if err == nil && (kind == KindRecording || kind == KindTopic) {

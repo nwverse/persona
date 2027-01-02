@@ -27,7 +27,10 @@ type UserUpdate struct {
 	RetireMemory []memoryRetire `json:"retire_memory,omitempty"`
 	// ExpectedPinned guards a recording correction; omission keeps the original unconditional update.
 	ExpectedPinned *string `json:"expected_pinned,omitempty"`
-	// ProjectMode, SummaryPolicy and SourceURLs are the owner's project settings. An empty SourceURLs list clears the pointers.
+	// ConfirmShrink accepts a summary that drops most of the page it replaces (checkSummaryEdit).
+	ConfirmShrink bool `json:"confirm_shrink,omitempty"`
+	// ProjectMode, SummaryPolicy and SourceURLs are the owner's project settings. An empty SourceURLs list clears the
+	// pointers. Setting SummaryPolicy to auto also unlocks the summary, of a chat too (unlockSummary).
 	ProjectMode   *string  `json:"project_mode,omitempty"`
 	SummaryPolicy *string  `json:"summary_policy,omitempty"`
 	SourceURLs    []string `json:"source_urls,omitempty"`

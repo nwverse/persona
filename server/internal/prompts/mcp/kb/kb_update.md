@@ -1,4 +1,4 @@
-dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (""=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).{{template "shared/mcp_language" .}}
+summary replaces/locks page, confirm_shrink; log=progress. dirs machine:path. Merge/unmerge alone. User-only: parent/milestone/urls/mode/policy=auto unlocks/refresh (rewrite now).{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -101,6 +101,9 @@ dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (""=root), m
     },
     "summary": {
       "type": "string"
+    },
+    "confirm_shrink": {
+      "type": "boolean"
     },
     "log": {
       "type": "string"

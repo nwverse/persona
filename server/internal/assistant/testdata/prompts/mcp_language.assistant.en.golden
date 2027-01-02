@@ -2476,7 +2476,7 @@
   },
   {
     "name": "kb_update",
-    "description": "dirs machine:path. Merge/unmerge alone. Tags win. User-only: parent (\"\"=root), milestones, sources, mode, summary_policy off, refresh (rewrite now), republish_summary. retire_memory: kb_get IDs (main/bound lead).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "summary replaces/locks page, confirm_shrink; log=progress. dirs machine:path. Merge/unmerge alone. User-only: parent/milestone/urls/mode/policy=auto unlocks/refresh (rewrite now).\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -2651,6 +2651,9 @@
         },
         "summary": {
           "type": "string"
+        },
+        "confirm_shrink": {
+          "type": "boolean"
         },
         "log": {
           "type": "string"

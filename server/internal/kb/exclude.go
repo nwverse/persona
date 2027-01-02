@@ -200,12 +200,18 @@ func UserUnsupported(kind string, u UserUpdate) []IgnoredField {
 		for _, f := range []struct {
 			name string
 			set  bool
-		}{{"project_mode", u.ProjectMode != nil}, {"summary_policy", u.SummaryPolicy != nil},
+		}{{"project_mode", u.ProjectMode != nil}, {"summary_policy", u.SummaryPolicy != nil && !(kind == KindChat && u.resumesSummary())},
+			{"confirm_shrink", u.ConfirmShrink && kind != KindChat},
 			{"source_urls", u.SourceURLs != nil}, {"parent", u.Parent != nil && kind != KindTopic},
 			{"milestones", u.Milestones != nil}, {"milestone", u.Milestone != nil}} {
-			if f.set {
-				out = append(out, IgnoredField{Field: f.name, Reason: kind + " entries do not use " + f.name})
+			if !f.set {
+				continue
 			}
+			reason := kind + " entries do not use " + f.name
+			if kind == KindChat && f.name == "summary_policy" {
+				reason = "chats take only summary_policy auto, which unlocks the summary"
+			}
+			out = append(out, IgnoredField{Field: f.name, Reason: reason})
 		}
 	}
 	own := allowFields[kind]
