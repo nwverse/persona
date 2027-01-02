@@ -16,27 +16,33 @@ import persona.core.contracts.SessionKey
 import persona.core.domain.sort.AgentPreferences
 
 /**
- * What the last row of a session says of whether a card it asked belongs in the main chat ([passedUpFrom]): whether it is
- * [hidden], and its [space] for a mute of that, as a digest: this is kept on the phone, and says nothing in words.
- * Not [current] is what an earlier run of the app knew: it still keeps a card out, but no longer lets one in.
+ * What is known of whether a session's card belongs in the main chat ([passedUpFrom]): whether it is [hidden], and its [space]
+ * for a mute of that. [current] is the hub's word of this run of the app, a row of its list or one that was read by itself.
+ * What an earlier run knew has no name of a space, only a [digest] of it, and can keep a card out but not let one in. [muted]
+ * is by the mutes the hub gave in this run; null until it gave them, as those the phone kept may be out of date.
  */
-data class Asker(val hidden: Boolean, val space: String? = null, val current: Boolean = true) {
-    /** Whether the owner keeps [key]'s cards to its own chat, by [mutes] as they are now. */
-    fun silencedBy(key: SessionKey, mutes: AgentPreferences): Boolean {
+data class Asker(
+    val hidden: Boolean, val space: String? = null, val digest: String? = null, val current: Boolean = true, val muted: Boolean? = false,
+) {
+    /** Whether the owner keeps [key]'s cards to its own chat: by the hub's word, or by [mutes] as the phone has them now. */
+    fun silencedBy(key: SessionKey, mutes: AgentPreferences): Boolean = hidden || muted == true || mutes.mutes(key.path, spaceKey(key, mutes))
+
+    private fun spaceKey(key: SessionKey, mutes: AgentPreferences): String? {
         val prefix = "${key.machineId}/"
-        val muted = space?.let { mine -> mutes.spaces.firstOrNull { it.startsWith(prefix) && digest(it.removePrefix(prefix)) == mine } }
-        return hidden || mutes.mutes(key.path, muted)
+        return space?.let { prefix + it } ?: digest?.let { mine -> mutes.spaces.firstOrNull { it.startsWith(prefix) && digestOf(it.removePrefix(prefix)) == mine } }
     }
 
-    companion object {
-        fun of(row: Session) = Asker(row.hiddenByDirectory || row.sessionHidden, row.spaceName?.takeIf(String::isNotEmpty)?.let(::digest))
+    internal fun mutedBy(key: SessionKey, given: AgentPreferences?): Asker = copy(muted = given?.mutes(key.path, spaceKey(key, given)))
 
-        private fun digest(space: String): String = MessageDigest.getInstance("SHA-256").digest(space.toByteArray())
+    companion object {
+        fun of(row: Session) = Asker(row.hiddenByDirectory || row.sessionHidden, row.spaceName?.takeIf(String::isNotEmpty))
+
+        internal fun digestOf(space: String): String = MessageDigest.getInstance("SHA-256").digest(space.toByteArray())
             .joinToString("") { "%02x".format(it) }
     }
 }
 
-/** What outlives the app of an [Asker] that can keep a card out. */
+/** What outlives the app of an [Asker] that can keep a card out; [space] is the digest. */
 @Serializable
 data class KeptAsker(val machineId: String, val sessionId: String, val hidden: Boolean = false, val space: String? = null)
 
@@ -71,7 +77,7 @@ internal class AskerBook(private val cache: AskerCache?, scope: CoroutineScope) 
                 kept = before.orEmpty()
                 val now = LinkedHashMap(askers)
                 askers.clear()
-                kept.associateTo(askers) { SessionKey(it.machineId, it.sessionId) to Asker(it.hidden, it.space, current = false) }
+                kept.associateTo(askers) { SessionKey(it.machineId, it.sessionId) to Asker(it.hidden, digest = it.space, current = false) }
                 for ((key, asker) in now) { askers.remove(key); askers[key] = asker }
                 restored = true
                 publish()
@@ -103,8 +109,8 @@ internal class AskerBook(private val cache: AskerCache?, scope: CoroutineScope) 
         publish()
     }
 
-    private fun keep() = askers.filterValues { it.hidden || it.space != null }
-        .map { (key, asker) -> KeptAsker(key.machineId, key.sessionId, asker.hidden, asker.space) }
+    private fun keep() = askers.filterValues { it.hidden || it.space != null || it.digest != null }
+        .map { (key, asker) -> KeptAsker(key.machineId, key.sessionId, asker.hidden, asker.space?.let(Asker::digestOf) ?: asker.digest) }
 
     private fun publish() {
         if (!restored) return

@@ -9,6 +9,7 @@ import persona.core.domain.tasks.buildOverviewSnapshot
 import persona.core.contracts.api.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -39,6 +40,49 @@ class HubPreferencesRepositoryTest {
         assertEquals(before, reads)
         assertEquals(mutes, repository.preferences.value.mutes)
         assertEquals(listOf("machine/pinned"), repository.preferences.value.pins.sessions)
+    }
+
+    /** The kept mutes are an earlier run's: another device can have muted something since (#52029). They are told apart, and asked for until there is an answer. */
+    @Test fun keptMutesAreNotTheHubsAnswerWhichIsAskedForUntilItComes() = runTest {
+        val kept = HubPreferenceSet(sessions = listOf("machine/old"))
+        val disk = ListSnapshotStore(temporary.newFolder())
+        disk.save("preferences", HubPreferencesSnapshot(mutes = kept))
+        var reads = 0
+        var fails = true
+        val transport = object : HubPreferencesTransport {
+            override suspend fun pins() = HubPreferenceSet()
+            override suspend fun mutes(): HubPreferenceSet { reads++; if (fails) throw java.io.IOException("502"); return HubPreferenceSet(sessions = listOf("machine/new")) }
+            override suspend fun putPins(value: HubPreferenceSet) = Unit
+            override suspend fun putMutes(value: HubPreferenceSet) = Unit
+            override suspend fun seen(session: SessionKey) = Unit
+        }
+        val connection = object : HubConnection {
+            override val state = kotlinx.coroutines.flow.MutableStateFlow(ConnectionState.Connecting)
+            override val events = kotlinx.coroutines.flow.MutableSharedFlow<persona.core.contracts.ServerEvent>()
+            override fun reconnect() = Unit
+            override fun send(message: kotlinx.serialization.json.JsonObject) = true
+        }
+        val repository = HubPreferencesRepository(transport, backgroundScope, disk)
+        // a snapshot is read on the IO threads, so wait for what it brings instead of for the test's own scheduler
+        repository.preferences.first { it.mutes == kept }
+        val given = mutableListOf<HubPreferenceSet?>()
+        backgroundScope.launch { repository.mutesGiven.collect(given::add) }
+        backgroundScope.launch { repository.askUntilAnswered(connection) }
+        runCurrent()
+        while (reads < 1) { kotlinx.coroutines.yield(); runCurrent() }
+        assertEquals("what the phone kept is shown, and is not the hub's word", kept to listOf(null), repository.preferences.value.mutes to given)
+        val start = reads
+        connection.state.value = ConnectionState.Online; runCurrent()
+        assertEquals("a connection", 1, reads - start)
+        repeat(20) { connection.events.emit(persona.core.contracts.SessionsListEvent("r")); runCurrent() }
+        assertEquals("and hints 1, 2, 4, 8 and 16", 6, reads - start)
+        fails = false
+        connection.state.value = ConnectionState.Connecting; runCurrent(); connection.state.value = ConnectionState.Online; runCurrent()
+        while (given.size < 2) { kotlinx.coroutines.yield(); runCurrent() }
+        assertEquals(listOf(null, listOf("machine/new")), given.map { it?.sessions })
+        val after = reads
+        repeat(5) { connection.events.emit(persona.core.contracts.SessionsListEvent("r")); runCurrent() }
+        assertEquals("then it is quiet", after, reads)
     }
 
     @Test fun failedPinRollsBackOptimisticStateAndDoesNotPersistIt() = runTest {

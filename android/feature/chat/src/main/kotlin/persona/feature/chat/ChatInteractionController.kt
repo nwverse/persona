@@ -228,7 +228,12 @@ internal class ChatInteractionController(
         }
     }
 
-    fun approve(captured: List<Pair<Interaction, Resolution>>, taskAgentSessions: Map<SessionKey, Session>) {
+    /**
+     * [stillOffered] is asked right before each one goes, with the cards that wait by then: while the one before it is sent, what is
+     * known of who asked can change, and an older card can come in front of it.
+     */
+    fun approve(captured: List<Pair<Interaction, Resolution>>, taskAgentSessions: Map<SessionKey, Session>,
+        stillOffered: (Pair<Interaction, Resolution>, List<Interaction>) -> Boolean) {
         if (trayApproving.value || taps.value.busy || readOnly.value) return
         trayApproving.value = true
         scope.launch {
@@ -238,7 +243,7 @@ internal class ChatInteractionController(
                     val sourceSession = sessions.sessions.value.firstOrNull { it.key == interaction.sessionKey }
                         ?: taskAgentSessions[persona.core.contracts.GroupKeys.rawKey(interaction.sessionKey)]
                     if (!taps.value.canTap(interaction, current, java.time.Instant.now()) ||
-                        trayApproval(interaction, sourceSession) != resolution) continue
+                        trayApproval(interaction, sourceSession) != resolution || !stillOffered(interaction to resolution, current)) continue
                     taps.value = taps.value.tapped(interaction.id)
                     try {
                         val result = submitInteraction { resolve(interaction, resolution) }

@@ -1,12 +1,25 @@
 package persona.core.data
 
+import java.util.concurrent.atomic.AtomicInteger
 import persona.core.contracts.SessionKey
+import persona.core.contracts.SessionsListEvent
 import persona.core.contracts.api.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -22,6 +35,9 @@ class HubPreferencesRepository(
     override val preferences = current.asStateFlow()
     private val lock = Mutex()
     private var verified = false
+    private val answered = MutableStateFlow(false)
+    /** The mutes from the hub's first answer of this run on; null before, while [preferences] has those of an earlier run. */
+    val mutesGiven: Flow<HubPreferenceSet?> = flow { emit(null); answered.first { it }; emitAll(current.map { it.mutes }) }
     private val restored = scope.async {
         snapshots.restore<HubPreferencesSnapshot>("preferences")?.let { current.value = it }
     }
@@ -31,11 +47,25 @@ class HubPreferencesRepository(
         restored.await()
         reconcile()
     }
+    /**
+     * Asks for the first answer of this run until there is one: on each connection, and after 1, 2, 4, ... hints of the hub's list,
+     * so that one failed read does not leave this phone with an earlier run's mutes. A connection that is back at once stays online
+     * all the while, and only its new hello says so.
+     */
+    internal suspend fun askUntilAnswered(connection: HubConnection) {
+        val hints = AtomicInteger()
+        val connected = combine(connection.state, connection.currentHello) { state, hello -> (state == ConnectionState.Online) to hello?.generation }.distinctUntilChanged()
+        merge(connected.filter { (online, _) -> online }.map { hints.set(0); 0 },
+            connection.events.filter { it is SessionsListEvent }.map { hints.incrementAndGet() })
+            .filter { it and (it - 1) == 0 }.conflate().takeWhile { !answered.value }
+            .collect { quietly { lock.withLock { restored.await(); if (!answered.value) reconcile() } } }
+    }
     /** Publish an acknowledged external write without another network round trip. */
     suspend fun acceptAgentPreferences(pins: HubPreferenceSet? = null, mutes: HubPreferenceSet? = null) = lock.withLock {
         restored.await()
         current.value = current.value.copy(pins = pins ?: current.value.pins, mutes = mutes ?: current.value.mutes)
         snapshots.save("preferences", current.value)
+        if (mutes != null) answered.value = true
     }
     private suspend fun reconcile() {
         val pins = transport.pins()
@@ -43,6 +73,7 @@ class HubPreferencesRepository(
         val read = readSwitch()
         current.value = current.value.copy(pins = pins, mutes = mutes, read = read)
         verified = true
+        answered.value = true
         snapshots.save("preferences", current.value)
     }
     override suspend fun togglePin(path: String, space: Boolean) = change(

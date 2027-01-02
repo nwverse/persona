@@ -80,18 +80,16 @@ internal fun ToDecideEntry(ids: List<String>, state: ToDecideState, showing: Boo
         hint = stringResource(R.string.chat_tray_hint_to_decide))
 }
 
-/** A card of which nothing says yet whether it belongs here ([ToDecideCard.withheld]): its kind, and the way to the rest of it. */
+/**
+ * A card of which nothing says yet whether it belongs here ([ToDecideCard.withheld]): the dock's own folded card, whose line has
+ * the kind of request alone. Unfolding it is the user's way to the rest of it.
+ */
 @Composable
-@OptIn(ExperimentalLayoutApi::class)
 internal fun ToDecideWithheld(card: ToDecideCard, ids: List<String>, index: Int, state: ToDecideState, onOpen: () -> Unit) {
     Column(Modifier.testTag("to-decide-withheld")) {
         if (ids.size > 1) ToDecidePosition(ids.size, index, { state.select(ids, index + it) }, Modifier.padding(horizontal = Tokens.Space.m))
-        DecisionDock(card.request.toDecisionKind(), card.request.headline.text(), kicker = stringResource(R.string.chat_tray_other_conversation)) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
-                JTextButton(stringResource(R.string.chat_tray_review), onOpen, modifier = Modifier.testTag("to-decide-withheld-open"))
-                JTextButton(stringResource(persona.core.designsystem.R.string.designsystem_collapse), { state.collapse(ids) })
-            }
-        }
+        DecisionDock(card.request.toDecisionKind(), card.request.headline.text(), preview = stringResource(R.string.chat_tray_other_conversation),
+            collapsed = true, onCollapsedChange = { if (!it) onOpen() }) {}
     }
 }
 

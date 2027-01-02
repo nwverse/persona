@@ -1,5 +1,6 @@
 package persona.feature.chat
 
+import persona.core.domain.tasks.PassedUpFrom
 import persona.core.domain.tasks.TrayDraft
 import persona.core.designsystem.dense
 import persona.core.designsystem.text
@@ -340,7 +341,7 @@ private class ChatPageActions {
     val onStatusDetails: () -> Unit = { current.flags.statusSheet.value = true }
     val onQuoteTarget: (MessageTarget) -> Unit = { current.quoteTarget(it) }
     val onQuoteWords: (MessageTarget, String) -> Unit = { target, words -> current.quoteWords(target, words) }
-    val onApproveTray: (List<Pair<Interaction, Resolution>>) -> Unit = { current.approveTray(it) }
+    val onApproveTray: (List<Pair<Interaction, Resolution>>) -> Unit = { captured -> current.approveTray(captured) { offer, pending -> current.offersInTray(offer, pending) } }
     val onSendTray: (TrayDraft) -> Unit = { current.sendTray(it) }
     val onAnswerInteraction: (Interaction, Resolution) -> Unit = { interaction, resolution ->
         current.interactionController.answer(interaction, resolution)
@@ -777,8 +778,27 @@ private class ChatPageContext(
         inputs.composer.focusRequest++
     }
 
-    fun approveTray(captured: List<Pair<Interaction, Resolution>>) =
-        interactionController.approve(captured, pageRequests.taskAgentSessions.value)
+    fun approveTray(captured: List<Pair<Interaction, Resolution>>, stillOffered: (Pair<Interaction, Resolution>, List<Interaction>) -> Boolean) =
+        interactionController.approve(captured, pageRequests.taskAgentSessions.value, stillOffered)
+
+    /** Whether a row of the main chat's tray still makes this very [offer], with [pending] the hub's cards by now: a row offers its first card alone. */
+    fun offersInTray(offer: Pair<Interaction, Resolution>, pending: List<Interaction>): Boolean {
+        val host = taskHost ?: return false
+        val taskKeys = persona.core.domain.tasks.conversationTaskKeys(host.tasks.todos.value, key)
+        val from = pageRequests.passedUpFromNow(pending)
+        return offer in host.trayApprovalsNow(trayCards(host, host.tasks.mainConversation.value == key.sessionId, pending, taskKeys, from), from)
+    }
+
+    /** The cards of [host]'s tray: this conversation's, its tasks' and, in the main one, those passed up to the owner. */
+    fun trayCards(host: AssistantTaskHost, isMainConversation: Boolean, pending: List<Interaction> = pageSources.allRequests.value,
+        taskKeys: Set<SessionKey> = pageRequests.taskKeys, passedUpFrom: PassedUpFrom = pageRequests.passedUpFrom): List<Interaction> {
+        val managerChoice = pageSources.managerChoice.value
+        return persona.core.domain.tasks.trayRequests(
+            key, pageRequests.taps.value.shown(pending), host.sessions, taskKeys,
+            pageSession.session?.manager ?: managerChoice.shown, managerChoice.defaultId,
+            includeSessionlessOwnerCards = isMainConversation, passedUpFrom = passedUpFrom,
+        )
+    }
 
     fun sendTray(draft: TrayDraft) {
         if (draft.requiresFullBodyConfirmation) {
@@ -2265,10 +2285,7 @@ private fun ChatPageActiveFooter(
         val isMainConversation = mainConversation != null && mainConversation == ctx.key.sessionId
         val passedUpFrom = ctx.pageRequests.passedUpFrom
         val trayRequests = remember(allRequests, taps, ctx.key, taskKeys, host.sessions, owner, managerChoice.defaultId, isMainConversation, passedUpFrom) {
-            persona.core.domain.tasks.trayRequests(
-                ctx.key, taps.shown(allRequests), host.sessions, taskKeys, owner, managerChoice.defaultId,
-                includeSessionlessOwnerCards = isMainConversation, passedUpFrom = passedUpFrom,
-            )
+            ctx.trayCards(host, isMainConversation)
         }
         val inboxDrafts = pageTrays.inboxDrafts.value
         val trayInboxDrafts = remember(inboxDrafts, owner, managerChoice.defaultId) {

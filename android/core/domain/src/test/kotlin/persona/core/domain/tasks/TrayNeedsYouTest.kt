@@ -177,6 +177,37 @@ class TrayNeedsYouTest {
         assertEquals(listOf("shown", "elsewhere"), listed(askers, listOf(stale)))
     }
 
+    /** Cards of one Agent while the hub has not given its row yet (#52029): opening one neither closes another nor opens it. */
+    @Test fun theCardsOfAnAgentAreClosedOneByOne() {
+        val solo = Session("box", "solo", title = "Solo", state = "needs_you", status = "blocked", manager = "assistant")
+        val aide = Session("box", "aide", title = "Aide", state = "idle", status = "idle", manager = "assistant")
+        val cards = (1..3).map { Interaction("$it", "box", "solo", kind = "permission", toolName = "Bash", summary = "Words of $it", createdAt = "2026-11-10T08:0$it:00Z") }
+        fun shown(cards: List<Interaction>, heard: List<Session>, opened: Set<String>): List<String> {
+            val from = passedUpFrom(emptySet(), listOf(solo, aide), main, AgentPreferences(), heard.associate { it.key to Asker.of(it) }, opened = opened, rowsDecide = false)
+            val requests = trayRequests(main, cards, listOf(solo, aide), emptySet(), "assistant", "assistant", passedUpFrom = from)
+            val got = trayNeedsYou("main", assistantEntries("main", "main", emptyList(), listOf(solo, aide), requests, emptyList(), emptyList(), now),
+                requests, emptyList(), groupByOrigin = false, passedUpFrom = from)
+            assertEquals("one row, whatever is open", 1, got.count)
+            val asks = (got.asking.single() as NeedsYouEntry.Agent).asks
+            assertEquals("all of them, in their order", cards.map { it.id }, asks.map { it.id })
+            for (card in cards) assertEquals("one tap goes by the hub's word alone", card.sessionId in heard.map { it.sessionId }, from.vouchesFor(card, task = false))
+            return asks.filter { "Words of" in it.toString() }.map { it.id }
+        }
+        for (mask in 0 until 8) {
+            val opened = cards.filterIndexed { index, _ -> mask shr index and 1 == 1 }.map { it.id }
+            assertEquals(opened, shown(cards, emptyList(), opened.toSet()))
+        }
+        assertEquals(listOf("1", "2", "3"), shown(cards, listOf(solo), emptySet()))
+        // Another Agent's card that is folded into the row goes by its own asker, in front of the row's own as well as behind them.
+        for (at in listOf("2026-11-10T08:00:00Z", "2026-11-10T08:09:00Z")) {
+            val folded = cards[0].copy(id = "folded", sessionId = "aide", foldedUnder = "solo", createdAt = at)
+            val row = (cards + folded).sortedBy { it.createdAt }
+            assertEquals(listOf("1", "2", "3"), shown(row, listOf(solo), emptySet()))
+            assertEquals(listOf("folded"), shown(row, listOf(aide), emptySet()))
+            assertEquals(row.map { it.id }, shown(row, listOf(solo), setOf("folded")))
+        }
+    }
+
     @Test fun draftsMoveHereUnchanged() {
         assertEquals(listOf(TrayDraft.Inbox(inbox), TrayDraft.Feed(message)), trayDrafts(listOf(inbox), listOf(message)))
         assertEquals("mail-1", TrayDraft.Feed(message).id)

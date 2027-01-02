@@ -28,6 +28,8 @@ data class MainChatTray(
     val mutes: AgentPreferences = AgentPreferences(),
     /** What is known of who asked ([persona.core.domain.tasks.TasksStore.askers]); null until what was kept of it is read. */
     val askers: Map<SessionKey, Asker>? = emptyMap(),
+    /** Whether a listed session's row is the hub's word by itself; false where [askers] has what the hub's list says. */
+    val rowsDecide: Boolean = true,
 )
 
 /** Where [MainChatTray] comes from: the app wires it to the selected group's tasks store and Inbox. */

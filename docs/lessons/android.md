@@ -1593,6 +1593,20 @@ lifts it, and let time, silence and an older answer lift nothing. What is not kn
 and can be opened, but says nothing and opens nothing by itself. Hiding every card without a row would lose the ordinary ones.
 Asking again needs a bound that does not depend on being right: 1, 2, 4, ... hints apart costs a deleted session a handful of reads.
 
+A row can also be there and be out of date (#52029). After a restart the list and the mutes come from the last run, in which the session was still
+visible, and a flag like `loaded` beside them can be seen before the list it is about: collectors run apart. Take what lets a card in from
+the source itself, after its first answer of this run (`HubSessionsRepository.given`, `HubPreferencesRepository.mutesGiven`), and let what was
+kept only keep one out. A connection that is lost and back within its grace stays `Online` throughout, so a first read that failed was not
+tried again; only the new hello tells.
+
+What a list shows, what a row approves and what a batch approves are three uses of one answer. Once they were worked out apart, a task's
+card said Approve on a kept row while Approve all left it out. Making the batch wider would have approved on the same stale row: derive
+both from one list (`trayApprovals`), and ask for the current word again right before each card is sent.
+Ask the whole question again, from the source: that a card was still listed let it go from behind an older one that had come in since, and
+what the page last drew can be behind (`trayApprovalsNow`). It stays behind for as long as the app is in the background, where nothing
+is collected with the lifecycle while a batch goes on: a test that never leaves the page does not see it. A flag that is true of one card was drawn on its whole row, too:
+closing every card of an Agent because one was closed took the words off the one the user had opened.
+
 ## A click is not always a touch (#50669)
 
 Holding back early touches on a question card's Skip (#36795) left the other way in open: `ACTION_CLICK` from an accessibility service

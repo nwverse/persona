@@ -152,8 +152,8 @@ internal class AssistantTaskHost(
      * chat, #33365). The host resolves the target session's computer and navigation; null when the surface cannot.
      */
     val onAskDecisionInChat: ((targetSessionId: String, quote: String) -> Unit)? = null,
-    /** The bound agents that were put away for good, which have no row in [sessions] ([TasksStore.archivedAgents]). */
-    val archived: Set<SessionKey> = emptySet(),
+    /** The bound agents whose state is unknown for want of a row ([TasksStore.unconfirmedAgents]). */
+    val unconfirmed: Set<SessionKey> = emptySet(),
 ) {
     /** Each session's first card ([firstBySession]). */
     val cards: Map<SessionKey, persona.core.contracts.Interaction> by lazy { pending.ownerPendingCards().firstBySession() }

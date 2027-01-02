@@ -61,6 +61,7 @@ import persona.core.domain.sort.isFoldedSide
 import persona.core.domain.sort.ownQueued
 import persona.core.domain.sort.sideHome
 import persona.core.domain.sort.shownCloseout
+import persona.core.domain.tasks.Asker
 import persona.core.domain.tasks.PassedUpFrom
 import persona.core.domain.tasks.otherConversations
 import persona.core.domain.tasks.passedUpAskers
@@ -182,11 +183,12 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
     val asked = remember(conversations, allRequests, key) { passedUpAskers(allRequests, key, conversations) }
     // Their rows are read while the page is in view; what is known of them outlasts a read that gives none.
     val _ = remember(tasks, asked) { tasks?.follow(asked) ?: kotlinx.coroutines.flow.flowOf(emptyMap()) }.collectAsStateWithLifecycle(emptyMap())
-    val askers by (tasks?.askers ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyMap()) }).collectAsStateWithLifecycle()
+    val known: kotlinx.coroutines.flow.StateFlow<Map<SessionKey, Asker>?> = tasks?.askers ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyMap()) }
+    val askers by known.collectAsStateWithLifecycle()
     val openedState = remember(key) { mutableStateOf(emptySet<String>()) }
-    val passedUpFrom = remember(conversations, sessionList, chrome.mutes, key, askers, asked, openedState.value) {
-        passedUpFrom(conversations, sessionList, key, chrome.mutes, askers, asked, openedState.value)
-    }
+    fun from(heard: Map<SessionKey, Asker>?, asking: Set<SessionKey>) =
+        passedUpFrom(conversations, sessionList, key, chrome.mutes, heard, asking, openedState.value, rowsDecide = tasks?.hearsList != true)
+    val passedUpFrom = remember(conversations, sessionList, chrome.mutes, key, tasks, askers, asked, openedState.value) { from(askers, asked) }
     val decisions = remember(assistantChat, requests, taps, allRequests, key, taskKeys, taskTodos, sessionList, passedUpFrom) {
         if (persona.core.data.ProjectionAdapters.enabled && assistantChat && taskTodos.isNotEmpty()) {
             persona.core.data.ProjectionAdapters.decisionCards(taskTodos, chrome.leaderConversations, session?.manager)
@@ -216,7 +218,8 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
     }).collectAsStateWithLifecycle()
     return ChatPageRequests(machine, tapsState, interactionFeedbackState, answeredHereState, offerNextState, tasks,
         taskTodosState, taskKeys, taskAgentSessionsState, requests, assistantChat, decisions, passedUpFrom, messages,
-        composerDeliveriesState, open = { id -> openedState.value += id })
+        composerDeliveriesState, open = { id -> openedState.value += id },
+        passedUpFromNow = { pending -> from(known.value, passedUpAskers(pending, key, conversations)) })
 }
 
 /** What [rememberChatPageRequests] hands back to ChatPage: plain values, and the state objects ChatPage reads and writes. */
@@ -239,6 +242,8 @@ internal class ChatPageRequests(
     val composerDeliveries: State<Map<String, ComposerDelivery>>,
     /** The user opens a card that is listed without its words ([PassedUpFrom.withholds]): this page then shows it as it is. */
     val open: (String) -> Unit = {},
+    /** [passedUpFrom] for these cards, by what is known of the askers at this moment: a page in the background hears of nothing new. */
+    val passedUpFromNow: (List<Interaction>) -> PassedUpFrom,
 )
 
 /**
