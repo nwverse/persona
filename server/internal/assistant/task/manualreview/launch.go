@@ -76,8 +76,6 @@ func (b *Launches) Wait(ctx context.Context, machine, session string, known func
 	}
 }
 
-var errExistingSession = errors.New("review requires a new independent session")
-
 // Launch closes only a fresh reviewer. An invalid node receipt naming a
 // pre-existing author must never turn a binding refusal into an author stop.
 func (h Host) Launch(ctx context.Context, pending *Launches, parent book.Todo, ref Ref, machine, cwd string, start func() (proto.Session, error)) error {
@@ -90,11 +88,11 @@ func (h Host) Launch(ctx context.Context, pending *Launches, parent book.Todo, r
 		return errors.Join(err, errors.New("reviewer did not start"))
 	}
 	if parent.Supervision != nil && parent.Supervision.Supervisor == f.session {
-		return errExistingSession
+		return book.ErrExistingReviewSession
 	}
 	for _, a := range parent.Agents {
 		if a.SessionID == f.session {
-			return errExistingSession
+			return book.ErrExistingReviewSession
 		}
 	}
 	ref = ref.WithSession(machine, f.session)
@@ -104,7 +102,7 @@ func (h Host) Launch(ctx context.Context, pending *Launches, parent book.Todo, r
 	if err == nil {
 		err = h.Bind(ctx, ref, cwd, started.Agent)
 	}
-	if err != nil && !errors.Is(err, errExistingSession) {
+	if err != nil && !errors.Is(err, book.ErrExistingReviewSession) {
 		err = errors.Join(err, cleanup(ctx, h.runner, ref))
 	}
 	return err

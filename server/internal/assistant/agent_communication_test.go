@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -209,44 +211,30 @@ func TestAgentCommunicationUnchangedSwitchNeedsNoApproval(t *testing.T) {
 func TestAgentCommunicationTaskCompletionAndEveryoneDeny(t *testing.T) {
 	t.Run("task", func(t *testing.T) {
 		h, st, c, g := communicationFixture(t)
-		h.Service.todos.loaded = true
 		done := time.Now()
-		h.Service.todos.mu.Lock()
-		if h.Service.todos.todos == nil {
-			h.Service.todos.todos = map[string]*Todo{}
+		seedTodoMap(h.Service, map[string]*todobook.Todo{"todo_example": {ID: "todo_example"}})
+		if err := h.Service.linkTodoAgent(t.Context(), "todo_example", "server", "s1", "", "", ""); err != nil {
+			t.Fatal(err)
 		}
-		if h.Service.todos.activeBySession == nil {
-			h.Service.todos.activeBySession = map[[2]string]string{}
-		}
-		h.Service.todos.todos["todo_example"] = &Todo{ID: "todo_example"}
-		h.Service.todos.activeBySession[[2]string{"server", "s1"}] = "todo_example"
-		h.Service.todos.mu.Unlock()
 		g.Messages.Delegation.TodoID = "todo_example"
 		_ = st.PutSetting(t.Context(), standing.Key, standing.StandingAuthorizations{Revision: 2, Authorizations: []standing.StandingAuthorization{g}})
 		if _, err := communicationSend(t, h, "oc_example_dm", "task-active"); err != nil || len(c.sentList()) != 1 {
 			t.Fatalf("active task: err=%v sent=%d", err, len(c.sentList()))
 		}
-		h.Service.todos.mu.Lock()
-		h.Service.todos.todos["todo_example"].DoneAt = &done
-		h.Service.todos.mu.Unlock()
+		setTodoDoneAt(h.Service, "todo_example", done, "")
 		if _, err := communicationSend(t, h, "oc_example_dm", "task-ended"); err == nil || !strings.Contains(err.Error(), "ended") || len(c.sentList()) != 1 {
 			t.Fatalf("err=%v sent=%d", err, len(c.sentList()))
 		}
 	})
 	t.Run("detached", func(t *testing.T) {
 		h, st, c, g := communicationFixture(t)
-		h.Service.todos.loaded = true
-		h.Service.todos.mu.Lock()
-		if h.Service.todos.todos == nil {
-			h.Service.todos.todos = map[string]*Todo{}
+		seedTodoMap(h.Service, map[string]*todobook.Todo{
+			"todo_example": {ID: "todo_example"},
+			"todo_other":   {ID: "todo_other"},
+		})
+		if err := h.Service.linkTodoAgent(t.Context(), "todo_other", "server", "s1", "", "", ""); err != nil {
+			t.Fatal(err)
 		}
-		if h.Service.todos.activeBySession == nil {
-			h.Service.todos.activeBySession = map[[2]string]string{}
-		}
-		h.Service.todos.todos["todo_example"] = &Todo{ID: "todo_example"}
-		h.Service.todos.todos["todo_other"] = &Todo{ID: "todo_other"}
-		h.Service.todos.activeBySession[[2]string{"server", "s1"}] = "todo_other"
-		h.Service.todos.mu.Unlock()
 		g.Messages.Delegation.TodoID = "todo_example"
 		_ = st.PutSetting(t.Context(), standing.Key, standing.StandingAuthorizations{Revision: 2, Authorizations: []standing.StandingAuthorization{g}})
 		if _, err := communicationSend(t, h, "oc_example_dm", "task-detached"); err == nil || !strings.Contains(err.Error(), "no longer attached") || len(c.sentList()) != 0 {

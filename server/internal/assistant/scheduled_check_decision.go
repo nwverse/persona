@@ -4,9 +4,10 @@ import (
 	"context"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 )
 
@@ -17,7 +18,7 @@ import (
 // the conversation above its task leader, which reviewed it. told: the answer is already in the Agent's chat (the
 // owner named the option there, or a conversation passed it on: decisionTold), and the supervisor hears that instead
 // of "not told". The caller records the decision and ends the ask.
-func (s *Service) checkDecided(ctx context.Context, t Todo, a *acceptance.Ask, label string, told bool) error {
+func (s *Service) checkDecided(ctx context.Context, t todobook.Todo, a *acceptance.Ask, label string, told bool) error {
 	if a.Check == parkDelayCheck {
 		return s.decideParkDelay(ctx, t, a, label, told)
 	}

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -80,9 +81,9 @@ func TestSweepPRsWithDeployedCommits(t *testing.T) {
 	forge.err = errors.New("unreachable")
 	writeDeployed(t, s, oldHub, mergeSHA+" fix: progress for every task (#9)")
 	ctx := t.Context()
-	putTodo(s, Todo{ID: "todo_in", Title: "主对话任务栏显示全部进度", Origin: "conv1", CreatedAt: time.Now().Add(-time.Hour)})
+	putTodo(s, todobook.Todo{ID: "todo_in", Title: "主对话任务栏显示全部进度", Origin: "conv1", CreatedAt: time.Now().Add(-time.Hour)})
 	s.setTaskStage(ctx, "todo_in", "review", "https://github.com/o/r/pull/9")
-	putTodo(s, Todo{ID: "todo_open", Title: "开着的", Origin: "conv1", CreatedAt: time.Now().Add(-time.Hour)})
+	putTodo(s, todobook.Todo{ID: "todo_open", Title: "开着的", Origin: "conv1", CreatedAt: time.Now().Add(-time.Hour)})
 	s.setTaskStage(ctx, "todo_open", "review", "https://github.com/o/r/pull/31")
 	s.sweepDeploys(time.Now())
 	if got := todoNow(s, "todo_in"); got.Delivery == nil || got.Delivery.State != stages.DeliveryLive || got.Stage != "deploy" {

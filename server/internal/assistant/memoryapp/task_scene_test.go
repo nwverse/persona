@@ -1,10 +1,11 @@
 package memoryapp
 
 import (
-	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/proto"

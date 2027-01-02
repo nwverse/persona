@@ -152,7 +152,7 @@ func TestClubAgentStartFollowsATodoAndWakesSupervision(t *testing.T) {
 	if len(sent) != 1 || strings.Contains(string(sent[0]), "todo_") {
 		t.Fatalf("the connector got %s", sent)
 	}
-	todo, ok := s.todos.clubRun(clubTestKey)
+	todo, ok := s.book().ClubRun(clubTestKey)
 	if !ok || todo.Title != "Port the parser to Go" || todo.ExternalRun.Status != assistantwire.TodoExternalRunStatusRunning {
 		t.Fatalf("followed to-do = %+v (%v)", todo, ok)
 	}
@@ -246,7 +246,7 @@ func TestClubAgentSendLinksTheNamedTodoAndRestarts(t *testing.T) {
 	}
 
 	// The owner asks for more on the same session with no todo_id: the to-do that followed it follows it again.
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewRework; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewRework; return true }); err != nil {
 		t.Fatal(err)
 	}
 	clubCallTool(t, s, clubAgentSendTool, map[string]any{"session_key": clubTestKey, "text": "Also check errors"})
@@ -272,8 +272,8 @@ func TestClubAgentTrackingIsOptional(t *testing.T) {
 	ext.fail = true
 	ext.mu.Unlock()
 	clubCallTool(t, s, clubAgentStartTool, map[string]any{"account_id": "acc_1", "text": "Do it"})
-	if _, ok := s.todos.clubRun(clubTestKey); ok || len(s.todosOf(context.Background(), "*")) != 0 {
-		t.Fatalf("an untracked call made a to-do: %+v", s.todosOf(context.Background(), "*"))
+	if _, ok := s.book().ClubRun(clubTestKey); ok || len(s.book().ConversationHistory(context.Background(), "*")) != 0 {
+		t.Fatalf("an untracked call made a to-do: %+v", s.book().ConversationHistory(context.Background(), "*"))
 	}
 
 	schema := func() string {
@@ -293,7 +293,7 @@ func TestClubAgentTrackingIsOptional(t *testing.T) {
 	ext.fail = false
 	ext.mu.Unlock()
 	clubCallTool(t, s, clubAgentStartTool, map[string]any{"account_id": "acc_1", "text": "Do it"})
-	if _, ok := s.todos.clubRun(clubTestKey); !ok {
+	if _, ok := s.book().ClubRun(clubTestKey); !ok {
 		t.Fatal("a saved Labs opt-out blocked default tracking")
 	}
 }
@@ -322,7 +322,7 @@ func TestClubAgentAsyncAnswerAfterAcknowledgementWakesAgain(t *testing.T) {
 	s, ext := clubService(t)
 	ctx, now := context.Background(), time.Now()
 	clubCallTool(t, s, clubAgentStartTool, map[string]any{"account_id": "acc_1", "text": "Write the plan"})
-	todo, _ := s.todos.clubRun(clubTestKey)
+	todo, _ := s.book().ClubRun(clubTestKey)
 	supervised(t, s, todo.ID)
 	stretch := todoNow(s, todo.ID).ExternalRun.UpdatedAt
 	ack := clubMsg{Role: "assistant", At: stretch.Add(10 * time.Second).Format(time.RFC3339), Text: "好，就按你给的这份资料来做方案，不读仓库。"} // i18n-ignore
@@ -333,7 +333,7 @@ func TestClubAgentAsyncAnswerAfterAcknowledgementWakesAgain(t *testing.T) {
 		t.Fatalf("the acknowledgement: run=%+v pending=%v", got.ExternalRun, pendingKinds(s, todo.ID))
 	}
 	// The supervisor sends the work back; its wake is consumed.
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewRework; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewRework; return true }); err != nil {
 		t.Fatal(err)
 	}
 	s.supervise.mu.Lock()
@@ -357,7 +357,7 @@ func TestClubAgentUnfitReplyStillFinishesTheRun(t *testing.T) {
 	for reply, want := range map[string]string{strings.Repeat("😀", 300): strings.Repeat("😀", 250), "\x1b[31mFAIL\x1b[0m x\x07": "[31mFAIL [0m x", "\x1b\x00\x07\x7f": ""} {
 		s, ext := clubService(t)
 		clubCallTool(t, s, clubAgentStartTool, map[string]any{"account_id": "acc_1", "text": "Port the parser"})
-		todo, _ := s.todos.clubRun(clubTestKey)
+		todo, _ := s.book().ClubRun(clubTestKey)
 		supervised(t, s, todo.ID)
 		ext.setRead(clubRead("done", clubMsg{Role: "assistant", At: time.Now().Format(time.RFC3339), Text: reply}))
 		s.pollClubAgentRuns(context.Background(), time.Now())

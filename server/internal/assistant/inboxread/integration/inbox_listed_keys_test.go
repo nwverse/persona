@@ -1,8 +1,9 @@
 package integration_test
 
 import (
-	"github.com/nwverse/persona/server/internal/assistant"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview/inboxviewtest"

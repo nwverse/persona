@@ -80,7 +80,7 @@ func nonGitReviewWorker(dir, status string) proto.Session {
 	}
 }
 
-func nonGitAutoReviewTask(t *testing.T, store Store, dir, mode string, repos []BackendLaunchRepository) (*Service, *fakeHub, Todo, *reviewNode) {
+func nonGitAutoReviewTask(t *testing.T, store Store, dir, mode string, repos []BackendLaunchRepository) (*Service, *fakeHub, todobook.Todo, *reviewNode) {
 	t.Helper()
 	s, f, todo := newSupervisedServiceOn(t, store)
 	waitFor(t, "initial task start settled", func() bool { return s.taskStarting.Load() == 0 })
@@ -167,11 +167,11 @@ func TestAutoReviewFastPathNoExtraDiscoveryCalls(t *testing.T) {
 func TestAutoReviewNonGitOwnershipGuards(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		setup func(t *testing.T, s *Service, todo Todo)
+		setup func(t *testing.T, s *Service, todo todobook.Todo)
 	}{
 		{
 			name: "workspaceNone refused without ownership",
-			setup: func(t *testing.T, s *Service, todo Todo) {
+			setup: func(t *testing.T, s *Service, todo todobook.Todo) {
 				editReviewPlan(t, s, todo, func(task *PlanTask) {
 					task.Workspace = &TaskWorkspace{Mode: workspaceNone}
 					task.WorkspaceInferred = true
@@ -181,7 +181,7 @@ func TestAutoReviewNonGitOwnershipGuards(t *testing.T) {
 		},
 		{
 			name: "unprepared workspaceScratch refused",
-			setup: func(t *testing.T, s *Service, todo Todo) {
+			setup: func(t *testing.T, s *Service, todo todobook.Todo) {
 				editReviewPlan(t, s, todo, func(task *PlanTask) {
 					task.Workspace = &TaskWorkspace{Mode: workspaceScratch}
 					task.WorkspaceResolved = &TaskWorkspaceResolved{Machine: "box", Path: nonGitWorkspace}
@@ -190,7 +190,7 @@ func TestAutoReviewNonGitOwnershipGuards(t *testing.T) {
 		},
 		{
 			name: "unclaimed workspaceExisting refused",
-			setup: func(t *testing.T, s *Service, todo Todo) {
+			setup: func(t *testing.T, s *Service, todo todobook.Todo) {
 				editReviewPlan(t, s, todo, func(task *PlanTask) {
 					task.Workspace = &TaskWorkspace{Mode: workspaceExisting, Existing: nonGitWorkspace}
 					task.WorkspaceInferred = false
@@ -275,7 +275,7 @@ func TestAutoReviewNonGitParentBoundWorkspaceRepo(t *testing.T) {
 		n.answer(f, a.SessionID, "1. P1 api/handler.go:2 missing validation\n<review-findings count=\"1\" blocking=\"1\"/>")
 		s.autoReviewTurnEnded(t.Context(), "box", a.SessionID)
 		v := todoNow(s, todo.ID).Supervision
-		if v.State != todobook.ReviewRework || v.Round != 1 || v.AutoReview.State != autoBlocking || len(sentToAgent(f)) != 1 {
+		if v.State != todobook.ReviewRework || v.Round != 1 || v.AutoReview.State != todobook.AutoBlocking || len(sentToAgent(f)) != 1 {
 			t.Fatalf("blocking finding did not trigger rework: state=%q round=%d run=%+v sends=%d", v.State, v.Round, v.AutoReview, len(sentToAgent(f)))
 		}
 	})
@@ -1251,7 +1251,7 @@ func TestAutoReviewNonGitParentOccupiedChildSkipped(t *testing.T) {
 	n.answer(f, a.SessionID, "P1 b1.go:2 missing check\n<review-findings count=\"1\" blocking=\"1\"/>")
 	s.autoReviewTurnEnded(t.Context(), "box", a.SessionID)
 	v := todoNow(s, todo.ID).Supervision
-	if v.State != todobook.ReviewPending || v.Round != 0 || v.AutoReview.State != autoBlocking || !strings.Contains(v.AutoReview.Error, "其他活跃会话") || len(sentToAgent(f)) != 0 {
+	if v.State != todobook.ReviewPending || v.Round != 0 || v.AutoReview.State != todobook.AutoBlocking || !strings.Contains(v.AutoReview.Error, "其他活跃会话") || len(sentToAgent(f)) != 0 {
 		t.Fatalf("expected rework withheld when resolved repo became occupied: state=%q round=%d review=%+v sends=%d",
 			v.State, v.Round, v.AutoReview, len(sentToAgent(f)))
 	}
@@ -1263,8 +1263,8 @@ func TestAutoReviewRepoHelpersAndWeeklyMetrics(t *testing.T) {
 	started := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
 	ended := started.Add(5 * time.Minute)
 	weeks := []northStarWeek{{since: started.Add(-time.Hour), until: started.Add(24 * time.Hour)}}
-	rawClean, _ := json.Marshal(AutoReview{ID: "rv-clean", State: autoClean, StartedAt: started, EndedAt: &ended})
-	rawSkipped, _ := json.Marshal(AutoReview{ID: "rv-skipped", State: autoSkipped, StartedAt: started, EndedAt: &ended})
+	rawClean, _ := json.Marshal(todobook.AutoReview{ID: "rv-clean", State: autoClean, StartedAt: started, EndedAt: &ended})
+	rawSkipped, _ := json.Marshal(todobook.AutoReview{ID: "rv-skipped", State: autoSkipped, StartedAt: started, EndedAt: &ended})
 	row := weeklyIndependentReview(weeks, []json.RawMessage{rawClean, rawSkipped}, []db.TodoAgentRow{}, true, true, false)
 	cell, ok := row.Cells[0].(map[string]any)
 	if !ok {

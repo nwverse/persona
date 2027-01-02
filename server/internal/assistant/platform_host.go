@@ -4,6 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"iter"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"time"
+
 	"github.com/nwverse/persona/sdk/go/wire"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
@@ -32,11 +38,6 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
-	"iter"
-	"net/http"
-	"strings"
-	"sync/atomic"
-	"time"
 )
 
 // *Service is every component's platform.Base: each method forwards to the Service method of the same name, so a

@@ -18,7 +18,7 @@ import (
 
 // handoverFixture is a supervised task of the main conversation conv1 waiting for review, a task conv1 handed to the
 // leader lead1, a side conversation's task, and a closed task of conv1.
-func handoverFixture(t *testing.T) (s *Service, f *fakeHub, todo, led, side, closed Todo) {
+func handoverFixture(t *testing.T) (s *Service, f *fakeHub, todo, led, side, closed todobook.Todo) {
 	t.Helper()
 	s, f, todo = newSupervisedService(t)
 	ctx := context.Background()
@@ -27,7 +27,7 @@ func handoverFixture(t *testing.T) (s *Service, f *fakeHub, todo, led, side, clo
 	agentTurn(s, f, proto.StatusDone, "修好了，提了 PR", 0)
 	waitFor(t, "the review state", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	mk := func(title, origin, supervisor string) Todo {
+	mk := func(title, origin, supervisor string) todobook.Todo {
 		x, err := s.newTodo(ctx, title, "", origin, "", true)
 		if err != nil {
 			t.Fatal(err)
@@ -112,10 +112,10 @@ func TestNewMainConversationTakesOverOpenTasks(t *testing.T) {
 	if _, elsewhere, err := s.supervisedElsewhere(ctx, next, Device{ID: "box"}, agent); err != nil || elsewhere {
 		t.Fatalf("supervised elsewhere: %v %v", elsewhere, err)
 	}
-	if err := othersTask(agent, got, next); err != nil {
+	if err := todobook.OthersTask(agent, got, next); err != nil {
 		t.Fatal(err)
 	}
-	if err := othersTask(agent, got, "conv1"); err == nil {
+	if err := todobook.OthersTask(agent, got, "conv1"); err == nil {
 		t.Fatal("the archived conversation still holds the task")
 	}
 }
@@ -255,7 +255,7 @@ func TestMainStateAcrossRecoveryAndEmptyStart(t *testing.T) {
 	row := idleRotationFixture(t, s, f, now)
 	row.Workflows = []proto.Workflow{{RunID: "live", Name: "Analyze samples", Phase: "compare", Running: true, Status: proto.WorkflowRunning, StartedAt: now}}
 	f.setSessions("server", row)
-	putTodo(s, Todo{ID: "concern", Kind: db.KindConcern, Origin: "conv1", Title: "Is the sample complete?", UpdatedAt: now})
+	putTodo(s, todobook.Todo{ID: "concern", Kind: db.KindConcern, Origin: "conv1", Title: "Is the sample complete?", UpdatedAt: now})
 	setTasks(s, schedule.Task{ID: "reminder", Title: "Check the samples", SessionID: "conv1", MachineID: "server", Repeat: schedule.RepeatOnce, Enabled: true, At: now.Add(time.Hour)})
 	p := ContextParams{SessionID: "conv1", MachineID: "server", RecoveryID: "checkpoint", RecoveryOnly: true}
 	data := s.compactRecoverySource(ctx, p)

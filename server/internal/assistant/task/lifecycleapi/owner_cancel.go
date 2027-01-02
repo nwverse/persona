@@ -708,24 +708,6 @@ func MarshalOptionalJSON(v any, ok bool) (json.RawMessage, error) {
 	return raw, err
 }
 
-// ArchiveDeletedFollowUpAbandonments deduplicates parent IDs and marks (mark=true) or clears
-// (mark=false) deleted owner abandonment entries across every source parent in order.
-func ArchiveDeletedFollowUpAbandonments(parents []string, apply func(parentID string, now time.Time) (bool, error)) ([]string, error) {
-	slices.Sort(parents)
-	parents = slices.Compact(parents)
-	now, done := time.Now().UTC(), []string(nil)
-	for _, pid := range parents {
-		changed, err := apply(pid, now)
-		if err != nil {
-			return done, err
-		}
-		if changed {
-			done = append(done, pid)
-		}
-	}
-	return done, nil
-}
-
 // ServePatch handles the HTTP request/error boundary for PATCH /api/v1/todos/{id} and PATCH /api/v1/tasks/{id}.
 func ServePatch(
 	writer func(*http.Request) bool,

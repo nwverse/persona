@@ -9,15 +9,16 @@ import (
 	"strings"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-func receivedFindingReadFixture(t *testing.T, supervised bool) (*Service, Todo, Todo) {
+func receivedFindingReadFixture(t *testing.T, supervised bool) (*Service, todobook.Todo, todobook.Todo) {
 	t.Helper()
 	ctx := context.Background()
 	s, parent := findingTask(t, nil)
-	reportFindings(t, s, parent, []investigationFinding{{
+	reportFindings(t, s, parent, []todobook.InvestigationFinding{{
 		ID: "source-gap", Summary: strings.Repeat("summary ", 23),
 		Next: strings.Repeat("next action ", 16), Source: strings.Repeat("source evidence ", 30),
 	}})
@@ -30,8 +31,8 @@ func receivedFindingReadFixture(t *testing.T, supervised bool) (*Service, Todo, 
 			t.Fatal(err)
 		}
 	}
-	if _, _, err := s.updateSupervision(ctx, parent.ID, func(v *Supervision) bool {
-		v.Investigation.Items[0].Disposition = findingDisposition{ID: "source-gap", FollowUps: []string{receiver.ID, "todo_other_followup"}}
+	if _, _, err := s.updateSupervision(ctx, parent.ID, func(v *todobook.Supervision) bool {
+		v.Investigation.Items[0].Disposition = todobook.FindingDisposition{ID: "source-gap", FollowUps: []string{receiver.ID, "todo_other_followup"}}
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -63,9 +64,9 @@ func TestTodoGetReceivedInvestigationFindings(t *testing.T) {
 			body, _, _ = strings.Cut(body, "\n")
 			// Decode the wire field names independently of the implementation's tags.
 			var got []struct {
-				ParentID  string          `json:"parent_todo_id"`
-				FindingID string          `json:"finding_id"`
-				Finding   recordedFinding `json:"finding"`
+				ParentID  string                   `json:"parent_todo_id"`
+				FindingID string                   `json:"finding_id"`
+				Finding   todobook.RecordedFinding `json:"finding"`
 			}
 			if err := json.Unmarshal([]byte(body), &got); err != nil {
 				t.Fatal(err)

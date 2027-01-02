@@ -9,11 +9,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func agyPaneRef(t Todo) supervisequeue.UnlinkedPane {
+func agyPaneRef(t todobook.Todo) supervisequeue.UnlinkedPane {
 	a := t.Agents[0]
 	return supervisequeue.UnlinkedPane{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt}
 }
@@ -28,10 +29,10 @@ func TestAgyUnlinkedCurrentAssignments(t *testing.T) {
 	}
 	owned, retained, released := makeRow("responsible"), makeRow("retained"), makeRow("released")
 	f.setSessions("box", pane, owned, retained, released)
-	putTodo(s, Todo{ID: "closed", DoneAt: &now, Agents: []TodoAgent{
+	putTodo(s, todobook.Todo{ID: "closed", DoneAt: &now, Agents: []todobook.TodoAgent{
 		{MachineID: "box", SessionID: "former-retained"}, {MachineID: "box", SessionID: "former-released", ReleasedAt: &now},
 	}})
-	putTodo(s, Todo{ID: "assigned", Responsible: &TodoResponsible{Kind: "session", SessionID: "former-responsible"}})
+	putTodo(s, todobook.Todo{ID: "assigned", Responsible: &todobook.TodoResponsible{Kind: "session", SessionID: "former-responsible"}})
 	detail := s.agyUnlinkedDetail(context.Background(), task, []supervisequeue.UnlinkedPane{agyPaneRef(task)}, "server", "conv1")
 	if !strings.Contains(detail, released.SessionID) || strings.Contains(detail, owned.SessionID) || strings.Contains(detail, retained.SessionID) {
 		t.Fatalf("detail after a release and two retained assignments: %q", detail)
@@ -92,7 +93,7 @@ func TestAgyUnlinkedActualRecipient(t *testing.T) {
 	}
 }
 
-func agyUnavailableGolden(t *testing.T, s *Service, f *fakeHub, todo Todo, pane proto.Session) string {
+func agyUnavailableGolden(t *testing.T, s *Service, f *fakeHub, todo todobook.Todo, pane proto.Session) string {
 	t.Helper()
 	f.mu.Lock()
 	f.sessionsFail["box"] = 1

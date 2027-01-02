@@ -5,7 +5,6 @@ package assistant
 import (
 	"encoding/json"
 	"strings"
-	"sync"
 	"testing"
 
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -86,7 +85,9 @@ func TestViewedDispatchCancellationPreservesWorkAndOwnerInput(t *testing.T) {
 }
 
 func TestUntouchedCancellationRechecksOwnerInputAtCommit(t *testing.T) {
-	s, f := newQuietService(t)
+	database := todoTestDB(t)
+	st := &reviewActivityStore{DB: database}
+	s, f := newQuietServiceOn(t, overrideDB(database, st))
 	todo := startedTask(t, s, f)
 	f.setItems(untouchedDispatchPrompt(t, s, todo))
 	setTaskViewer(t, s, "box", "s1", true)
@@ -95,32 +96,23 @@ func TestUntouchedCancellationRechecksOwnerInputAtCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s.todos.writing.Lock()
-	unlock := sync.OnceFunc(s.todos.writing.Unlock)
-	defer unlock()
+	gate := newCommitGate(t)
+	st.beforeCommit = gate.enter
+	st.beforeLedger = gate.enter
 	done := make(chan error, 1)
 	go func() {
 		_, err := s.toolTaskReview(t.Context(), "conv1", args)
 		done <- err
 	}()
-	waitFor(t, "the cancellation commit boundary", func() bool {
-		for _, stack := range goroutineStacks() {
-			if strings.Contains(stack, "[sync.Mutex.Lock]") &&
-				strings.Contains(stack, "(*Service).updateSupervisionGuardedWithClose") &&
-				strings.Contains(stack, "TestUntouchedCancellationRechecksOwnerInputAtCommit.func") {
-				return true
-			}
-		}
-		return false
-	})
+	gate.waitEntered(t)
 	s.rememberSessionActivity(t.Context(), "box", "s1")
-	unlock()
+	gate.unlock()
 	if err := <-done; err == nil || !strings.Contains(err.Error(), "cannot be closed") || todoNow(s, todo.ID).DoneAt != nil {
 		t.Fatalf("late owner input did not hold the task open: %v", err)
 	}
 }
 
-func untouchedDispatchPrompt(t *testing.T, s *Service, todo Todo) proto.Item {
+func untouchedDispatchPrompt(t *testing.T, s *Service, todo todobook.Todo) proto.Item {
 	t.Helper()
 	plan, err := s.loadPlan(t.Context(), todo.PlanID)
 	if err != nil {

@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -617,9 +618,7 @@ func TestAgentWebPublishDiscoveryAndExternalOriginRefusal(t *testing.T) {
 	s.inbox.look().SetLoaded(true)
 	s.inbox.Release()
 	s.originSet(ctx, "server", "conv-lark", conversationhistory.OriginLarkAgent, "chat1", "")
-	s.todos.mu.Lock()
-	s.todos.loaded, s.todos.todos = true, map[string]*Todo{"todo_lark": {ID: "todo_lark", Origin: "conv-lark", Agents: []TodoAgent{{MachineID: "server", SessionID: "ag-lark"}}}}
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{"todo_lark": {ID: "todo_lark", Origin: "conv-lark", Agents: []todobook.TodoAgent{{MachineID: "server", SessionID: "ag-lark"}}}})
 
 	listHas := func(sid string) bool {
 		return toolListed(s.sessionMCPTools(ctx, "server", sid, false, false), assistantwire.ArtifactToolName)

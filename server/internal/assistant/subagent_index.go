@@ -55,7 +55,7 @@ func (s *Service) ensureLegacySubagentsLoaded(ctx context.Context) {
 	// run todo startup side effects (supervision backfills, session-list republishing) nor pull
 	// ensureTodosLoaded into decorateInventory's static call-graph SCC (which causes escape
 	// analysis to spill listedSession's single-row []proto.Session{row} onto the heap).
-	links, todosLoaded := s.todos.agentLinks()
+	links, todosLoaded := s.book().AgentLinks()
 	todosOK := false
 	st := s.todoDB()
 	if todosLoaded || st == nil {

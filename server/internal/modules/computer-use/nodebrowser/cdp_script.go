@@ -464,7 +464,44 @@ func cdpHasSelectorExpr(target string) string {
 // Every page.* / task.* action delegates through __personaCdpHost to Go host CDP handlers operating on the session's
 // tab(s), so cross-origin navigations on p1 never tear down the runner script.
 func cdpRunnerWrapperExpr(userScript string) string {
+	return cdpRunnerWrapperExprMode(userScript, false)
+}
+
+func cdpRunnerWrapperExprMode(userScript string, readOnly bool) string {
 	scriptJSON, _ := json.Marshal("\"use strict\";\n" + userScript)
+	pageMethods := `goto: (url, opts) => __callHost("goto", alias, [url, opts || {}]),
+    reload: (opts) => __callHost("reload", alias, [opts || {}]),
+    snapshot: (opts) => __callHost("snapshot", alias, [opts || {}]),
+    click: (target, opts) => __callHost("click", alias, [target, opts || {}]),
+    fill: (target, value, opts) => __callHost("fill", alias, [target, value, opts || {}]),
+    press: (key) => __callHost("press", alias, [key]),
+    waitForURL: (pattern, opts) => __callHost("waitForURL", alias, [pattern instanceof RegExp ? { regex: pattern.source, flags: pattern.flags } : pattern, opts || {}]),
+    waitForSelector: (target, opts) => __callHost("waitForSelector", alias, [target, opts || {}]),
+    title: () => __callHost("title", alias, []),
+    url: () => __callHost("url", alias, []),
+    evaluate: (fn, arg) => __callHost("evaluate", alias, [typeof fn === "function" ? fn.toString() : String(fn), arg === undefined ? null : arg, typeof fn === "function"]),
+    keyboard: {
+      type: (text) => __callHost("keyboard.type", alias, [text]),
+      press: (key) => __callHost("press", alias, [key]),
+    },
+    mouse: {
+      click: (x, y) => __callHost("mouse.click", alias, [x, y]),
+    },
+    cdp: (method, params) => __callHost("cdp", alias, [method, params || {}]),`
+	taskMethods := `page: (name) => __getPage(name),
+    newPage: async () => {
+      const alias = await __callHost("newPage", "p1", []);
+      return __getPage(alias);
+    },
+    finish: (opts) => __callHost("finish", "p1", [opts || {}]),`
+	if readOnly {
+		pageMethods = `snapshot: (opts) => __callHost("snapshot", alias, [opts || {}]),
+    waitForURL: (pattern, opts) => __callHost("waitForURL", alias, [pattern instanceof RegExp ? { regex: pattern.source, flags: pattern.flags } : pattern, opts || {}]),
+    waitForSelector: (target, opts) => __callHost("waitForSelector", alias, [target, opts || {}]),
+    title: () => __callHost("title", alias, []),
+    url: () => __callHost("url", alias, []),`
+		taskMethods = `page: (name) => __getPage(name),`
+	}
 	return `(async function() {
   let __nextId = 1;
   const __pending = new Map();
@@ -492,25 +529,7 @@ func cdpRunnerWrapperExpr(userScript string) string {
     }
   });
   const __makePage = (alias) => ({
-    goto: (url, opts) => __callHost("goto", alias, [url, opts || {}]),
-    reload: (opts) => __callHost("reload", alias, [opts || {}]),
-    snapshot: (opts) => __callHost("snapshot", alias, [opts || {}]),
-    click: (target, opts) => __callHost("click", alias, [target, opts || {}]),
-    fill: (target, value, opts) => __callHost("fill", alias, [target, value, opts || {}]),
-    press: (key) => __callHost("press", alias, [key]),
-    waitForURL: (pattern, opts) => __callHost("waitForURL", alias, [pattern instanceof RegExp ? { regex: pattern.source, flags: pattern.flags } : pattern, opts || {}]),
-    waitForSelector: (target, opts) => __callHost("waitForSelector", alias, [target, opts || {}]),
-    title: () => __callHost("title", alias, []),
-    url: () => __callHost("url", alias, []),
-    evaluate: (fn, arg) => __callHost("evaluate", alias, [typeof fn === "function" ? fn.toString() : String(fn), arg === undefined ? null : arg, typeof fn === "function"]),
-    keyboard: {
-      type: (text) => __callHost("keyboard.type", alias, [text]),
-      press: (key) => __callHost("press", alias, [key]),
-    },
-    mouse: {
-      click: (x, y) => __callHost("mouse.click", alias, [x, y]),
-    },
-    cdp: (method, params) => __callHost("cdp", alias, [method, params || {}]),
+    ` + pageMethods + `
   });
   const __pages = new Map();
   const __getPage = (alias) => {
@@ -519,11 +538,7 @@ func cdpRunnerWrapperExpr(userScript string) string {
     return __pages.get(key);
   };
   const task = {
-    page: (name) => __getPage(name),
-    newPage: async () => {
-      const alias = await __callHost("newPage", "p1", []);
-      return __getPage(alias);
-    },
+    ` + taskMethods + `
   };
   const page = task.page("p1");
   const __fn = new (Object.getPrototypeOf(async function () {}).constructor)("task", "page", ` + string(scriptJSON) + `);

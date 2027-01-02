@@ -13,33 +13,18 @@ import (
 // taskPlanApproval uses pending plan cards, not the runtime's working status or words. Snapshot all
 // active agents: answering one plan does not clear another agent's plan on the same task.
 func (s *Service) taskPlanApproval() {
-	s.tasks.planApprovalMu.Lock()
-	defer s.tasks.planApprovalMu.Unlock()
-	plans := map[SessionRef]bool{}
-	for _, ix := range fleetstate.UnclaimedRawCards(s.fleet.cards.Views()) {
-		if ix.Kind == proto.IxPlan {
-			plans[SessionRef{MachineID: ix.MachineID, SessionID: ix.SessionID}] = true
-		}
-	}
-	s.todos.mu.Lock()
-	changed := false
-	for _, t := range s.todos.todos {
-		pending := false
-		for _, a := range t.Agents {
-			if a.ReleasedAt == nil && a.DismissedAt == nil && plans[SessionRef{MachineID: a.MachineID, SessionID: a.SessionID}] {
-				pending = true
-				break
-			}
-		}
-		if t.PlanPending != pending {
-			t.PlanPending, changed = pending, true
-		}
-	}
-	s.todos.mu.Unlock()
-	if changed {
-		s.todosChanged(context.Background())
-	}
+	s.book().RefreshPlanApproval(context.Background(), planCardReader{s}, planChangeNotifier{s})
 }
+
+type planCardReader struct{ s *Service }
+
+func (r planCardReader) PendingPlanCards() []proto.Interaction {
+	return fleetstate.UnclaimedRawCards(r.s.fleet.cards.Views())
+}
+
+type planChangeNotifier struct{ s *Service }
+
+func (n planChangeNotifier) TodosChanged(ctx context.Context) { n.s.todosChanged(ctx) }
 
 // taskStageItems also sees full progress replies when a client or a channel follows a session.
 // Tool results, user text and deltas are not completion evidence.
@@ -52,7 +37,7 @@ func (s *Service) taskStageItems(ctx context.Context, p SessionItems) {
 		return
 	}
 	for _, it := range p.Items {
-		if current, found := s.todoNow(t.ID); found {
+		if current, found := s.book().Now(t.ID); found {
 			t = current
 		}
 		if it.Role == "assistant" && it.Kind == proto.KindText && it.FullSize == 0 && strings.TrimSpace(it.Text) != "" {

@@ -72,7 +72,7 @@ func sessionOutageCaused(c proto.Session) bool {
 	return models.OutageCausedText(text)
 }
 
-func (s *Service) isOutageCausedInterrupted(ctx context.Context, t Todo, g supervisequeue.Signal) bool {
+func (s *Service) isOutageCausedInterrupted(ctx context.Context, t todobook.Todo, g supervisequeue.Signal) bool {
 	if g.Kind != supervisequeue.SigInterrupted {
 		return false
 	}
@@ -91,7 +91,7 @@ func (s *Service) isOutageCausedInterrupted(ctx context.Context, t Todo, g super
 	return false
 }
 
-func (s *Service) isOutageCausedUnjudged(ctx context.Context, t Todo, c turns.TaskDoneCheck, err error) bool {
+func (s *Service) isOutageCausedUnjudged(ctx context.Context, t todobook.Todo, c turns.TaskDoneCheck, err error) bool {
 	if err != nil {
 		return models.OutageCaused(err)
 	}
@@ -110,7 +110,7 @@ func (s *Service) isOutageCausedUnjudged(ctx context.Context, t Todo, c turns.Ta
 	return false
 }
 
-func (s *Service) taskOutageTargets(ctx context.Context, t Todo) (providers []string, pools []models.GatewayQuotaPool) {
+func (s *Service) taskOutageTargets(ctx context.Context, t todobook.Todo) (providers []string, pools []models.GatewayQuotaPool) {
 	addProvider := func(p string) {
 		p = strings.ToLower(strings.TrimSpace(p))
 		if p != "" && !slices.Contains(providers, p) {
@@ -172,7 +172,7 @@ func (s *Service) judgeGateHeld(ctx context.Context) bool {
 // providerOutageFor returns the active typed provider/account-outage state and future recovery point
 // for task t and signal g. When typed outage state or recovery metadata is absent, it returns false
 // so callers fall back to the existing bounded backoff/dedup path rather than suppressing indefinitely.
-func (s *Service) providerOutageFor(ctx context.Context, t Todo, g supervisequeue.Signal, causeErr error, now time.Time) (providerOutage, bool) {
+func (s *Service) providerOutageFor(ctx context.Context, t todobook.Todo, g supervisequeue.Signal, causeErr error, now time.Time) (providerOutage, bool) {
 	providers, pools := s.taskOutageTargets(ctx, t)
 	if causeErr != nil {
 		var pe *ai.PausedError
@@ -276,7 +276,7 @@ func (s *Service) providerOutageFor(ctx context.Context, t Todo, g supervisequeu
 // signalOutageAware routes outage-caused supervisequeue.SigInterrupted and supervisequeue.SigUnjudged signals into a per-task
 // outage hold when typed outage state and recovery metadata are present, and falls back to ordinary
 // s.signal delivery otherwise.
-func (s *Service) signalOutageAware(ctx context.Context, t Todo, g supervisequeue.Signal, causeErr error, outageCaused bool) {
+func (s *Service) signalOutageAware(ctx context.Context, t todobook.Todo, g supervisequeue.Signal, causeErr error, outageCaused bool) {
 	if !outageCaused || t.Supervision == nil || (g.Kind != supervisequeue.SigInterrupted && g.Kind != supervisequeue.SigUnjudged) || strings.HasPrefix(g.Key, "start-unknown@") {
 		s.signal(g)
 		return
@@ -384,15 +384,15 @@ func absorbPendingOutageSiblingLocked(b *superviseBook, held supervisequeue.Sign
 // outageHoldStillValid verifies that a held supervisequeue.SigOutageRecovery signal still describes an open,
 // non-stale task at recovery or delivery time. Closed, reviewed, parked, owner-waiting, resumed,
 // or cleanly recovered tasks return false so no obsolete recovery digest is emitted.
-func (s *Service) outageHoldStillValid(ctx context.Context, g supervisequeue.Signal) (Todo, []proto.Session, bool) {
-	t, ok := s.todoNow(g.Todo)
+func (s *Service) outageHoldStillValid(ctx context.Context, g supervisequeue.Signal) (todobook.Todo, []proto.Session, bool) {
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.DoneAt != nil || t.Supervision == nil {
-		return Todo{}, nil, false
+		return todobook.Todo{}, nil, false
 	}
 	v := t.Supervision
 	st := v.StateOf(t)
 	if (st != "" && st != todobook.ReviewRework) || v.Waits != nil || v.HandoffResult() != nil {
-		return Todo{}, nil, false
+		return todobook.Todo{}, nil, false
 	}
 	var latestAt time.Time
 	if g.Outage != nil {
@@ -403,17 +403,17 @@ func (s *Service) outageHoldStillValid(ctx context.Context, g supervisequeue.Sig
 		work, started := s.tasks.working[t.ID]
 		s.tasks.mu.Unlock()
 		if started && work.After(latestAt) {
-			return Todo{}, nil, false
+			return todobook.Todo{}, nil, false
 		}
 	}
 	agents := s.taskAgents(ctx, t)
 	current := todobook.CurrentTaskAgents(agents, todobook.SupersededAgents(t, agents))
 	for _, c := range current {
 		if c.Status == proto.StatusWorking || c.State == proto.StateWorking {
-			return Todo{}, nil, false
+			return todobook.Todo{}, nil, false
 		}
 		if !latestAt.IsZero() && c.Status == proto.StatusDone && c.TurnError == "" && c.UpdatedAt.After(latestAt) {
-			return Todo{}, nil, false
+			return todobook.Todo{}, nil, false
 		}
 	}
 	return t, agents, true
@@ -520,7 +520,7 @@ func outageLang(language string) i18n.Lang {
 	}
 }
 
-func (s *Service) outageLatestState(t Todo, agents []proto.Session, o *supervisequeue.Outage, language string) string {
+func (s *Service) outageLatestState(t todobook.Todo, agents []proto.Session, o *supervisequeue.Outage, language string) string {
 	l := outageLang(language)
 	var parts []string
 	if t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewRework && t.Supervision.Round > 0 {
@@ -580,7 +580,7 @@ func outageStateLabel(language, key string) string {
 	return key
 }
 
-func (s *Service) renderOutageRecovery(ctx context.Context, t Todo, agents []proto.Session, o *supervisequeue.Outage) string {
+func (s *Service) renderOutageRecovery(ctx context.Context, t todobook.Todo, agents []proto.Session, o *supervisequeue.Outage) string {
 	lang := answerLanguage(string(s.botLang(ctx)))
 	suppressed, interrupted, unjudged := 1, 0, 0
 	provider, latestDetail := "", ""

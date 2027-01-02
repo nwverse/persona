@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolcaps"
-	"time"
 )
 
 // Each fresh background supervisor round starts with a clean context (#7315).
@@ -257,7 +259,7 @@ func (s *Service) releaseBackground(ctx context.Context, machine, id string) {
 }
 
 // lastReviewEntry renders the most recent task review for a fresh round (#7315).
-func (s *Service) lastReviewEntry(ctx context.Context, v *Supervision) *prompts.SuperviseLastReview {
+func (s *Service) lastReviewEntry(ctx context.Context, v *todobook.Supervision) *prompts.SuperviseLastReview {
 	if v == nil || len(v.Reviews) == 0 {
 		return nil
 	}

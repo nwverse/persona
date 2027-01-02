@@ -363,7 +363,7 @@ func TestGatewayQuotaWaitChecksPeerCancellationAndLink(t *testing.T) {
 				} else if _, err := database.LinkTodoAgent(ctx, todo.ID, "busy", "fixture-linked-agent", "Already linked", "/fixture/work", "claude", "", now); err != nil {
 					t.Fatal(err)
 				}
-				if cached, ok := peer.todoNow(todo.ID); !ok || !unstartedTodo(cached) {
+				if cached, ok := peer.book().Now(todo.ID); !ok || !unstartedTodo(cached) {
 					t.Fatal("fixture must retain the now-obsolete peer cache")
 				}
 				if phase == "before claim" {

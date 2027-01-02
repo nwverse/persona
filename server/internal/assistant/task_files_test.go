@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -28,7 +29,7 @@ func TestTaskSuccessorFilesLanguage(t *testing.T) {
 			f.sessions["box"] = nil
 			f.hello.Locale = tc.locale
 			s := newStorelessService(t, f)
-			todo := Todo{ID: "todo_1", Title: "Hand over a report"}
+			todo := todobook.Todo{ID: "todo_1", Title: "Hand over a report"}
 			putTodo(s, todo)
 			last := proto.Session{MachineID: "box", SessionID: "old", Cwd: "/code", Launcher: "claude", Agent: "claude"}
 			if _, err := s.startTaskSuccessor(context.Background(), todo, last, "Continue"); err != nil {
@@ -105,7 +106,7 @@ func TestDeliverTaskFilesCopies(t *testing.T) {
 		return proto.UploadedFile{Path: "/home/me/.persona/uploads/files/2026-11-18/ab12-" + strings.TrimPrefix(p.UploadID, "u")}, nil
 	})
 	s := newStorelessService(t, f)
-	todo := Todo{ID: "todo_1", Title: "取回手册", Origin: "conv1", Agents: []TodoAgent{{MachineID: "box", SessionID: "s1"}}}
+	todo := todobook.Todo{ID: "todo_1", Title: "取回手册", Origin: "conv1", Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "s1"}}}
 	putTodo(s, todo)
 
 	files := s.deliverTaskFiles(context.Background(), todo, "box", "server", "手册在这里：\nfile: /home/me/manual.md\nfile: /home/me/plot.png\n")
@@ -139,7 +140,7 @@ func TestDeliverTaskFilesCopies(t *testing.T) {
 func TestDeliverTaskFilesSameComputer(t *testing.T) {
 	f := newFakeHub().withMachine()
 	s := newStorelessService(t, f)
-	todo := Todo{ID: "todo_2", Title: "本机", Origin: "conv1"}
+	todo := todobook.Todo{ID: "todo_2", Title: "本机", Origin: "conv1"}
 	files := s.deliverTaskFiles(context.Background(), todo, "server", "server", "file: /tmp/a.md\n")
 	if len(files) != 1 || files[0].Local != "" || files[0].local() != "/tmp/a.md" || files[0].Error != "" {
 		t.Fatalf("files: %+v", files)
@@ -151,7 +152,7 @@ func TestDeliverTaskFilesFailure(t *testing.T) {
 	f.sessions["box"] = []proto.Session{{SessionID: "s1", MachineID: "box"}}
 	newTaskFileFake(f, map[string][]byte{})
 	s := newStorelessService(t, f)
-	todo := Todo{ID: "todo_3", Title: "取回", Origin: "conv1"}
+	todo := todobook.Todo{ID: "todo_3", Title: "取回", Origin: "conv1"}
 	files := s.deliverTaskFiles(context.Background(), todo, "box", "server", "file: /home/me/gone.md\n")
 	if len(files) != 1 || files[0].Error == "" || files[0].Path != "/home/me/gone.md" {
 		t.Fatalf("files: %+v", files)
@@ -175,7 +176,7 @@ func TestDeliverTaskFilesOldNode(t *testing.T) {
 		return proto.UploadedFile{Path: "/home/me/.persona/uploads/terminal/2026-11-18/ab12-a.md"}, nil
 	})
 	s := newStorelessService(t, f)
-	todo := Todo{ID: "todo_4", Title: "旧 node", Origin: "conv1"}
+	todo := todobook.Todo{ID: "todo_4", Title: "旧 node", Origin: "conv1"}
 	files := s.deliverTaskFiles(context.Background(), todo, "box", "server", "file: /home/me/a.md\n")
 	if len(files) != 1 || files[0].Local == "" || files[0].Error != "" {
 		t.Fatalf("files: %+v", files)
@@ -205,7 +206,7 @@ func TestTaskFileLinesInPrompts(t *testing.T) {
 		"c.md：/x/c.md",
 		"d.md（没取回：" + clip(long, 160) + "；在原电脑 /home/me/d.md）",
 	}
-	notice := renderNotice(&quietNotice{todo: Todo{Title: "整理手册"}, state: "done", files: files}, false, "")
+	notice := renderNotice(&quietNotice{todo: todobook.Todo{Title: "整理手册"}, state: "done", files: files}, false, "")
 	supervise := prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{
 		{ID: "todo_1", Title: "整理手册", Kind: "review", Files: taskFilePrompts(files)}}})
 	for _, w := range want {

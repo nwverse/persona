@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
 
@@ -247,7 +248,7 @@ func TestTodoRepositoryNodeAdapterResolvesPastedLink(t *testing.T) {
 	binding := savedRepository(t, s, `{"url":"`+adapterRepo+`","provider":"`+adapterProvider+`"}`)
 	d.takeCalls()
 	w := placeDo(s, "", "POST", "/api/v1/todos", fmt.Sprintf(`{"title":"Review app","repository_bindings":{"catalog_revision":1,"repositories":[{"repo_id":%q}]}}`, binding.ID))
-	var created struct{ Todo Todo }
+	var created struct{ Todo todobook.Todo }
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &created) != nil {
 		t.Fatalf("create task: %d %s", w.Code, w.Body)
 	}

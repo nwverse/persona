@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -37,15 +39,14 @@ func TestInboxTaskDoneFilesLinkedItem(t *testing.T) {
 			}
 			todo := supervisedTodo(t, s, "Review the change")
 			now := time.Now()
-			s.todos.mu.Lock()
-			task := s.todos.todos[todo.ID]
-			if c.done {
-				task.DoneAt = &now
-			}
-			if c.cancelled {
-				task.CancelledAt = &now
-			}
-			s.todos.mu.Unlock()
+			bookEditRow(s, todo.ID, func(task *todobook.Todo) {
+				if c.done {
+					task.DoneAt = &now
+				}
+				if c.cancelled {
+					task.DoneBy = db.DoneByCancelled
+				}
+			})
 			it := &record.InboxItem{ID: "github:done-task", Source: "github", Kind: KindMention, Title: "Review comment", Last: "1", UpdatedAt: now,
 				Agent: &record.InboxAgent{State: record.AgentSkipped, TodoID: todo.ID}}
 			if c.handling != "" {

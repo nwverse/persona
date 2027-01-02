@@ -28,7 +28,7 @@ func (m *memBlockerGuardStore) UnstartedQueuedTodo(_ context.Context, todoID, pl
 	if m.svc == nil {
 		return false, nil
 	}
-	todo, ok := m.svc.todoNow(todoID)
+	todo, ok := m.svc.book().Now(todoID)
 	return ok && unstartedTodo(todo) && todo.PlanID == planID &&
 		(todo.ReopenedAt == nil || !todo.ReopenedAt.After(since)), nil
 }
@@ -225,7 +225,7 @@ func TestTodosV2BlockerGuardPendingPlacementDefersUntilBlockerClears(t *testing.
 	if len(task.Queue.Blockers) != 1 || task.Queue.Blockers[0] != prURL {
 		t.Fatalf("expected queue blockers [%s], got %+v", prURL, task.Queue.Blockers)
 	}
-	if td, ok := s.todoNow(todoID); !ok || td.StartError != "" || td.DoneAt != nil {
+	if td, ok := s.book().Now(todoID); !ok || td.StartError != "" || td.DoneAt != nil {
 		t.Fatalf("expected todo open and not failed, got ok=%v todo=%+v", ok, td)
 	}
 
@@ -314,10 +314,10 @@ func TestTodosV2BlockerGuardWorkspaceQueueUnstallsNextWaiter(t *testing.T) {
 	if taskA.Queue.Claimed {
 		t.Fatalf("expected Task A Claimed=false, got true")
 	}
-	if tdA, ok := s.todoNow(todoA.ID); !ok || tdA.StartError != "" || len(tdA.Agents) != 0 {
+	if tdA, ok := s.book().Now(todoA.ID); !ok || tdA.StartError != "" || len(tdA.Agents) != 0 {
 		t.Fatalf("expected Task A unstarted and not failed, got ok=%v todo=%+v", ok, tdA)
 	}
-	if tdB, ok := s.todoNow(todoB.ID); !ok || len(tdB.Agents) != 1 {
+	if tdB, ok := s.book().Now(todoB.ID); !ok || len(tdB.Agents) != 1 {
 		t.Fatalf("expected Task B started with 1 agent, got ok=%v agents=%d", ok, len(tdB.Agents))
 	}
 }
@@ -372,7 +372,7 @@ func TestTodosV2BlockerGuardRunPlanTaskStartFromWorkspaceAndGatewayClaims(t *tes
 		if gotQ == nil || gotQ.Key != blockerWaitQueueKey || gotQ.Claimed || gotQ.Workspace != nil {
 			t.Fatalf("expected re-parked blockerWaitQueue without Claimed/Workspace, got %+v", gotQ)
 		}
-		if td, ok := s.todoNow(todo.ID); !ok || td.StartError != "" || td.DoneAt != nil {
+		if td, ok := s.book().Now(todo.ID); !ok || td.StartError != "" || td.DoneAt != nil {
 			t.Fatalf("expected todo unfailed, got ok=%v todo=%+v", ok, td)
 		}
 	})

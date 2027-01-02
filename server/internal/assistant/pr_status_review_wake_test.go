@@ -5,12 +5,13 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"reflect"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 )
@@ -109,7 +110,7 @@ func TestPRReviewWakeRejectsUnboundAndOldEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			if name == "missing park time" {
-				if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+				if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 					v.Reviews[len(v.Reviews)-1].At = time.Time{}
 					return true
 				}); err != nil {
@@ -136,10 +137,7 @@ func TestPRReviewWakeRejectsUnboundAndOldEvidence(t *testing.T) {
 			case "missing observation time":
 				checked = time.Time{}
 			case "closed task":
-				s.todos.mu.Lock()
-				closed := time.Now()
-				s.todos.todos[task.ID].DoneAt = &closed
-				s.todos.mu.Unlock()
+				bookEditRow(s, task.ID, func(t *todobook.Todo) { closed := time.Now(); t.DoneAt = &closed })
 			}
 			status := reviewWakeStatus(t, source, submitted, checked)
 			switch name {

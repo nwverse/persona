@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -34,7 +35,7 @@ const (
 	repoGateMissingPR       = assistantwire.TodoRepoGateStateMissingPr
 )
 
-func projectRepoGate(t Todo, bound []repository.TaskRepository) *assistantwire.RepoGate {
+func projectRepoGate(t todobook.Todo, bound []repository.TaskRepository) *assistantwire.RepoGate {
 	gate := gates.RepoGate(buildRepoGateInputs(t, bound))
 	if gate != nil && gate.State == repoGateMissingPR {
 		// Keep the target count and missing_pr state. Without a delivery PR there is no blocker to name.

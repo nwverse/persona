@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -2844,34 +2845,39 @@ func (s *Service) rulebooks() *rulebooks.Component {
 		return c
 	}
 	books := assembly.NewRulebooks(s, assembly.RulebooksPorts{
-		NodeCall:       s.nodeCall,
-		Running:        func() bool { return s.running.Load() != nil },
-		StoreInstalled: s.storeInstalled,
-		SavedRulebooks: func(ctx context.Context) []assistantwire.RulebookConfig {
-			return s.settings(ctx).Rulebooks.Books()
-		},
-		SavedFactbooks: func(ctx context.Context) []assistantwire.FactbookConfig {
-			return s.settings(ctx).Factbooks.Books()
+		NodeCall: s.nodeCall,
+		Settings: func(ctx context.Context) rulebooks.SettingsSnapshot {
+			cfg := s.settings(ctx)
+			return rulebooks.NewSettingsSnapshot(cfg.Rulebooks.Books(), cfg.Factbooks.Books(), cfg.MachineID, cfg.Main)
 		},
 		SaveRulebooks: func(ctx context.Context, books []assistantwire.RulebookConfig) error {
-			_, err := s.updateSettings(ctx, func(v *Settings) error { v.Rulebooks.Save(books); return nil })
-			return err
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Rulebooks.Save(books); return nil }); err != nil {
+				return err
+			}
+			s.settingsChanged(ctx)
+			return nil
 		},
 		SaveFactbooks: func(ctx context.Context, books []assistantwire.FactbookConfig) error {
-			_, err := s.updateSettings(ctx, func(v *Settings) error { v.Factbooks.Save(books); return nil })
-			return err
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Factbooks.Save(books); return nil }); err != nil {
+				return err
+			}
+			s.settingsChanged(ctx)
+			return nil
 		},
-		SettingsChanged:  s.settingsChanged,
-		OwnMachine:       func(ctx context.Context) string { return s.settings(ctx).MachineID },
-		MainConversation: func(ctx context.Context) string { return s.settings(ctx).Main },
-		OwnerReader:      s.rulebookOwnerReader,
 		IsLeader: func(ctx context.Context, id string) bool {
 			return s.supervisionRoleOf(ctx, id).IsLeader()
 		},
-		DirectionProject:  s.rulebookDirectionProject,
-		EntriesReadAccess: func(id string) (bool, bool) { return s.entries().ReadAccess(id) },
-		EntriesChanged:    s.rulebookEntriesChanged,
-	}).WithAdvisor(s.models(), s.directionLeadIDs, s.directionMachineNow, s.outwardReader)
+	}, rulebooks.WithCollaborators(
+		&s.running,
+		s.storeInstalled,
+		func() *meetingbook.Port { p := s.guestBook(); return &p },
+		s.directions,
+		s.entries,
+		func() rulebooks.EntriesEventPublisher {
+			pub, _ := s.hub.(rulebooks.EntriesEventPublisher)
+			return pub
+		},
+	)).WithAdvisor(s.models(), s.directionLeadIDs, s.directionMachineNow, s.outwardReader)
 	s.rulebooksComponent.CompareAndSwap(nil, books)
 	return s.rulebooksComponent.Load()
 }
@@ -2898,26 +2904,6 @@ func bookChange(c *rulebooks.Change, err error) (*ownChange, error) {
 	}
 	summary, cardText, apply := c.Parts()
 	return &ownChange{summary: summary, cardText: cardText, apply: apply}, nil
-}
-
-func (s *Service) rulebookOwnerReader(ctx context.Context, machine string, session string) bool {
-	_, guest, err := s.guestOf(ctx, machine, session)
-	return err == nil && !guest && !isOutwardReader(ctx)
-}
-
-func (s *Service) rulebookDirectionProject(ctx context.Context, id string) (string, bool) {
-	if d, ok, _ := s.directions().Snapshot(ctx, id); ok {
-		return d.Project, d.EndedAt == nil
-	}
-	return "", false
-}
-
-func (s *Service) rulebookEntriesChanged(ev assistantwire.AssistantEntriesChanged) error {
-	publisher, ok := s.hub.(entriesEventPublisher)
-	if !ok {
-		return nil
-	}
-	return publisher.EntriesEvent(assistantwire.EventAssistantEntriesChanged, ev)
 }
 
 func (s *Service) getPermissionPolicy(ctx context.Context) (string, error) {

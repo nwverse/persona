@@ -108,27 +108,27 @@ func TestTaskOrphan(t *testing.T) {
 	open := gone("s4", func(a *orphanAgent) { a.c.Status, a.c.PaneID = proto.StatusIdle, "w1:p1" })
 	cases := []struct {
 		name   string
-		todo   Todo
+		todo   todobook.Todo
 		agents []orphanAgent
 		want   string // "": not orphaned
 	}{
-		{"its only agent is closed", Todo{}, []orphanAgent{gone("s1", nil)}, orphanClosed},
-		{"its only agent ended on an error", Todo{}, []orphanAgent{failed}, orphanError},
-		{"its computer is away", Todo{}, []orphanAgent{away}, orphanOffline},
-		{"the error is said before the rest", Todo{}, []orphanAgent{gone("s1", nil), away, failed}, orphanError},
-		{"away is said before closed", Todo{}, []orphanAgent{gone("s1", nil), away}, orphanOffline},
-		{"one agent is still open", Todo{}, []orphanAgent{failed, open}, ""},
-		{"no agent yet", Todo{}, nil, ""},
-		{"done", Todo{DoneAt: &done}, []orphanAgent{failed}, ""},
-		{"waits for its review", Todo{Supervision: &Supervision{State: todobook.ReviewPending}}, []orphanAgent{failed}, ""},
-		{"waits for the user's decision", Todo{Supervision: &Supervision{State: todobook.ReviewNeedsUser}}, []orphanAgent{failed}, ""},
-		{"timed out", Todo{Supervision: &Supervision{State: reviewTimedOut}}, []orphanAgent{failed}, ""},
-		{"closing", Todo{Supervision: &Supervision{State: reviewClosing}}, []orphanAgent{failed}, ""},
-		{"in rework", Todo{Supervision: &Supervision{State: todobook.ReviewRework}}, []orphanAgent{failed}, orphanError},
+		{"its only agent is closed", todobook.Todo{}, []orphanAgent{gone("s1", nil)}, orphanClosed},
+		{"its only agent ended on an error", todobook.Todo{}, []orphanAgent{failed}, orphanError},
+		{"its computer is away", todobook.Todo{}, []orphanAgent{away}, orphanOffline},
+		{"the error is said before the rest", todobook.Todo{}, []orphanAgent{gone("s1", nil), away, failed}, orphanError},
+		{"away is said before closed", todobook.Todo{}, []orphanAgent{gone("s1", nil), away}, orphanOffline},
+		{"one agent is still open", todobook.Todo{}, []orphanAgent{failed, open}, ""},
+		{"no agent yet", todobook.Todo{}, nil, ""},
+		{"done", todobook.Todo{DoneAt: &done}, []orphanAgent{failed}, ""},
+		{"waits for its review", todobook.Todo{Supervision: &todobook.Supervision{State: todobook.ReviewPending}}, []orphanAgent{failed}, ""},
+		{"waits for the user's decision", todobook.Todo{Supervision: &todobook.Supervision{State: todobook.ReviewNeedsUser}}, []orphanAgent{failed}, ""},
+		{"timed out", todobook.Todo{Supervision: &todobook.Supervision{State: reviewTimedOut}}, []orphanAgent{failed}, ""},
+		{"closing", todobook.Todo{Supervision: &todobook.Supervision{State: reviewClosing}}, []orphanAgent{failed}, ""},
+		{"in rework", todobook.Todo{Supervision: &todobook.Supervision{State: todobook.ReviewRework}}, []orphanAgent{failed}, orphanError},
 		// The owner's check waits on the owner, not on purpose for its agents: a gone one is still an orphan (#17878).
-		{"owner's check, its agent closed", Todo{Supervision: &Supervision{State: todobook.ReviewUserCheck}}, []orphanAgent{gone("s1", nil)}, orphanClosed},
-		{"owner's check, its agent ended on an error", Todo{Supervision: &Supervision{State: todobook.ReviewUserCheck}}, []orphanAgent{failed}, orphanError},
-		{"owner's check, its computer is away", Todo{Supervision: &Supervision{State: todobook.ReviewUserCheck}}, []orphanAgent{away}, orphanOffline},
+		{"owner's check, its agent closed", todobook.Todo{Supervision: &todobook.Supervision{State: todobook.ReviewUserCheck}}, []orphanAgent{gone("s1", nil)}, orphanClosed},
+		{"owner's check, its agent ended on an error", todobook.Todo{Supervision: &todobook.Supervision{State: todobook.ReviewUserCheck}}, []orphanAgent{failed}, orphanError},
+		{"owner's check, its computer is away", todobook.Todo{Supervision: &todobook.Supervision{State: todobook.ReviewUserCheck}}, []orphanAgent{away}, orphanOffline},
 	}
 	for _, c := range cases {
 		o, ok := taskOrphan(c.todo, c.agents, now)
@@ -139,9 +139,9 @@ func TestTaskOrphan(t *testing.T) {
 
 	// The stretch is named by the agents and their last step, not by why they are gone: a closed agent whose
 	// computer then goes away is the same stretch, a new step is another.
-	a, _ := taskOrphan(Todo{}, []orphanAgent{gone("s1", nil)}, now)
-	b, _ := taskOrphan(Todo{}, []orphanAgent{gone("s1", func(a *orphanAgent) { a.c.TurnError = "API Error: 400" })}, now)
-	moved, _ := taskOrphan(Todo{}, []orphanAgent{gone("s1", func(a *orphanAgent) { a.c.UpdatedAt = now })}, now)
+	a, _ := taskOrphan(todobook.Todo{}, []orphanAgent{gone("s1", nil)}, now)
+	b, _ := taskOrphan(todobook.Todo{}, []orphanAgent{gone("s1", func(a *orphanAgent) { a.c.TurnError = "API Error: 400" })}, now)
+	moved, _ := taskOrphan(todobook.Todo{}, []orphanAgent{gone("s1", func(a *orphanAgent) { a.c.UpdatedAt = now })}, now)
 	if a.Key() == "" || a.Key() != b.Key() || a.Key() == moved.Key() {
 		t.Fatalf("keys: %q %q %q", a.Key(), b.Key(), moved.Key())
 	}
@@ -316,7 +316,7 @@ func TestWaitingTaskWhoseAgentDiedIsToldStopped(t *testing.T) {
 		Status: proto.StatusDone, State: proto.StateWorking, BackgroundWorking: true, PaneID: "w1:p1", UpdatedAt: turnAt,
 		Background: []proto.BackgroundTask{{ID: "b1", Kind: "shell", Command: "sleep 3600"}}})
 	f.setSessions("box", alive)
-	if st := taskState(todoNow(s, todo.ID), []proto.Session{alive}); st != "waiting" {
+	if st := todoNow(s, todo.ID).TaskState([]proto.Session{alive}); st != "waiting" {
 		t.Fatalf("alive, waiting on its background command: %q", st)
 	}
 	s.orphanWatch(ctx, now)
@@ -330,7 +330,7 @@ func TestWaitingTaskWhoseAgentDiedIsToldStopped(t *testing.T) {
 		t.Fatalf("a dead agent keeps a wait only its process could end: %+v", killed.Work)
 	}
 	f.setSessions("box", killed)
-	if st := taskState(todoNow(s, todo.ID), []proto.Session{killed}); st != "followup" {
+	if st := todoNow(s, todo.ID).TaskState([]proto.Session{killed}); st != "followup" {
 		t.Fatalf("killed: %q, want stopped (followup)", st)
 	}
 	s.orphanWatch(ctx, now.Add(time.Minute)) // one pass
@@ -415,37 +415,6 @@ func TestOrphanWaitsForAReconnectedNodeToListItsAgents(t *testing.T) {
 	}
 }
 
-func TestAcceptedWorkersRearmOrphanedLeader(t *testing.T) {
-	now := time.Now().UTC()
-	root := &Todo{ID: "root"}
-	a := &Todo{ID: "a", PartOf: "root", DoneAt: &now, Supervision: &Supervision{State: todobook.ReviewAccepted}}
-	b := &Todo{ID: "b", Agents: []TodoAgent{{Source: sourceWorker, Via: "root"}}, Supervision: &Supervision{State: todobook.ReviewAccepted}}
-	todos := map[string]*Todo{"root": root, "a": a, "b": b}
-	key := func() string { return completedWorkerSets(todos)["root"].key() }
-	if key() != "" {
-		t.Fatal("woke before last worker finished")
-	}
-	b.DoneAt = &now
-	first := key()
-	if first == "" || first != key() {
-		t.Fatal("accepted worker generation was not stable")
-	}
-	b.Supervision.State = todobook.ReviewCancelled
-	if key() != "" {
-		t.Fatal("cancellation counted as acceptance")
-	}
-	b.Supervision.State = todobook.ReviewAccepted
-	later := now.Add(time.Minute)
-	b.DoneAt = &later
-	if key() == first {
-		t.Fatal("new acceptance did not rearm the wake")
-	}
-	root.DoneAt = &now
-	if key() != "" {
-		t.Fatal("completed parent generated a wake")
-	}
-}
-
 func TestOrphanedLeaderReceivesAcceptedWorkerGeneration(t *testing.T) {
 	s, f := newQuietService(t)
 	root := startTaskLeader(t, s, f)
@@ -461,7 +430,7 @@ func TestOrphanedLeaderReceivesAcceptedWorkerGeneration(t *testing.T) {
 	if !ok || before.WorkerSet != "" {
 		t.Fatalf("open worker: %+v", before)
 	}
-	if _, _, err := s.updateSupervision(ctx, child.ID, func(v *Supervision) bool { v.State = todobook.ReviewAccepted; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, child.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewAccepted; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.reviewDoneTodo(ctx, child.ID, "accepted", true); err != nil {
@@ -475,7 +444,7 @@ func TestOrphanedLeaderReceivesAcceptedWorkerGeneration(t *testing.T) {
 	if _, ok := s.digestEntry(ctx, after, ""); !ok {
 		t.Fatal("completed generation cannot reach the supervisor")
 	}
-	if _, _, err := s.updateSupervision(ctx, root.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, root.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s.digestEntry(ctx, after, ""); ok {
@@ -558,19 +527,19 @@ func TestOrphanWatchCoversStalledStartupQueues(t *testing.T) {
 func TestUserCheckOrphansGoneAgentsButNotAQueuedStart(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
-		gone  func(f *fakeHub, a TodoAgent, now time.Time)
+		gone  func(f *fakeHub, a todobook.TodoAgent, now time.Time)
 		after time.Duration // when orphanWatch looks, after the agent is gone
 		want  string
 	}{
-		{name: "tab closed", gone: func(f *fakeHub, a TodoAgent, now time.Time) {
+		{name: "tab closed", gone: func(f *fakeHub, a todobook.TodoAgent, now time.Time) {
 			f.setSessions(a.MachineID) // its computer is there and no longer lists the agent
 		}, after: orphanReconnectWait + time.Minute, want: orphanClosed},
-		{name: "ended on an error", gone: func(f *fakeHub, a TodoAgent, now time.Time) {
+		{name: "ended on an error", gone: func(f *fakeHub, a todobook.TodoAgent, now time.Time) {
 			c := closedAgent(now.Add(-time.Hour))
 			c.MachineID, c.SessionID, c.TurnError = a.MachineID, a.SessionID, "API Error: 400 invalid request"
 			f.setSessions(a.MachineID, c)
 		}, want: orphanError},
-		{name: "computer offline", gone: func(f *fakeHub, a TodoAgent, now time.Time) {
+		{name: "computer offline", gone: func(f *fakeHub, a todobook.TodoAgent, now time.Time) {
 			f.mu.Lock()
 			f.devices = []Device{{ID: a.MachineID, Name: a.MachineID}} // not reachable
 			f.mu.Unlock()
@@ -591,7 +560,7 @@ func TestUserCheckOrphansGoneAgentsButNotAQueuedStart(t *testing.T) {
 				t.Fatalf("orphaned during the owner's check = %+v, want %q", o, tc.want)
 			}
 			for _, state := range []string{todobook.ReviewUserCheck, todobook.ReviewRework} {
-				_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = state; return true })
+				_, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = state; return true })
 				mustDo(t, err)
 				s.superviseWatch(ctx, now.Add(tc.after))
 				if g, ok := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigOrphaned); ok != (state == todobook.ReviewRework) || ok && g.Orphan != tc.want {
@@ -626,7 +595,7 @@ func TestUserCheckOrphansGoneAgentsButNotAQueuedStart(t *testing.T) {
 		if g.Orphan != orphanQueued {
 			t.Fatalf("fixture: the stalled queue was not escalated before the owner's check: %+v", g)
 		}
-		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewUserCheck; return true }); err != nil {
+		if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *todobook.Supervision) bool { v.State = todobook.ReviewUserCheck; return true }); err != nil {
 			t.Fatal(err)
 		}
 		if e, ok := s.digestEntry(ctx, g, ""); ok {

@@ -90,9 +90,7 @@ func TestTodoRowsToAnExtension(t *testing.T) {
 				t.Fatal(err)
 			}
 			e.must("PUT", "/api/v1/todos/"+task.ID+"/agents/server/"+sid, "")
-			e.s.todos.mu.Lock()
-			e.s.todos.todos[task.ID].Supervision = &Supervision{Supervisor: "conv1"}
-			e.s.todos.mu.Unlock()
+			bookEditFull(e.s, task.ID, func(t *todobook.Todo) { t.Supervision = &todobook.Supervision{Supervisor: "conv1"} })
 			return task.ID
 		}
 		reporting, deciding := task("Chart the readings", "h5"), task("Chart the doses", "h6")
@@ -240,7 +238,7 @@ func TestTodoWritesOfAnExtensionToAHiddenTodo(t *testing.T) {
 		}
 		// A to-do of its own: no run of the space, nor one off a to-do it is not shown, nor the space a health run came
 		// through.
-		var own struct{ Todo Todo }
+		var own struct{ Todo todobook.Todo }
 		if err := json.Unmarshal(e.doAs(roleExtension, "POST", "/api/v1/todos", `{"title":"Sync"}`).Body.Bytes(), &own); err != nil || own.Todo.ID == "" {
 			t.Fatalf("an extension's to-do: %v", err)
 		}
@@ -288,7 +286,7 @@ func TestTodoWritesOfAnExtensionToAHiddenTodo(t *testing.T) {
 		if w := e.doAs(roleExtension, "PUT", "/api/v1/todos/"+own.Todo.ID+"/spaces/server/Errands", ""); w.Code != http.StatusNotFound {
 			t.Errorf("an extension takes a space containing a run released from a hidden to-do: %d %s", w.Code, w.Body)
 		}
-		if slices.ContainsFunc(todoNow(e.s, own.Todo.ID).Agents, func(a TodoAgent) bool { return a.SessionID == "s1" }) {
+		if slices.ContainsFunc(todoNow(e.s, own.Todo.ID).Agents, func(a todobook.TodoAgent) bool { return a.SessionID == "s1" }) {
 			t.Errorf("the extension's own to-do took released hidden run s1")
 		}
 		plain := e.create("Sort mail").ID
@@ -884,7 +882,7 @@ func TestTodoTakeOfAnExtensionByComputer(t *testing.T) {
 	}}
 	e.f.mu.Unlock()
 
-	var own struct{ Todo Todo }
+	var own struct{ Todo todobook.Todo }
 	if err := json.Unmarshal(e.doAs(roleExtension, "POST", "/api/v1/todos", `{"title":"Sync"}`).Body.Bytes(), &own); err != nil || own.Todo.ID == "" {
 		t.Fatalf("an extension's to-do: %v", err)
 	}

@@ -443,11 +443,19 @@ func roundHasHardBoundary(group []proto.Item, pending, plans map[string]bool) bo
 // roundBoundaryFacts is the single source of round safety for both folding and timeline metadata. It preserves the
 // historical first-boundary order while recording why the round is locked.
 func roundBoundaryFacts(group []proto.Item, pending, plans map[string]bool) timelinewire.SafetyFacts {
+	return roundBoundaryFactsWithFold(group, pending, plans, false)
+}
+
+// roundBoundaryFactsWithFold evaluates roundBoundaryFacts; when allowWorkFold is true, an already-folded work run
+// (Scope "" or "work") is verified through its own Fold safety flags instead of being treated as an opaque barrier.
+func roundBoundaryFactsWithFold(group []proto.Item, pending, plans map[string]bool, allowWorkFold bool) timelinewire.SafetyFacts {
 	var facts timelinewire.SafetyFacts
 	for _, it := range group {
 		if it.Kind == proto.KindFold {
-			// An already-compressed placeholder is an opaque barrier: never nest it or refold it.
-			facts.Incomplete = true
+			if !allowWorkFold || !safeWorkFoldForSilentBackground(it.Fold) {
+				// An already-compressed placeholder is an opaque barrier: never nest it or refold it.
+				facts.Incomplete = true
+			}
 			continue
 		}
 		if it.Kind == proto.KindToolUse && it.ToolUseID != "" && pairedResult(group, it.ToolUseID) == nil {
@@ -512,6 +520,127 @@ func roundBoundaryFacts(group []proto.Item, pending, plans map[string]bool) time
 		facts.OwnerContent = true
 	}
 	return facts
+}
+
+// safeWorkFoldForSilentBackground reports whether a FoldWork placeholder inside a round carries verified clean metadata
+// (known work scope "" or "work", no owner alert, no supervision-user action, no unrecovered/unknown tool error, and
+// no potentially unverified supervision finish or interaction_answer call hidden by a pre-upgrade node's FoldWork).
+func safeWorkFoldForSilentBackground(f *proto.Fold) bool {
+	if f == nil || (f.Scope != "" && f.Scope != proto.FoldScopeWork) || f.SupervisionUser {
+		return false
+	}
+	if f.OwnerAlert.IsAlert() || f.OwnerAlert == proto.FoldOwnerAlertUnknown && legacyFoldMayHideOwnerAlert(f) {
+		return false
+	}
+	if f.UnrecoveredError.IsUnrecovered() || f.UnrecoveredError == proto.FoldErrorUnknown && f.Errors > 0 {
+		return false
+	}
+	if foldMayHideFinishTool(f) {
+		return false
+	}
+	return true
+}
+
+// foldMayHideFinishTool fails closed when a work fold's tool inventory is missing/truncated, contains a meta-dispatcher
+// (persona_call / persona_tool_call), or names tools whose stricter checks (supervision_finish, interaction_answer,
+// phone_notify owner_quote) could be missed by a pre-upgrade node emitting owner_alert:"none".
+func foldMayHideFinishTool(f *proto.Fold) bool {
+	if f.Tools > 0 && len(f.ToolNames) == 0 || len(f.ToolNames) >= proto.FoldToolNamesMax {
+		return true
+	}
+	for _, raw := range f.ToolNames {
+		if compat.IsFoldMetaTool(raw) {
+			return true
+		}
+		switch PersonaToolName(raw) {
+		case "supervision_finish", "interaction_answer", "phone_notify", "persona_call", "persona_tool_call":
+			return true
+		}
+	}
+	return false
+}
+
+// completedFoldedBackgroundRound reports whether round is a background round that FoldBackground's own provenance and
+// hard-boundary rules already safely fold into "Background activity" without needing user attention. It additionally
+// enforces strict fail-open unread rules: any owner alert attempt, supervision promotion, unrecovered tool error,
+// invalid/refused finish receipt, non-background task_review receipt, or historical external-watch wake without
+// persisted owner_subscribed provenance keeps the round visible/unread.
+func completedFoldedBackgroundRound(round []proto.Item) bool {
+	if len(round) == 0 {
+		return false
+	}
+	if opening := backgroundOpeningInput(round); opening != nil && externalWatchWakeOpening(opening) {
+		return false
+	}
+	kind, foldable := classifyBackgroundRound(round)
+	if !foldable || kind == "" {
+		return false
+	}
+	if roundBoundaryFactsWithFold(round, nil, nil, true).Blocked() {
+		return false
+	}
+	uses := pairedToolUses(round)
+	if promotedSupervisionRound(round, uses) || HasUnrecoveredToolError(round) || silentSupervisionRoundHasInvalidReceipt(round, uses) {
+		return false
+	}
+	// An explicit supervision_finish call without a verified silent disposition (e.g. refused, errored, or malformed
+	// receipt) must fail open rather than being treated as a folded background round. An interaction_answer call that
+	// asks for finish_silent=true (or whose input is incomplete/unparseable) also requires a verified silent receipt;
+	// ordinary non-silent interaction_answer calls fail open on any error or non-silent finish receipt.
+	for _, it := range round {
+		if it.Kind != proto.KindToolUse || it.ToolUseID == "" {
+			continue
+		}
+		name, input := supervisionToolCall(it)
+		bare := supervisionToolName(name)
+		if !isSupervisionFinishTool(bare) {
+			continue
+		}
+		res := pairedResult(round, it.ToolUseID)
+		if res == nil || res.IsError {
+			return false
+		}
+		if bare == "supervision_finish" && !silentSupervisionFinish(name, *res) {
+			return false
+		}
+		if bare == "interaction_answer" {
+			if interactionAnswerRequestsSilentFinish(it, input) && !silentSupervisionFinish(name, *res) {
+				return false
+			}
+			if vis, noop, downgraded, ok := supervisionFinishReceipt(*res); ok && (vis != "silent" || noop || downgraded) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// externalWatchWakeOpening reports a round carrying an external watch or inbox event wake (<persona_inbox_event>),
+// regardless of whether it arrived directly as SourceFollowup or via the relay queue as SourceNotice.
+// Historical and queued watch wakes may omit OwnerSubscribed on MessageSource; failing open on them preserves
+// unread attention for owner-created external watches even across rolling upgrades, queued retries, or older transcripts.
+func externalWatchWakeOpening(opening *proto.Item) bool {
+	return strings.Contains(opening.Text, "<persona_inbox_event>")
+}
+
+// interactionAnswerRequestsSilentFinish reports whether an interaction_answer call requested an atomic silent finish,
+// failing closed (returning true, thus requiring a verified silent receipt) when the call input is incomplete, clipped,
+// or non-JSON.
+func interactionAnswerRequestsSilentFinish(use proto.Item, input json.RawMessage) bool {
+	if isIncompleteToolItem(use) || bytes.Contains(use.ToolInput, clippedJSONField) || bytes.Contains(input, clippedJSONField) {
+		return true
+	}
+	trimmed := bytes.TrimSpace(input)
+	if len(trimmed) == 0 {
+		return false
+	}
+	var args struct {
+		FinishSilent bool `json:"finish_silent"`
+	}
+	if json.Unmarshal(trimmed, &args) != nil {
+		return true
+	}
+	return args.FinishSilent
 }
 
 // lastRoundFailure returns the index of the round's last refusal, interruption or failed reply, or -1. The runtime's own

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -134,7 +135,7 @@ func TestConcernClosesOnlyAfterItsReport(t *testing.T) {
 		t.Fatalf("a plain to-do reported: %d %s", w.Code, w.Body)
 	}
 	var res struct {
-		Todo   Todo
+		Todo   todobook.Todo
 		Closed bool
 	}
 	_ = json.Unmarshal(e.must("POST", "/api/v1/todos/"+c.ID+"/decisions", `{"choice":"改到下周一了，已经告诉你","source":"reported"}`).Body.Bytes(), &res)

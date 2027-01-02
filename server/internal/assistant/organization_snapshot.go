@@ -3,10 +3,11 @@ package assistant
 import (
 	"context"
 	"errors"
-	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"net/http"
 	"time"
+
+	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
@@ -82,7 +83,7 @@ func (s *Service) organizationSnapshot(ctx context.Context, now time.Time) (orgS
 	return organization.Build(ctx, h, now), nil
 }
 
-type orgTaskAgent struct{ a TodoAgent }
+type orgTaskAgent struct{ a todobook.TodoAgent }
 
 func (a orgTaskAgent) MachineID() string   { return a.a.MachineID }
 func (a orgTaskAgent) SessionID() string   { return a.a.SessionID }
