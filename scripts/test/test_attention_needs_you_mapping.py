@@ -17,9 +17,12 @@ Run:
 import json
 from pathlib import Path
 import re
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts/ci"))
+import check_fast_map  # noqa: E402
 ATTENTION_README = ROOT / "spec/fixtures/attention/README.md"
 ATTENTION_CASES = ROOT / "spec/fixtures/attention/cases.json"
 NEEDS_YOU_CASES = ROOT / "spec/fixtures/needs-you/cases.json"
@@ -275,6 +278,20 @@ class AttentionNeedsYouMappingTests(unittest.TestCase):
         refs = referenced_repo_paths(self.mapping_section)
         self.assertGreaterEqual(len(refs), 8)
         self.assertEqual(missing_repo_paths(self.mapping_section), [])
+
+    def test_check_fast_map_selects_this_guard(self):
+        expected = "suite:scripts/test/test_attention_needs_you_mapping.py"
+        for rel in (
+            "spec/fixtures/attention/cases.json",
+            "spec/fixtures/attention/README.md",
+            "spec/fixtures/needs-you/cases.json",
+            "spec/fixtures/counts/surfaces.json",
+            "spec/fixtures/counts/README.md",
+            "scripts/test/test_attention_needs_you_mapping.py",
+        ):
+            with self.subTest(path=rel):
+                self.assertIn(expected, check_fast_map.checks(rel))
+        self.assertNotIn(expected, check_fast_map.checks("docs/README.md"))
 
     def test_helpers_reject_planted_violations(self):
         planted_kd = {"cases": [{"name": "x", "known_differences": {"android": {"decision": "D1"}}}]}
