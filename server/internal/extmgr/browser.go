@@ -19,7 +19,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/extmgr/agentbrowser"
-	"github.com/nwverse/persona/server/internal/extmgr/browsergate"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -38,7 +37,7 @@ func (h *Manager) browserSupported(m *Machine) bool {
 	m.mu.Lock()
 	goos := m.info.OS
 	m.mu.Unlock()
-	return s.On && browsergate.SupportsOS(goos, m.hasCapability) &&
+	return s.On && devicecontrol.SupportsOS(goos, m.hasCapability) &&
 		h.programModuleOn(egoExtensionID) && h.nodeAdvertisesBuiltin(m, egoExtensionID)
 }
 
@@ -84,7 +83,7 @@ func (h *Manager) browserOf(m *Machine) *proto.Browser {
 			b.ScreenPath = "/screen/" + url.PathEscape(m.cfg.ID)
 		}
 	} else {
-		b = browsergate.ClampStatus(goos, b)
+		b = devicecontrol.ClampStatus(goos, b)
 	}
 	return &b
 }
@@ -289,7 +288,7 @@ func (h *Manager) callBrowserTool(ctx context.Context, callerMachine, sessionID,
 		}
 		in["script"], in["screenshot"], in["timeout_ms"] = a.Script, true, a.TimeoutMS
 		if refs := h.scriptSecretRefs(a.Script); len(refs) > 0 { // browser_secrets.go
-			if refusal := browsergate.SecretFillRefusal(h.browserOf(m), m.screenHelperHost()); refusal != "" {
+			if refusal := devicecontrol.SecretFillRefusal(h.browserOf(m), m.screenHelperHost()); refusal != "" {
 				return proto.TextResult(refusal, true)
 			}
 			return h.callBrowserWithSecrets(ctx, callerMachine, m, sessionID, a.Script, in, refs)
