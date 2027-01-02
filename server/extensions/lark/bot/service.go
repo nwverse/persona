@@ -45,10 +45,12 @@ type config struct {
 	host     Host
 	identity func(context.Context, string) (policy, error)
 
-	now            func() time.Time
-	wait           func(ctx context.Context, d time.Duration) error
-	receiveTimeout time.Duration
-	pressTimeout   time.Duration
+	now             func() time.Time
+	wait            func(ctx context.Context, d time.Duration) error
+	receiveTimeout  time.Duration
+	pressTimeout    time.Duration
+	resourceTimeout time.Duration
+	forwardNoteWait time.Duration
 	// cardReadTimeout bounds the receipt lookup that rebuilds an over card.
 	cardReadTimeout time.Duration
 	pingInterval    time.Duration
@@ -78,7 +80,7 @@ func WithPingInterval(d time.Duration) Option {
 	return func(c *config) { c.pingInterval = d }
 }
 
-// WithWait replaces the reconnect sleep (tests).
+// WithWait replaces every sleep: reconnects, retries and the wait for a forward's note (tests).
 func WithWait(wait func(context.Context, time.Duration) error) Option {
 	return func(c *config) { c.wait = wait }
 }
@@ -98,6 +100,11 @@ func WithPressTimeout(d time.Duration) Option {
 	return func(c *config) { c.pressTimeout = d }
 }
 
+// WithResourceTimeout bounds one inbound resource download or message read call.
+func WithResourceTimeout(d time.Duration) Option {
+	return func(c *config) { c.resourceTimeout = d }
+}
+
 // WithLanguage sets the language of plugin-generated toasts.
 func WithLanguage(lang string) Option {
 	return func(c *config) { c.lang = lang }
@@ -114,6 +121,8 @@ type Service struct {
 
 	confirmMu sync.Mutex
 	confirm   map[string]struct{}
+
+	inbound inboundQueue
 }
 
 type sendCall struct {
@@ -174,6 +183,12 @@ func newService(cfg config) *Service {
 	if cfg.cardReadTimeout <= 0 {
 		cfg.cardReadTimeout = 500 * time.Millisecond
 	}
+	if cfg.resourceTimeout <= 0 {
+		cfg.resourceTimeout = defaultResourceTimeout
+	}
+	if cfg.forwardNoteWait <= 0 {
+		cfg.forwardNoteWait = defaultForwardNoteWait
+	}
 	if cfg.now == nil {
 		cfg.now = time.Now
 	}
@@ -194,13 +209,23 @@ func newService(cfg config) *Service {
 			cfg.records = rc
 		}
 	}
-	s := &Service{cfg: cfg, inflight: map[string]*sendCall{}, confirm: map[string]struct{}{}}
+	s := &Service{
+		cfg:      cfg,
+		inflight: map[string]*sendCall{},
+		confirm:  map[string]struct{}{},
+		inbound:  newInboundQueue(),
+	}
 	s.conn = newConnection(cfg, s.handlePayload)
 	return s
 }
 
-// Run connects until ctx ends, reconnecting through the connection loop.
+// Run first takes up the messages the last run acknowledged but did not hand over, then connects until ctx
+// ends, reconnecting through the connection loop. It returns once every delivery has stopped.
 func (s *Service) Run(ctx context.Context) error {
+	defer s.inbound.bind(ctx)()
+	if !s.retryInbound(ctx, "load waiting messages", func() error { return s.resumeInbound(ctx) }) {
+		return nil
+	}
 	backoff := minBackoff
 	for ctx.Err() == nil {
 		id, err := s.botOpenID(ctx)

@@ -81,10 +81,11 @@ func clipOverCardText(s string) string {
 	return string(runes[:overCardTextLimit]) + "…"
 }
 
-// recordsClient is the storage.records subset the receipt store needs (*ext.Hub).
+// recordsClient is the storage.records subset the receipt store and the inbound queue need (*ext.Hub).
 type recordsClient interface {
 	StorageRequest(ctx context.Context) (wire.StorageRequestResult, error)
 	RecordsGet(ctx context.Context, p wire.RecordsGetParams) (wire.RecordsGetResult, error)
+	RecordsScan(ctx context.Context, p wire.RecordsScanParams) (wire.RecordsScanResult, error)
 	RecordsCommit(ctx context.Context, batch ext.RecordBatch) (wire.RecordsCommitResult, error)
 }
 

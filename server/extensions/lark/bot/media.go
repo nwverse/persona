@@ -18,8 +18,10 @@ import (
 )
 
 const (
-	maxImageBytes = 3 << 20
-	maxFileBytes  = 50 << 20
+	maxImageBytes       = 3 << 20
+	maxFileBytes        = 50 << 20
+	maxImagesPerMessage = 4
+	maxMessageBlobBytes = 40 << 20
 )
 
 var errBlobTooLarge = errors.New("media blob too large")

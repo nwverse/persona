@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -54,8 +55,8 @@ type mention struct {
 }
 
 // handlePayload decodes and verifies one assembled event frame, hands accepted messages to the host and
-// returns nil for every event the bot deliberately ignores. A non-nil error means the host did not confirm
-// receipt, so the connection answers the platform with a failure code and Feishu redelivers.
+// returns nil for every event the bot deliberately ignores. A non-nil error means the message is neither with the
+// host nor stored for delivery (acceptInbound), so the connection answers with a failure code and Feishu redelivers.
 func (s *Service) handlePayload(ctx context.Context, payload []byte) ([]byte, error) {
 	var env messageEvent
 	if err := json.Unmarshal(payload, &env); err != nil {
@@ -81,9 +82,6 @@ func (s *Service) handlePayload(ctx context.Context, payload []byte) ([]byte, er
 	}
 	if m.MessageID == "" || m.ChatID == "" {
 		return nil, nil
-	}
-	if m.MessageType != "text" && m.MessageType != "post" {
-		return nil, nil // images, files, merged forwards and other types are not text triggers yet
 	}
 
 	who, err := s.cfg.identity(ctx, "")
@@ -117,27 +115,11 @@ func (s *Service) handlePayload(ctx context.Context, payload []byte) ([]byte, er
 		return nil, nil
 	}
 
-	text, err := extractText(m.MessageType, m.Content, m.Mentions)
-	if m.ChatType == "group" {
-		text = strings.TrimSpace(text)
-		for _, mention := range m.Mentions {
-			if name := strings.TrimSpace(mention.Name); name != "" && strings.HasPrefix(text, "@"+name) {
-				rest := strings.TrimPrefix(text, "@"+name)
-				if rest == "" || strings.TrimSpace(rest) != rest {
-					text = strings.TrimSpace(rest)
-				}
-			}
-		}
-	}
-	if err != nil || strings.TrimSpace(text) == "" {
-		return nil, nil
-	}
-
 	isOwner := m.ChatType == "p2p" || sender == ownerID
 	owner := isOwner
+	job := &inboundJob{MsgType: m.MessageType, Owner: ownerID, Pair: who.Pair, Generation: who.Generation}
 	msg := wire.ChannelMessage{
 		ID:        m.MessageID,
-		Text:      text,
 		ChatID:    m.ChatID,
 		ChatKind:  chatKind,
 		TopicID:   topicID,
@@ -145,7 +127,21 @@ func (s *Service) handlePayload(ctx context.Context, payload []byte) ([]byte, er
 		ReplyTo:   m.ParentID,
 		Owner:     &owner,
 	}
+
 	if !isOwner {
+		// Visitors in enabled groups are restricted to text/post mentions without resource fetches.
+		if m.MessageType != "text" && m.MessageType != "post" {
+			return nil, nil
+		}
+		text, err := extractText(m.MessageType, m.Content, m.Mentions)
+		if err != nil {
+			return nil, nil
+		}
+		text = stripGroupLeadingMentions(text, m.Mentions)
+		if strings.TrimSpace(text) == "" {
+			return nil, nil
+		}
+		msg.Text = text
 		// Explicit false plus the guest descriptor is what old hosts still reject safely (blueprint 5.4, T7).
 		msg.Guest = &wire.ChannelGuestIdentity{
 			Version:   2,
@@ -157,12 +153,101 @@ func (s *Service) handlePayload(ctx context.Context, payload []byte) ([]byte, er
 		if err := s.keepVisitor(ctx, who, msg); err != nil {
 			return nil, err
 		}
+		job.Msg = msg
+		return nil, s.acceptInbound(ctx, job)
 	}
 
-	if err := s.receive(ctx, msg); err != nil {
-		return nil, err
+	inTopic := topicID != "" || strings.TrimSpace(m.ThreadID) != ""
+	switch m.MessageType {
+	case "text":
+		text, err := extractText("text", m.Content, m.Mentions)
+		if err != nil {
+			return nil, nil
+		}
+		if m.ChatType == "group" {
+			text = stripGroupLeadingMentions(text, m.Mentions)
+		}
+		msg.Text = text
+	case "post":
+		text, postMedia, hasVideo, err := extractPost(m.MessageID, m.Content, m.Mentions)
+		if err != nil {
+			return nil, nil
+		}
+		if m.ChatType == "group" {
+			text = stripGroupLeadingMentions(text, m.Mentions)
+		}
+		msg.Text = text
+		job.Media = append(job.Media, postMedia...)
+		if hasVideo {
+			msg.Unsupported = append(msg.Unsupported, s.message("unsupported_video"))
+		}
+	case "image":
+		var body struct {
+			ImageKey string `json:"image_key"`
+		}
+		if json.Unmarshal([]byte(m.Content), &body) == nil && strings.TrimSpace(body.ImageKey) != "" {
+			job.Media = append(job.Media, inboundMedia{MessageID: m.MessageID, Kind: "image", Key: strings.TrimSpace(body.ImageKey)})
+		} else {
+			msg.Unsupported = append(msg.Unsupported, s.message("unsupported_image_failed"))
+		}
+	case "file":
+		var body struct {
+			FileKey  string `json:"file_key"`
+			FileName string `json:"file_name"`
+		}
+		if json.Unmarshal([]byte(m.Content), &body) == nil && strings.TrimSpace(body.FileKey) != "" {
+			job.Media = append(job.Media, inboundMedia{
+				MessageID: m.MessageID,
+				Kind:      "file",
+				Key:       strings.TrimSpace(body.FileKey),
+				Name:      strings.TrimSpace(body.FileName),
+			})
+		} else {
+			msg.Unsupported = append(msg.Unsupported, fmt.Sprintf(s.message("unsupported_file_failed"), safeUploadFileName(body.FileName)))
+		}
+	case "merge_forward":
+		// Topic group safety rule: never expand merged forwards inside a topic thread.
+		job.Forward = !inTopic
+	case "audio":
+		msg.Unsupported = append(msg.Unsupported, s.message("unsupported_audio"))
+	case "media":
+		msg.Unsupported = append(msg.Unsupported, s.message("unsupported_video"))
+	case "sticker":
+		msg.Unsupported = append(msg.Unsupported, s.message("unsupported_sticker"))
+	default:
+		msg.Unsupported = append(msg.Unsupported, fmt.Sprintf(s.message("unsupported_type"), sanitizeMsgType(m.MessageType)))
 	}
-	return nil, nil
+
+	// Topic group safety rule: never expand quoted parent messages or quoted media inside a topic thread.
+	job.Quote = m.ParentID != "" && !inTopic
+	msg.Unsupported = dedupeStrings(msg.Unsupported)
+	job.Msg = msg
+	if !job.slow() && isEmptyMessage(msg) {
+		return nil, nil
+	}
+	return nil, s.acceptInbound(ctx, job)
+}
+
+func stripGroupLeadingMentions(text string, mentions []mention) string {
+	text = strings.TrimSpace(text)
+	for _, m := range mentions {
+		if name := strings.TrimSpace(m.Name); name != "" && strings.HasPrefix(text, "@"+name) {
+			rest := strings.TrimPrefix(text, "@"+name)
+			if rest == "" || strings.TrimSpace(rest) != rest {
+				text = strings.TrimSpace(rest)
+			}
+		}
+	}
+	return text
+}
+
+func isEmptyMessage(m wire.ChannelMessage) bool {
+	return strings.TrimSpace(m.Text) == "" &&
+		len(m.Images) == 0 &&
+		len(m.Files) == 0 &&
+		strings.TrimSpace(m.Quote) == "" &&
+		strings.TrimSpace(m.Forward) == "" &&
+		len(m.Unsupported) == 0
 }
 
 func routeChat(chatType, threadID, rootID, messageID string) (kind, topicID, topicRoot string) {
@@ -303,6 +388,12 @@ func replacePlaceholders(text string, mentions []mention) string {
 // and code_block nodes in order. Placeholders are resolved per text-bearing node so already-resolved
 // display names on at nodes are never re-scanned.
 func extractPostText(content string, mentions []mention) (string, error) {
+	text, _, _, err := extractPost("", content, mentions)
+	return text, err
+}
+
+// extractPost extracts text and embedded media from the same selected post edition.
+func extractPost(messageID, content string, mentions []mention) (string, []inboundMedia, bool, error) {
 	var raw struct {
 		Title   string       `json:"title"`
 		Content [][]postNode `json:"content"`
@@ -312,7 +403,7 @@ func extractPostText(content string, mentions []mention) (string, error) {
 		Default *postBody    `json:"default"`
 	}
 	if err := json.Unmarshal([]byte(content), &raw); err != nil {
-		return "", err
+		return "", nil, false, err
 	}
 	body := firstNonNil(raw.ZhCN, raw.EnUS, raw.JaJP, raw.Default)
 	if body == nil && (raw.Title != "" || raw.Content != nil) {
@@ -323,9 +414,11 @@ func extractPostText(content string, mentions []mention) (string, error) {
 	}
 	if body == nil {
 		// Unknown shape: keep every text-bearing node in deterministic order.
-		return extractAnyText(content, mentions), nil
+		return extractAnyText(content, mentions), nil, false, nil
 	}
 	var parts []string
+	var media []inboundMedia
+	hasVideo := false
 	if title := resolvePlaceholders(body.Title, mentions); title != "" {
 		parts = append(parts, title)
 	}
@@ -354,11 +447,19 @@ func extractPostText(content string, mentions []mention) (string, error) {
 					flushLine()
 					parts = append(parts, block)
 				}
+			case "img":
+				if key := strings.TrimSpace(node.ImageKey); key != "" {
+					media = append(media, inboundMedia{MessageID: messageID, Kind: "image", Key: key})
+				}
+			case "media":
+				if strings.TrimSpace(node.FileKey) != "" {
+					hasVideo = true
+				}
 			}
 		}
 		flushLine()
 	}
-	return strings.TrimSpace(strings.Join(parts, "\n")), nil
+	return strings.TrimSpace(strings.Join(parts, "\n")), media, hasVideo, nil
 }
 
 type postBody struct {
@@ -373,6 +474,8 @@ type postNode struct {
 	UserName string `json:"user_name"`
 	UserID   string `json:"user_id"`
 	Language string `json:"language"`
+	ImageKey string `json:"image_key"`
+	FileKey  string `json:"file_key"`
 }
 
 func firstNonNil(bodies ...*postBody) *postBody {
@@ -565,8 +668,8 @@ func extractAnyText(content string, mentions []mention) string {
 
 var errReceiveTimeout = errors.New("channel.receive timed out")
 
-func (s *Service) receive(ctx context.Context, m wire.ChannelMessage) error {
-	recvCtx, cancel := context.WithTimeout(ctx, s.cfg.receiveTimeout)
+func (s *Service) receive(ctx context.Context, m wire.ChannelMessage, timeout time.Duration) error {
+	recvCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
