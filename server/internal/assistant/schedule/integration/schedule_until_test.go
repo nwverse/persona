@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_schedule
-
-package assistant
+package integration_test
 
 import (
 	"context"
@@ -9,39 +7,33 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-func untilService(t *testing.T) (*Service, *time.Location) {
+func untilService(t *testing.T) (*assistant.Service, *schedFakeHub, *time.Location) {
 	t.Helper()
-	f := newFakeHub()
-	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
+	f := newSchedFakeHub()
+	f.settings = &assistant.Settings{Zone: timezone.Named("Asia/Shanghai")}
 	loc, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newStorelessService(t, f), loc
-}
-
-func scheduleRuns(s *Service) []schedule.ScheduleRun {
-	sc := s.schedule().LoadSchedule(context.Background())
-	sc.Mu.Lock()
-	defer sc.Mu.Unlock()
-	return append([]schedule.ScheduleRun(nil), sc.Runs...)
+	return newSchedStorelessService(t, f), f, loc
 }
 
 func TestUntilInTheFutureStillRuns(t *testing.T) {
-	h, _ := untilService(t)
+	h, _, _ := untilService(t)
 	now := time.Now()
 	at := now.Add(-time.Minute)
 	end := now.Add(time.Hour).UTC()
 	setTasks(h, schedule.Task{ID: "p", Title: "巡检", Prompt: "w", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
 		At: at, Until: end, Enabled: true})
 
-	h.schedule().RunDue(context.Background(), now)
-	h.schedule().SchedState().Inflight.Wait()
+	h.ScheduleComponent().RunDue(context.Background(), now)
+	h.ScheduleComponent().SchedState().Inflight.Wait()
 
 	got, _ := taskByID(h, "p")
 	if !got.Enabled || !got.At.Equal(at.Add(30*time.Minute)) || !got.Until.Equal(end) {
@@ -56,19 +48,19 @@ func TestUntilInTheFutureStillRuns(t *testing.T) {
 }
 
 func TestUntilOnScheduleTools(t *testing.T) {
-	h, loc := untilService(t)
+	h, f, loc := untilService(t)
 	ctx := context.Background()
 	setTasks(h)
 	endText := "2099-06-01 12:00"
 	want := time.Date(2099, 6, 1, 12, 0, 0, 0, loc).UTC()
 	suffix := " Stops at " + endText + "."
 
-	attestScheduleOwner(t, h, "server", "s1")
-	out, err := h.schedule().ToolScheduleRoutine(ctx, "server", "s1", json.RawMessage(`{"title":"周报","prompt":"起草周报","time":"17:00","until":"`+endText+`","user_requested":true}`))
+	attestScheduleOwner(t, h, f, "server", "s1")
+	out, err := h.ScheduleComponent().ToolScheduleRoutine(ctx, "server", "s1", json.RawMessage(`{"title":"周报","prompt":"起草周报","time":"17:00","until":"`+endText+`","user_requested":true}`))
 	if err != nil || !strings.HasSuffix(out, suffix) || strings.Contains(strings.TrimSuffix(out, suffix), "Stops at") {
 		t.Fatalf("set: %q %v", out, err)
 	}
-	sc := h.schedule().LoadSchedule(ctx)
+	sc := h.ScheduleComponent().LoadSchedule(ctx)
 	sc.Mu.Lock()
 	rt := sc.Tasks[len(sc.Tasks)-1]
 	sc.Mu.Unlock()
@@ -76,7 +68,7 @@ func TestUntilOnScheduleTools(t *testing.T) {
 		t.Fatalf("routine until: %+v", rt)
 	}
 
-	out, err = h.schedule().ToolScheduleRoutine(ctx, "server", "s1", json.RawMessage(`{"id":"`+rt.ID+`","title":"周报二","user_requested":true}`))
+	out, err = h.ScheduleComponent().ToolScheduleRoutine(ctx, "server", "s1", json.RawMessage(`{"id":"`+rt.ID+`","title":"周报二","user_requested":true}`))
 	if err != nil || !strings.HasSuffix(out, suffix) {
 		t.Fatalf("omit keeps it, and the reply still says when it stops: %q %v", out, err)
 	}
@@ -84,7 +76,7 @@ func TestUntilOnScheduleTools(t *testing.T) {
 		t.Fatalf("omit: %+v", got)
 	}
 
-	out, err = h.schedule().ToolScheduleRoutine(ctx, "server", "s1", json.RawMessage(`{"id":"`+rt.ID+`","until":null,"user_requested":true}`))
+	out, err = h.ScheduleComponent().ToolScheduleRoutine(ctx, "server", "s1", json.RawMessage(`{"id":"`+rt.ID+`","until":null,"user_requested":true}`))
 	if err != nil || strings.Contains(out, "Stops at") {
 		t.Fatalf("null: %q %v", out, err)
 	}
@@ -92,25 +84,25 @@ func TestUntilOnScheduleTools(t *testing.T) {
 		t.Fatalf("null did not clear: %+v", got)
 	}
 
-	plain, err := h.schedule().ToolScheduleRoutine(ctx, "server", "s1", json.RawMessage(`{"title":"无截止","prompt":"看看","time":"09:00","user_requested":true}`))
+	plain, err := h.ScheduleComponent().ToolScheduleRoutine(ctx, "server", "s1", json.RawMessage(`{"title":"无截止","prompt":"看看","time":"09:00","user_requested":true}`))
 	if err != nil || strings.Contains(plain, "Stops at") {
 		t.Fatalf("unset reply changed: %q %v", plain, err)
 	}
 
-	n := len(h.schedule().TasksView(ctx, nil))
-	if _, err := h.schedule().ToolScheduleRoutine(ctx, "server", "s1", json.RawMessage(`{"title":"过期","prompt":"看看","time":"09:00","enabled":true,"until":"2000-01-01 00:00","user_requested":true}`)); err == nil || err.Error() != i18n.T(i18n.Default, "assistant-schedule.until_passed") {
+	n := len(h.ScheduleComponent().TasksView(ctx, nil))
+	if _, err := h.ScheduleComponent().ToolScheduleRoutine(ctx, "server", "s1", json.RawMessage(`{"title":"过期","prompt":"看看","time":"09:00","enabled":true,"until":"2000-01-01 00:00","user_requested":true}`)); err == nil || err.Error() != i18n.T(i18n.Default, "assistant-schedule.until_passed") {
 		t.Fatalf("past until: %v", err)
 	}
-	if len(h.schedule().TasksView(ctx, nil)) != n {
+	if len(h.ScheduleComponent().TasksView(ctx, nil)) != n {
 		t.Fatal("a past until was saved")
 	}
 
-	out, err = h.schedule().ToolScheduleFollowup(ctx, "server", "s1", json.RawMessage(`{"every":"30m","prompt":"看看部署","title":"部署巡检","until":"`+endText+`","user_requested":true}`))
+	out, err = h.ScheduleComponent().ToolScheduleFollowup(ctx, "server", "s1", json.RawMessage(`{"every":"30m","prompt":"看看部署","title":"部署巡检","until":"`+endText+`","user_requested":true}`))
 	if err != nil || !strings.HasSuffix(out, suffix) {
 		t.Fatalf("every: %q %v", out, err)
 	}
 	var patrol schedule.Task
-	for _, task := range h.schedule().TasksView(ctx, nil) {
+	for _, task := range h.ScheduleComponent().TasksView(ctx, nil) {
 		if task.Title == "部署巡检" {
 			patrol = task
 		}
@@ -119,12 +111,12 @@ func TestUntilOnScheduleTools(t *testing.T) {
 		t.Fatalf("follow-up until: %+v", patrol)
 	}
 
-	out, err = h.schedule().ToolScheduleFollowup(ctx, "server", "s1", json.RawMessage(`{"at":"2h","prompt":"提醒我喝水","title":"喝水","until":"`+endText+`"}`))
+	out, err = h.ScheduleComponent().ToolScheduleFollowup(ctx, "server", "s1", json.RawMessage(`{"at":"2h","prompt":"提醒我喝水","title":"喝水","until":"`+endText+`"}`))
 	if err != nil || strings.Contains(out, "Stops at") {
 		t.Fatalf("a one-off ignores until: %q %v", out, err)
 	}
 	var once schedule.Task
-	for _, task := range h.schedule().TasksView(ctx, nil) {
+	for _, task := range h.ScheduleComponent().TasksView(ctx, nil) {
 		if task.Title == "喝水" {
 			once = task
 		}
@@ -132,15 +124,15 @@ func TestUntilOnScheduleTools(t *testing.T) {
 	if once.Repeat != schedule.RepeatOnce || !once.Until.IsZero() {
 		t.Fatalf("one-off stored until: %+v", once)
 	}
-	if _, err := h.schedule().ToolScheduleFollowup(ctx, "server", "s1", json.RawMessage(`{"at":"2h","prompt":"另一个提醒","until":"tomorrow"}`)); err != nil {
+	if _, err := h.ScheduleComponent().ToolScheduleFollowup(ctx, "server", "s1", json.RawMessage(`{"at":"2h","prompt":"另一个提醒","until":"tomorrow"}`)); err != nil {
 		t.Fatalf("a bad until on a one-off is ignored: %v", err)
 	}
 
-	n = len(h.schedule().TasksView(ctx, nil))
-	if _, err := h.schedule().ToolScheduleFollowup(ctx, "server", "s1", json.RawMessage(`{"every":"30m","prompt":"过期的","until":"2000-01-01 00:00"}`)); err == nil || err.Error() != i18n.T(i18n.Default, "assistant-schedule.until_passed") {
+	n = len(h.ScheduleComponent().TasksView(ctx, nil))
+	if _, err := h.ScheduleComponent().ToolScheduleFollowup(ctx, "server", "s1", json.RawMessage(`{"every":"30m","prompt":"过期的","until":"2000-01-01 00:00"}`)); err == nil || err.Error() != i18n.T(i18n.Default, "assistant-schedule.until_passed") {
 		t.Fatalf("past every: %v", err)
 	}
-	if len(h.schedule().TasksView(ctx, nil)) != n {
+	if len(h.ScheduleComponent().TasksView(ctx, nil)) != n {
 		t.Fatal("a past until on a new interval was saved")
 	}
 
@@ -148,9 +140,9 @@ func TestUntilOnScheduleTools(t *testing.T) {
 	kept := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Second)
 	setTasks(h, schedule.Task{ID: "own", Title: "巡检", Prompt: "看看", Repeat: schedule.RepeatInterval, EveryMinutes: 30,
 		At: time.Now().Add(time.Hour), Enabled: true, Until: kept})
-	h.schedule().RecordRun(schedule.ScheduleRun{RefID: "own", SessionID: "run-1", Status: schedule.RunOK})
+	h.ScheduleComponent().RecordRun(schedule.ScheduleRun{RefID: "own", SessionID: "run-1", Status: schedule.RunOK})
 	own := func(args string) (string, error) {
-		return h.schedule().ToolScheduleFollowup(ctx, "server", "run-1", json.RawMessage(args))
+		return h.ScheduleComponent().ToolScheduleFollowup(ctx, "server", "run-1", json.RawMessage(args))
 	}
 	if out, err = own(`{"prompt":"看看","title":"巡检","at":"2h"}`); err != nil || !strings.Contains(out, "Stops at") {
 		t.Fatalf("omit on its own task: %q %v", out, err)
@@ -180,8 +172,8 @@ func TestUntilOnScheduleTools(t *testing.T) {
 	// A one-off this call turns into an interval takes until. One that stays a one-off does not.
 	setTasks(h, schedule.Task{ID: "fu", Title: "巡检", Prompt: "看看", Repeat: schedule.RepeatOnce, At: time.Now().Add(-time.Minute),
 		Enabled: false, LastRun: time.Now(), Until: kept})
-	h.schedule().RecordRun(schedule.ScheduleRun{RefID: "fu", SessionID: "run-2", Status: schedule.RunOK})
-	out, err = h.schedule().ToolScheduleFollowup(ctx, "server", "run-2", json.RawMessage(`{"at":"30m","prompt":"看看","title":"巡检","until":"`+endText+`"}`))
+	h.ScheduleComponent().RecordRun(schedule.ScheduleRun{RefID: "fu", SessionID: "run-2", Status: schedule.RunOK})
+	out, err = h.ScheduleComponent().ToolScheduleFollowup(ctx, "server", "run-2", json.RawMessage(`{"at":"30m","prompt":"看看","title":"巡检","until":"`+endText+`"}`))
 	if err != nil || !strings.HasSuffix(out, suffix) {
 		t.Fatalf("converted: %q %v", out, err)
 	}

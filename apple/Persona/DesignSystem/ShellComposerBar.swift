@@ -122,6 +122,9 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     /// everything on a page changes with the strip) and the whole bar, its menus included, was drawn again 30 times a
     /// switch (#5438, docs/apple/performance.md P7).
     @State private var plusFrame = WindowFrame()
+    /// Unobserved reference to the composer card's backing `UIView`, read on tap to anchor `PhoneEffortPanel`
+    /// above the card without triggering layout, safe-area, or first-responder disruptions.
+    @State private var cardAnchor = ComposerCardAnchor()
     /// The draft's bounded height at its unreserved width, a line's height, and the editor's committed height.
     @State private var textHeight: CGFloat = 0
     @State private var lineHeight: CGFloat = 0
@@ -346,6 +349,14 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
         .frame(height: page ? phonePageHeight : nil, alignment: .bottom)
         .frame(minHeight: phone && !expanded ? Theme.PhoneChats.restingHeight : nil)
         .modifier(ComposerSurface(glass: true, flat: flat, phoneCorner: phone ? phoneCorner : nil))
+        #if os(iOS)
+        .background {
+            ComposerCardAnchorProbe(anchor: cardAnchor)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .environment(\.composerCardAnchor, cardAnchor)
+        #endif
         .background {
             if page { Theme.pageBackground.ignoresSafeArea().padding(-Theme.Space.xxl) }
         }
@@ -472,7 +483,7 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
     @inline(never) private func composerBox() -> AnyView {
         // Each control is one view in both shapes and moves with the box; what only the card has fades in and out in place.
         let cardBottomInset = flat && !phone ? Theme.Space.xs : toolEdge
-        return AnyView(ComposerBoxLayout(open: expanded, spacing: Theme.Space.xs, rowGap: Theme.Space.xs + Theme.Space.s + Theme.Space.xs,
+        return AnyView(ComposerBoxLayout(open: expanded, spacing: Theme.Space.xs, rowGap: Theme.Space.xs,
                                          rowLeading: phone ? Theme.Space.flush : Theme.Space.s,
                                          rowTrailing: toolEdge, rowBottom: cardBottomInset,
                                          centerLine: phone && !expanded && !barOn) {
@@ -497,17 +508,20 @@ struct ShellComposerBar<Attach: View, Modes: View & Equatable, Top: View>: View 
                     .animation(phone || reduceMotion ? nil : Theme.Motion.state, value: offersEnlarge)
                     #endif
             }
-            plus
-                .opacity(page ? 0 : 1)
-                .allowsHitTesting(!page)
-                .disabled(page)
-                .accessibilityHidden(page)
             HStack(spacing: Theme.Space.xs) {
-                if (expanded || !onPhone), !page, showsModel, let modesTitle {
+                plus
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
+                    .opacity(page ? 0 : 1)
+                    .allowsHitTesting(!page)
+                    .disabled(page)
+                    .accessibilityHidden(page)
+                if expanded, !page, showsModel, let modesTitle {
                     ComposerModesSlot(title: modesTitle, disclosure: modesDisclosure, expanded: expanded, modes: modes)
                         .layoutPriority(0)
                 }
-                if phone && expanded { Spacer(minLength: Theme.Space.flush) }
+            }
+            HStack(spacing: Theme.Space.xs) {
                 // While the agent works, voice and stop share the line and dictation waits in the card's row.
                 // The one voice entry (#26755, #27743): a tap opens the dictation bar, a hold dictates while held.
                 if showsMic { mic }
@@ -1083,8 +1097,16 @@ private struct PhoneEffortPanel<Items: View & Equatable>: View {
     let menu: ComposerModesMenu<Items>
     let choice: PhoneEffortChoice
     @Binding var presented: Bool
+    var scrollsVertically = false
     @State private var preview: String?
+    @Environment(\.buiTheme) private var theme
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.islandColorScheme) private var islandColorScheme
+    @Environment(\.accessibilityReduceTransparency) private var solid
 
+    private var effectiveColorScheme: ColorScheme { islandColorScheme ?? colorScheme }
+    private var primaryInk: Color { ComposerModelLabel.resolvedPrimaryInk(for: effectiveColorScheme, theme: theme) }
+    private var secondaryInk: Color { ComposerModelLabel.resolvedSecondaryInk(for: effectiveColorScheme, theme: theme) }
     private var options: [SessionModes.Option] { choice.snapshot.options }
     private var index: Int { options.firstIndex { $0.id == (preview ?? choice.snapshot.selected) } ?? 0 }
     private var position: Binding<Double> {
@@ -1094,14 +1116,19 @@ private struct PhoneEffortPanel<Items: View & Equatable>: View {
         })
     }
 
-    var body: some View {
+    private var content: some View {
         let level = options[index]
         let selected = choice.snapshot.selected
-        VStack(alignment: .leading, spacing: Theme.Space.s) {
+        return VStack(alignment: .leading, spacing: Theme.Space.s) {
             moreTools(model: menu.items) {
                 HStack(spacing: Theme.Space.xs) {
-                    Text(menu.title.model).font(Theme.Font.bodyStrong).lineLimit(1)
-                    ThemedIcon(Theme.Icon.expand).font(Theme.Font.label).foregroundStyle(.secondary)
+                    Text(menu.title.model)
+                        .font(Theme.Font.bodyStrong)
+                        .foregroundStyle(primaryInk)
+                        .lineLimit(1)
+                    ThemedIcon(Theme.Icon.expand)
+                        .font(Theme.Font.label)
+                        .foregroundStyle(secondaryInk)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading).tapTargetHeight().contentShape(.rect)
             }
@@ -1111,9 +1138,9 @@ private struct PhoneEffortPanel<Items: View & Equatable>: View {
             .accessibilityIdentifier("composer-effort-menu")
             Divider()
             HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-                Text("Thinking Effort").font(Theme.Font.secondary).foregroundStyle(.secondary)
+                Text("Thinking Effort").font(Theme.Font.secondary).foregroundStyle(secondaryInk)
                 Spacer(minLength: Theme.Space.flush)
-                Text(level.title).font(Theme.Font.secondaryStrong).multilineTextAlignment(.trailing)
+                Text(level.title).font(Theme.Font.secondaryStrong).foregroundStyle(primaryInk).multilineTextAlignment(.trailing)
                     .accessibilityIdentifier("composer-effort-preview")
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -1126,7 +1153,9 @@ private struct PhoneEffortPanel<Items: View & Equatable>: View {
                 .accessibilityIdentifier("composer-effort-slider")
             HStack(spacing: Theme.Space.s) {
                 Button(role: .cancel) { presented = false } label: {
-                    Text("Cancel").font(Theme.Font.body)
+                    Text("Cancel")
+                        .font(Theme.Font.body)
+                        .foregroundStyle(primaryInk)
                         .frame(minWidth: Theme.Size.tapTarget).tapTargetHeight().contentShape(.rect)
                 }
                 .buttonStyle(.plain)
@@ -1152,8 +1181,490 @@ private struct PhoneEffortPanel<Items: View & Equatable>: View {
             .lineLimit(1)
         }
         .padding(.horizontal, Theme.Space.l).padding(.vertical, Theme.Space.m)
-        .frame(width: Theme.Size.box280)
-        .presentationCompactAdaptation(.popover)
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
+        Group {
+            if scrollsVertically {
+                ScrollView(.vertical) {
+                    content
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            } else {
+                content
+            }
+        }
+        .frame(maxWidth: Theme.Size.box280, alignment: .leading)
+        .clipShape(shape)
+        .background {
+            shape
+                .fill(Theme.Shell.composer)
+                .shadow(color: solid ? .clear : Theme.PhoneChats.editorShadow, radius: Theme.Space.l, y: Theme.Space.xs)
+        }
+        .overlay {
+            shape
+                .strokeBorder(Theme.Shell.composerStroke, lineWidth: Theme.Size.hairline)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Computes the non-modal floating frame for `PhoneEffortPanel` directly above the composer card's top edge,
+/// keeping controls reachable (and scrollable when height is constrained) without clipping outside safe areas.
+nonisolated enum PhoneEffortPopoverGeometry {
+    struct Placement: Equatable {
+        let frame: CGRect
+        let scrollsVertically: Bool
+    }
+
+    static func placement(
+        windowBounds: CGRect,
+        safeAreaInsets: UIEdgeInsets,
+        cardFrame: CGRect,
+        triggerFrame: CGRect,
+        preferredWidth: CGFloat,
+        fittedHeight: CGFloat,
+        minimumUsableHeight: CGFloat = Theme.Size.box120,
+        edgeMargin: CGFloat,
+        verticalGap: CGFloat
+    ) -> Placement {
+        let minX = windowBounds.minX + safeAreaInsets.left + edgeMargin
+        let maxRight = windowBounds.maxX - safeAreaInsets.right - edgeMargin
+        let maxWidth = max(0, maxRight - minX)
+        let width = min(preferredWidth, maxWidth)
+
+        let topLimit = windowBounds.minY + safeAreaInsets.top + edgeMargin
+        let windowBottomLimit = max(topLimit, windowBounds.maxY - safeAreaInsets.bottom - edgeMargin)
+        let anchorTop = cardFrame.height > 0 ? cardFrame.minY : triggerFrame.minY
+        let bottomLimit = anchorTop - verticalGap
+        let aboveSpace = max(0, bottomLimit - topLimit)
+        let usableFloor = min(fittedHeight, minimumUsableHeight)
+
+        let height: CGFloat
+        let y: CGFloat
+        if aboveSpace >= fittedHeight {
+            height = fittedHeight
+            y = bottomLimit - height
+        } else if aboveSpace >= usableFloor {
+            height = aboveSpace
+            y = topLimit
+        } else {
+            // Extreme tight-viewport fallback (e.g. compact landscape with tall draft): keep a usable scrollable card
+            // inside the safe vertical band instead of collapsing controls to 0 pt.
+            let windowSpace = max(0, windowBottomLimit - topLimit)
+            height = min(fittedHeight, windowSpace)
+            y = topLimit
+        }
+
+        let desiredX = cardFrame.width > 0 ? cardFrame.minX : triggerFrame.minX
+        let clampedX = min(max(desiredX, minX), max(minX, maxRight - width))
+        let frame = CGRect(
+            x: clampedX.rounded(.toNearestOrAwayFromZero),
+            y: y.rounded(.toNearestOrAwayFromZero),
+            width: width.rounded(.up),
+            height: height.rounded(.up)
+        )
+        return Placement(frame: frame, scrollsVertically: frame.height + 0.5 < fittedHeight)
+    }
+
+    static func panelFrame(
+        windowBounds: CGRect,
+        safeAreaInsets: UIEdgeInsets,
+        cardFrame: CGRect,
+        triggerFrame: CGRect,
+        preferredWidth: CGFloat,
+        fittedHeight: CGFloat,
+        edgeMargin: CGFloat,
+        verticalGap: CGFloat
+    ) -> CGRect {
+        placement(
+            windowBounds: windowBounds,
+            safeAreaInsets: safeAreaInsets,
+            cardFrame: cardFrame,
+            triggerFrame: triggerFrame,
+            preferredWidth: preferredWidth,
+            fittedHeight: fittedHeight,
+            edgeMargin: edgeMargin,
+            verticalGap: verticalGap
+        ).frame
+    }
+}
+
+/// Full-window non-modal backdrop hosting `PhoneEffortPanel` directly above the composer card without triggering
+/// UIKit modal transitions, safe-area recalculations, keyboard disruption, or source-view morphing.
+final class PhoneEffortOverlayContainer: UIView {
+    var onDismiss: (() -> Void)?
+    var onLayout: (() -> Void)?
+    var onWindowStyleChange: ((UIUserInterfaceStyle) -> Void)?
+    weak var panelView: UIView?
+    private weak var watchedWindow: UIWindow?
+    private var windowTraitWatch: UITraitChangeRegistration?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        accessibilityViewIsModal = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// Dismisses when a touch ends outside `panelView.frame`; ignores touches inside the panel.
+    @discardableResult
+    func dismissIfOutside(_ point: CGPoint) -> Bool {
+        if let panelView, panelView.frame.contains(point) { return false }
+        onDismiss?()
+        return true
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        super.touchesEnded(touches, with: event)
+        guard let touch = touches.first else { return }
+        dismissIfOutside(touch.location(in: self))
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard isUserInteractionEnabled, !isHidden, alpha > 0.01 else { return nil }
+        if let panelView, panelView.frame.contains(point) {
+            let local = convert(point, to: panelView)
+            return panelView.hitTest(local, with: event) ?? panelView
+        }
+        return self
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        let next = window
+        if next !== watchedWindow {
+            if let reg = windowTraitWatch, let prev = watchedWindow {
+                prev.unregisterForTraitChanges(reg)
+            }
+            watchedWindow = next
+            windowTraitWatch = next?.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak self] (win: UIWindow, _) in
+                self?.onWindowStyleChange?(win.traitCollection.userInterfaceStyle)
+            }
+        }
+        if let style = next?.traitCollection.userInterfaceStyle, style != .unspecified {
+            onWindowStyleChange?(style)
+        }
+    }
+
+    override func accessibilityPerformEscape() -> Bool {
+        onDismiss?()
+        return true
+    }
+}
+
+/// Presents `PhoneEffortPanel` inside `PhoneEffortOverlayContainer` anchored above `cardAnchor`.
+private struct PhoneEffortPopoverHost<Items: View & Equatable>: UIViewRepresentable {
+    @Binding var isPresented: Bool
+    let cardAnchor: ComposerCardAnchor?
+    let menu: ComposerModesMenu<Items>
+    let choice: PhoneEffortChoice
+
+    @MainActor final class Coordinator {
+        weak var triggerView: UIView?
+        weak var cardAnchor: ComposerCardAnchor?
+        private var overlay: PhoneEffortOverlayContainer?
+        private var panelHost: UIHostingController<AnyView>?
+        private weak var parentController: UIViewController?
+        private var lastMenu: ComposerModesMenu<Items>?
+        private var lastSnapshot: PhoneEffortChoice.Snapshot?
+        private var lastLook: IslandLook?
+        private var rootBuilder: ((ColorScheme, Bool) -> AnyView)?
+        private var appliedStyle: UIUserInterfaceStyle = .unspecified
+        private var appliedScrolls = false
+        private var naturalPanelHeight: CGFloat = 0
+        private var keyboardObserver: NSObjectProtocol?
+        private var isDismissing = false
+
+        func sync(
+            isPresented: Binding<Bool>,
+            menu: ComposerModesMenu<Items>,
+            choice: PhoneEffortChoice,
+            env: EnvironmentValues
+        ) {
+            if isPresented.wrappedValue {
+                presentOrUpdate(isPresented: isPresented, menu: menu, choice: choice, env: env)
+            } else {
+                dismiss(immediate: false)
+            }
+        }
+
+        private func presentOrUpdate(
+            isPresented: Binding<Bool>,
+            menu: ComposerModesMenu<Items>,
+            choice: PhoneEffortChoice,
+            env: EnvironmentValues
+        ) {
+            if isDismissing {
+                tearDownOverlay()
+            }
+            guard let anchorView = cardAnchor?.view ?? triggerView,
+                  let window = anchorView.window,
+                  let parent = Self.presentationParent(for: anchorView, in: window),
+                  let hostRootView = parent.view else { return }
+
+            let windowStyle = window.traitCollection.userInterfaceStyle
+            let resolvedScheme: ColorScheme = windowStyle == .unspecified
+                ? env.colorScheme
+                : (windowStyle == .dark ? .dark : .light)
+            let resolvedStyle: UIUserInterfaceStyle = resolvedScheme == .dark ? .dark : .light
+            let look = IslandLook(env, colorScheme: resolvedScheme)
+
+            let builder: (ColorScheme, Bool) -> AnyView = { [menu, choice, env] scheme, scrolls in
+                AnyView(
+                    PhoneEffortPanel(menu: menu, choice: choice, presented: isPresented, scrollsVertically: scrolls)
+                        .modifier(IslandEnvironment(env, colorScheme: scheme))
+                )
+            }
+            rootBuilder = builder
+
+            if let existingHost = panelHost, let existingOverlay = overlay {
+                let needsContentUpdate = lastMenu != menu || lastSnapshot != choice.snapshot || lastLook != look || appliedStyle != resolvedStyle
+                if needsContentUpdate {
+                    lastMenu = menu
+                    lastSnapshot = choice.snapshot
+                    lastLook = look
+                    appliedStyle = resolvedStyle
+                    appliedScrolls = false
+                    naturalPanelHeight = 0
+                    existingHost.overrideUserInterfaceStyle = resolvedStyle
+                    existingHost.view.overrideUserInterfaceStyle = resolvedStyle
+                    existingHost.rootView = builder(resolvedScheme, false)
+                }
+                existingOverlay.onDismiss = {
+                    if isPresented.wrappedValue { isPresented.wrappedValue = false }
+                }
+                repositionPanel()
+                return
+            }
+
+            let container = PhoneEffortOverlayContainer(frame: hostRootView.bounds)
+            let host = UIHostingController(rootView: builder(resolvedScheme, false))
+            host.safeAreaRegions = []
+            host.view.backgroundColor = .clear
+            host.overrideUserInterfaceStyle = resolvedStyle
+            host.view.overrideUserInterfaceStyle = resolvedStyle
+
+            parent.addChild(host)
+            hostRootView.addSubview(container)
+            container.addSubview(host.view)
+            host.didMove(toParent: parent)
+            parentController = parent
+
+            container.panelView = host.view
+            container.onDismiss = {
+                if isPresented.wrappedValue { isPresented.wrappedValue = false }
+            }
+            container.onLayout = { [weak self] in
+                self?.repositionPanel()
+            }
+            container.onWindowStyleChange = { [weak self] style in
+                self?.applyWindowStyle(style)
+            }
+
+            overlay = container
+            panelHost = host
+            lastMenu = menu
+            lastSnapshot = choice.snapshot
+            lastLook = look
+            appliedStyle = resolvedStyle
+            appliedScrolls = false
+            naturalPanelHeight = 0
+            isDismissing = false
+
+            repositionPanel()
+            container.layoutIfNeeded()
+            installKeyboardObserver()
+
+            if !UIAccessibility.isReduceMotionEnabled {
+                host.view.alpha = 0
+                host.view.transform = CGAffineTransform(translationX: 0, y: Theme.Space.xs).scaledBy(x: 0.96, y: 0.96)
+                UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
+                    host.view.alpha = 1
+                    host.view.transform = .identity
+                }
+            }
+        }
+
+        private func applyWindowStyle(_ style: UIUserInterfaceStyle) {
+            guard style != .unspecified, style != appliedStyle, let host = panelHost else { return }
+            appliedStyle = style
+            host.overrideUserInterfaceStyle = style
+            host.view.overrideUserInterfaceStyle = style
+            let scheme: ColorScheme = style == .dark ? .dark : .light
+            lastLook?.colorScheme = scheme
+            if let rootBuilder {
+                host.rootView = rootBuilder(scheme, appliedScrolls)
+            }
+        }
+
+        private func installKeyboardObserver() {
+            removeKeyboardObserver()
+            keyboardObserver = NotificationCenter.default.addObserver(
+                forName: UIResponder.keyboardWillChangeFrameNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    DispatchQueue.main.async { [weak self] in
+                        self?.repositionPanel()
+                    }
+                }
+            }
+        }
+
+        private func removeKeyboardObserver() {
+            if let observer = keyboardObserver {
+                NotificationCenter.default.removeObserver(observer)
+                keyboardObserver = nil
+            }
+        }
+
+        private func repositionPanel() {
+            guard !isDismissing, let host = panelHost, let container = overlay,
+                  let superview = container.superview, let window = container.window else { return }
+            let bounds = superview.bounds
+            if container.frame != bounds {
+                container.frame = bounds
+            }
+            let cardFrame: CGRect = if let cardView = cardAnchor?.view, cardView.window === window {
+                cardView.convert(cardView.bounds, to: container)
+            } else {
+                .zero
+            }
+            let triggerFrame: CGRect = if let triggerView, triggerView.window === window {
+                triggerView.convert(triggerView.bounds, to: container)
+            } else {
+                .zero
+            }
+            let safe = container.safeAreaInsets
+            let edgeMargin = Theme.Space.m
+            let verticalGap = Theme.Space.s
+            let maxWidth = max(0, bounds.width - safe.left - safe.right - edgeMargin * 2)
+            let targetWidth = min(Theme.Size.box280, maxWidth)
+            if naturalPanelHeight <= 0 || !appliedScrolls {
+                let fit = host.sizeThatFits(in: CGSize(width: targetWidth, height: .greatestFiniteMagnitude))
+                naturalPanelHeight = ceil(fit.height)
+            }
+            let placement = PhoneEffortPopoverGeometry.placement(
+                windowBounds: bounds,
+                safeAreaInsets: safe,
+                cardFrame: cardFrame,
+                triggerFrame: triggerFrame,
+                preferredWidth: Theme.Size.box280,
+                fittedHeight: naturalPanelHeight,
+                edgeMargin: edgeMargin,
+                verticalGap: verticalGap
+            )
+            if placement.scrollsVertically != appliedScrolls, let rootBuilder {
+                appliedScrolls = placement.scrollsVertically
+                let scheme: ColorScheme = appliedStyle == .dark ? .dark : .light
+                host.rootView = rootBuilder(scheme, appliedScrolls)
+            }
+            let nextFrame = placement.frame
+            let savedTransform = host.view.transform
+            if savedTransform != .identity {
+                host.view.transform = .identity
+            }
+            if host.view.frame != nextFrame {
+                host.view.frame = nextFrame
+            }
+            if savedTransform != .identity {
+                host.view.transform = savedTransform
+            }
+        }
+
+        func dismiss(immediate: Bool) {
+            removeKeyboardObserver()
+            guard let container = overlay, let host = panelHost else { return }
+            if immediate || UIAccessibility.isReduceMotionEnabled {
+                tearDownOverlay()
+                return
+            }
+            guard !isDismissing else { return }
+            isDismissing = true
+            container.isUserInteractionEnabled = false
+            UIView.animate(
+                withDuration: 0.14,
+                delay: 0,
+                options: [.curveEaseIn, .beginFromCurrentState]
+            ) {
+                host.view.alpha = 0
+                host.view.transform = CGAffineTransform(translationX: 0, y: Theme.Space.xs).scaledBy(x: 0.96, y: 0.96)
+            } completion: { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.overlay === container else { return }
+                    self.tearDownOverlay()
+                }
+            }
+        }
+
+        private func tearDownOverlay() {
+            removeKeyboardObserver()
+            isDismissing = false
+            if let host = panelHost {
+                host.willMove(toParent: nil)
+                host.view.removeFromSuperview()
+                host.removeFromParent()
+            }
+            overlay?.removeFromSuperview()
+            panelHost = nil
+            overlay = nil
+            parentController = nil
+            lastMenu = nil
+            lastSnapshot = nil
+            lastLook = nil
+            rootBuilder = nil
+            appliedStyle = .unspecified
+            appliedScrolls = false
+            naturalPanelHeight = 0
+        }
+
+        private static func presentationParent(for view: UIView?, in window: UIWindow) -> UIViewController? {
+            if var top = window.rootViewController {
+                while let next = top.presentedViewController, !next.isBeingDismissed {
+                    top = next
+                }
+                return top
+            }
+            var responder: UIResponder? = view
+            while let current = responder {
+                if let vc = current as? UIViewController { return vc }
+                responder = current.next
+            }
+            return nil
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        context.coordinator.triggerView = view
+        context.coordinator.cardAnchor = cardAnchor
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.triggerView = uiView
+        context.coordinator.cardAnchor = cardAnchor
+        context.coordinator.sync(isPresented: $isPresented, menu: menu, choice: choice, env: context.environment)
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.dismiss(immediate: true)
     }
 }
 #endif
@@ -1172,6 +1683,7 @@ private struct ComposerModesSlot<Modes: View & Equatable>: View {
     @Environment(\.composerNarrowColumn) private var narrowColumn
     @Environment(\.phoneChatComposer) private var phone
     @Environment(\.phoneEffortChoice) private var effort
+    @Environment(\.composerCardAnchor) private var cardAnchor
     @State private var presented = false
     #endif
 
@@ -1183,11 +1695,18 @@ private struct ComposerModesSlot<Modes: View & Equatable>: View {
             let compact = ComposerModelVariant(in: placement) == .compact
             let menu = ComposerModesMenu(title: title, disclosure: disclosure, items: modes(), compact: compact)
             if phone, !compact, let effort {
-                // Tap the name to preview a level. Holding it or opening the menu in the popover
+                // Tap the name to preview a level. Holding it or opening the menu in the panel
                 // gives the original, complete menu, including model selection and pending changes.
-                menu.previewEffort { presented = true }
-                    .popover(isPresented: $presented, arrowEdge: .bottom) {
-                        PhoneEffortPanel(menu: menu, choice: effort, presented: $presented)
+                MenuIsland(content: menu.previewEffort { presented.toggle() })
+                    .background {
+                        PhoneEffortPopoverHost(
+                            isPresented: $presented,
+                            cardAnchor: cardAnchor,
+                            menu: menu,
+                            choice: effort
+                        )
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                     }
                     .onChange(of: effort.snapshot) { presented = false }
                     .onDisappear { presented = false }
@@ -1225,20 +1744,8 @@ struct ComposerModesMenu<Items: View & Equatable>: View, Equatable {
     }
 
     #if os(iOS)
-    fileprivate func previewEffort(_ preview: @escaping () -> Void) -> some View {
-        Menu { items } label: {
-            ViewThatFits(in: .horizontal) {
-                ComposerModelLabel(title: title, disclosure: true, compact: false)
-                ComposerModelLabel(title: title, disclosure: false, compact: false)
-                ComposerModelLabel(title: title, disclosure: false, compact: true)
-            }
-            .frame(minWidth: Theme.Size.tapTarget, minHeight: Theme.Size.tapTarget)
-        } primaryAction: { preview() }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .accessibilityLabel("Model and thinking effort")
-        .accessibilityValue(title.spoken)
-        .accessibilityIdentifier("shell-composer-modes")
+    fileprivate func previewEffort(_ preview: @escaping () -> Void) -> ComposerEffortTrigger<Items> {
+        ComposerEffortTrigger(menu: self, preview: preview)
     }
     #endif
 
@@ -1254,6 +1761,36 @@ struct ComposerModesMenu<Items: View & Equatable>: View, Equatable {
         .accessibilityIdentifier("shell-composer-modes")
     }
 }
+
+#if os(iOS)
+/// Equatable wrapper around the phone effort trigger so `MenuIsland` isolates its long-press menu from live hub
+/// pushes (#29052) and passes explicit light/dark ink resolution (#45404).
+private struct ComposerEffortTrigger<Items: View & Equatable>: View, Equatable {
+    let menu: ComposerModesMenu<Items>
+    let preview: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.islandColorScheme) private var islandColorScheme
+
+    private var effectiveColorScheme: ColorScheme { islandColorScheme ?? colorScheme }
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.menu == b.menu
+    }
+
+    var body: some View {
+        Menu { menu.items } label: {
+            ComposerModelLabel(title: menu.title, disclosure: true, compact: false, resolvedScheme: effectiveColorScheme)
+                .scaledFrame(minWidth: Theme.Size.tapTarget, minHeight: Theme.Size.tapTarget)
+        } primaryAction: { preview() }
+        .id(effectiveColorScheme)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .accessibilityLabel("Model and thinking effort")
+        .accessibilityValue(menu.title.spoken)
+        .accessibilityIdentifier("shell-composer-modes")
+    }
+}
+#endif
 
 struct ComposerModelLabel: View {
     let title: SessionModes.ComposerTitle
@@ -1341,7 +1878,7 @@ struct ComposerModelLabel: View {
         }
         .animation(UltracodeMark.motion, value: title.mark)
         .lineLimit(1)
-        .padding(.leading, Theme.Space.s)
+        .padding(.leading, Theme.Space.xxs)
         .padding(.trailing, Theme.Space.xs)
         .scaledFrame(minHeight: Theme.Size.tapTarget)
         .contentShape(.capsule)
@@ -1575,10 +2112,17 @@ struct ComposerBoxLayout: Layout {
     private func arrange(_ proposal: ProposedViewSize, _ subviews: Subviews) -> (size: CGSize, frames: [CGRect]) {
         guard subviews.count == 3 else { return (.zero, []) }
         let field = subviews[0], leading = subviews[1], trailing = subviews[2]
-        let lead = leading.sizeThatFits(.unspecified)
         if open {
-            let width = proposal.width ?? rowLeading + lead.width + rowGap + trailing.sizeThatFits(.unspecified).width + rowTrailing
-            let trail = trailing.sizeThatFits(ProposedViewSize(width: max(0, width - rowLeading - lead.width - rowGap - rowTrailing), height: nil))
+            let trailNatural = trailing.sizeThatFits(.unspecified)
+            let width = proposal.width ?? rowLeading + leading.sizeThatFits(.unspecified).width + rowGap + trailNatural.width + rowTrailing
+            let maxRowWidth = max(0, width - rowLeading - rowTrailing)
+            // Trailing holds fixed-width actions (mic, send/stop, or send gate); bound leading to the remaining width
+            // so the model selector beside `+` shrinks/truncates before colliding with trailing controls.
+            let trail = trailNatural.width <= maxRowWidth
+                ? trailNatural
+                : trailing.sizeThatFits(ProposedViewSize(width: maxRowWidth, height: nil))
+            let leadBudget = max(0, width - rowLeading - trail.width - rowGap - rowTrailing)
+            let lead = leading.sizeThatFits(ProposedViewSize(width: leadBudget, height: nil))
             let row = max(lead.height, trail.height)
             #if DEBUG || PERF_SIGNPOST
             ChatBaseline.count("fieldFit")
@@ -1587,10 +2131,11 @@ struct ComposerBoxLayout: Layout {
             let middle = top.height + row / 2
             return (CGSize(width: width, height: top.height + row + rowBottom), [
                 CGRect(x: 0, y: 0, width: width, height: top.height),
-                CGRect(x: rowLeading, y: middle - lead.height / 2, width: lead.width, height: lead.height),
+                CGRect(x: rowLeading, y: middle - lead.height / 2, width: min(lead.width, leadBudget), height: lead.height),
                 CGRect(x: width - rowTrailing - trail.width, y: middle - trail.height / 2, width: trail.width, height: trail.height),
             ])
         }
+        let lead = leading.sizeThatFits(.unspecified)
         let trail = trailing.sizeThatFits(.unspecified)
         let sides = lead.width + spacing + spacing + trail.width
         let room = proposal.width.map { max(0, $0 - sides) }
@@ -1921,6 +2466,28 @@ struct ComposerLines: Encodable, Equatable {
 @MainActor final class WindowFrame {
     var rect: CGRect = .zero
 }
+
+/// Unobserved reference to the composer card's backing `UIView`, used to anchor `PhoneEffortPanel` cleanly above the
+/// card's top edge on tap without observing window geometry.
+@MainActor final class ComposerCardAnchor {
+    weak var view: UIView?
+}
+
+private struct ComposerCardAnchorProbe: UIViewRepresentable {
+    let anchor: ComposerCardAnchor
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        anchor.view = view
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if anchor.view !== uiView { anchor.view = uiView }
+    }
+}
 #endif
 
 #if os(iOS)
@@ -1936,4 +2503,7 @@ extension EnvironmentValues {
     /// A list over the composer that takes a hardware keyboard's ↑ ↓ Return, Tab and Escape (the @ list's
     /// `MentionMenuKeys`), set only while it is up: the field hands it those keys first, and Return Key Sends waits.
     @Entry var composerListKeys: ComposerListKeys? = nil
+    #if os(iOS)
+    @Entry var composerCardAnchor: ComposerCardAnchor? = nil
+    #endif
 }

@@ -21,6 +21,7 @@
 # bot sessions (30), passed-up cards (13) and Markdown exports (5),
 # approval policies (40 current + 40 unified), link and video frames (17 + 20 in both directions),
 # to-do writes (24 outcomes and 3 settlements), comments (14) and map tiles (9 descriptors and 11 coordinates),
+# display tiers (13 ladders, 14 receiver timelines and 29 policy timelines),
 # speaker alignment (23), agent highlights (4) and to-do push (8),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
@@ -69,6 +70,7 @@ args=("$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json" \
   "$OUT/due_decay_scroll.json" \
   "$WORK/tests/approval_screen_manifest.json" \
   "$OUT/todo_comments_map_manifest.json" \
+  "$WORK/tests/screen_tiers_manifest.json" \
   "$WORK/tests/alignment_highlights_push_manifest.json")
 "$OUT/c_abi_smoke" "${args[@]}"
 # Verify the positional contract with the compiled client too. Keep older argument slots intact.
@@ -103,8 +105,15 @@ expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:28}" "${args[@]:29}"
 expect_failure 1 'FAIL todo_comments_map/manifest' "${args[@]:0:27}" "${args[28]}" "${args[27]}" "${args[@]:29}"
 printf 'test-c-abi: ok missing argument 29 (exit 2), swapped arguments 28/29 (exit 1)\n'
 expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:29}" "${args[@]:30}"
-expect_failure 1 'FAIL alignment_highlights_push/manifest' "${args[@]:0:28}" "${args[29]}" "${args[28]}" "${args[@]:30}"
-printf 'test-c-abi: ok missing argument 30 (exit 2), swapped arguments 29/30 (exit 1)\n'
+expect_failure 1 'FAIL screen_tiers/manifest' "${args[@]:0:28}" "${args[29]}" "${args[28]}" "${args[@]:30}"
+# Same arity as the tier manifest. A count-only guard would accept these three unrelated keys.
+expect_failure 1 'FAIL screen_tiers/manifest' "${args[@]:0:29}" "${args[25]}" "${args[@]:30}"
+printf 'test-c-abi: ok missing argument 30 (exit 2), swapped arguments 29/30 and wrong three-key manifest (exit 1)\n'
+expect_failure 2 'usage: c_abi_smoke' "${args[@]:0:30}" "${args[@]:31}"
+expect_failure 1 'FAIL alignment_highlights_push/manifest' "${args[@]:0:29}" "${args[30]}" "${args[29]}" "${args[@]:31}"
+# Supply the previous three-key manifest in both positions to isolate the new key check.
+expect_failure 1 'FAIL alignment_highlights_push/manifest: wrong suite set' "${args[@]:0:30}" "${args[29]}" "${args[@]:31}"
+printf 'test-c-abi: ok missing argument 31 (exit 2), swapped arguments 30/31 (exit 1), wrong three-key manifest (exit 1)\n'
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()
@@ -118,7 +127,7 @@ extra=sorted(actual-set(required))
 if not required or missing or extra:
     raise SystemExit(f"test-c-abi: FAIL missing or non-function dynamic C exports: {missing}; unexpected: {extra}")
 # Detect a declaration and its definition disappearing together, too.
-expected = 75 + 3  # Existing C API plus speaker alignment, agent highlights and to-do push.
+expected = 78 + 3  # Existing C API plus speaker alignment, agent highlights and to-do push.
 if len(actual) != expected:
     raise SystemExit(f"test-c-abi: FAIL expected {expected} dynamic C exports, got {len(actual)}")
 print("test-c-abi: ok independently compiled C client and",len(actual),"required dynamic exports")' \

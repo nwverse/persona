@@ -2472,4 +2472,233 @@ struct ChatTimelineU7Tests {
         #expect(!timeline.cardSurvivesFeedClearFence(delayedReplay.u7Card))
     }
 
+    @Test func unanchoredFeedSettledDoesNotSettleU7BeforeAuthoritativeTranscriptLands() {
+        // Offline / degraded fallback (`anchored == false, historyNotFound == false`) must keep U7 unsettled so
+        // missing-anchor historical cards do not latch into `settledFallbackIDs` before an authoritative tail lands.
+        #expect(!ChatView.u7IsSettled(
+            assistant: true, viewingBranchHistory: false, anchored: false, historyNotFound: false,
+            working: false, rebuilding: false, reloadingHistory: false
+        ))
+        // Confirmed 404 (`historyNotFound == true`) or anchored transcript may settle when idle.
+        #expect(ChatView.u7IsSettled(
+            assistant: true, viewingBranchHistory: false, anchored: false, historyNotFound: true,
+            working: false, rebuilding: false, reloadingHistory: false
+        ))
+        #expect(ChatView.u7IsSettled(
+            assistant: true, viewingBranchHistory: false, anchored: true, historyNotFound: false,
+            working: false, rebuilding: false, reloadingHistory: false
+        ))
+        // Active work, rebuild, reload, or non-assistant styles stay unsettled; branch history stays settled.
+        #expect(!ChatView.u7IsSettled(
+            assistant: true, viewingBranchHistory: false, anchored: true, historyNotFound: false,
+            working: true, rebuilding: false, reloadingHistory: false
+        ))
+        #expect(!ChatView.u7IsSettled(
+            assistant: true, viewingBranchHistory: false, anchored: true, historyNotFound: false,
+            working: false, rebuilding: true, reloadingHistory: false
+        ))
+        #expect(!ChatView.u7IsSettled(
+            assistant: false, viewingBranchHistory: false, anchored: true, historyNotFound: false,
+            working: false, rebuilding: false, reloadingHistory: false
+        ))
+        #expect(ChatView.u7IsSettled(
+            assistant: true, viewingBranchHistory: true, anchored: false, historyNotFound: false,
+            working: true, rebuilding: true, reloadingHistory: true
+        ))
+    }
+
+    @Test func preWindowDispatchedCardsStayHeldAcrossPhoneProcessAndStandardTimelinesUntilOlderHistoryLoads() throws {
+        let conversation = "u7-path-a-prewindow-\(UUID().uuidString)"
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let planBody: (String, String) -> JSONValue = { todoID, title in
+            .object([
+                "todos": .array([
+                    .object(["id": .string(todoID), "title": .string(title)])
+                ])
+            ])
+        }
+
+        // Four earlier dispatched cards anchored in active segment (clearFloorSeq = 2056) before the tail window,
+        // plus one in-window card at seq 2739 and a newer user message at seq 2824.
+        let c1 = card("plan-1", conversation: conversation, at: t0.addingTimeInterval(-40_000), kind: .plan,
+                      after: "u2321#0", turnID: "t-2321", causalSeq: 2321, causalEpoch: 2,
+                      body: planBody("todo-1", "Build and install Persona"))
+        let c2 = card("plan-2", conversation: conversation, at: t0.addingTimeInterval(-3_600), kind: .plan,
+                      after: "u2609#0", turnID: "t-2609", causalSeq: 2609, causalEpoch: 2,
+                      body: planBody("todo-2", "Fix message action icon size"))
+        let c3 = card("plan-3", conversation: conversation, at: t0.addingTimeInterval(-3_300), kind: .plan,
+                      after: "u2615#0", turnID: "t-2615", causalSeq: 2615, causalEpoch: 2,
+                      body: planBody("todo-3", "Fix inline selection text"))
+        let c4 = card("plan-4", conversation: conversation, at: t0.addingTimeInterval(-2_600), kind: .plan,
+                      after: "u2656#0", turnID: "t-2656", causalSeq: 2656, causalEpoch: 2,
+                      body: planBody("todo-4", "Fix Duo right rail"))
+        let c5 = card("plan-5", conversation: conversation, at: t0.addingTimeInterval(30), kind: .plan,
+                      after: "u2739#0", turnID: "t-2739", causalSeq: 2739, causalEpoch: 2,
+                      body: planBody("todo-5", "In-window dispatch"))
+        let feed = [c1, c2, c3, c4, c5]
+
+        let u2739 = item("u2739#0", seq: 2739, role: "user", text: "In-window prompt", at: t0, causalSeq: 2739, turnID: "t-2739")
+        let a2740 = item("a2740#0", seq: 2740, role: "assistant", text: "Dispatched.", at: t0.addingTimeInterval(40), causalSeq: 2740, turnID: "t-2739")
+        let u2824 = item("u2824#0", seq: 2824, role: "user", text: "Align left and hide model", at: t0.addingTimeInterval(1_800), causalSeq: 2824, turnID: "t-2824")
+        let tailItems = [u2739, a2740, u2824]
+        let clearFloor = U7.clearFloorInclusive(2056)
+
+        func project(items: [Item], hasMore: Bool, settled: Bool, phoneProcess: Bool, timeline: U7.LiveTimeline) -> [ChatLine] {
+            let blocks = ChatStore.rebuild(items, settled: nil).blocks
+            var builder = ChatLines(openWork: [], foldSupervision: true, main: true)
+            builder.phoneProcess = phoneProcess
+            let lines = builder.build(blocks, live: nil)
+            let window = ChatLines.feedWindow(
+                assistant: true, viewingBranchHistory: false, loadedOnce: true,
+                hasMore: hasMore, reloadingHistory: false, items: items, anchored: true, settledUnanchored: false
+            )
+            let drawn = ChatLines.drawnFeed(feed)
+            let context = ChatLines.U7Context(
+                items: items, timeline: timeline, settled: settled, error: false, hasMore: hasMore,
+                clearFloor: clearFloor, beforeClear: false, liveCardIDs: [], stateFeed: feed
+            )
+            return builder.assistantTimeline(
+                lines, feed: drawn, earliest: window.earliest, compactBackgroundSources: false,
+                evidence: builder.feedEvidence([]), streaming: !settled, u7: context
+            )
+        }
+
+        // Check both standard layout and iPhone Duo Chats-first (`phoneProcess == true`), while active AND settled.
+        for phoneProcess in [false, true] {
+            let timeline = U7.LiveTimeline(conversation: "\(conversation)-\(phoneProcess)")
+            timeline.recordClearFloorSeq(2056)
+
+            for settled in [false, true] {
+                let tailLines = project(items: tailItems, hasMore: true, settled: settled, phoneProcess: phoneProcess, timeline: timeline)
+                let ids = tailLines.map(\.id)
+                #expect(ids.contains("feed-plan-5"), "in-window dispatch card must still appear at its turn")
+                for preID in ["feed-plan-1", "feed-plan-2", "feed-plan-3", "feed-plan-4"] {
+                    #expect(!ids.contains(preID), "pre-window card \(preID) must stay held while hasMore == true (phoneProcess=\(phoneProcess), settled=\(settled))")
+                }
+                let idxU2824 = try #require(ids.firstIndex(of: "u2824#0"))
+                let idxC5 = try #require(ids.firstIndex(of: "feed-plan-5"))
+                #expect(idxC5 < idxU2824, "in-window card stays ahead of the latest user message")
+            }
+
+            // Once older history loads (`hasMore == false`), all 4 older cards resolve at their original turns ahead of u2824.
+            let olderItems = [
+                item("u2321#0", seq: 2321, role: "user", text: "Install", at: t0.addingTimeInterval(-40_100), causalSeq: 2321, turnID: "t-2321"),
+                item("u2609#0", seq: 2609, role: "user", text: "Logo size", at: t0.addingTimeInterval(-3_700), causalSeq: 2609, turnID: "t-2609"),
+                item("u2615#0", seq: 2615, role: "user", text: "Selection", at: t0.addingTimeInterval(-3_400), causalSeq: 2615, turnID: "t-2615"),
+                item("u2656#0", seq: 2656, role: "user", text: "Right rail", at: t0.addingTimeInterval(-2_700), causalSeq: 2656, turnID: "t-2656"),
+            ]
+            let fullLines = project(items: olderItems + tailItems, hasMore: false, settled: true, phoneProcess: phoneProcess, timeline: timeline)
+            let fullIDs = fullLines.map(\.id)
+            let idxU2824 = try #require(fullIDs.firstIndex(of: "u2824#0"))
+            for (anchorID, cardID) in [
+                ("u2321#0", "feed-plan-1"),
+                ("u2609#0", "feed-plan-2"),
+                ("u2615#0", "feed-plan-3"),
+                ("u2656#0", "feed-plan-4"),
+                ("u2739#0", "feed-plan-5"),
+            ] {
+                let aIdx = try #require(fullIDs.firstIndex(of: anchorID))
+                let cIdx = try #require(fullIDs.firstIndex(of: cardID))
+                #expect(aIdx < cIdx && cIdx < idxU2824, "\(cardID) must resolve after \(anchorID) and before latest user message")
+            }
+        }
+    }
+
+    @Test func noticeRoundDispatchedCardsNeverSinkBelowLaterSupervisionReplyInPhoneProcessOrStandardTimeline() throws {
+        let conversation = "u7-notice-round-supervision-\(UUID().uuidString)"
+        let t1157 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t1212 = t1157.addingTimeInterval(15 * 60)
+        let t1336 = t1157.addingTimeInterval(99 * 60)
+
+        let planBody: (String, String) -> JSONValue = { todoID, title in
+            .object([
+                "todos": .array([
+                    .object(["id": .string(todoID), "title": .string(title)])
+                ])
+            ])
+        }
+
+        // Reproduce the 13:41 supervision-reply window:
+        // - earlier completed anchored card (yesterday),
+        // - 11:57 ask_user/notice-round card in BOTH variants (anchored to notice item AND unanchored chronological),
+        // - 12:12 active anchored card,
+        // - 13:36 supervision wake reply with tool work ("Work steps >") in the tail window.
+        let oldDone = card("plan-done", conversation: conversation, at: t1157.addingTimeInterval(-60_000), kind: .plan,
+                           after: "u2321#0", turnID: "t-2321", causalSeq: 2321, causalEpoch: 2,
+                           body: planBody("todo-done", "Build and install Persona Duo on iPhone"))
+        let noticeAnchored = card("plan-notice-anchored", conversation: conversation, at: t1157.addingTimeInterval(10), kind: .plan,
+                                  after: "n2830#0", turnID: "t-2830", causalSeq: 2830, causalEpoch: 2,
+                                  body: planBody("todo-notice-a", "Fix model button alignment (anchored)"))
+        let noticeUnanchored = card("plan-notice-unanchored", conversation: conversation, at: t1157.addingTimeInterval(20), kind: .plan,
+                                    after: nil, turnID: nil, causalSeq: 2831, causalEpoch: 2,
+                                    body: planBody("todo-notice-u", "Fix model button alignment (unanchored)"))
+        let active1212 = card("plan-1212", conversation: conversation, at: t1212.addingTimeInterval(10), kind: .plan,
+                              after: "u2860#0", turnID: "t-2860", causalSeq: 2860, causalEpoch: 2,
+                              body: planBody("todo-1212", "Fix historical Agent card drift"))
+        let feed = [oldDone, noticeAnchored, noticeUnanchored, active1212]
+
+        // 13:36 wake/supervision exchange (wake trigger + tool call + assistant summary reply).
+        var wake1336 = item("w2950#0", seq: 2950, role: "user", text: "Subagent report", at: t1336, causalSeq: 2950, turnID: "t-2950")
+        wake1336.wake = true
+        let toolUse1336 = Item(id: "t2951#0", seq: 2951, ts: t1336.addingTimeInterval(2), role: "assistant", kind: .toolUse,
+                               text: nil, toolUseID: "call-1", toolName: "read_file", toolInput: "{}", isError: nil, image: nil)
+        let toolRes1336 = Item(id: "r2952#0", seq: 2952, ts: t1336.addingTimeInterval(3), role: "user", kind: .toolResult,
+                               text: "ok", toolUseID: "call-1", toolName: nil, toolInput: nil, isError: false, image: nil)
+        let reply1336 = item("a2953#0", seq: 2953, role: "assistant", text: "Path A root cause verified.", at: t1336.addingTimeInterval(10), causalSeq: 2953, turnID: "t-2950")
+        let tailItems = [wake1336, toolUse1336, toolRes1336, reply1336]
+        let clearFloor = U7.clearFloorInclusive(2056)
+
+        func project(items: [Item], hasMore: Bool, phoneProcess: Bool, timeline: U7.LiveTimeline) -> [ChatLine] {
+            let blocks = ChatStore.rebuild(items, settled: nil).blocks
+            var builder = ChatLines(openWork: [], foldSupervision: true, main: true)
+            builder.phoneProcess = phoneProcess
+            let lines = builder.build(blocks, live: nil)
+            let window = ChatLines.feedWindow(
+                assistant: true, viewingBranchHistory: false, loadedOnce: true,
+                hasMore: hasMore, reloadingHistory: false, items: items, anchored: true, settledUnanchored: false
+            )
+            let drawn = ChatLines.drawnFeed(feed)
+            let context = ChatLines.U7Context(
+                items: items, timeline: timeline, settled: true, error: false, hasMore: hasMore,
+                clearFloor: clearFloor, beforeClear: false, liveCardIDs: [], stateFeed: feed
+            )
+            return builder.assistantTimeline(
+                lines, feed: drawn, earliest: window.earliest, compactBackgroundSources: false,
+                evidence: builder.feedEvidence([]), streaming: false, u7: context
+            )
+        }
+
+        for phoneProcess in [false, true] {
+            let timeline = U7.LiveTimeline(conversation: "\(conversation)-\(phoneProcess)")
+            timeline.recordClearFloorSeq(2056)
+
+            // 1. Tail window (`hasMore == true`, earliest = 13:36): all 4 earlier cards (including BOTH anchored and
+            //    unanchored 11:57 notice-round cards and the 12:12 active card) stay clipped/held, NEVER below 13:36.
+            let tailLines = project(items: tailItems, hasMore: true, phoneProcess: phoneProcess, timeline: timeline)
+            let tailIDs = tailLines.map(\.id)
+            for preID in ["feed-plan-done", "feed-plan-notice-anchored", "feed-plan-notice-unanchored", "feed-plan-1212"] {
+                #expect(!tailIDs.contains(preID), "\(preID) must not appear below the 13:36 supervision reply while hasMore == true (phoneProcess=\(phoneProcess))")
+            }
+
+            // 2. Full history (`hasMore == false`): earlier turns load alongside the 13:36 wake reply. Both the
+            //    anchored and unanchored 11:57 notice-round cards (and 12:12 active card) stay ABOVE the 13:36 reply.
+            var notice1157 = item("n2830#0", seq: 2830, role: "user", text: "Answered ask_user", at: t1157, causalSeq: 2830, turnID: "t-2830")
+            notice1157.wake = true
+            let olderItems = [
+                item("u2321#0", seq: 2321, role: "user", text: "Install", at: t1157.addingTimeInterval(-60_100), causalSeq: 2321, turnID: "t-2321"),
+                notice1157,
+                item("a2832#0", seq: 2832, role: "assistant", text: "Dispatched alignment fix.", at: t1157.addingTimeInterval(30), causalSeq: 2832, turnID: "t-2830"),
+                item("u2860#0", seq: 2860, role: "user", text: "Fix card drift", at: t1212, causalSeq: 2860, turnID: "t-2860"),
+            ]
+            let fullLines = project(items: olderItems + tailItems, hasMore: false, phoneProcess: phoneProcess, timeline: timeline)
+            let fullIDs = fullLines.map(\.id)
+            let reply1336Idx = try #require(fullIDs.firstIndex(of: "a2953#0"))
+            for cardID in ["feed-plan-done", "feed-plan-notice-anchored", "feed-plan-notice-unanchored", "feed-plan-1212"] {
+                let cardIdx = try #require(fullIDs.firstIndex(of: cardID))
+                #expect(cardIdx < reply1336Idx, "\(cardID) must render ahead of the 13:36 supervision reply (phoneProcess=\(phoneProcess))")
+            }
+        }
+    }
+
 }

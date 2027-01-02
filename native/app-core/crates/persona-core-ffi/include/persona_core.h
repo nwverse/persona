@@ -187,6 +187,13 @@ PersonaCoreBytes persona_core_project_approval_policy(const uint8_t *input, size
 PersonaCoreBytes persona_core_project_screen_link(const uint8_t *input, size_t length);
 // Video (4 MiB): unknown messages keep their body_hex in both directions.
 PersonaCoreBytes persona_core_project_screen_video(const uint8_t *input, size_t length);
+// Offline display projections (512 KiB per JSON request). Free every result with persona_core_bytes_free.
+// {points, pixels, maxSize, bias, capKbps, maxFps, codec?} -> tiers in best-first order.
+PersonaCoreBytes persona_core_project_screen_tier_ladder(const uint8_t *input, size_t length);
+// {steps} (microseconds) -> a snapshot for every take, including null measurements.
+PersonaCoreBytes persona_core_project_screen_tier_signals(const uint8_t *input, size_t length);
+// {init, steps} (seconds) -> {start, changes}; one change or null per non-helper step.
+PersonaCoreBytes persona_core_project_screen_tier_policy(const uint8_t *input, size_t length);
 // Offline {operation, input} replays, at most 512 KiB each. Empty bytes indicate failure.
 // outcome | settle: claimed reply or ordered notifications. JSON null for a plain relay without an op ID.
 PersonaCoreBytes persona_core_project_todo_writes(const uint8_t *input, size_t length);

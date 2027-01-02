@@ -470,10 +470,106 @@ struct TaskWorkspaceBoardTests {
         let store = try #require(session.workspaceStore)
         await store.send(.refresh)
         let board = try #require(store.board.value)
+        let revisionBeforeHydrate = session.workspaceTaskRevision
         await session.hydrateWorkspaceTasksIfNeeded(for: board, manager: TaskManagerID("assistant"))
 
+        #expect(session.workspaceTaskRevision > revisionBeforeHydrate)
         #expect(session.workspaceTaskSummaries[TaskID("task_1")]?.title == TaskTitle("Ship direction board UI"))
         #expect(session.workspaceTaskSummaries[TaskID("task_2")]?.title == TaskTitle("Verify dark mode contrast"))
+    }
+
+    @Test func coreListRevisionAdvancesAfterInPlaceRefreshWithoutRevisionHeader() async throws {
+        let mock = MockHTTP()
+        await mock.on("GET", "/api/v1/managers", json: Self.mixedRosterJSON)
+        await mock.on("GET", "/api/v1/modules/personal-todos/items", json: #"{"items":[]}"#)
+        await mock.on("GET", "/api/v1/modules/task-workspace/board", json: Self.boardJSON)
+
+        // Same IDs, order and counts; only an in-place title/phase change, and no X-Persona-Tasks-Revision.
+        let updatedCoreList = Self.coreListJSON
+            .replacingOccurrences(of: "Ship direction board UI", with: "Ship direction board UI v2")
+            .replacingOccurrences(of: "\"phase\": \"needs_you\"", with: "\"phase\": \"working\"")
+        let responses = CoreListResponses(first: Self.coreListJSON, second: updatedCoreList)
+        await mock.on("GET", "/api/v1/tasks") { req in
+            let items = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            if items.contains(URLQueryItem(name: "limit", value: "200")) {
+                return (200, ["Content-Type": "application/json"], Data(Self.coreListJSON.utf8))
+            }
+            let body = responses.current()
+            return (200, ["Content-Type": "application/json"], Data(body.utf8))
+        }
+
+        let session = TasksKernelSession(kept: .forTests())
+        session.configure(.init(makeTransport: { _ in mock.makeTransport() }, toast: { _ in }))
+        let scope = TasksKernelScopeKey(
+            group: "",
+            hubURL: "https://hub.example",
+            tokenFingerprint: "tok-1",
+            scope: .manager(TaskManagerID("assistant"))
+        )
+        await session.activate(
+            scopeKey: scope,
+            helloFeatures: ["tasks_contracts_v1", "tasks_write_routes_v1", "modules", "module.task-workspace"]
+        )
+
+        let core = try #require(session.coreStore)
+        #expect(core.list.value?.rows.first?.title == TaskTitle("Ship direction board UI"))
+
+        await Task.yield()
+        await Task.yield()
+        let revisionBeforeRefresh = session.coreListRevision
+        await core.send(.refresh)
+        await Task.yield()
+        await Task.yield()
+
+        #expect(session.coreListRevision > revisionBeforeRefresh)
+        #expect(core.list.value?.rows.first?.title == TaskTitle("Ship direction board UI v2"))
+        #expect(core.list.value?.rows.first?.phase == .working)
+    }
+
+    @Test func unassignedDirectionDoesNotUseTheOverviewBranch() {
+        #expect(TaskWorkspaceBoardView.shouldShowOverview(for: nil))
+        #expect(TaskWorkspaceBoardView.shouldShowOverview(for: ConversationID("")) == false)
+        #expect(TaskWorkspaceBoardView.shouldShowOverview(for: ConversationID("dir_1")) == false)
+    }
+
+    @Test func overviewStoreLoadsItemsAndSilentlyHidesOnLegacyHub() async throws {
+        let mock = MockHTTP()
+        await mock.on("GET", "/api/v1/modules/task-workspace/okr/overview", json: #"""
+        {"items":[
+          {"direction_id":"dir_refactor","direction_name":"Refactor","objective":"Safe changes",
+           "key_results":[{"id":"kr_1","title":"Green tests","scale":"100%","status":"met"}],
+           "legacy_changed":true},
+          {"direction_id":"dir_japanese","direction_name":"Japanese","objective":"Daily practice",
+           "key_results":[],"legacy_changed":false}
+        ]}
+        """#)
+        let client = TaskWorkspaceClient(
+            transport: mock.makeTransport(),
+            manager: TaskManagerID("assistant")
+        )
+        let store = DirectionOKROverviewStore()
+        store.setScope(
+            DirectionOKROverviewScope(accountID: "acct", manager: TaskManagerID("assistant")),
+            client: client
+        )
+
+        await store.load()
+        #expect(store.items?.map(\.directionID) == ["dir_refactor", "dir_japanese"])
+        #expect(store.items?.first?.keyResults.first?.status == .met)
+        #expect(store.isUnavailable == false)
+
+        let requests = await mock.requests
+        #expect(requests.map(\.url.path) == ["/api/v1/modules/task-workspace/okr/overview"])
+
+        await mock.on("GET", "/api/v1/modules/task-workspace/okr/overview", status: 503, json: #"{"code":"unavailable"}"#)
+        let unavailableStore = DirectionOKROverviewStore()
+        unavailableStore.setScope(
+            DirectionOKROverviewScope(accountID: "acct", manager: TaskManagerID("assistant")),
+            client: client
+        )
+        await unavailableStore.load()
+        #expect(unavailableStore.isUnavailable)
+        #expect(unavailableStore.items == nil)
     }
 
     private final class MutableBoardState: @unchecked Sendable {
@@ -488,6 +584,25 @@ struct TaskWorkspaceBoardTests {
 
         func set(_ next: String) {
             lock.withLock { value = next }
+        }
+    }
+
+    private final class CoreListResponses: @unchecked Sendable {
+        private let lock = NSLock()
+        private var calls = 0
+        private let first: String
+        private let second: String
+
+        init(first: String, second: String) {
+            self.first = first
+            self.second = second
+        }
+
+        func current() -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            calls += 1
+            return calls == 1 ? first : second
         }
     }
 }
