@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -156,85 +157,164 @@ func dialSessionBus(ctx context.Context) (*dbus.Conn, error) {
 // dialTimeout bounds establishing, authenticating and greeting a persistent portal session-bus connection.
 var dialTimeout = requestTimeout
 
-func parseUnixBusAddress(address string) (string, string, error) {
-	for _, candidate := range strings.Split(address, ";") {
-		transport, params, ok := strings.Cut(candidate, ":")
-		if !ok || transport != "unix" {
+type dbusBusAddress struct {
+	network string
+	address string
+}
+
+func parseDBusBusAddress(entry string) (dbusBusAddress, error) {
+	transport, params, ok := strings.Cut(entry, ":")
+	if !ok {
+		return dbusBusAddress{}, errors.New("dbus address has no transport")
+	}
+	values := map[string]string{}
+	for _, pair := range strings.Split(params, ",") {
+		key, value, ok := strings.Cut(pair, "=")
+		if !ok {
 			continue
 		}
-		values := map[string]string{}
-		for _, pair := range strings.Split(params, ",") {
-			key, value, ok := strings.Cut(pair, "=")
-			if !ok {
-				continue
-			}
-			decoded, err := url.PathUnescape(value)
-			if err != nil {
-				decoded = value
-			}
-			values[key] = decoded
+		decoded, err := url.PathUnescape(value)
+		if err != nil {
+			return dbusBusAddress{}, fmt.Errorf("invalid dbus address value for %s: %w", key, err)
 		}
-		if path := values["path"]; path != "" {
-			return "unix", path, nil
-		}
-		if abstract := values["abstract"]; abstract != "" {
-			return "unix", "@" + abstract, nil
-		}
+		values[key] = decoded
 	}
-	return "", "", errors.New("unsupported dbus session bus address")
+	switch transport {
+	case "unix":
+		path, abstract := values["path"], values["abstract"]
+		if path != "" && abstract != "" {
+			return dbusBusAddress{}, errors.New("dbus unix address sets both path and abstract")
+		}
+		if path != "" {
+			return dbusBusAddress{network: "unix", address: path}, nil
+		}
+		if abstract != "" {
+			return dbusBusAddress{network: "unix", address: "@" + abstract}, nil
+		}
+		return dbusBusAddress{}, errors.New("dbus unix address has neither path nor abstract")
+	case "tcp":
+		host, port, family := values["host"], values["port"], values["family"]
+		if host == "" || port == "" {
+			return dbusBusAddress{}, errors.New("dbus tcp address must set host and port")
+		}
+		network := "tcp"
+		switch family {
+		case "":
+		case "ipv4":
+			network = "tcp4"
+		case "ipv6":
+			network = "tcp6"
+		default:
+			return dbusBusAddress{}, errors.New("dbus tcp family must be ipv4 or ipv6")
+		}
+		return dbusBusAddress{network: network, address: net.JoinHostPort(host, port)}, nil
+	default:
+		return dbusBusAddress{}, fmt.Errorf("unsupported dbus bus transport %q", transport)
+	}
+}
+
+func parseDBusBusAddresses(raw string) ([]dbusBusAddress, error) {
+	var candidates []dbusBusAddress
+	var lastErr error
+	for _, entry := range strings.Split(raw, ";") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		candidate, err := parseDBusBusAddress(entry)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		candidates = append(candidates, candidate)
+	}
+	if len(candidates) == 0 {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errors.New("empty dbus session bus address")
+	}
+	return candidates, nil
+}
+
+func sessionBusAddresses() ([]dbusBusAddress, error) {
+	raw := strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS"))
+	if raw != "" {
+		return parseDBusBusAddresses(raw)
+	}
+	runtimeDir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR"))
+	if runtimeDir == "" {
+		return nil, errUnavailable
+	}
+	return []dbusBusAddress{{network: "unix", address: filepath.Join(runtimeDir, "bus")}}, nil
 }
 
 func persistentDialError(err error) error {
 	var netErr net.Error
-	if errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
 		return fmt.Errorf("dbus session bus handshake timed out: %w", context.DeadlineExceeded)
 	}
 	return err
 }
 
 // dialSessionBusPersistent opens a session-bus connection whose lifetime is the connection itself, not a request
-// context. The connection setup, authentication and Hello handshake run under one deadline: a stalled bus cannot hold
-// the control server lock forever, and the deadline is cleared before the live connection is returned so it is never
-// closed by a watchdog after ownership passes to portalInput.
+// context. All candidate addresses share one overall dialTimeout deadline for connect, authentication and Hello; a
+// stalled or unreachable candidate is closed before trying the next one, and the deadline is cleared before a live
+// connection is returned so it is never closed by a watchdog after ownership passes to portalInput.
 func dialSessionBusPersistent() (*dbus.Conn, error) {
-	addr := strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS"))
-	if addr == "" {
-		return nil, errUnavailable
+	candidates, err := sessionBusAddresses()
+	if err != nil {
+		return nil, err
 	}
 	timeout := dialTimeout
 	if timeout <= 0 {
 		timeout = requestTimeout
 	}
-	network, address, err := parseUnixBusAddress(addr)
-	if err != nil {
-		return nil, err
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for _, candidate := range candidates {
+		if !time.Now().Before(deadline) {
+			lastErr = context.DeadlineExceeded
+			break
+		}
+		dialer := &net.Dialer{Deadline: deadline}
+		conn, err := dialer.Dial(candidate.network, candidate.address)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if err := conn.SetDeadline(deadline); err != nil {
+			_ = conn.Close()
+			lastErr = err
+			continue
+		}
+		dbusConn, err := dbus.NewConn(conn, dbus.WithContext(context.Background()))
+		if err != nil {
+			_ = conn.Close()
+			lastErr = err
+			continue
+		}
+		if err := dbusConn.Auth(nil); err != nil {
+			_ = dbusConn.Close()
+			lastErr = err
+			continue
+		}
+		if err := dbusConn.Hello(); err != nil {
+			_ = dbusConn.Close()
+			lastErr = err
+			continue
+		}
+		if err := conn.SetDeadline(time.Time{}); err != nil {
+			_ = dbusConn.Close()
+			lastErr = err
+			continue
+		}
+		return dbusConn, nil
 	}
-	conn, err := (&net.Dialer{Timeout: timeout}).Dial(network, address)
-	if err != nil {
-		return nil, persistentDialError(err)
+	if lastErr == nil {
+		lastErr = context.DeadlineExceeded
 	}
-	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	dbusConn, err := dbus.NewConn(conn, dbus.WithContext(context.Background()))
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	if err := dbusConn.Auth(nil); err != nil {
-		_ = dbusConn.Close()
-		return nil, persistentDialError(err)
-	}
-	if err := dbusConn.Hello(); err != nil {
-		_ = dbusConn.Close()
-		return nil, persistentDialError(err)
-	}
-	if err := conn.SetDeadline(time.Time{}); err != nil {
-		_ = dbusConn.Close()
-		return nil, err
-	}
-	return dbusConn, nil
+	return nil, persistentDialError(lastErr)
 }
 
 func probeATSPIAccessibility(ctx context.Context) string {

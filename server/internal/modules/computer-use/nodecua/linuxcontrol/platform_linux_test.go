@@ -5,6 +5,7 @@ package linuxcontrol
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -291,6 +292,191 @@ func TestATSPIRoleInteractiveAliases(t *testing.T) {
 	}
 }
 
+func hangListener(t *testing.T, listener net.Listener) <-chan net.Conn {
+	t.Helper()
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- conn
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		for {
+			select {
+			case conn := <-accepted:
+				_ = conn.Close()
+			default:
+				return
+			}
+		}
+	})
+	return accepted
+}
+
+func TestDBusBusAddressParsing(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		want    []dbusBusAddress
+		wantErr bool
+	}{
+		{"unix path", "unix:path=/tmp/bus,guid=abc", []dbusBusAddress{{network: "unix", address: "/tmp/bus"}}, false},
+		{"unix abstract", "unix:abstract=/tmp/dbus-abc", []dbusBusAddress{{network: "unix", address: "@/tmp/dbus-abc"}}, false},
+		{"unix percent path", "unix:path=/tmp/my%20bus%2C1", []dbusBusAddress{{network: "unix", address: "/tmp/my bus,1"}}, false},
+		{"unix percent abstract", "unix:abstract=/tmp/a%2Fb", []dbusBusAddress{{network: "unix", address: "@/tmp/a/b"}}, false},
+		{"tcp default", "tcp:host=127.0.0.1,port=1234", []dbusBusAddress{{network: "tcp", address: "127.0.0.1:1234"}}, false},
+		{"tcp ipv4", "tcp:host=127.0.0.1,port=1234,family=ipv4", []dbusBusAddress{{network: "tcp4", address: "127.0.0.1:1234"}}, false},
+		{"tcp ipv6", "tcp:host=::1,port=1234,family=ipv6", []dbusBusAddress{{network: "tcp6", address: "[::1]:1234"}}, false},
+		{"multiple ordered", "unix:path=/one;tcp:host=localhost,port=2", []dbusBusAddress{{network: "unix", address: "/one"}, {network: "tcp", address: "localhost:2"}}, false},
+		{"skip unsupported entry", "nonce-tcp:host=x,port=1,noncefile=/x;unix:path=/two", []dbusBusAddress{{network: "unix", address: "/two"}}, false},
+		{"unix both path and abstract", "unix:path=/a,abstract=/b", nil, true},
+		{"unix missing target", "unix:guid=x", nil, true},
+		{"tcp missing port", "tcp:host=localhost", nil, true},
+		{"tcp bad family", "tcp:host=localhost,port=1,family=ipx", nil, true},
+		{"unsupported only", "nonce-tcp:host=x,port=1", nil, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseDBusBusAddresses(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("parseDBusBusAddresses(%q) = %+v, want error", tc.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseDBusBusAddresses(%q): %v", tc.raw, err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("parseDBusBusAddresses(%q) = %+v, want %+v", tc.raw, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("candidate %d = %+v, want %+v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestSessionBusAddressesFallback(t *testing.T) {
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/from/env")
+	got, err := sessionBusAddresses()
+	if err != nil || len(got) != 1 || got[0].network != "unix" || got[0].address != "/from/env" {
+		t.Fatalf("env addresses = %+v err=%v", got, err)
+	}
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/42")
+	got, err = sessionBusAddresses()
+	want := filepath.Join("/run/user/42", "bus")
+	if err != nil || len(got) != 1 || got[0].network != "unix" || got[0].address != want {
+		t.Fatalf("runtime dir fallback = %+v err=%v, want %q", got, err, want)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	if _, err := sessionBusAddresses(); !errors.Is(err, errUnavailable) {
+		t.Fatalf("missing address error = %v, want unavailable", err)
+	}
+}
+
+func TestDialSessionBusPersistentFallsBackToSecondAddress(t *testing.T) {
+	dir := t.TempDir()
+	second := filepath.Join(dir, "bus")
+	listener, err := net.Listen("unix", second)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	accepted := hangListener(t, listener)
+	first := filepath.Join(dir, "missing-bus")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+first+";unix:path="+second)
+	oldTimeout := dialTimeout
+	dialTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { dialTimeout = oldTimeout })
+
+	start := time.Now()
+	conn, err := dialSessionBusPersistent()
+	elapsed := time.Since(start)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("dial succeeded on hanging fallback bus")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("fallback dial error = %v, want deadline exceeded", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("fallback dial took %s", elapsed)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("dial did not fall back to the second address")
+	}
+}
+
+func TestDialSessionBusPersistentTCPAddress(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	accepted := hangListener(t, listener)
+	port := listener.Addr().(*net.TCPAddr).Port
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", fmt.Sprintf("tcp:host=127.0.0.1,port=%d,family=ipv4", port))
+	oldTimeout := dialTimeout
+	dialTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { dialTimeout = oldTimeout })
+
+	start := time.Now()
+	conn, err := dialSessionBusPersistent()
+	elapsed := time.Since(start)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("dial succeeded on hanging tcp bus")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("tcp dial error = %v, want deadline exceeded", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("tcp dial took %s", elapsed)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("dial did not connect to tcp address")
+	}
+}
+
+func TestDialSessionBusPersistentPercentDecodedPath(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bus with space")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	accepted := hangListener(t, listener)
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path="+strings.ReplaceAll(path, " ", "%20"))
+	oldTimeout := dialTimeout
+	dialTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { dialTimeout = oldTimeout })
+
+	conn, err := dialSessionBusPersistent()
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("dial succeeded on hanging percent-encoded bus")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("percent path dial error = %v, want deadline exceeded", err)
+	}
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("dial did not decode percent-encoded unix path")
+	}
+}
+
 func TestDialSessionBusPersistentHangingBusTimesOut(t *testing.T) {
 	dir, err := os.MkdirTemp("", "pbus")
 	if err != nil {
@@ -328,8 +514,8 @@ func TestDialSessionBusPersistentHangingBusTimesOut(t *testing.T) {
 	dialTimeout = 150 * time.Millisecond
 	t.Cleanup(func() { dialTimeout = oldTimeout })
 
-	if network, address, err := parseUnixBusAddress("unix:path=" + path + ",guid=abc"); err != nil || network != "unix" || address != path {
-		t.Fatalf("parseUnixBusAddress = %q %q %v", network, address, err)
+	if parsed, err := parseDBusBusAddresses("unix:path=" + path + ",guid=abc"); err != nil || len(parsed) != 1 || parsed[0].network != "unix" || parsed[0].address != path {
+		t.Fatalf("parseDBusBusAddresses = %+v err=%v", parsed, err)
 	}
 
 	start := time.Now()
