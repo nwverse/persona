@@ -870,6 +870,13 @@ export_replay!(
     persona_core_domain::chat_export::MAX_BYTES
 );
 
+#[cfg(feature = "meeting-replay")]
+export_replay!(persona_core_project_speakers_names, speakers_names, REPLAY_LIMIT);
+#[cfg(feature = "meeting-replay")]
+export_replay!(persona_core_project_minutes_overview, minutes_overview, REPLAY_LIMIT);
+#[cfg(feature = "meeting-replay")]
+export_replay!(persona_core_project_minutes_debates, minutes_debates, REPLAY_LIMIT);
+
 /// Compute slot geometry and reading order from a normalized graph.
 ///
 /// # Safety

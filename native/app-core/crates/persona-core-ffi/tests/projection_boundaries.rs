@@ -421,6 +421,30 @@ fn c_abi_sidebar_and_usage_readers_keep_empty_results_distinct_from_failure() {
     }
 }
 
+#[cfg(all(feature = "meeting-replay", not(feature = "release-android")))]
+#[test]
+fn c_abi_retained_previews_have_distinct_rejection_and_empty_results() {
+    use persona_core::{
+        persona_core_project_minutes_debates as debates, persona_core_project_minutes_overview as overview,
+        persona_core_project_speakers_names as names,
+    };
+    use serde_json::json;
+    for reader in [names, overview, debates] {
+        for bad in [b"".as_slice(), b"{", b"null", b"{}", b"[]", b"\xff"] {
+            assert_eq!(call(reader, bad), None);
+        }
+        assert_eq!(call(reader, &vec![b' '; persona_core_domain::REPLAY_LIMIT + 1]), None);
+    }
+    let displays = json!({"kind":"display","input":{"people":[],"position":{}}});
+    assert_eq!(project(names, &displays), json!({"displays":[]}));
+    let minutes = json!({"minutes":{}});
+    assert_eq!(
+        project(overview, &minutes),
+        json!({"layout":"legacy","overview":null,"markdown":null})
+    );
+    assert_eq!(project(debates, &minutes), json!({"debates":[],"markdown":null}));
+}
+
 #[cfg(all(feature = "chat-replay", not(feature = "release-android")))]
 #[test]
 fn c_abi_chat_replays_distinguish_owned_empty_results_from_rejection() {

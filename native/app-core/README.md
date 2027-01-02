@@ -148,6 +148,7 @@ emulator results never fill the physical-device column.
 | `graph_layout` / `minutes_wait` / `prompt_cache` | [19 layouts](../../spec/fixtures/graph-layout/README.md), [17 lines](../../spec/fixtures/minutes-wait/README.md) and [6 estimates](../../spec/fixtures/prompt-cache/README.md), bounded matrices and refusals | All 42 under CheckJNI, debug/test only | All 42, independent C11 client | | All 42 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52893) | No device run |
 | `session_info` / `provider_import_link` / `inbox_sources` | [53 session decisions](../../spec/fixtures/session-info/README.md), [61 link cases](../../spec/fixtures/provider-import-link/README.md), [six visibility decisions](../../spec/fixtures/inbox-sources/presence.json), [one options list](../../spec/fixtures/inbox-sources/options.json) and bounded matrices | All 121 under CheckJNI, host/debug only | All 121, independent C11 client | | All 121 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52938) | No device run |
 | `bot_sessions` / `passed_up_cards` / `chat_export` | [30 rows](../../spec/fixtures/bot-sessions/README.md), [13 trays](../../spec/fixtures/passed-up-cards/README.md), [5 documents](../../spec/fixtures/chat-export/README.md), bounded matrices and refusals | All 48 under CheckJNI, plus Kotlin readers | All 48, independent C11 client | | All 48 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52945) | No device run |
+| `speakers_names` / `minutes_overview` / `minutes_debates` | [20 roster cases](../../spec/fixtures/speakers-names/README.md), [15 summary cards](../../spec/fixtures/minutes-overview/README.md), [15 disagreements](../../spec/fixtures/minutes-debates/README.md), bounded properties and refusals | All 50 under CheckJNI, host/debug only | All 50, independent C11 client | | All 50 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#53026) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `todo_counts` / `pref_scope` / `file_types` | [11 filed lists](../../spec/fixtures/todo-counts/README.md), [nine snapshots](../../spec/fixtures/pref-scope/cases.json), [two real files](../../spec/fixtures/file-types/README.md), bounded matrices and refusals | All 22, host/debug only | All 22, independent C11 client | | All 22 through the helper and optional hooks | Exports and declarations checked, module not loaded | Replay only (#52668) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -1210,6 +1211,43 @@ PERSONA_CORE_HOST_REPLAY="$PWD/native/app-core/target/debug/examples/host_replay
 android/gradlew -p android :core:rustcore:test
 android/gradlew -p android -PpersonaChatExportTrace="$trace_dir/exports.json" :spacepro:testDebugUnitTest \
   --tests '*SpaceProWave39TranscriptMutationsTest.canonicalChatExport*'
+```
+
+## Speaker names and retained minutes (#53026)
+
+For maintainers comparing readers offline. The [manifest](tests/meeting_projections_manifest.json) locks the 50 case
+names and their order, not the inputs or answers. Use these synchronous `meeting-replay` functions off the UI thread.
+They operate on caller-owned data even without a live module. They neither identify speakers nor generate minutes,
+write an edit or change the production readers. Android Release omits the feature and its C and JNI exports.
+
+- `speakers_names` takes `{kind: "display" | "edit", input}`. Display returns ordered labels, not a localized
+  speaker-number string. An edit takes the retained roster, original per-ID statistics and an ordered batch. It
+  validates the entire batch before applying it to a copy. `verify_undo_roundtrip` means applying the returned
+  nonempty inverse restored the people, not the cumulative counts. A clear has no inverse. A domain refusal carries
+  `error` and `error_code`; a malformed envelope or invalid stored roster is a boundary refusal instead. To bound
+  repeated subtree moves, each pass allows four million operations times roster-plus-stats entries and at most
+  65,536 inverse steps. Exceeding either budget refuses the whole preview.
+- `minutes_overview` and `minutes_debates` take `{minutes}`. They return `{layout, overview, markdown}` and
+  `{debates, markdown}` respectively. Both read the same cleaned document and use the timestamp's supplied offset,
+  never the local time zone. They return the client view even when a pruned card, invalid citation or missing header
+  makes the writer's Markdown unavailable (`null`). The 25 comparable documents include the exact last byte;
+  five more cases pin `null`. A newer debate status has no status word or outcome. A photo is one-based; a
+  decision index starts at zero. Adjacent bold matches form one display run, but each retains its Markdown delimiters.
+
+Requests are limited to 512 KiB. A boundary refusal returns an empty C buffer, a non-null empty Java string or a
+NAPI error. The optional ArkTS adapters call the supplied pure TypeScript reader once if the hook is missing,
+throws, returns nothing or fails the caller's decoder. No device or Swift importer result is implied.
+
+Run the [seeded live comparison](tests/meeting_projections_differential.mjs) from the repository root with Go,
+Python, Node.js 24 and the locked Web dependencies. Go test overlays call the actual roster adapter, wire decoder
+and Markdown algorithms. The renderer takes localized suffixes from its host. Use the fixture's locale-specific
+parentheses, not the separate speaker-rewrite adapter's full-width English suffix. The mock writer independently
+checks those bytes. Malformed documents compare the Web and mock client views, not a fabricated writer result.
+
+```sh
+cargo build --locked --manifest-path native/app-core/Cargo.toml -p persona-core-ohos --example host_replay
+PERSONA_CORE_HOST_REPLAY="$PWD/native/app-core/target/debug/examples/host_replay" \
+  node --test native/app-core/tests/meeting_projections_differential.mjs
 ```
 
 ## Filed counts, preference scope and file types (#52668)

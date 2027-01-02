@@ -154,6 +154,18 @@ export function hostChatExport(input) {
   return project(12, 'chat_export', input);
 }
 
+export function hostSpeakersNames(input) {
+  return project(12, 'speakers_names', input);
+}
+
+export function hostMinutesOverview(input) {
+  return project(12, 'minutes_overview', input);
+}
+
+export function hostMinutesDebates(input) {
+  return project(12, 'minutes_debates', input);
+}
+
 export function hostLookColors(rgba) {
   if (!(rgba instanceof Uint8Array)) throw new TypeError('expected straight RGBA8');
   return send(15, rgba);

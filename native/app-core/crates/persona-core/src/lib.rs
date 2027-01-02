@@ -58,6 +58,12 @@ pub mod link_routing;
 pub mod look_colors;
 #[cfg(feature = "markdown")]
 pub mod markdown;
+#[cfg(feature = "meeting-replay")]
+mod minutes;
+#[cfg(feature = "meeting-replay")]
+pub mod minutes_debates;
+#[cfg(feature = "meeting-replay")]
+pub mod minutes_overview;
 pub mod minutes_wait;
 pub mod model_names;
 pub mod navigation;
@@ -77,6 +83,8 @@ pub mod session_search;
 pub mod side_fold;
 pub mod sidebar_chats;
 pub mod sort;
+#[cfg(feature = "meeting-replay")]
+pub mod speakers_names;
 pub mod star_prompt;
 pub mod state;
 pub mod stream_chunks;

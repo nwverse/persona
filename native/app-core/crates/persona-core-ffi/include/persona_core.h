@@ -179,6 +179,13 @@ PersonaCoreBytes persona_core_project_bot_sessions(const uint8_t *input, size_t 
 PersonaCoreBytes persona_core_project_passed_up_cards(const uint8_t *input, size_t length);
 // {items, words, meta, work, partial, time: "utc" | "formatted"} -> a JSON string of Markdown.
 PersonaCoreBytes persona_core_project_chat_export(const uint8_t *input, size_t length);
+// Retained-data replays only (512 KiB each). Free every result. A rejected request returns empty bytes.
+// {kind: "display" | "edit", input} -> ordered labels, edit preview with inverse, or {error, error_code}.
+PersonaCoreBytes persona_core_project_speakers_names(const uint8_t *input, size_t length);
+// {minutes} -> {layout, overview, markdown}. Unrenderable documents still return the cleaned view.
+PersonaCoreBytes persona_core_project_minutes_overview(const uint8_t *input, size_t length);
+// {minutes} -> {debates, markdown}. No disagreements means an empty array, not a rejected request.
+PersonaCoreBytes persona_core_project_minutes_debates(const uint8_t *input, size_t length);
 // One {rows, projects?, reader?} or {managers: [{manager, rows, projects?, reader?}, ...]} -> TodoPlaces.
 // The default hub reader rolls up immediate step alerts. apple_fallback uses only the carrier's own alert.
 PersonaCoreBytes persona_core_project_todo_counts(const uint8_t *input, size_t length);
