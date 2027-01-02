@@ -89,6 +89,14 @@ describe("the palette's command mode", () => {
     // a command nothing handles here is not listed
     expect(html).not.toContain("终端 ⇄ 对话");
   });
+  it("lists New chat once with its active shortcut keycaps when registered", () => {
+    cleanups.push(registerShortcut("new-conversation", () => {}));
+    vi.stubGlobal("navigator", { platform: "Linux x86_64" });
+    const html = render(">");
+    expect(html).toMatch(/新建对话<\/span>.*?>Ctrl<\/kbd>.*?>Alt<\/kbd>.*?>N<\/kbd>/);
+    expect(html.match(/新建对话<\/span>/g)).toHaveLength(1);
+    expect(html).not.toContain(">新对话<");
+  });
   it("filters by what follows the `>`", () => {
     cleanups.push(registerShortcut("right-panel", () => {}), registerShortcut("settings", () => {}));
     const html = render(">设置");

@@ -242,3 +242,17 @@ it("reveals every folded catalog when Modified only selects Shortcuts", async ()
 
   for (const group of foldedGroups()) expectGroupOpen(group, true);
 });
+
+it("shows the browser-reserved hint in a tab when an app-window Mod+T override is in shared storage without clearing it", async () => {
+  await act(async () => setBinding("new-conversation", "Mod+T"));
+  await act(async () => root.render(<ShortcutSettings key="shared-mod-t" />));
+  await flush();
+
+  const newChatRow = row("new-conversation");
+  expect(newChatRow).not.toBeNull();
+  expectGroupOpen(scopeGroup("new-conversation"), true);
+  expect(getConfigured()["new-conversation"]).toBe("Mod+T");
+  expect(getBindings()["new-conversation"]).toBe("");
+  expect(newChatRow.textContent).toContain("Used by the browser");
+  expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).overrides["new-conversation"]).toBe("Mod+T");
+});

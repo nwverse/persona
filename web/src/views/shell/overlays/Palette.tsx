@@ -1012,7 +1012,9 @@ function PaletteView({
     const extra: PaletteCommand[] = [
       ...(back ? [{ id: "app:previous-chat", title: t("palette.previous_chat"), detail: chatTitle(back.s, back.to.name === "persona", false, preferTab), section: SCOPE_LABEL.global, icon: "undo" as const, keywords: "back previous last recent 返回 上一个 最近", run: () => go(back.to) }] : []), // i18n-ignore: search words in both languages, as PLACE_WORDS
       { id: "app:new-agent", title: t("palette.new_agent"), section: SCOPE_LABEL.global, icon: "plus", keywords: "new agent work session 新建 工作会话", run: onNewAgent }, // i18n-ignore: bilingual command search keywords
-      { id: "app:new-conversation", title: t("palette.new_conversation"), section: SCOPE_LABEL.global, icon: "chat", keywords: "persona new", run: () => go({ name: "persona-new" }) },
+      // Fallback when the shell's new-conversation shortcut is not registered (e.g. standalone/controlled palette renders);
+      // appCommands deduplicates by id so registered shells emit one "app:new-conversation" entry with its active chord.
+      { id: "app:new-conversation", title: t("palette.new_conversation"), section: SCOPE_LABEL.global, icon: "compose", keywords: "persona new 新建 对话", run: () => go({ name: "persona-new" }) }, // i18n-ignore: bilingual command search keywords
       ...(homeOn && agentSearch ? agentSearch.terminalCommands(machines, machinePanes, SCOPE_LABEL.global, go).map((cmd) => ({ ...cmd, paletteEnabled: true })) : []),
       { id: "app:open-split-stage", title: t("palette.open_split_stage"), section: SCOPE_LABEL.global, icon: "grid", keywords: "split stage multi pane 分屏 多屏", run: () => go({ name: "split" }) }, // i18n-ignore: bilingual command search keywords
     ];

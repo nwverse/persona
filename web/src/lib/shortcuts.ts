@@ -170,18 +170,24 @@ export interface Reserved {
   why: ReservedReason;
   /** Only on this platform. */
   only?: Platform;
+  /** Only in this kind of window (e.g. "tab" for browser new-tab / new-window chords freed in app windows). */
+  onlyWindow?: WindowKind;
 }
 
-const mod = (keys: string[], why: ReservedReason, only?: Platform): Reserved[] => keys.map((k) => ({ chord: `Mod+${k}`, why, only }));
+const mod = (keys: string[], why: ReservedReason, only?: Platform, onlyWindow?: WindowKind): Reserved[] =>
+  keys.map((k) => ({ chord: `Mod+${k}`, why, ...(only ? { only } : {}), ...(onlyWindow ? { onlyWindow } : {}) }));
 
 /**
  * Chords that cannot be bound, and that no default uses: the ones the browser keeps for itself (a page cannot take them,
  * or should not), the editing keys of any text field, the dialogs' Mod+Enter, and the control keys of a terminal on
- * Windows / Linux, where Mod is the terminal's Ctrl. The browser's Mod+1–9 ("go to tab N") is not here, as a user may
- * choose it; no default takes it in a browser tab (machineChord).
+ * Windows / Linux, where Mod is the terminal's Ctrl. Mod+N and Mod+T are browser-reserved only in a regular browser tab:
+ * in a standalone app window (the desktop app or an installed PWA) they are free so New chat defaults to Mod+N and can
+ * be rebound to Mod+T. The browser's Mod+1–9 ("go to tab N") is not here, as a user may choose it; no default takes it
+ * in a browser tab (machineChord).
  */
 export const RESERVED: readonly Reserved[] = [
-  ...mod(["T", "W", "N", "R", "L", "D", "P", "S", "O", "U", "F", "G", "H", "0", "=", "-", "[", "]", "Shift+T", "Shift+N", "Shift+W", "Shift+R", "Shift+G", "Shift+I", "Shift+J", "Shift+C", "Shift+B"], "browser"),
+  ...mod(["T", "N"], "browser", undefined, "tab"),
+  ...mod(["W", "R", "L", "D", "P", "S", "O", "U", "F", "G", "H", "0", "=", "-", "[", "]", "Shift+T", "Shift+N", "Shift+W", "Shift+R", "Shift+G", "Shift+I", "Shift+J", "Shift+C", "Shift+B"], "browser"),
   ...mod(["Q", "M", "Alt+I"], "browser", "mac"),
   ...mod(["A", "C", "V", "X", "Z", "Y", "Shift+Z", "Shift+V", "Up", "Down", "Left", "Right", "Home", "End", "Shift+Left", "Shift+Right", "Shift+Up", "Shift+Down"], "editing"),
   ...mod(["Enter"], "dialog_submit"),
@@ -191,10 +197,16 @@ export const RESERVED: readonly Reserved[] = [
   ...mod(["Shift+F"], "find", "other"),
 ];
 
-/** Why a chord cannot be bound on this platform; null when it can. */
-export function reservedWhy(chord: string, platform: Platform = currentPlatform()): ReservedReason | null {
+/** Why a chord cannot be bound on this platform and window; null when it can. */
+export function reservedWhy(chord: string, platform: Platform = currentPlatform(), windowKind: WindowKind = currentWindowKind()): ReservedReason | null {
   const keys = new Set(expandChord(chord));
-  return RESERVED.find((r) => (!r.only || r.only === platform) && keys.has(r.chord))?.why ?? null;
+  return RESERVED.find((r) => (!r.only || r.only === platform) && (!r.onlyWindow || r.onlyWindow === windowKind) && keys.has(r.chord))?.why ?? null;
+}
+
+/** Whether a chord is reserved in every window on this platform (never allowed to stay in shared localStorage). */
+function reservedAlways(chord: string, platform: Platform): ReservedReason | null {
+  const keys = new Set(expandChord(chord));
+  return RESERVED.find((r) => (!r.only || r.only === platform) && !r.onlyWindow && keys.has(r.chord))?.why ?? null;
 }
 
 // ── the commands ─────────────────────────────────────────
@@ -234,11 +246,18 @@ export type LabeledShortcutDef = ShortcutDef & { label: string };
 export const machineChord = (kind: WindowKind): string => (kind === "tab" ? "" : `Mod+${DIGITS}`);
 
 /**
+ * The default chord of "New chat" (#53593). ⌘/Ctrl+N opens a new browser window in a regular tab, so a browser tab
+ * defaults to Mod+Alt+N; the desktop app and an installed standalone PWA window have no browser chrome and take Mod+N.
+ */
+export const newConversationChord = (kind: WindowKind): string => (kind === "tab" ? "Mod+Alt+N" : "Mod+N");
+
+/**
  * Moshi's keymap, each mapped to the closest Persona action (docs/web/web.md "Keyboard shortcuts"):
  *   Mod+K go to · Mod+Shift+P command palette · Mod+J terminal ⇄ chat · Mod+B right panel · Mod+Alt+B sidebar · Mod+E sidebar groups ·
  *   Mod+Shift+Enter maximize the center area · Mod+I input · Mod+Alt+Shift+↑/↓ collapse / expand · Mod+Alt+↑/↓ previous / next row · Mod+, settings ·
  *   Mod+1–9 computers (in the desktop app and an installed window; no key in a browser tab, machineChord) ·
- *   Mod+Alt+←/→ previous / next tab on this machine. Persona's own: Mod+Alt+P opens Persona, Mod+Alt+` the Terminal page.
+ *   Mod+Alt+←/→ previous / next tab on this machine. Persona's own: Mod+Alt+P opens Persona, Mod+N / Mod+Alt+N starts a new chat
+ *   (newConversationChord), Mod+Alt+` opens the Terminal page.
  * Not taken over: Moshi's Mod+Alt+1–3 (choose the right panel's tab), which Persona has no single place for.
  */
 export const SHORTCUTS: readonly ShortcutDef[] = [
@@ -249,6 +268,9 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
   // the sidebar's first row, Persona's main conversation (#5581); not in Moshi's keymap. Mod+Alt+P: P for Persona, free in
   // Chrome / Safari / Firefox and not a terminal's control key (Mod+Shift+P is the palette, Mod+P the browser's print)
   { id: "persona", chord: "Mod+Alt+P", scope: "global", icon: "chat" },
+  // start a new assistant conversation (/persona/new, #53593): Mod+N in the desktop app and installed standalone windows,
+  // Mod+Alt+N in a regular browser tab where ⌘/Ctrl+N opens a new browser window
+  { id: "new-conversation", chord: newConversationChord(currentWindowKind()), byWindow: true, scope: "global", icon: "compose" },
   // the Terminal page (/shell, docs/web/web.md "Terminal"), a shell on your computer where you left it; not in Moshi's
   // keymap. Mod+Alt+`: ⌘` alone is macOS's switch between a program's windows, ⌥⌘T is Safari's show / hide toolbar,
   // Ctrl+Alt+T opens GNOME's own terminal, and Ctrl is never Mod on a Mac (it is the terminal's); the key goes by its
@@ -328,18 +350,34 @@ export function bindingsOf(overrides: Overrides): Bindings {
   return out;
 }
 
-/** The chords that fire: as set, minus the commands turned off and everything while the switch for all is off. */
-export function activeBindings(prefs: ShortcutPrefs): Bindings {
+/** The chords that fire: as set, minus the commands turned off, everything while the switch for all is off, chords reserved in this window, and unoverridden byWindow defaults taken by a user override. */
+export function activeBindings(prefs: ShortcutPrefs, platform: Platform = currentPlatform(), windowKind: WindowKind = currentWindowKind()): Bindings {
   const out = bindingsOf(prefs.overrides);
-  for (const id of Object.keys(out)) if (prefs.off || prefs.disabled.includes(id)) out[id] = "";
+  const overrideChords = new Set<string>();
+  for (const s of SHORTCUTS) {
+    const chord = out[s.id];
+    if (prefs.off || prefs.disabled.includes(s.id) || (chord && reservedWhy(chord, platform, windowKind))) {
+      out[s.id] = "";
+    } else if (s.id in prefs.overrides && chord) {
+      for (const c of expandChord(chord)) overrideChords.add(c);
+    }
+  }
+  // An unoverridden byWindow default (such as new-conversation's Mod+Alt+N in a tab) yields at runtime when another
+  // command has an active user override on that chord, without persisting "" into shared localStorage for other windows.
+  if (overrideChords.size) {
+    for (const s of SHORTCUTS) {
+      if (!s.byWindow || s.id in prefs.overrides || !out[s.id]) continue;
+      if (expandChord(out[s.id]).some((c) => overrideChords.has(c))) out[s.id] = "";
+    }
+  }
   return out;
 }
 
 /** On a conflict, `with` is the command that has the chord and `chord` the chord pressed (the settings offer "Replace"). */
 export type Check = { ok: true; chord: string } | { ok: false; reason: "mod" | "key" | "reserved" | "conflict" | "digits"; message: string; with?: string; chord?: string };
 
-/** What localStorage held, kept to what still makes sense: known commands, valid chords that are not reserved, or "". */
-export function sanitizeOverrides(raw: unknown, platform: Platform = currentPlatform()): Overrides {
+/** What localStorage held, kept to what still makes sense: known commands, valid chords not universally reserved, or "". */
+export function sanitizeOverrides(raw: unknown, platform: Platform = currentPlatform(), windowKind: WindowKind = currentWindowKind()): Overrides {
   const out: Overrides = {};
   if (!raw || typeof raw !== "object") return out;
   for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
@@ -350,25 +388,40 @@ export function sanitizeOverrides(raw: unknown, platform: Platform = currentPlat
       continue;
     }
     const chord = canonChord(v);
-    if (!chord || (chord === canonChord(def.chord) && !def.byWindow) || reservedWhy(chord, platform)) continue;
+    // Keep window-conditional chords (such as Mod+T / Mod+N bound in an app window) across shared localStorage so
+    // opening a browser tab does not wipe the installed app's override; activeBindings skips chords reserved in the
+    // current window. Drop only chords reserved in every window on this platform.
+    if (!chord || (chord === canonChord(def.chord) && !def.byWindow) || reservedAlways(chord, platform)) continue;
     out[id] = chord;
   }
   // two commands on one chord: a chord the user chose wins over a default (a command added or a default moved since
   // takes none, #5581); between two chosen ones the first keeps it and the other goes back to its default (or, when that
   // is taken too, to none)
-  const seen = new Set<string>();
-  const taken = (chords: string[]) => chords.some((c) => seen.has(c));
+  const overrideSeen = new Set<string>();
+  const activeSeen = new Set<string>();
+  const taken = (set: Set<string>, chords: string[]) => chords.some((c) => set.has(c));
   for (const s of SHORTCUTS) {
     if (!out[s.id]) continue;
     const chords = expandChord(out[s.id]);
-    if (taken(chords)) delete out[s.id];
-    else for (const c of chords) seen.add(c);
+    if (taken(overrideSeen, chords)) {
+      delete out[s.id];
+      continue;
+    }
+    for (const c of chords) overrideSeen.add(c);
+    // Overrides reserved (inactive) in this window must not clear another command's valid default in this window.
+    if (!reservedWhy(out[s.id], platform, windowKind)) {
+      for (const c of chords) activeSeen.add(c);
+    }
   }
   for (const s of SHORTCUTS) {
     if (s.id in out) continue;
     const chords = expandChord(s.chord);
-    if (taken(chords)) out[s.id] = "";
-    else for (const c of chords) seen.add(c);
+    // Never persist "" for a byWindow command whose default differs across windows; activeBindings resolves it at runtime.
+    if (taken(activeSeen, chords)) {
+      if (!s.byWindow) out[s.id] = "";
+    } else {
+      for (const c of chords) activeSeen.add(c);
+    }
   }
   return out;
 }
@@ -377,14 +430,14 @@ export function sanitizeOverrides(raw: unknown, platform: Platform = currentPlat
  * What localStorage held, as prefs. The first version stored the overrides on their own ({"jump": "Mod+Shift+O"}); it is
  * read as such.
  */
-export function sanitizePrefs(raw: unknown, platform: Platform = currentPlatform()): ShortcutPrefs {
+export function sanitizePrefs(raw: unknown, platform: Platform = currentPlatform(), windowKind: WindowKind = currentWindowKind()): ShortcutPrefs {
   if (!raw || typeof raw !== "object") return { ...EMPTY_PREFS };
   const r = raw as Record<string, unknown>;
-  if (!("overrides" in r || "disabled" in r || "off" in r || "escape" in r)) return { ...EMPTY_PREFS, overrides: sanitizeOverrides(r, platform) };
+  if (!("overrides" in r || "disabled" in r || "off" in r || "escape" in r)) return { ...EMPTY_PREFS, overrides: sanitizeOverrides(r, platform, windowKind) };
   const disabled = Array.isArray(r.disabled) ? r.disabled.filter((id): id is string => typeof id === "string" && Boolean(shortcutDef(id))) : [];
   const escape = escapeMode(r.escape);
   return {
-    overrides: sanitizeOverrides(r.overrides, platform),
+    overrides: sanitizeOverrides(r.overrides, platform, windowKind),
     disabled: [...new Set(disabled)],
     off: r.off === true,
     ...(escape !== "single" && { escape }),

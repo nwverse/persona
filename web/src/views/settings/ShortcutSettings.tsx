@@ -6,9 +6,11 @@ import { useEffect, useState } from "react";
 import {
   chordParts,
   currentPlatform,
+  currentWindowKind,
   eventChord,
   holdShortcuts,
   modName,
+  reservedWhy,
   useBindings,
   type EscapeMode,
   type ShortcutDef,
@@ -57,6 +59,7 @@ export function ShortcutSettings() {
   const [problem, setProblem] = useState<{ id: string; text: string } | null>(null);
   const [pending, setPending] = useState<Pending | null>(null);
   const platform = currentPlatform();
+  const windowKind = currentWindowKind();
   const changed = !isEmptyShortcutPrefs(prefs);
   // Duplicate chords need the same protection as a conflict found while recording. Their groups stay visible, and the
   // alert hints below give Group a fresh edge when a duplicate arrives after a customized group was folded by hand.
@@ -86,7 +89,7 @@ export function ShortcutSettings() {
     const pressed = eventChord(e.nativeEvent, platform);
     // a modifier on its own: still waiting for the key
     if (!pressed && ["Control", "Meta", "Alt", "Shift", "AltGraph"].includes(e.key)) return;
-    const check = checkBinding(def.id, pressed, configured, platform);
+    const check = checkBinding(def.id, pressed, configured, platform, windowKind);
     if (!check.ok) {
       if (check.reason === "conflict" && check.with && check.chord) {
         stop();
@@ -163,6 +166,7 @@ export function ShortcutSettings() {
             const asking = pending?.id === s.id ? pending : null;
             const error = problem?.id === s.id ? problem.text : "";
             const conflict = conflicts.get(s.id);
+            const inactiveWhy = chord ? reservedWhy(chord, platform, windowKind) : null;
             const hint = asking ? (
               <span role="alert" className="text-orange">
                 {t(asking.reset ? "settings-shortcutsettings.default_taken" : "settings-shortcutsettings.taken", {
@@ -178,9 +182,11 @@ export function ShortcutSettings() {
               </span>
             ) : !on ? (
               t("settings-shortcutsettings.row_off")
+            ) : inactiveWhy ? (
+              t(`lib-shortcuts.reserved_${inactiveWhy}`)
             ) : undefined;
             return (
-              <Row key={s.id} anchor={`shortcut-${s.id}`} label={<span className={cx((!on || prefs.off) && "text-ink-3")}>{s.label}</span>} hint={hint}>
+              <Row key={s.id} anchor={`shortcut-${s.id}`} label={<span className={cx((!on || prefs.off || Boolean(inactiveWhy)) && "text-ink-3")}>{s.label}</span>} hint={hint}>
                 <RowConfirm
                   open={Boolean(asking)}
                   confirm={t("settings-shortcutsettings.replace")}
@@ -213,7 +219,7 @@ export function ShortcutSettings() {
                         className={cx(
                           "touch-hit flex min-h-7 min-w-[7.5rem] items-center justify-end gap-1 whitespace-nowrap rounded-control px-1.5 transition-[background-color,box-shadow,opacity] duration-150",
                           waiting ? "bg-accent-tint text-[12px] text-accent-ink shadow-[inset_0_0_0_1px_var(--accent)]" : "hover:bg-hover",
-                          !waiting && (!on || prefs.off) && "opacity-50",
+                          !waiting && (!on || prefs.off || Boolean(inactiveWhy)) && "opacity-50",
                         )}
                       >
                         {waiting ? (

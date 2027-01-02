@@ -23,6 +23,7 @@ import {
   jumpHint,
   machineChord,
   matchShortcut,
+  newConversationChord,
   parseChord,
   passesToApp,
   platformOf,
@@ -258,6 +259,17 @@ describe("reserved chords", () => {
     expect(reservedWhy("Mod+M", "other")).toBeNull();
     expect(reservedWhy("Mod+Z", "mac")).toBe("editing");
   });
+  it("allows Mod+N and Mod+T in standalone app windows while keeping them browser-reserved in tabs (#53593)", () => {
+    for (const p of ["mac", "other"] as const) {
+      expect(reservedWhy("Mod+N", p, "tab")).toBe("browser");
+      expect(reservedWhy("Mod+T", p, "tab")).toBe("browser");
+      expect(reservedWhy("Mod+N", p, "app")).toBeNull();
+      expect(reservedWhy("Mod+T", p, "app")).toBeNull();
+      // Other browser-reserved chords stay reserved in app windows too.
+      expect(reservedWhy("Mod+W", p, "app")).toBe("browser");
+      expect(reservedWhy("Mod+R", p, "app")).toBe("browser");
+    }
+  });
   it("covers a whole digits chord when one of its nine is reserved", () => {
     expect(reservedWhy("Mod+1-9", "other")).toBeNull();
     expect(reservedWhy("Mod+0", "other")).toBe("browser");
@@ -320,11 +332,22 @@ describe("stored bindings", () => {
   it("keeps what still makes sense", () => {
     expect(sanitizeOverrides({ jump: "ctrl+shift+o", help: "Mod+F1" }, "other")).toEqual({ jump: "Mod+Shift+O", help: "Mod+F1" });
   });
-  it("drops unknown commands, bad chords, reserved ones and chords that are the default anyway", () => {
-    expect(sanitizeOverrides({ nope: "Mod+O", jump: "K", help: "Mod+T", settings: "Mod+," }, "other")).toEqual({});
+  it("drops unknown commands, bad chords, universally reserved ones and chords that are the default anyway", () => {
+    expect(sanitizeOverrides({ nope: "Mod+O", jump: "K", help: "Mod+W", settings: "Mod+," }, "other")).toEqual({});
     expect(sanitizeOverrides("x")).toEqual({});
     expect(sanitizeOverrides(null)).toEqual({});
     expect(sanitizeOverrides({ jump: 3 })).toEqual({});
+  });
+  it("preserves app-window chords (Mod+N / Mod+T) in shared storage while keeping them inactive in browser tabs (#53593)", () => {
+    const kept = sanitizeOverrides({ "new-conversation": "Mod+T", jump: "Mod+N" }, "other", "tab");
+    expect(kept).toEqual({ "new-conversation": "Mod+T", jump: "Mod+N" });
+    // Inactive in a browser tab (browser keeps Cmd/Ctrl+T and Cmd/Ctrl+N), active in an app window.
+    const tabActive = activeBindings({ overrides: kept, disabled: [], off: false }, "other", "tab");
+    expect(tabActive["new-conversation"]).toBe("");
+    expect(tabActive.jump).toBe("");
+    const appActive = activeBindings({ overrides: kept, disabled: [], off: false }, "other", "app");
+    expect(appActive["new-conversation"]).toBe("Mod+T");
+    expect(appActive.jump).toBe("Mod+N");
   });
   it("keeps the computers' stored chord as written, even one that is this window's default (#23189)", () => {
     // a browser tab and an installed window of one browser share it, and their defaults differ
@@ -950,5 +973,98 @@ describe("the computers' default key follows the window (#23189)", () => {
       // as long as nothing is stored, each window has its own default
       expect([tab.activeBindings(tab.sanitizePrefs(null, "other")).machine, inApp.activeBindings(inApp.sanitizePrefs(null, "other")).machine]).toEqual(["", "Mod+1-9"]);
     });
+  });
+});
+
+describe("New chat default key follows the window (#53593)", () => {
+  afterEach(() => resetAllBindings());
+
+  it("defaults to Mod+Alt+N in a browser tab and Mod+N in an app window", () => {
+    expect(newConversationChord("tab")).toBe("Mod+Alt+N");
+    expect(newConversationChord("app")).toBe("Mod+N");
+    expect(currentWindowKind()).toBe("tab");
+    const def = CATALOG_SHORTCUTS.find((s) => s.id === "new-conversation")!;
+    expect(def).toMatchObject({ chord: "Mod+Alt+N", byWindow: true, scope: "global", label: "新建对话" });
+    expect(def.overlay).toBeFalsy();
+    for (const p of ["mac", "other"] as const) {
+      expect(reservedWhy(newConversationChord("tab"), p, "tab")).toBeNull();
+      expect(reservedWhy(newConversationChord("app"), p, "app")).toBeNull();
+    }
+    expect(formatChord("Mod+N", "mac")).toBe("⌘N");
+    expect(formatChord("Mod+N", "other")).toBe("Ctrl+N");
+    expect(formatChord("Mod+Alt+N", "mac")).toBe("⌥⌘N");
+    expect(formatChord("Mod+Alt+N", "other")).toBe("Ctrl+Alt+N");
+  });
+
+  it("fires on Mod+Alt+N in a browser tab (including macOS Option dead key) and can be rebound in app windows to Mod+T", () => {
+    const run = vi.fn();
+    on("new-conversation", run);
+    expect(dispatchKey(event(ctrl("n", { altKey: true }, { code: "KeyN" }), page), { platform: "other" })).toBe(true);
+    expect(dispatchKey(event(cmd("Dead", { altKey: true }, { code: "KeyN" }), page), { platform: "mac" })).toBe(true);
+    expect(run).toHaveBeenCalledTimes(2);
+    // In a browser tab, Mod+N is not bound by default and passes through.
+    expect(dispatchKey(event(ctrl("n", {}, { code: "KeyN" }), page), { platform: "other" })).toBe(false);
+    expect(dispatchKey(event(cmd("n", {}, { code: "KeyN" }), page), { platform: "mac" })).toBe(false);
+    // Rebinding to Mod+T is rejected in a browser tab and accepted in an app window.
+    const appDefaults = bindingsOf({ "new-conversation": "Mod+N" });
+    expect(checkBinding("new-conversation", eventChord(ctrl("t"), "other"), bindingsOf({}), "other", "tab")).toMatchObject({ ok: false, reason: "reserved" });
+    expect(checkBinding("new-conversation", eventChord(ctrl("t"), "other"), appDefaults, "other", "app")).toEqual({ ok: true, chord: "Mod+T" });
+    expect(checkBinding("new-conversation", eventChord(cmd("t"), "mac"), appDefaults, "mac", "app")).toEqual({ ok: true, chord: "Mod+T" });
+  });
+
+  it("loads Mod+N in desktop/standalone app windows, passes through terminal, and preserves Mod+T across shared storage", async () => {
+    const load = async (globals: Record<string, unknown>) => {
+      vi.resetModules();
+      for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value);
+      return import("./shortcuts");
+    };
+    const standalone = (query: string) => ({ matches: query === "(display-mode: standalone)" });
+    try {
+      const desktop = await load({ window: { personaDesktop: {} } });
+      expect(desktop.currentWindowKind()).toBe("app");
+      expect(desktop.shortcutDef("new-conversation")?.chord).toBe("Mod+N");
+      expect(desktop.getBindings()["new-conversation"]).toBe("Mod+N");
+      const run = vi.fn();
+      const off = desktop.registerShortcut("new-conversation", run);
+      expect(desktop.passesToApp(cmd("n", {}, { code: "KeyN" }), undefined, "mac")).toBe(true);
+      expect(desktop.passesToApp(ctrl("n", {}, { code: "KeyN" }), undefined, "other")).toBe(true);
+      expect(desktop.dispatchKey(event(cmd("n", {}, { code: "KeyN" }), page), { platform: "mac" })).toBe(true);
+      expect(desktop.dispatchKey(event(ctrl("n", {}, { code: "KeyN" }), terminal), { platform: "other" })).toBe(true);
+      expect(run).toHaveBeenCalledTimes(2);
+      off();
+
+      const pwa = await load({ window: {}, matchMedia: standalone });
+      expect(pwa.currentWindowKind()).toBe("app");
+      expect(pwa.getBindings()["new-conversation"]).toBe("Mod+N");
+
+      // User rebinds new-conversation to Mod+T in the app window, then opens a browser tab sharing localStorage.
+      const stored = { overrides: { "new-conversation": "Mod+T" }, disabled: [], off: false };
+      const tab = await load({ window: {}, matchMedia: () => ({ matches: false }) });
+      const tabPrefs = tab.sanitizePrefs(stored, "other");
+      expect(tabPrefs.overrides).toEqual({ "new-conversation": "Mod+T" });
+      expect(tab.activeBindings(tabPrefs, "other")["new-conversation"]).toBe("");
+      // Opening back in the app window restores Mod+T intact.
+      const pwaPrefs = pwa.sanitizePrefs(tabPrefs, "other");
+      expect(pwaPrefs.overrides).toEqual({ "new-conversation": "Mod+T" });
+      expect(pwa.activeBindings(pwaPrefs, "other")["new-conversation"]).toBe("Mod+T");
+      // Explicit Mod+N stored for a byWindow command is preserved across windows too.
+      expect(pwa.sanitizePrefs({ overrides: { "new-conversation": "Mod+N" }, disabled: [], off: false }, "other").overrides).toEqual({ "new-conversation": "Mod+N" });
+
+      // If another command (e.g. jump) is bound to Mod+Alt+N in the app window, loading in a tab must NOT persist
+      // `new-conversation: ""` into shared overrides (which would wipe the app window's Mod+N default), while
+      // activeBindings still yields in the tab so the user's jump override wins cleanly without clashing.
+      const jumpTakesTabDefault = { overrides: { jump: "Mod+Alt+N" }, disabled: [], off: false };
+      const tabClean = tab.sanitizePrefs(jumpTakesTabDefault, "other");
+      expect(tabClean.overrides).toEqual({ jump: "Mod+Alt+N" });
+      expect(tab.activeBindings(tabClean, "other").jump).toBe("Mod+Alt+N");
+      expect(tab.activeBindings(tabClean, "other")["new-conversation"]).toBe("");
+      // Back in the app window, new-conversation still has its Mod+N default intact.
+      const appRestored = pwa.sanitizePrefs(tabClean, "other");
+      expect(appRestored.overrides).toEqual({ jump: "Mod+Alt+N" });
+      expect(pwa.activeBindings(appRestored, "other")["new-conversation"]).toBe("Mod+N");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+    }
   });
 });
