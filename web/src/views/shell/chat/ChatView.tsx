@@ -978,8 +978,8 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // inline fold request stays off and the drawer projects the rounds itself.
   const detachBackground = isMain && sid === assistantInfo?.main && assistantInfo.main_background_to_notifications === true;
   const backgroundPlacementFolded = useBackgroundActivityFolded();
-  const foldPolicyOn = Boolean(assistantInfo ? foldsBackgroundRounds(sid, assistantInfo, backgroundPlacementFolded) : isMain && backgroundPlacementFolded !== false);
-  const foldSurface = Boolean((isMain || (assistant && assistantInfo?.leaders?.includes(sid))) && !fullLog && !detachBackground);
+  const foldPolicyOn = Boolean(assistant && (assistantInfo ? foldsBackgroundRounds(sid, assistantInfo, backgroundPlacementFolded) : isMain && backgroundPlacementFolded !== false));
+  const foldSurface = Boolean(assistant && !fullLog && !detachBackground);
   const timelineCapability = hubFeatures.includes("assistant_timeline_v1");
   // Only an adopted timeline replaces the legacy background-fold preference. The server keeps sending the
   // recommended effective_timeline before adoption; using it here would re-fold rounds a user explicitly unfolded.
@@ -1003,7 +1003,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const timelinePolicy: TimelineReadPolicy | undefined = timelineEffective && timelineReadPolicyCache
     ? timelineReadPolicyCache(timelineEffective, phoneViewport ? "compact" : "regular", publicPlacements?.layout.owner, publicPlacements?.effective !== undefined)
     : undefined;
-  const adoptedPolicy = (foldSurface || (assistant && !fullLog && !detachBackground)) ? timelinePolicy : undefined;
+  const adoptedPolicy = foldSurface ? timelinePolicy : undefined;
   // When an adopted timeline is active (including while the lazy policy chunk loads), client-side round folding is
   // limited strictly to its configured inside classes rather than the legacy global fold switch.
   const adoptedFoldClasses = timelineEffective && assistant && !fullLog && !detachBackground
@@ -3968,7 +3968,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // (lib/stable-lines.ts); the task index likewise, or every row reading the context would render again
   const lastLines = useRef<ChatLine[] | undefined>(undefined);
   const pushGrading = useStore((s) => s.pushGrading);
-  const { foldBackground } = useMessageDisplayMode({ assistantInfo, sid, isMain }, fullLog);
+  const { foldBackground } = useMessageDisplayMode({ assistantInfo, sid, isMain, assistant: Boolean(assistant) }, fullLog);
   // The low-frequency ··· escape hatch is only meaningful where the default fold actually applies.
   const foldLogToggle = useMemo(() => (foldPolicyOn ? { fullLog, onToggle: toggleFullLog } : undefined), [foldPolicyOn, fullLog, toggleFullLog]);
   const assistantPlans = useFeed((s) => (assistant ? s.plans : undefined));

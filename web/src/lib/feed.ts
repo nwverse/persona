@@ -394,9 +394,10 @@ export function sentByPersona(it: FeedItem): boolean {
  *  `timelineRoutedFacts` so unverdicted fallback coalescing fails closed. */
 export function hasLockedRoutedBody(it: FeedItem): boolean {
   const b = it.body;
+  const hasOwnerRef = typeof b?.owner_reference === "string" ? b.owner_reference.trim().length > 0 : Boolean(b?.owner_reference);
   return !!b && (b.interrupted === true || b.still_running === true
     || b.owner_quoted === true || b.owner_subscribed === true
-    || b.owner_referenced === true || !!b.owner_reference
+    || b.owner_referenced === true || hasOwnerRef
     || (sentByPersona(it) && !isInboxAutoForwardFeed(it) && !field(it, "text")?.trim() && !field(it, "new_agent")));
 }
 
@@ -405,21 +406,21 @@ export function routedFallbackTimelineClass(it: FeedItem): "inbox_auto_forward" 
   return isInboxAutoForwardFeed(it) ? "inbox_auto_forward" : field(it, "new_agent") || field(it, "new_agent_machine") ? "settled_dispatch" : "supervision";
 }
 
-const INBOX_AUTO_FORWARD_PREFIX = /^Inbox auto-forward \(([^)]+)\):/;
+const INBOX_AUTO_FORWARD_PREFIX = /^inbox auto-forward \(([^)]*)\)/i;
 
 /** The persisted audit status of an Inbox auto-forward receipt, including historical text-only rows. */
 export function inboxAutoForwardStatus(it: FeedItem): string | undefined {
   const structured = field(it, "todo_forward_status")?.trim().toLowerCase();
   if (structured) return structured;
-  const text = field(it, "text") ?? "";
+  const text = field(it, "text")?.trimStart() ?? "";
   return INBOX_AUTO_FORWARD_PREFIX.exec(text)?.[1]?.trim().toLowerCase() || undefined;
 }
 
 /** Whether a feed row is an Inbox auto-forward audit notice (structured body or legacy summary text). */
 export function isInboxAutoForwardFeed(it: FeedItem): boolean {
   if (!sentByPersona(it)) return false;
-  if (field(it, "todo_forward_status")) return true;
-  return (field(it, "text") ?? "").startsWith("Inbox auto-forward (");
+  if (field(it, "todo_forward_status")?.trim() || field(it, "inbox_item")?.trim()) return true;
+  return (field(it, "text") ?? "").trimStart().startsWith("Inbox auto-forward (");
 }
 
 /** Only a delivery the hub confirmed as sent, queued to a working Agent, or resumed is safe to fold as routine

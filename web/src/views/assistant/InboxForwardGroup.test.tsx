@@ -165,8 +165,20 @@ describe("isInboxAutoForward & parseInboxAutoForward (#19486)", () => {
       ...forwardItem("legacy-missing", "todo-alpha", "", "CI", "github:1", 1),
       body: { from: "assistant", text: "Inbox auto-forward (): legacy receipt without a verdict" },
     };
+    const inboxItemEmptyStatus: FeedItem = {
+      id: "inbox-item-empty", conversation: "main", at: iso(1), kind: "routed", ref: "todo-alpha",
+      body: { from: "assistant", inbox_item: "github:empty", text: "Routed message missing forward status" },
+    };
+    const legacyNoColon: FeedItem = {
+      id: "legacy-no-colon", conversation: "main", at: iso(1), kind: "routed", ref: "todo-alpha",
+      body: { from: "assistant", text: "Inbox auto-forward (resumed)" },
+    };
     expect(isInboxAutoForward(missingStatus)).toBe(true);
     expect(isAutomatedBackgroundFeed(missingStatus)).toBe(false);
+    expect(isInboxAutoForward(inboxItemEmptyStatus)).toBe(true);
+    expect(isAutomatedBackgroundFeed(inboxItemEmptyStatus)).toBe(false);
+    expect(isInboxAutoForward(legacyNoColon)).toBe(true);
+    expect(isAutomatedBackgroundFeed(legacyNoColon)).toBe(true);
     expect(isAutomatedBackgroundFeed({
       id: "ordinary", conversation: "main", at: iso(1), kind: "routed",
       body: { from: "assistant", text: "Automated PR event" },
