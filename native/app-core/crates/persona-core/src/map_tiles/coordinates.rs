@@ -2,8 +2,9 @@
 
 use std::f64::consts::PI;
 
-use serde::{Deserialize, Deserializer, Serialize, de::Error};
-use serde_json::value::RawValue;
+use serde::{Deserialize, Serialize};
+
+use crate::projection_input::finite_number;
 
 // West, south, east, north. Every edge is inclusive, with exclusions taking priority.
 const INCLUDE: [[f64; 4]; 7] = [
@@ -25,22 +26,12 @@ const EXCLUDE: [[f64; 4]; 5] = [
 const A: f64 = 6_378_245.0;
 const EE: f64 = 0.006_693_421_622_965_943;
 
-// Parse the original decimal once. A one-ULP shift at a box edge changes the branch.
-fn degrees<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-    <&RawValue>::deserialize(d)?
-        .get()
-        .parse::<f64>()
-        .ok()
-        .filter(|n| n.is_finite())
-        .ok_or_else(|| D::Error::custom("expected finite degrees"))
-}
-
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Point {
-    #[serde(deserialize_with = "degrees")]
+    #[serde(deserialize_with = "finite_number")]
     lat: f64,
-    #[serde(deserialize_with = "degrees")]
+    #[serde(deserialize_with = "finite_number")]
     lon: f64,
 }
 

@@ -903,6 +903,16 @@ export_replay!(
 export_replay!(persona_core_project_todo_writes, todo_writes, REPLAY_LIMIT);
 export_replay!(persona_core_project_comments, comments, REPLAY_LIMIT);
 export_replay!(persona_core_project_map_tiles, map_tiles, REPLAY_LIMIT);
+#[cfg(feature = "meeting-echo")]
+export_replay!(persona_core_project_meeting_echo, meeting_echo, REPLAY_LIMIT);
+#[cfg(feature = "status-replay")]
+export_replay!(
+    persona_core_project_meeting_transcription_problems,
+    meeting_transcription_problems,
+    REPLAY_LIMIT
+);
+#[cfg(feature = "status-replay")]
+export_replay!(persona_core_project_capability_matrix, capability_matrix, REPLAY_LIMIT);
 
 /// Compute slot geometry and reading order from a normalized graph.
 ///

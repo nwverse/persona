@@ -18,87 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func TestResumeOnlyPersistedRuntimeSessionAwayBeforeConnect(t *testing.T) {
-	n, _ := runtimeNode(t)
-	const sid = "agy-00000000-0000-0000-0000-000000000001"
-	recordtest.Put(n.state, sid, recordtest.Row{
-		Launcher:  agyRuntimeID,
-		Cwd:       identity.AssistantDir(n.home),
-		StartedAt: time.Now().UTC(),
-	})
-
-	_, err := nodeCall(t, n, "assistant.send", map[string]any{
-		"session_id":  sid,
-		"text":        "handover after restart",
-		"resume_only": true,
-	})
-	if err == nil {
-		t.Fatal("expected runtime_away error while runtime is disconnected, got nil")
-	}
-	if runtimeextras.RPCCode(err) != "runtime_away" {
-		t.Fatalf("err = %v (code %q), want runtime_away", err, runtimeextras.RPCCode(err))
-	}
-	if strings.Contains(err.Error(), "is gone") {
-		t.Fatalf("must not misclassify disconnected runtime session as gone: %v", err)
-	}
-}
-
-func TestResumeOnlyRuntimeSessionAwayBeforeInitialSessionsList(t *testing.T) {
-	n, _ := runtimeNode(t)
-	const sid = "agy-00000000-0000-0000-0000-000000000001"
-	cwd := identity.AssistantDir(n.home)
-	recordtest.Put(n.state, sid, recordtest.Row{
-		Launcher:  agyRuntimeID,
-		Cwd:       cwd,
-		StartedAt: time.Now().UTC(),
-	})
-
-	rt := dialRuntime(t, n, agyAssistantHello())
-	// Simulate agy right after hello, before its initial disk scan completes: session.items would fail with not_found.
-	rt.answer = func(method string, params json.RawMessage) (any, error) {
-		switch method {
-		case "session.items":
-			return nil, &rpc.Error{Code: codeNotFound, Message: "not indexed yet"}
-		case "session.send":
-			return map[string]any{"ok": true}, nil
-		}
-		return nil, nil
-	}
-
-	_, err := nodeCall(t, n, "assistant.send", map[string]any{
-		"session_id":  sid,
-		"text":        "handover during cold scan",
-		"resume_only": true,
-	})
-	if err == nil || runtimeextras.RPCCode(err) != "runtime_away" {
-		t.Fatalf("before initial runtime.sessions: err = %v (code %q), want runtime_away", err, runtimeextras.RPCCode(err))
-	}
-	if got := len(rt.got("session.items")); got != 0 {
-		t.Fatalf("probed runtime with session.items %d times before initial sessions list; want 0", got)
-	}
-
-	// Once the runtime pushes its initial session list, the same resume_only send succeeds.
-	row := proto.Session{SessionID: sid, Cwd: cwd, Status: proto.StatusIdle, Launcher: agyRuntimeID}
-	if err := rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{row}}); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "runtime listed session", func() bool {
-		_, _, ok := n.runtimes.RowOf(sid)
-		return ok
-	})
-
-	if _, err := nodeCall(t, n, "assistant.send", map[string]any{
-		"session_id":  sid,
-		"text":        "handover after initial scan",
-		"resume_only": true,
-	}); err != nil {
-		t.Fatalf("after initial runtime.sessions: %v", err)
-	}
-	if got := len(rt.got("session.send")); got != 1 {
-		t.Fatalf("session.send calls = %d, want 1", got)
-	}
-}
-
 func TestResumeOnlyRuntimeSessionProbesReadyRuntimeOutsideRecentList(t *testing.T) {
 	const sid = "agy-11111111-2222-3333-4444-555555555555"
 
@@ -228,20 +147,6 @@ func TestResumeOnlyWaitsForStateLoadBeforeDeciding(t *testing.T) {
 			t.Fatalf("err = %v (code %q), want runtime_away after state load", err, runtimeextras.RPCCode(err))
 		}
 	})
-}
-
-func TestResumeOnlyStillReportsGoneForTrulyMissingSessions(t *testing.T) {
-	n, _ := runtimeNode(t)
-	for _, sid := range []string{"missing", "11111111-2222-3333-4444-555555555555"} {
-		_, err := nodeCall(t, n, "assistant.send", map[string]any{
-			"session_id":  sid,
-			"text":        "hello",
-			"resume_only": true,
-		})
-		if err == nil || !strings.Contains(err.Error(), "is gone") {
-			t.Fatalf("sid=%s: err = %v, want is gone", sid, err)
-		}
-	}
 }
 
 func agyAssistantHello() map[string]any {

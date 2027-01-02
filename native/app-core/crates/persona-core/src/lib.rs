@@ -8,6 +8,7 @@ mod compat;
 mod fold_input;
 #[cfg(feature = "frame-replay")]
 mod frame_replay;
+mod go_unicode;
 mod hub_url;
 mod markdown_syntax;
 #[cfg_attr(any(feature = "chat-search", feature = "chat-replay"), macro_use)]
@@ -34,6 +35,8 @@ pub mod background_fold;
 pub mod bot_sessions;
 pub mod cache_format;
 pub mod cache_window;
+#[cfg(feature = "status-replay")]
+pub mod capability_matrix;
 pub mod card_actions;
 #[rustfmt::skip]
 pub mod card_actions_wire;
@@ -66,6 +69,10 @@ pub mod look_colors;
 pub mod map_tiles;
 #[cfg(feature = "markdown")]
 pub mod markdown;
+#[cfg(feature = "meeting-echo")]
+pub mod meeting_echo;
+#[cfg(feature = "status-replay")]
+pub mod meeting_transcription_problems;
 pub mod minutes_wait;
 pub mod model_names;
 pub mod navigation;
