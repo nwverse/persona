@@ -45,11 +45,12 @@ const (
 type LiveDeltaKind string
 
 const (
-	LiveDeltaFastObserve LiveDeltaKind = "fast_observe"
-	LiveDeltaMarkWrong   LiveDeltaKind = "mark_wrong"
-	LiveDeltaRestore     LiveDeltaKind = "restore"
-	LiveDeltaFastSeen    LiveDeltaKind = "fast_seen"
-	LiveDeltaFastCueStat LiveDeltaKind = "fast_cue_stat"
+	LiveDeltaFastObserve    LiveDeltaKind = "fast_observe"
+	LiveDeltaMarkWrong      LiveDeltaKind = "mark_wrong"
+	LiveDeltaRestore        LiveDeltaKind = "restore"
+	LiveDeltaInvalidRestore LiveDeltaKind = "invalid_restore"
+	LiveDeltaFastSeen       LiveDeltaKind = "fast_seen"
+	LiveDeltaFastCueStat    LiveDeltaKind = "fast_cue_stat"
 )
 
 // FastCueDayStats tracks per-day fastCue hits and kept observations for the 7-day rolling precision gate.
@@ -261,7 +262,7 @@ func LiveDeltaEventID(ev LiveDeltaEvent) string {
 		if ev.FastHot {
 			writePart("hot=1")
 		}
-	case LiveDeltaMarkWrong, LiveDeltaRestore:
+	case LiveDeltaMarkWrong, LiveDeltaRestore, LiveDeltaInvalidRestore:
 		writePart(ev.At)
 		writePart(ev.LedgerRef)
 		writePart(norm.Q(ev.TextFingerprint))
@@ -997,6 +998,23 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 					if e != nil && strings.TrimSpace(e.LedgerRef) == ref {
 						restoreEntry(id)
 					}
+				}
+			}
+
+		case LiveDeltaInvalidRestore:
+			for _, rawID := range ev.TargetIDs {
+				id := stripDeltaIDPrefix(rawID)
+				e := mutableEntry(id)
+				if e == nil {
+					continue
+				}
+				replacement, ok := entry.RestoreInvalid(e, ev.At)
+				if !ok {
+					continue
+				}
+				replacement = entry.LiveReplacement(id, replacement, func(id string) *entry.Entry { return out.Entries[id] })
+				if replacement != "" {
+					entry.RetireReplacement(mutableEntry(replacement), id, ev.At)
 				}
 			}
 

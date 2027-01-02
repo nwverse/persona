@@ -667,6 +667,12 @@ func (c *Curator) drainLiveDeltaWithOptionsLocked(allowClearEpochs bool) (drainS
 			}
 			applied++
 
+		case store.LiveDeltaInvalidRestore:
+			if err := c.applyLiveDeltaInvalidRestoreLocked(ev); err != nil {
+				return 0, applied, err
+			}
+			applied++
+
 		case store.LiveDeltaFastObserve:
 			if c.applyLiveDeltaFastObserveLocked(ev, activeTS) {
 				applied++
@@ -756,7 +762,7 @@ func (c *Curator) liveDeltaColdLocked(events []store.LiveDeltaEvent) error {
 					ids[id] = true
 				}
 			}
-		case store.LiveDeltaMarkWrong, store.LiveDeltaRestore:
+		case store.LiveDeltaMarkWrong, store.LiveDeltaRestore, store.LiveDeltaInvalidRestore:
 			for _, id := range append(slices.Clone(ev.TargetIDs), ev.EvidenceIDs...) {
 				if id = stripLiveDeltaPrefix(id); id != "" && c.St.S.Entries[id] == nil {
 					ids[id] = true
@@ -870,6 +876,16 @@ func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) error {
 	}
 	if by == "user" {
 		c.supersedeEnvironmentSlots(c.now().In(c.loc()).Format(time.DateOnly), "")
+	}
+	return nil
+}
+
+func (c *Curator) applyLiveDeltaInvalidRestoreLocked(ev store.LiveDeltaEvent) error {
+	for _, rawID := range ev.TargetIDs {
+		id := stripLiveDeltaPrefix(rawID)
+		if err := c.RestoreInvalidEntry(id, ev.At); err != nil && err != ErrNotInvalid {
+			return err
+		}
 	}
 	return nil
 }

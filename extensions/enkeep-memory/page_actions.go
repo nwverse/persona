@@ -539,6 +539,10 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 				return t.s("正文不能是空的；要去掉这条请用「删掉」", "The text cannot be empty; use Delete to remove the entry"), true, nil
 			}
 		}
+		if verb == curate.ActInvalidRestore {
+			toast, err = a.restoreInvalidAction(id, t)
+			break
+		}
 		if verb == curate.ActRestore {
 			a.ensureLiveDeltaHooks()
 			deltaEvs, _ := a.buildLiveDeltaTombstoneEvents(store.LiveDeltaRestore, []string{id}, "user", "", "")

@@ -2325,14 +2325,15 @@ func cutPrefix(s, p string) (string, bool) {
 
 // User acts on an entry (the page): edit, pin, unpin, delete, restore, right, wrong, unsure.
 const (
-	ActEdit    = "edit"
-	ActPin     = "pin"
-	ActUnpin   = "unpin"
-	ActDelete  = "delete"
-	ActRestore = "restore"
-	ActRight   = "right"
-	ActWrong   = "wrong"
-	ActUnsure  = "unsure"
+	ActEdit           = "edit"
+	ActPin            = "pin"
+	ActUnpin          = "unpin"
+	ActDelete         = "delete"
+	ActRestore        = "restore"
+	ActInvalidRestore = "invalid_restore"
+	ActRight          = "right"
+	ActWrong          = "wrong"
+	ActUnsure         = "unsure"
 	// ActCatAdd and ActCatRemove tag or untag a category (the value); only the user may take one off.
 	ActCatAdd    = "cat_add"
 	ActCatRemove = "cat_remove"
@@ -2400,6 +2401,37 @@ func (c *Curator) UserAct(id, act, value string) error {
 	c.commitFullAt(entry.EvUser, e, "", act, "", now)
 	if act == ActRight && e.Facet == entry.Tools {
 		c.supersedeEnvironmentSlots(c.now().In(c.loc()).Format(time.DateOnly), "")
+	}
+	return nil
+}
+
+var ErrNotInvalid = fmt.Errorf("this entry cannot be restored")
+
+// RestoreInvalidEntry restores one invalid entry without the deleted/wrong restore paths.
+func (c *Curator) RestoreInvalidEntry(id, at string) error {
+	if err := c.St.EnsureColdFor(id); err != nil {
+		return err
+	}
+	e := c.St.S.Entries[id]
+	if e == nil || !entry.Invalid(e) {
+		return ErrNotInvalid
+	}
+	e = c.mutateEntry(id)
+	replacement, ok := entry.RestoreInvalid(e, at)
+	if !ok {
+		return ErrNotInvalid
+	}
+	replacement = entry.LiveReplacement(id, replacement, func(id string) *entry.Entry {
+		_ = c.St.EnsureColdFor(id)
+		return c.St.S.Entries[id]
+	})
+	c.commitFullAt(entry.EvUser, e, "", ActInvalidRestore, "", at)
+	if replacement != "" {
+		if current := c.St.S.Entries[replacement]; current != nil && current.Live() {
+			current = c.mutateEntry(replacement)
+			entry.RetireReplacement(current, id, at)
+			c.commitFullAt(entry.EvInvalid, current, id, "restore invalid replacement", "", at)
+		}
 	}
 	return nil
 }

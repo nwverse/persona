@@ -29,7 +29,7 @@ func entrySub(t tr, e *entry.Entry, exits []string) string {
 	if entry.IsAssistantNote(e.Origin) {
 		parts = append(parts, t.s("助手笔记", "assistant note"))
 	}
-	if e.ValidTo != "" {
+	if entry.Invalid(e) {
 		parts = append(parts, t.s("已失效", "no longer valid"))
 	}
 	parts = append(parts, t.f("%d 次", "%d×", e.Count))
@@ -211,8 +211,7 @@ func browsableHotEntry(e *entry.Entry) bool {
 }
 
 func entryInvalid(e *entry.Entry) bool {
-	return e != nil && !e.Deleted && e.MergedInto == "" && !markedWrong(lastMark(e.Verdicts)) &&
-		(e.ValidTo != "" || supersededByID(e) != "" || e.Status == entry.Retired)
+	return entry.Invalid(e)
 }
 
 func entryMatchesState(e *entry.Entry, state string) bool {
@@ -293,7 +292,7 @@ func sortEntries(es []*entry.Entry) {
 }
 
 func browsingRank(e *entry.Entry) int {
-	if e.ValidTo != "" || e.Status == entry.Retired || markedWrong(lastMark(e.Verdicts)) {
+	if entry.Invalid(e) || markedWrong(lastMark(e.Verdicts)) {
 		return 5
 	}
 	switch {
@@ -380,7 +379,7 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 	}
 	exits := exitIndex(a.exitsDir())[e.ID]
 	ev := entryEvidence(st, e)
-	superseded := supersededByID(e)
+	superseded := entry.SupersededByID(e)
 	invalid := entryInvalid(e)
 	info := []wire.Component{}
 	for _, part := range chunks(e.Shown(), 1900) {
@@ -414,6 +413,8 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 		why := t.s("这条已失效", "This entry is invalid")
 		if e.ValidTo != "" {
 			why = t.f("这条已失效，从 %s 起不再有效", "Invalid from %s", e.ValidTo)
+		} else if e.Vt != nil && e.Vt.T != "" {
+			why = t.f("这条已失效，从 %s 起不再有效", "Invalid from %s", e.Vt.T)
 		} else if superseded == "" {
 			why = t.s("这条已停用，没有记录失效日期。", "This entry is retired; no invalidation date was recorded.")
 		}
@@ -427,6 +428,12 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 			b := button(t.s("看看替代它的那条", "See the replacement"), "", "")
 			b.Action = ext.Open("open:"+superseded, "", open, t.s("替代条目", "Replacement"))
 			info = append(info, b)
+		}
+		info = append(info, button(t.s("恢复使用", "Restore"), "act:"+curate.ActInvalidRestore+":"+e.ID, ""))
+		if superseded != "" {
+			info = append(info, secondary(t.s("恢复后，如果替代它的那条还在用，会同时停用。不会置顶或变成必须遵守。", "Restore retires the replacement if it is still active. Nothing is pinned or made mandatory.")))
+		} else {
+			info = append(info, secondary(t.s("恢复后按普通记忆使用，不会置顶或变成必须遵守。", "Restore makes this an ordinary memory. It is not pinned or made mandatory.")))
 		}
 	}
 	usage := t.s("只在这里能看到", "Only visible on this page")
@@ -529,15 +536,6 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 		v.Sections = append(v.Sections, pagedEntrySections(t, related, state, back, nil, title, group.scope, 40)...)
 	}
 	return v
-}
-
-func supersededByID(e *entry.Entry) string {
-	for _, f := range e.Flags {
-		if id, ok := strings.CutPrefix(f, "superseded_by:"); ok {
-			return id
-		}
-	}
-	return ""
 }
 
 func entryOwnerSummary(t tr, st *store.State, e *entry.Entry, ev []entry.Evidence) string {
