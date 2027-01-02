@@ -22,13 +22,13 @@ type Live struct {
 	readRefused ReadRefusedStatus
 }
 
-// ReadRefusedStatus records the latest per-pass count of conversations skipped because the platform
-// explicitly refused reading them, so status tools and pages surface skips without waiting for a run lock.
+// ReadRefusedStatus carries read-skip counts and the latest Chinese source-timeout note.
 type ReadRefusedStatus struct {
-	DailyDay     string
-	DailySkipped int
-	FastDay      string
-	FastSkipped  int
+	DailyDay         string
+	DailySkipped     int
+	DailyTimeoutNote string
+	FastDay          string
+	FastSkipped      int
 }
 
 // Progress is the run in progress.
@@ -146,17 +146,22 @@ func (c *Curator) ProfileForSnapshot(s *Snapshot) *profile.Summary {
 	return next.Profile
 }
 
-// SetReadRefused records the latest non-zero read-refused skip count for pass ("daily" or "fast").
-// A later round with 0 skips does not overwrite a previously recorded non-zero count in status views.
-func (l *Live) SetReadRefused(pass, day string, skipped int) {
-	if l == nil || skipped <= 0 {
+// SetReadRefused records read skips; zero counts do not erase an earlier refusal count.
+func (l *Live) SetReadRefused(pass, day string, skipped int, timeoutNote ...string) {
+	if l == nil || (skipped <= 0 && len(timeoutNote) == 0) {
 		return
 	}
 	l.mu.Lock()
 	switch pass {
 	case "daily":
-		l.readRefused.DailyDay = day
-		l.readRefused.DailySkipped = skipped
+		if skipped > 0 {
+			l.readRefused.DailyDay = day
+			l.readRefused.DailySkipped = skipped
+		}
+		if len(timeoutNote) > 0 {
+			l.readRefused.DailyDay = day
+			l.readRefused.DailyTimeoutNote = timeoutNote[0]
+		}
 	case "fast":
 		l.readRefused.FastDay = day
 		l.readRefused.FastSkipped = skipped

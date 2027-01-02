@@ -53,6 +53,7 @@ type dailyStage1Snapshot struct {
 	UnitsTotal      int                                  `json:"units_total"`
 	AdmittedTotal   int                                  `json:"admitted_total"`
 	RefusedSkipped  int                                  `json:"refused_skipped,omitempty"`
+	TimeoutNote     string                               `json:"timeout_note,omitempty"`
 	Units           []dailyFrozenUnit                    `json:"units"`
 	Decisions       []triage.Decision                    `json:"decisions"`
 	Known           *dailyKnownSnapshot                  `json:"known,omitempty"`

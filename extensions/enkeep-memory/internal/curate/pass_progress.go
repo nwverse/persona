@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -299,21 +302,55 @@ func (c *Curator) dailyLoopStep(ctx context.Context, checkPause bool, count *int
 
 type stage1ReadBudgetKey struct{}
 type stage1UnitScopeKey struct{}
+type stage1OuterSourceKey struct{}
 
-// stage1ReadTracker records every Stage-1 platform read timeout in one
-// pass-scoped ledger regardless of whether intermediate helpers swallow errors.
+var errOptionalStage1Timeout = errors.New("optional Stage 1 source timeout")
+
+// stage1ReadTracker records pass-scoped read timeouts, including swallowed optional failures.
 type stage1ReadTracker struct {
-	mu           sync.Mutex
-	commonErr    error
-	unitTimeouts map[string]error
-	retryAttempt map[string]error
+	mu               sync.Mutex
+	commonErr        error
+	unitTimeouts     map[string]error
+	retryAttempt     map[string]error
+	optionalTimeouts map[string]struct{}
 }
 
 func newStage1ReadTracker() *stage1ReadTracker {
 	return &stage1ReadTracker{
-		unitTimeouts: map[string]error{},
-		retryAttempt: map[string]error{},
+		unitTimeouts:     map[string]error{},
+		retryAttempt:     map[string]error{},
+		optionalTimeouts: map[string]struct{}{},
 	}
+}
+
+func (t *stage1ReadTracker) recordOptionalTimeout(kind string) {
+	if t == nil || kind == "" {
+		return
+	}
+	t.mu.Lock()
+	label := "其他来源"
+	switch {
+	case strings.Contains(kind, "people"):
+		label = "人物列表"
+	case strings.Contains(kind, "todo"):
+		label = "待办"
+	case strings.Contains(kind, "conversation"), strings.Contains(kind, "chats"):
+		label = "对话清单"
+	}
+	t.optionalTimeouts[label] = struct{}{}
+	t.mu.Unlock()
+}
+
+func (t *stage1ReadTracker) optionalTimeoutNote() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.optionalTimeouts) == 0 {
+		return ""
+	}
+	return "读取材料时以下来源超时跳过（不是会话拒读）：" + strings.Join(slices.Sorted(maps.Keys(t.optionalTimeouts)), "、")
 }
 
 func (t *stage1ReadTracker) recordCommonTimeout(err error) {
@@ -486,11 +523,8 @@ func (c *Curator) dailyHeartbeatInterval() time.Duration {
 	return DefaultDailyHeartbeatInterval
 }
 
-// runStage1Call is the single timeout-enforcing entry point for every Stage-1
-// platform/KB/ledger RPC (and Stage-2 recording version lookup). When a call
-// times out, it ALWAYS records the timeout in the pass-scoped tracker (even if
-// a caller later ignores the error) and returns an error wrapping ONLY
-// ErrDailyStage1ReadTimeout (never context.DeadlineExceeded).
+// runStage1CallMode enforces the Stage-1 RPC timeout and records every timeout in the pass tracker.
+// Parent cancellation (shutdown, pause, pressure suspension) is never classified as a platform timeout.
 func (c *Curator) runStage1Call(ctx context.Context, kind string, alwaysCommon bool, fn func(callCtx context.Context) error) error {
 	return c.runStage1CallMode(ctx, kind, alwaysCommon, false, fn)
 }
@@ -526,11 +560,11 @@ func (c *Curator) runStage1CallMode(ctx context.Context, kind string, alwaysComm
 	}
 	if errors.Is(callCtx.Err(), context.DeadlineExceeded) || (err != nil && errors.Is(err, context.DeadlineExceeded)) {
 		if optional {
-			c.logf("daily %s slow hub call: kind=%s elapsed=%.1fs timeout=true skipped=true", budget.day, kind, elapsed.Seconds())
-			if err == nil {
-				err = context.DeadlineExceeded
+			if ctx.Value(stage1OuterSourceKey{}) == nil {
+				stage1TrackerOf(ctx).recordOptionalTimeout(kind)
 			}
-			return err
+			c.logf("daily %s slow hub call: kind=%s elapsed=%.1fs timeout=true skipped=true", budget.day, kind, elapsed.Seconds())
+			return fmt.Errorf("%w: %w", errOptionalStage1Timeout, context.DeadlineExceeded)
 		}
 		c.logf("daily %s slow hub call: kind=%s elapsed=%.1fs timeout=true", budget.day, kind, elapsed.Seconds())
 		terr := fmt.Errorf("%w: %s after %.1fs", ErrDailyStage1ReadTimeout, kind, elapsed.Seconds())
@@ -586,9 +620,10 @@ func (c *Curator) finishSourceCap(ctx context.Context, budget stage1ReadBudget, 
 	if budget.parentCtx != nil && budget.parentCtx.Err() != nil {
 		return budget.parentCtx.Err()
 	}
-	if !errors.Is(err, ErrBackgroundPaused) && !errors.Is(err, pressure.ErrSuspended) && !errors.Is(err, ErrDailyStage1ReadTimeout) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if !errors.Is(err, ErrBackgroundPaused) && !errors.Is(err, pressure.ErrSuspended) && !errors.Is(err, ErrDailyStage1ReadTimeout) && !errors.Is(err, errOptionalStage1Timeout) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		elapsed := time.Since(start).Seconds()
 		if !required {
+			budget.tracker.recordOptionalTimeout(kind)
 			c.logf("daily %s slow hub call: kind=%s elapsed=%.1fs timeout=true skipped=true", budget.day, kind, elapsed)
 			return context.DeadlineExceeded
 		}
@@ -617,6 +652,7 @@ func (c *Curator) runStage1SourceCap(ctx context.Context, kind string, required 
 		return fn(ctx)
 	}
 	srcCtx, cancel := context.WithTimeout(ctx, c.stage1SourceCap())
+	srcCtx = context.WithValue(srcCtx, stage1OuterSourceKey{}, true)
 	defer cancel()
 	start := time.Now()
 	return c.finishSourceCap(srcCtx, budget, kind, required, true, start, fn(srcCtx))
