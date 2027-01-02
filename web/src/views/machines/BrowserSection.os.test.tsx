@@ -1,26 +1,39 @@
 // @vitest-environment jsdom
-// OS-aware copy in the machine page's Browser section (RFC #51834 Stage 5): Windows, Linux and unknown machines render
-// no macOS-only phrases in any client language, while darwin keeps the existing macOS copy and first-run guidance.
+// OS-aware copy in the machine page's Browser section and its Browser sign-ins (RFC #51834 Stage 5): Windows, Linux
+// and unknown machines render no macOS-only phrases in any client language, while darwin and an absent or blank os
+// (older hubs) keep the existing macOS copy, first-run guidance and ego lite sign-ins wording.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // api() reads the token from localStorage, which this jsdom has none of
 vi.hoisted(() => {
   const kept = new Map<string, string>();
-  const g = globalThis as unknown as { localStorage: Pick<Storage, "getItem" | "setItem" | "removeItem"> };
+  const g = globalThis as unknown as {
+    localStorage: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+    matchMedia?: () => { matches: boolean; addEventListener: () => void; removeEventListener: () => void };
+  };
   g.localStorage = { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) };
+  g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 });
 
+const loginsProps = vi.hoisted(() => [] as { os?: string; remoteBrowserCookies?: boolean; assistantAvailable?: boolean }[]);
 vi.mock("../../ui/atoms", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../ui/atoms")>()),
   toast: () => {},
 }));
-// the sign-ins are their own component (and their own requests); only the browser section's copy is checked here
-vi.mock("./BrowserLogins", () => ({ BrowserLogins: () => <div data-testid="browser-logins" /> }));
+// the sign-ins are their own component; here the mock records the props BrowserSection hands it, and the real component
+// is loaded below for the sign-ins copy tests
+vi.mock("./BrowserLogins", () => ({
+  BrowserLogins: (props: { os?: string; remoteBrowserCookies?: boolean; assistantAvailable?: boolean }) => {
+    loginsProps.push({ os: props.os, remoteBrowserCookies: props.remoteBrowserCookies, assistantAvailable: props.assistantAvailable });
+    return <div data-testid="browser-logins" data-os={props.os ?? "none"} />;
+  },
+}));
 
-import { initI18n } from "../../i18n";
+import { initI18n, t } from "../../i18n";
 import type { MachineBrowser } from "../../lib/browser";
-import { BrowserSection } from "./BrowserSection";
+import type { CookieSiteNow } from "../../lib/cookies";
+import { BrowserSection, REMOTE_ONLY_BROWSER } from "./BrowserSection";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -58,14 +71,26 @@ const GENERIC_ALLOW: Record<(typeof LANGS)[number], string> = {
 };
 
 let state: MachineBrowser = { enabled: false };
+let cookieSites: CookieSiteNow[] = [];
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json" } });
 function hub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  const path = String(input).split("?")[0]!;
+  const url = new URL(String(input), "http://hub");
+  const path = url.pathname;
   const method = init?.method ?? "GET";
   if (path === "/api/v1/machines/m1/browser" && method === "GET") return Promise.resolve(json(state));
   if (path === "/api/v1/machines/m1/browser" && method === "PUT") {
     state = { ...state, enabled: (JSON.parse(String(init!.body)) as { enabled: boolean }).enabled };
     return Promise.resolve(json(state));
+  }
+  // the sign-ins list (assistant browser and remote browser profiles)
+  if (path.startsWith("/api/v1/machines/m1/browser") && path.endsWith("/cookies")) {
+    if (method === "DELETE") {
+      const gone = url.searchParams.getAll("site");
+      const removed = cookieSites.filter((s) => gone.includes(s.domain)).reduce((n, s) => n + s.count, 0);
+      cookieSites = cookieSites.filter((s) => !gone.includes(s.domain));
+      return Promise.resolve(json({ sites: cookieSites, removed }));
+    }
+    if (method === "GET") return Promise.resolve(json({ sites: cookieSites }));
   }
   return Promise.resolve(json({ error: "not found" }, 404));
 }
@@ -75,10 +100,21 @@ let root: Root | null = null;
 const flush = async () => {
   for (let i = 0; i < 5; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 };
+const flushLogins = async () => {
+  for (let i = 0; i < 8; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+};
+
+function unmount(): void {
+  if (root) {
+    const current = root;
+    act(() => current.unmount());
+    root = null;
+  }
+}
 
 async function render(os: string | undefined, b: MachineBrowser): Promise<string> {
   state = b;
-  if (root) act(() => root!.unmount());
+  unmount();
   root = createRoot(host);
   const current = root;
   await act(async () => { current.render(<BrowserSection mid="m1" browser={b} online os={os} />); });
@@ -86,19 +122,69 @@ async function render(os: string | undefined, b: MachineBrowser): Promise<string
   return host.textContent ?? "";
 }
 
+type LoginsProps = { remoteBrowserCookies?: boolean; initialProfile?: "remote_strict" | "remote_private_allowed"; assistantAvailable?: boolean };
+
+/** Mounts the real BrowserLogins component (not the mock above) with the given machine os. */
+async function renderLogins(os: string | undefined, online: boolean, props: LoginsProps = {}): Promise<void> {
+  const { BrowserLogins: Real } = await vi.importActual<typeof import("./BrowserLogins")>("./BrowserLogins");
+  unmount();
+  root = createRoot(host);
+  const current = root;
+  await act(async () => { current.render(<Real mid="m1" online={online} os={os} {...props} />); });
+  await flushLogins();
+}
+
+async function openImportDialog(): Promise<void> {
+  const fileInput = host.querySelector<HTMLInputElement>('input[type="file"]')!;
+  const cookieJson = JSON.stringify([{ name: "sid", value: "v1", domain: "imported.example", path: "/" }]);
+  const file = new File([cookieJson], "cookies.json", { type: "application/json" });
+  Object.defineProperty(file, "text", { value: async () => cookieJson });
+  Object.defineProperty(fileInput, "files", { configurable: true, value: [file] });
+  await act(async () => { fileInput.dispatchEvent(new Event("change", { bubbles: true })); });
+  await flushLogins();
+}
+
+async function openSingleClearDialog(): Promise<void> {
+  const label = t("machines-browserlogins.more", { site: "a.example" });
+  const more = [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.getAttribute("aria-label") === label);
+  expect(more, `row menu button ${label}`).toBeTruthy();
+  await act(async () => { more!.click(); });
+  await flushLogins();
+  const clearLabel = t("machines-browserlogins.clear_site");
+  const item = [...document.body.querySelectorAll<HTMLElement>("[role=menuitem]")].find((e) => e.textContent?.includes(clearLabel));
+  expect(item, `menu item ${clearLabel}`).toBeTruthy();
+  await act(async () => { item!.click(); });
+  await flushLogins();
+}
+
+async function openMultiClearDialog(): Promise<void> {
+  const summary = host.querySelector<HTMLButtonElement>("[data-browser-logins-summary]")!;
+  expect(summary).toBeTruthy();
+  await act(async () => { summary.click(); });
+  await flushLogins();
+  const boxes = [...host.querySelectorAll<HTMLInputElement>("li input[type=checkbox]")];
+  expect(boxes.length).toBeGreaterThanOrEqual(2);
+  await act(async () => { boxes[0]!.click(); boxes[1]!.click(); });
+  await flushLogins();
+  const clear = host.querySelector<HTMLButtonElement>('[data-testid="browser-logins-clear-selected"]');
+  expect(clear, "clear selected button").toBeTruthy();
+  await act(async () => { clear!.click(); });
+  await flushLogins();
+}
+
 beforeEach(() => {
+  cookieSites = [];
+  loginsProps.length = 0;
+  Element.prototype.scrollIntoView = vi.fn() as unknown as typeof Element.prototype.scrollIntoView;
   vi.stubGlobal("fetch", vi.fn(hub));
   host = document.createElement("div");
   document.body.append(host);
 });
 
 afterEach(async () => {
-  if (root) {
-    const current = root;
-    act(() => current.unmount());
-    root = null;
-  }
+  unmount();
   host.remove();
+  document.body.innerHTML = "";
   vi.unstubAllGlobals();
   await initI18n("zh-Hans");
 });
@@ -206,5 +292,205 @@ describe("BrowserSection OS copy", () => {
     const unknownInstall = await render("unknown", { enabled: true, installed: false });
     expect(unknownInstall).toContain("ego lite");
     expect(unknownInstall).toContain("https://lite.ego.app/");
+  });
+
+  it("forwards the machine os to the sign-ins in the assistant browser and remote-only layouts", async () => {
+    await initI18n("en");
+    const ready: MachineBrowser = { enabled: true, installed: true, set_up: true, ready: true };
+    for (const os of ["linux", "windows", "freebsd", undefined] as const) {
+      loginsProps.length = 0;
+      await render(os, ready);
+      expect(loginsProps.at(-1), `os=${JSON.stringify(os)}`).toMatchObject({ os, remoteBrowserCookies: false, assistantAvailable: true });
+      expect(host.querySelector('[data-testid="browser-logins"]')?.getAttribute("data-os")).toBe(os ?? "none");
+    }
+    // sign-ins stay hidden until the first-run setup is done
+    loginsProps.length = 0;
+    await render("linux", { enabled: true, installed: true, set_up: false });
+    expect(loginsProps).toEqual([]);
+
+    for (const os of ["linux", "windows", "darwin", undefined] as const) {
+      loginsProps.length = 0;
+      unmount();
+      root = createRoot(host);
+      const current = root;
+      await act(async () => {
+        current.render(<BrowserSection mid="m1" browser={REMOTE_ONLY_BROWSER} online os={os} remoteBrowserCookies />);
+      });
+      await flush();
+      expect(loginsProps.at(-1), `remote-only os=${JSON.stringify(os)}`).toMatchObject({ os, remoteBrowserCookies: true, assistantAvailable: false });
+      expect(host.querySelector('[data-testid="browser-logins"]')?.getAttribute("data-os")).toBe(os ?? "none");
+    }
+  });
+});
+
+// Phrases that only belong to the macOS ego lite sign-ins wording (Mac, macOS, ego lite, ego), in every client language.
+const SIGNINS_MAC_ONLY: readonly RegExp[] = [/\bMac\b/i, /macOS/i, /ego\s*lite/i, /\bego\b/i];
+const FOUR_SITES: readonly CookieSiteNow[] = ["a.example", "b.example", "c.example", "d.example"].map((domain) => ({ domain, count: 1 }));
+
+describe("BrowserLogins OS copy", () => {
+  const NON_MAC: readonly (string | undefined)[] = ["windows", "linux", "unknown", "freebsd"];
+  const MAC_FALLBACK: readonly (string | undefined)[] = ["darwin", undefined, "", "   "];
+  const signinsMac = (text: string) => SIGNINS_MAC_ONLY.filter((re) => re.test(text)).map(String);
+
+  it.each(LANGS)("uses the neutral sign-ins copy for Windows, Linux and unrecognized OSes in %s", async (lang) => {
+    await initI18n(lang);
+    for (const os of NON_MAC) {
+      const tag = `${lang} os=${JSON.stringify(os)}`;
+
+      // offline
+      cookieSites = [];
+      await renderLogins(os, false);
+      let text = host.textContent ?? "";
+      expect(text, `${tag} offline`).toContain(t("machines-browserlogins.offline_remote"));
+      expect(text, `${tag} offline`).not.toContain(t("machines-browserlogins.offline"));
+      expect(signinsMac(text), `${tag} offline: ${text}`).toEqual([]);
+
+      // empty list and the privacy footnote
+      await renderLogins(os, true);
+      text = host.textContent ?? "";
+      expect(text, `${tag} empty`).toContain(t("machines-browserlogins.empty_remote"));
+      expect(text, `${tag} empty`).not.toContain(t("machines-browserlogins.empty"));
+      expect(text, `${tag} privacy`).toContain(t("machines-browserlogins.privacy_remote"));
+      expect(text, `${tag} privacy`).not.toContain(t("machines-browserlogins.privacy"));
+      expect(signinsMac(text), `${tag} empty: ${text}`).toEqual([]);
+
+      // import confirmation note
+      await renderLogins(os, true);
+      await openImportDialog();
+      let body = document.body.textContent ?? "";
+      expect(body, `${tag} import`).toContain(t("machines-browserlogins.import_note_generic"));
+      expect(body, `${tag} import`).not.toContain(t("machines-browserlogins.import_note"));
+      expect(signinsMac(body), `${tag} import: ${body}`).toEqual([]);
+
+      // single-site clear confirmation
+      cookieSites = [{ domain: "a.example", count: 3 }];
+      await renderLogins(os, true);
+      await openSingleClearDialog();
+      body = document.body.textContent ?? "";
+      expect(body, `${tag} clear one`).toContain(t("machines-browserlogins.clear_site_body_generic"));
+      expect(body, `${tag} clear one`).not.toContain(t("machines-browserlogins.clear_site_body"));
+      expect(signinsMac(body), `${tag} clear one: ${body}`).toEqual([]);
+
+      // several-site clear confirmation
+      cookieSites = FOUR_SITES.map((s) => ({ ...s }));
+      await renderLogins(os, true);
+      await openMultiClearDialog();
+      body = document.body.textContent ?? "";
+      expect(body, `${tag} clear many`).toContain(t("machines-browserlogins.clear_sites_body_generic"));
+      expect(body, `${tag} clear many`).not.toContain(t("machines-browserlogins.clear_sites_body"));
+      expect(signinsMac(body), `${tag} clear many: ${body}`).toEqual([]);
+    }
+  });
+
+  it.each(LANGS)("keeps the existing macOS sign-ins copy for darwin and an absent or blank os in %s", async (lang) => {
+    await initI18n(lang);
+    for (const os of MAC_FALLBACK) {
+      const tag = `${lang} os=${JSON.stringify(os)}`;
+
+      cookieSites = [];
+      await renderLogins(os, false);
+      let text = host.textContent ?? "";
+      expect(text, `${tag} offline`).toContain(t("machines-browserlogins.offline"));
+      expect(text, `${tag} offline`).not.toContain(t("machines-browserlogins.offline_remote"));
+      expect(signinsMac(text).length, `${tag} offline: ${text}`).toBeGreaterThan(0);
+
+      await renderLogins(os, true);
+      text = host.textContent ?? "";
+      expect(text, `${tag} empty`).toContain(t("machines-browserlogins.empty"));
+      expect(text, `${tag} empty`).not.toContain(t("machines-browserlogins.empty_remote"));
+      expect(text, `${tag} privacy`).toContain(t("machines-browserlogins.privacy"));
+      expect(text, `${tag} privacy`).not.toContain(t("machines-browserlogins.privacy_remote"));
+      expect(signinsMac(text).length, `${tag} empty: ${text}`).toBeGreaterThan(0);
+
+      await renderLogins(os, true);
+      await openImportDialog();
+      let body = document.body.textContent ?? "";
+      expect(body, `${tag} import`).toContain(t("machines-browserlogins.import_note"));
+      expect(body, `${tag} import`).not.toContain(t("machines-browserlogins.import_note_generic"));
+      expect(body, `${tag} import`).not.toContain(t("machines-browserlogins.import_note_remote"));
+      expect(signinsMac(body).length, `${tag} import: ${body}`).toBeGreaterThan(0);
+
+      cookieSites = [{ domain: "a.example", count: 3 }];
+      await renderLogins(os, true);
+      await openSingleClearDialog();
+      body = document.body.textContent ?? "";
+      expect(body, `${tag} clear one`).toContain(t("machines-browserlogins.clear_site_body"));
+      expect(body, `${tag} clear one`).not.toContain(t("machines-browserlogins.clear_site_body_generic"));
+      expect(body, `${tag} clear one`).not.toContain(t("machines-browserlogins.clear_site_body_remote"));
+
+      cookieSites = FOUR_SITES.map((s) => ({ ...s }));
+      await renderLogins(os, true);
+      await openMultiClearDialog();
+      body = document.body.textContent ?? "";
+      expect(body, `${tag} clear many`).toContain(t("machines-browserlogins.clear_sites_body"));
+      expect(body, `${tag} clear many`).not.toContain(t("machines-browserlogins.clear_sites_body_generic"));
+      expect(body, `${tag} clear many`).not.toContain(t("machines-browserlogins.clear_sites_body_remote"));
+    }
+  });
+
+  it.each(LANGS)("keeps the remote profile sign-ins copy unchanged for every os in %s", async (lang) => {
+    await initI18n(lang);
+    const remote: LoginsProps = { remoteBrowserCookies: true, initialProfile: "remote_strict" };
+    for (const os of ["linux", "windows", "darwin"]) {
+      const tag = `${lang} remote os=${os}`;
+
+      cookieSites = [];
+      await renderLogins(os, false, remote);
+      let text = host.textContent ?? "";
+      expect(text, `${tag} offline`).toContain(t("machines-browserlogins.offline_remote"));
+      expect(text, `${tag} offline`).not.toContain(t("machines-browserlogins.offline"));
+
+      await renderLogins(os, true, remote);
+      text = host.textContent ?? "";
+      expect(text, `${tag} empty`).toContain(t("machines-browserlogins.empty_remote"));
+      expect(text, `${tag} empty`).not.toContain(t("machines-browserlogins.empty"));
+      expect(text, `${tag} privacy`).toContain(t("machines-browserlogins.privacy_remote"));
+      expect(text, `${tag} privacy`).not.toContain(t("machines-browserlogins.privacy"));
+
+      await renderLogins(os, true, remote);
+      await openImportDialog();
+      let body = document.body.textContent ?? "";
+      expect(body, `${tag} import`).toContain(t("machines-browserlogins.import_note_remote"));
+      expect(body, `${tag} import`).not.toContain(t("machines-browserlogins.import_note_generic"));
+      expect(body, `${tag} import`).not.toContain(t("machines-browserlogins.import_note"));
+
+      cookieSites = [{ domain: "a.example", count: 3 }];
+      await renderLogins(os, true, remote);
+      await openSingleClearDialog();
+      body = document.body.textContent ?? "";
+      expect(body, `${tag} clear one`).toContain(t("machines-browserlogins.clear_site_body_remote"));
+      expect(body, `${tag} clear one`).not.toContain(t("machines-browserlogins.clear_site_body_generic"));
+      expect(body, `${tag} clear one`).not.toContain(t("machines-browserlogins.clear_site_body"));
+
+      cookieSites = FOUR_SITES.map((s) => ({ ...s }));
+      await renderLogins(os, true, remote);
+      await openMultiClearDialog();
+      body = document.body.textContent ?? "";
+      expect(body, `${tag} clear many`).toContain(t("machines-browserlogins.clear_sites_body_remote"));
+      expect(body, `${tag} clear many`).not.toContain(t("machines-browserlogins.clear_sites_body_generic"));
+      expect(body, `${tag} clear many`).not.toContain(t("machines-browserlogins.clear_sites_body"));
+    }
+  });
+
+  it("renders the required English generic sign-ins wording on non-macOS machines", async () => {
+    await initI18n("en");
+
+    cookieSites = [{ domain: "a.example", count: 2 }];
+    await renderLogins("linux", true);
+    await openSingleClearDialog();
+    expect(document.body.textContent).toContain("This site is signed out in the assistant browser on this computer.");
+    expect(document.body.textContent).not.toMatch(/\bMac\b|ego lite/i);
+
+    cookieSites = [];
+    await renderLogins("windows", true);
+    await openImportDialog();
+    expect(document.body.textContent).toContain("These go into the assistant browser on this computer. Clear them here when you no longer need them.");
+    expect(document.body.textContent).not.toMatch(/\bMac\b|ego lite/i);
+
+    cookieSites = FOUR_SITES.map((s) => ({ ...s }));
+    await renderLogins("freebsd", true);
+    await openMultiClearDialog();
+    expect(document.body.textContent).toContain("These sites are signed out in the assistant browser on this computer.");
+    expect(document.body.textContent).not.toMatch(/\bMac\b|ego lite/i);
   });
 });

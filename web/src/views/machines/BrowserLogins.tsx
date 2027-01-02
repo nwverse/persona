@@ -1,11 +1,14 @@
-// "Browser sign-ins" on a Mac's page (#1304, docs/plans/plan-ego-browser.md "Importing cookies"; iOS BrowserLoginsSection): the sites
-// whose sign-ins ego lite keeps (how many cookies, until when, never what), clearing some of them, and importing a
-// cookie file (cookies.txt, or an extension's JSON). The file is read here, its sites ticked by the user (none at first),
-// and only the ticked ones go to the hub, which passes them to the Mac and keeps nothing. The Mac must be online.
-// A few sites are listed in place; more fold behind one summary row that opens the whole list here, with a search, an
-// order and checkboxes (#5821, docs/design/DESIGN_SYSTEM.md ("Long lists on a detail page")).
+// "Browser sign-ins" on a computer's page (#1304, docs/plans/plan-ego-browser.md "Importing cookies"; iOS BrowserLoginsSection): the sites
+// whose sign-ins the assistant browser keeps (how many cookies, until when, never what), clearing some of them, and
+// importing a cookie file (cookies.txt, or an extension's JSON). The file is read here, its sites ticked by the user
+// (none at first), and only the ticked ones go to the hub, which passes them to the computer and keeps nothing. The
+// computer must be online. A few sites are listed in place; more fold behind one summary row that opens the whole list
+// here, with a search, an order and checkboxes (#5821, docs/design/DESIGN_SYSTEM.md ("Long lists on a detail page")).
+// Copy follows the machine's OS: macOS (and an omitted or blank os from older hubs) keeps the ego lite wording, while
+// Windows, Linux and a reported unrecognized OS use the neutral assistant browser wording.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, enc, errorText, isAbort, pastHub } from "../../lib/api";
+import { browserOS } from "../../lib/browser";
 import {
   browserCookieImportBody, browserCookiesPath, isRemoteBrowserCookieProfile, parseCookies, picked, REMOTE_BROWSER_COOKIE_PROFILES,
   siteExpired, siteList, sitesOf, siteSummary, SITES_IN_PLACE, type BrowserCookieProfile, type CookieSite, type CookieSiteNow,
@@ -57,12 +60,14 @@ function useSettled<T>(value: T, ms: number): T {
   return settled;
 }
 
-export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assistantAvailable = true, initialProfile }: {
+export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assistantAvailable = true, initialProfile, os }: {
   mid: string;
   online: boolean;
   remoteBrowserCookies?: boolean;
   assistantAvailable?: boolean;
   initialProfile?: RemoteBrowserCookieProfile;
+  /** Machine.os: "darwin", "linux", "windows", or anything else as unknown. Absent or blank reads as macOS (older hubs). */
+  os?: string;
 }) {
   const initial = initialProfileFor(remoteBrowserCookies, assistantAvailable, initialProfile);
   const [profile, setProfile] = useState<BrowserCookieProfile>(initial);
@@ -96,6 +101,8 @@ export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assis
     orderMenu.close();
   };
   const activeProfile = activeProfileFor(profile, remoteBrowserCookies, assistantAvailable);
+  // A reported OS other than macOS uses the neutral assistant browser copy; an omitted or blank os reads as macOS for older hubs.
+  const nonMac = (os ?? "").trim() ? browserOS(os) !== "darwin" : false;
   const path = browserCookiesPath(mid, activeProfile);
   const profiles: readonly BrowserCookieProfile[] = remoteBrowserCookies && !assistantAvailable ? REMOTE_BROWSER_COOKIE_PROFILES : COOKIE_PROFILES;
 
@@ -353,7 +360,7 @@ export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assis
       )}
       <div className="overflow-hidden rounded-card bg-surface shadow-card">
         {!online ? (
-          <p className="px-4 py-5 text-tree-row text-ink-3">{text(activeProfile ? "offline_remote" : "offline")}</p>
+          <p className="px-4 py-5 text-tree-row text-ink-3">{text(activeProfile || nonMac ? "offline_remote" : "offline")}</p>
         ) : error ? (
           <div className="flex items-center gap-3 px-4 py-4">
             <p className="min-w-0 flex-1 text-tree-row text-red">{error}</p>
@@ -364,7 +371,7 @@ export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assis
             <Loading label={text("loading")} />
           </div>
         ) : sites.length === 0 ? (
-          <p className="px-4 py-5 text-tree-row text-ink-3">{text(activeProfile ? "empty_remote" : "empty")}</p>
+          <p className="px-4 py-5 text-tree-row text-ink-3">{text(activeProfile || nonMac ? "empty_remote" : "empty")}</p>
         ) : !folded ? (
           <ul>{shown.map((s) => row(s, false))}</ul>
         ) : (
@@ -431,7 +438,7 @@ export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assis
           </>
         )}
       </div>
-      <p className="mt-2 px-1 text-submeta leading-relaxed text-ink-3">{text(activeProfile ? "privacy_remote" : "privacy")}</p>
+      <p className="mt-2 px-1 text-submeta leading-relaxed text-ink-3">{text(activeProfile || nonMac ? "privacy_remote" : "privacy")}</p>
 
       {rowMenu.anchor && (
         <Menu
@@ -509,7 +516,7 @@ export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assis
                 );
               })}
             </ul>
-            <p className="text-submeta leading-relaxed text-ink-3">{text(activeProfile ? "import_note_remote" : "import_note")}</p>
+            <p className="text-submeta leading-relaxed text-ink-3">{text(activeProfile ? "import_note_remote" : nonMac ? "import_note_generic" : "import_note")}</p>
           </div>
         )}
       </Dialog>
@@ -529,7 +536,7 @@ export function BrowserLogins({ mid, online, remoteBrowserCookies = false, assis
           </div>
         }
       >
-        <p className="text-meta leading-relaxed text-ink-2">{clearing?.length === 1 ? text(activeProfile ? "clear_site_body_remote" : "clear_site_body") : text(activeProfile ? "clear_sites_body_remote" : "clear_sites_body")}</p>
+        <p className="text-meta leading-relaxed text-ink-2">{clearing?.length === 1 ? text(activeProfile ? "clear_site_body_remote" : nonMac ? "clear_site_body_generic" : "clear_site_body") : text(activeProfile ? "clear_sites_body_remote" : nonMac ? "clear_sites_body_generic" : "clear_sites_body")}</p>
       </Dialog>
     </section>
   );

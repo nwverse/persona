@@ -34,7 +34,7 @@ export function BrowserSection({ mid, browser, online, os, remoteBrowserCookies 
 }) {
   if (browser === REMOTE_ONLY_BROWSER) {
     return remoteBrowserCookies
-      ? <BrowserLogins mid={mid} online={online} remoteBrowserCookies assistantAvailable={false} initialProfile={initialCookieProfile} />
+      ? <BrowserLogins mid={mid} online={online} os={os} remoteBrowserCookies assistantAvailable={false} initialProfile={initialCookieProfile} />
       : null;
   }
   return <AssistantBrowserSection mid={mid} browser={browser} online={online} os={os} remoteBrowserCookies={remoteBrowserCookies} initialCookieProfile={initialCookieProfile} />;
@@ -149,6 +149,7 @@ function AssistantBrowserSection({ mid, browser, online, os, remoteBrowserCookie
         <BrowserLogins
           mid={mid}
           online={online}
+          os={os}
           remoteBrowserCookies={remoteBrowserCookies}
           assistantAvailable={Boolean(shown.set_up)}
           initialProfile={initialCookieProfile}
