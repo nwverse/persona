@@ -683,4 +683,34 @@ class ChatStateTest {
             assertEquals("id=$id", expected, itemBlockPart(id))
         }
     }
+
+    @Test fun asLineItemPreservesBackgroundFoldMetadataAndSeparatesFromTurnWork() {
+        val user1 = Item("u1#0", 1, role = "user", kind = "text", text = "Run check")
+        val workFold = Item("wf2#0", 2, role = "assistant", kind = "fold",
+            fold = Fold(items = 2, tools = 1, throughSeq = 3, throughId = "r3#0"))
+        val reply1 = Item("a4#0", 4, role = "assistant", kind = "text", text = "Done")
+        val bgFold = Item(
+            "fold:sched5", 5, role = "assistant", kind = "fold",
+            fold = Fold(
+                items = 3, throughSeq = 7, throughId = "s7#0", scope = "background", rounds = 2,
+                categories = listOf(
+                    FoldCategoryCount("conversation", 1),
+                    FoldCategoryCount("scheduled_task", 1),
+                ),
+            ),
+        )
+        val lineItem = bgFold.asLineItem()
+        assertEquals("background", lineItem.fold?.scope)
+        assertEquals(2, lineItem.fold?.rounds)
+        assertEquals(listOf("conversation" to 1, "scheduled_task" to 1),
+            lineItem.fold?.categories?.map { it.kind to it.count })
+
+        val timeline = ChatTimeline()
+        val lines = timeline.lines(listOf(user1, workFold, reply1, bgFold), live = false, open = emptySet()).lines
+        val works = lines.filterIsInstance<ChatLine.Work>()
+        assertEquals(2, works.size)
+        assertEquals(listOf("wf2#0"), works[0].steps.map { it.id })
+        assertEquals(listOf("fold:sched5"), works[1].steps.map { it.id })
+        assertTrue(lines.indexOfFirst { it.id == "a4#0" } < lines.indexOfFirst { it.id == "w-fold:sched5" })
+    }
 }

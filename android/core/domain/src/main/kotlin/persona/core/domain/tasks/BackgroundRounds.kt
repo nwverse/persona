@@ -68,7 +68,7 @@ data class BackgroundFolding(
             val source = persona.core.domain.sourceOf(item)?.takeIf { !it.ownerVisible && it.kind in kinds } ?: return null
             if (source.kind != "followup") return source
             val injected = persona.core.domain.injectedOf(item)
-            if (injected?.kind == "limit_continue" || injected?.state in setOf("limit_continue", "wake")) return null
+            if (injected?.kind == "limit_continue" || injected?.state in setOf("limit_continue", "limit_fallback", "wake")) return null
             return source.takeIf { !it.title.isNullOrBlank() }
         }
 
@@ -643,7 +643,8 @@ fun unifiedRoundCategory(
             else if (leaderFocused && sourceKind == "followup" && source.title.isNullOrBlank()) null
             else BackgroundFoldCategories.PATROL
         }
-        sourceKind == "scheduled_task" || sourceKind == "routine" || sourceKind == "schedule" ->
+        sourceKind == "scheduled_task" || sourceKind == "routine" || sourceKind == "schedule" ||
+            injected?.kind == "scheduled_task" ->
             BackgroundFoldCategories.SCHEDULED_TASK
         injected?.kind == "extension_event" ->
             if (injected.state == "info") BackgroundFoldCategories.EXTENSION else null
@@ -734,4 +735,59 @@ fun needsYouGroups(needsYou: List<NeedsYouEntry>, conversation: String, folded: 
     val byOwner = needsYou.groupBy(::owner)
     val order = listOf(conversation) + byOwner.keys.filter { it != conversation }
     return order.map { NeedsYouGroup(it, byOwner[it].orEmpty()) }
+}
+
+private val viewFeedbackBoundaryRe = Regex("""<persona-view-errors\b[^>]*>[\s\S]*?</persona-view-errors>\s*""")
+
+private fun isViewFeedbackOnlyBoundary(item: Item): Boolean {
+    val text = item.text ?: return false
+    return item.role == "user" && item.kind == "text" && "<persona-view-errors" in text &&
+        viewFeedbackBoundaryRe.replace(text, "").isBlank()
+}
+
+/**
+ * Real owner-authored user message boundaries (matching Web `realUserBoundaries` in `web/src/lib/turns.ts`).
+ * Background folds never delete kept items across a real owner boundary or hide bare tails at or after one.
+ */
+internal fun realOwnerBoundaries(items: Iterable<Item>): List<Item> {
+    val nonRealEntries = HashSet<String>()
+    val candidates = ArrayList<Item>()
+    for (it in items) {
+        if (it.withdrawn || it.role != "user") continue
+        if (it.kind != "text" && !(it.kind == "image" && it.toolUseId == null)) continue
+        if (it.kind == "text" && isViewFeedbackOnlyBoundary(it)) continue
+        if (persona.core.domain.isOwnMessage(it)) {
+            candidates += it
+        } else {
+            nonRealEntries += it.id.substringBefore('#')
+        }
+    }
+    if (candidates.isEmpty()) return emptyList()
+    return if (nonRealEntries.isEmpty()) candidates
+    else candidates.filterNot { it.id.substringBefore('#') in nonRealEntries }
+}
+
+/**
+ * Whether a bare live tail item covered by a closed `scope="background"` fold may be dropped during merge
+ * (aligned with Web `canHideBackgroundReplay` in `web/src/lib/main-chat-fold.ts`). Failures, refusals,
+ * promotions, owner-visible markers, and owner-facing tool calls (`ask_user`, `notify_user`, `urgent_call`,
+ * `task_plan`, `task_review`, `ask_escalate`, `supervision_finish(visibility="user")`, `persona_tool_call`)
+ * are never hidden.
+ */
+internal fun canHideBackgroundReplay(item: Item): Boolean {
+    if (item.supervisionUser == true || item.fold?.supervisionUser == true ||
+        item.isError == true || item.modelRefusal != null ||
+        persona.core.domain.sourceOf(item)?.ownerVisible == true ||
+        injectedOf(item)?.let { it.state == "supervise" && it.level == "user" } == true ||
+        isTurnInterrupt(item) || isTerminalBlockingError(item)
+    ) return false
+    if (item.kind == "tool_use") {
+        val bare = personaBareToolName(item.toolName)
+        if (bare == "notify_user" || bare == "persona_tool_call") return false
+        return roundSignal(listOf(item), emptyMap(), active = null) != "owner"
+    }
+    if (item.kind == "tool_result") return true
+    return item.kind == "thinking" ||
+        (item.kind == "text" && item.role == "assistant") ||
+        (item.kind == "image" && item.toolUseId != null)
 }

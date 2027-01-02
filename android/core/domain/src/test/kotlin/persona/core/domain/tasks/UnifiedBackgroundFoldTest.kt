@@ -1389,4 +1389,190 @@ class UnifiedBackgroundFoldTest {
             assertEquals(listOf("bg-u10", "bg-u20"), rounds(lines).map { it.id })
         }
     }
+
+    @Test fun legacyUnifiedInlineFoldingFoldsQuietScheduledTaskAndConversationRelayWhileKeepingMarkedReplyAndRefusedNoticeVisible() {
+        val scheduled = MessageSource("scheduled_task", title = "Morning digest")
+        val conv = MessageSource("conversation", "c2", "Release plan")
+        val quietCall = use(4, "mcp__persona__schedule_run_quiet")
+        val quietRes = result(5, 4, """{"quiet":true}""")
+        val finishCall = use(7, "mcp__persona__supervision_finish", buildJsonObject { put("visibility", "silent") })
+        val finishRes = result(8, 7, """{"visibility":"silent"}""")
+        val items = listOf(
+            user(1, "Owner question"), reply(2, "Owner reply"),
+            // Real hub shape for a folded scheduled task: quiet receipt (no unmarked formal reply).
+            user(3, "Run daily digest", scheduled), quietCall, quietRes,
+            // Real hub shape for a folded conversation relay: silent finish receipt.
+            user(6, "Relay status", conv), finishCall, finishRes,
+            // Real hub shape for a scheduled task with a formal reply: hub marks supervision_user=true.
+            user(9, "Report metrics", MessageSource("scheduled_task", title = "Metrics")),
+            reply(10, "Metrics ready").copy(supervisionUser = true),
+            // Item 1/2 compatibility: a refused task_notice must never be folded.
+            Item(
+                "u11", 11, ts = "2026-12-20T10:00:11Z", role = "user", kind = "text",
+                text = "Task refused", injected = Injected("task_notice", "refused", "Deploy"),
+            ),
+            reply(12, "Handled refusal").copy(supervisionUser = true),
+            user(13, "Next owner question"), reply(14, "Next reply"),
+        )
+        val lines = project(items, folding = BackgroundFolding(rounds = true, unified = true), inline = true)
+        val group = groups(lines).single()
+        assertEquals(2, group.count)
+        assertEquals(
+            listOf(BackgroundFoldCategories.CONVERSATION to 1, BackgroundFoldCategories.SCHEDULED_TASK to 1),
+            group.counts.map { it.kind to it.count },
+        )
+        assertTrue(lines.none { it is ChatLine.Row && it.id in setOf("u3", "u6") })
+        assertTrue("Hub-marked formal reply must stay visible", lines.any { it is ChatLine.Row && it.id == "a10" })
+        assertTrue("Refused task_notice must stay outside folding", lines.any { it is ChatLine.Row && it.id == "u11" })
+        assertTrue(lines.any { it is ChatLine.Row && it.id == "u1" })
+        assertTrue(lines.any { it is ChatLine.Row && it.id == "u13" })
+    }
+
+    @Test fun defaultModeMidOwnerTurnAutomatedInputsNeverFoldWorkOrReply() {
+        val automatedInputs = listOf(
+            "task_notice" to Item(
+                "u4", 4, ts = "2026-12-20T10:00:04Z", role = "user", kind = "text",
+                text = "Background task done", injected = Injected("task_notice", "done", "Build"),
+            ),
+            "scheduled_task_source" to user(4, "Run digest", MessageSource("scheduled_task", title = "Digest")),
+            "scheduled_task_injected" to Item(
+                "u4", 4, ts = "2026-12-20T10:00:04Z", role = "user", kind = "text",
+                text = "Run digest", injected = Injected("scheduled_task", "daily", "Digest"),
+            ),
+            "notice" to user(4, "Notice update", MessageSource("notice", title = "Build notice")),
+            "extension_source" to user(4, "Extension info", MessageSource("extension", title = "CI")),
+            "extension_injected" to Item(
+                "u4", 4, ts = "2026-12-20T10:00:04Z", role = "user", kind = "text",
+                text = "Extension info", injected = Injected("extension_event", "info", "CI"),
+            ),
+        )
+        val folding = BackgroundFolding(rounds = true, unified = true, timelinePolicy = null)
+        for ((label, mid) in automatedInputs) {
+            for (progress in listOf(emptyList(), listOf(reply(2, "Checking the first sample.")))) {
+                for (live in listOf(true, false)) {
+                    val items = listOf(user(1, "Compare the two samples.")) + progress + listOf(
+                        use(3, "Bash"), result(3, 3, "ok").copy(id = "res3#1"),
+                        mid,
+                        use(5, "Read"), result(6, 5, "ok"),
+                        reply(7, "The second sample is newer."),
+                    )
+                    val raw = chatLines(items.map(::LineItem), LineOptions(live = live)).lines
+                    val projected = AssistantConversation.project(raw, items, folding, inline = true).foreground
+                    assertTrue(
+                        "$label (progress=${progress.size}, live=$live) must not open a background round: ${projected.map { it.id }}",
+                        rounds(projected).isEmpty() && groups(projected).isEmpty(),
+                    )
+                    assertTrue("$label (live=$live) must keep Row(u4)", projected.any { it is ChatLine.Row && it.id == "u4" })
+                    assertTrue("$label (live=$live) must keep Work(w-u4)", projected.any { it is ChatLine.Work && it.id == "w-u4" })
+                    assertTrue("$label (live=$live) must keep Row(a7)", projected.any { it is ChatLine.Row && it.id == "a7" })
+                }
+            }
+        }
+    }
+
+    @Test fun defaultModeLiveScheduledOrNoticeRoundNeverFoldsStreamingReply() {
+        val automatedInputs = listOf(
+            "task_notice" to Item(
+                "u4", 4, ts = "2026-12-20T10:00:04Z", role = "user", kind = "text",
+                text = "Background task done", injected = Injected("task_notice", "done", "Build"),
+            ),
+            "scheduled_task" to user(4, "Run digest", MessageSource("scheduled_task", title = "Digest")),
+            "notice" to user(4, "Notice update", MessageSource("notice", title = "Build notice")),
+            "extension" to Item(
+                "u4", 4, ts = "2026-12-20T10:00:04Z", role = "user", kind = "text",
+                text = "Extension info", injected = Injected("extension_event", "info", "CI"),
+            ),
+        )
+        val folding = BackgroundFolding(rounds = true, unified = true, timelinePolicy = null)
+        for ((label, opening) in automatedInputs) {
+            for (withTools in listOf(true, false)) {
+                val items = buildList {
+                    add(user(1, "Earlier owner question"))
+                    add(reply(2, "Earlier owner reply"))
+                    add(opening)
+                    if (withTools) {
+                        add(use(5, "Read"))
+                        add(result(6, 5, "ok"))
+                    }
+                    add(reply(7, "Streaming reply..."))
+                }
+                val raw = chatLines(items.map(::LineItem), LineOptions(live = true)).lines
+                val projected = AssistantConversation.project(raw, items, folding, inline = true).foreground
+                assertTrue(
+                    "$label (withTools=$withTools) live round must stay outside folding: ${projected.map { it.id }}",
+                    rounds(projected).isEmpty() && groups(projected).isEmpty(),
+                )
+                assertTrue("$label must keep Row(u4)", projected.any { it is ChatLine.Row && it.id == "u4" })
+                assertTrue("$label must keep live Work(w-u4)", projected.any { it is ChatLine.Work && it.id == "w-u4" && it.live })
+                assertTrue("$label must keep streaming Row(a7)", projected.any { it is ChatLine.Row && it.id == "a7" })
+            }
+        }
+    }
+
+    @Test fun defaultModeClearsOwnerAwaitingReplyAfterMidTurnNoticeReplySoLaterQuietScheduledRoundFolds() {
+        // P2-3: Owner asks u1 -> mid-turn task_notice u2 arrives before owner gets a reply -> assistant finishes
+        // owner reply a3 -> a later quiet scheduled task u4 must fold in default (timelinePolicy=null) unified mode.
+        val items = listOf(
+            user(1, "Compare the two samples."),
+            Item(
+                "u2", 2, ts = "2026-12-20T10:00:02Z", role = "user", kind = "text",
+                text = "Background task done", injected = Injected("task_notice", "done", "Build"),
+            ),
+            reply(3, "Here is the comparison."),
+            user(4, "Run nightly digest", MessageSource("scheduled_task", title = "Digest")),
+            use(5, "mcp__persona__schedule_run_quiet"),
+            result(6, 5, """{"quiet":true}"""),
+        )
+        val folding = BackgroundFolding(rounds = true, unified = true, timelinePolicy = null)
+        val raw = chatLines(items.map(::LineItem), LineOptions(live = false)).lines
+        val projected = AssistantConversation.project(raw, items, folding, inline = true).foreground
+
+        // Mid-turn notice u2 and owner's formal reply a3 stay outside folding.
+        assertTrue("u1 stays visible", projected.any { it is ChatLine.Row && it.id == "u1" })
+        assertTrue("Mid-turn notice u2 stays outside folding", projected.any { it is ChatLine.Row && it.id == "u2" })
+        assertTrue("Owner formal reply a3 stays visible", projected.any { it is ChatLine.Row && it.id == "a3" })
+        // Subsequent quiet scheduled round u4 MUST fold (ownerAwaitingReply was cleared after a3).
+        assertEquals(listOf("bg-u4"), rounds(projected).map { it.id })
+        assertTrue("Quiet scheduled round u4 must be folded", projected.none { it is ChatLine.Row && it.id == "u4" })
+    }
+
+    @Test fun limitFallbackFollowupNeverFoldsViaBackgroundFoldingSourceOfOrProject() {
+        // P2-1 (BackgroundRounds.kt:71): a titled followup with injected.state="limit_fallback" continues the owner's
+        // exchange and must never fold in BackgroundFolding.sourceOf or AssistantConversation.project.
+        val fallbackItem = Item(
+            "u3", 3, ts = "2026-12-20T10:00:03Z", role = "user", kind = "text",
+            text = "Continue on fallback model",
+            source = MessageSource("followup", title = "Fallback continue"),
+            injected = Injected("followup", "limit_fallback", "Fallback continue"),
+        )
+        assertEquals(null, BackgroundFolding.sourceOf(fallbackItem))
+
+        val items = listOf(
+            user(1, "Owner question"),
+            reply(2, "Partial answer"),
+            fallbackItem,
+            reply(4, "Continued answer"),
+        )
+        for (unified in listOf(false, true)) {
+            val projected = project(items, folding = BackgroundFolding(rounds = true, unified = unified), inline = true)
+            assertTrue("limit_fallback (unified=$unified) must not fold", rounds(projected).isEmpty() && groups(projected).isEmpty())
+            assertTrue("limit_fallback (unified=$unified) must keep Row(u3)", projected.any { it is ChatLine.Row && it.id == "u3" })
+            assertTrue("limit_fallback (unified=$unified) must keep Row(a4)", projected.any { it is ChatLine.Row && it.id == "a4" })
+        }
+    }
+
+    @Test fun defaultModeLegacyUnifiedApiErrorRoundStaysPromotedViaCategoryNull() {
+        val items = listOf(
+            user(1, "Owner question"),
+            reply(2, "Owner answer"),
+            user(3, "Run digest", MessageSource("scheduled_task", title = "Digest")),
+            reply(4, "API Error: 500 Internal Server Error"),
+        )
+        val folding = BackgroundFolding(rounds = true, unified = true, timelinePolicy = null)
+        val raw = chatLines(items.map(::LineItem), LineOptions(live = false)).lines
+        assertTrue("Expected ChatLine.ApiError in raw lines", raw.any { it is ChatLine.ApiError })
+        val projected = AssistantConversation.project(raw, items, folding, inline = true).foreground
+        assertTrue("ApiError round must stay promoted", rounds(projected).isEmpty() && groups(projected).isEmpty())
+        assertTrue("ApiError card must remain visible", projected.any { it is ChatLine.ApiError })
+    }
 }

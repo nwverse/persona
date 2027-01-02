@@ -17,6 +17,8 @@ import persona.core.domain.WithdrawnMessages
 import persona.core.domain.injectedOf
 import persona.core.domain.isOwnMessage
 import persona.core.domain.isPersonaTool
+import persona.core.domain.tasks.canHideBackgroundReplay
+import persona.core.domain.tasks.realOwnerBoundaries
 import java.time.Instant
 
 /** Pure transcript folding, in reading order. Live state is supplied by the session owner. */
@@ -216,7 +218,11 @@ internal fun buildLineRows(items: List<LineItem>): List<ChatRow> {
                 run += WorkItem.Tool(ToolCall(it, reports.lastOrNull(), images[callId].orEmpty(), reports))
             }
             "thinking" -> thoughts += it
-            "fold" -> {
+            "fold" -> if (it.isBackgroundFold) {
+                flushThoughts(run.isEmpty())
+                flushRun()
+                rows += ChatRow(BackgroundFoldRow, it)
+            } else {
                 flushThoughts(run.isEmpty())
                 run += WorkItem.Folded(it)
             }
@@ -247,12 +253,17 @@ internal fun buildLineRows(items: List<LineItem>): List<ChatRow> {
 /** A subagent's report that woke the idle agent (a `tool_result` with `wake`): it opens a turn and draws no line. */
 internal const val WakeRow = "wake"
 
+/** A server-side cross-turn background fold placeholder (`scope="background"`): closes the prior turn and stands alone. */
+internal const val BackgroundFoldRow = "background_fold"
+
 /** What woke the idle agent (docs/protocol/protocol.md `wake`): a background task's notice or a subagent's report. */
 private val ChatRow.isWake get() = (type == "notice" || type == WakeRow) && item?.item?.wake == true
 
 internal sealed interface Block {
     data class Row(val row: ChatRow) : Block
     data class Turn(val turn: ChatTurn, val nextOpening: LineItem?) : Block
+    /** Standalone server `scope="background"` fold placeholder; closes prior turns and is never the live turn. */
+    data class BackgroundFold(val item: LineItem) : Block
 }
 
 private class RawTurn(val id: String) {
@@ -313,6 +324,10 @@ internal fun buildBlocks(rows: List<ChatRow>): List<Block> {
             "recap" -> {
                 close(row.item)
                 blocks += Block.Row(row)
+            }
+            BackgroundFoldRow -> {
+                close(row.item)
+                blocks += Block.BackgroundFold(row.item!!)
             }
             WakeRow -> wake(row)
             "notice" -> {
@@ -493,6 +508,11 @@ internal class LineBuilder(val liveId: String?, val waitingId: String? = null, v
     fun lines(block: Block): List<ChatLine> = when (block) {
         is Block.Row -> listOf(ChatLine.Row(block.row))
         is Block.Turn -> turnLines(block.turn, block.nextOpening)
+        is Block.BackgroundFold -> {
+            val id = "w-" + block.item.id
+            val step = WorkItem.Folded(block.item)
+            listOf(ChatLine.Work(id, listOf(step), live = false, step.start, step.end, workOpen(id, options)))
+        }
     }
 
     private fun turnLines(turn: ChatTurn, nextOpening: LineItem?): List<ChatLine> = buildList {
@@ -620,11 +640,76 @@ class LineStore {
         private set
 
     fun merge(page: List<LineItem>) {
-        val folds = page.filter { f -> f.kind == "fold" && items.none { it.id == f.id && it.fold == f.fold } }
-        val retained = items.filterNot { it.isWork && folds.any { fold -> fold.covers(it) } }
-        val merged = LinkedHashMap<String, LineItem>(retained.size + page.size)
+        val pageById = LinkedHashMap<String, LineItem>(page.size)
+        for (item in page) pageById[item.id] = item
+        val itemsById = items.associateBy { it.id }
+        fun LineItem.hasOpeningIn(lookup: Map<String, LineItem>): Boolean {
+            if (!id.startsWith("fold:")) return false
+            val opening = lookup[id.removePrefix("fold:")] ?: return false
+            return opening.seq == seq
+        }
+        fun LineItem.coversItem(other: Item): Boolean = fold?.let {
+            positionCompare(other.seq, blockPart(other.id), seq, part) >= 0 &&
+                positionCompare(other.seq, blockPart(other.id), it.throughSeq, blockPart(it.throughId)) <= 0
+        } ?: false
+
+        val hasBgFolds = items.any { it.isBackgroundFold } || pageById.values.any { it.isBackgroundFold }
+        val ownerBoundaries = if (hasBgFolds) {
+            realOwnerBoundaries((items + pageById.values).map { it.item })
+        } else emptyList()
+        fun LineItem.isSafeBgFold(): Boolean = isBackgroundFold && ownerBoundaries.none { coversItem(it) }
+        val safeIncomingBg = if (hasBgFolds) {
+            pageById.values.filter { item ->
+                item.isSafeBgFold() && !item.hasOpeningIn(pageById) &&
+                    items.none { it.id == item.id && it.fold == item.fold }
+            }
+        } else emptyList()
+        fun LineItem.hasSurvivingOldOpening(): Boolean {
+            if (!id.startsWith("fold:")) return false
+            val opening = itemsById[id.removePrefix("fold:")] ?: return false
+            return opening.seq == seq && safeIncomingBg.none { it.covers(opening) }
+        }
+        fun LineItem.canKeepIncomingBgFold(): Boolean =
+            !hasOpeningIn(pageById) && (isSafeBgFold() || !hasSurvivingOldOpening())
+
+        val closedIncomingBg = pageById.values.filter { it.isBackgroundFold && it.canKeepIncomingBgFold() }
+        val closedExistingBg = items.filter { old ->
+            old.isBackgroundFold && !old.hasOpeningIn(pageById) && closedIncomingBg.none { it.id == old.id }
+        }
+        val closedBg = closedIncomingBg + closedExistingBg
+        fun LineItem.clipsBeforeOwner(target: LineItem): Boolean =
+            covers(target) && ownerBoundaries.none { u ->
+                coversItem(u) && positionCompare(u.seq, blockPart(u.id), target.seq, target.part) <= 0
+            }
+        fun LineItem.coversFold(inner: LineItem): Boolean {
+            val outerRange = fold ?: return false
+            val innerRange = inner.fold ?: return false
+            return positionCompare(seq, part, inner.seq, inner.part) <= 0 &&
+                positionCompare(
+                    outerRange.throughSeq, blockPart(outerRange.throughId),
+                    innerRange.throughSeq, blockPart(innerRange.throughId),
+                ) >= 0
+        }
+        val incoming = pageById.values.filter { item ->
+            if (item.isBackgroundFold) item.canKeepIncomingBgFold()
+            else if (item.kind == "fold") closedBg.none { it.id != item.id && it.coversFold(item) && it.clipsBeforeOwner(item) }
+            else !(closedBg.isNotEmpty() && closedBg.any { it.clipsBeforeOwner(item) } && canHideBackgroundReplay(item.item))
+        }
+        val folds = incoming.filter { f -> f.kind == "fold" && items.none { it.id == f.id && it.fold == f.fold } }
+        val safeBgFolds = if (hasBgFolds) folds.filter { it.isSafeBgFold() } else emptyList()
+        val retained = items.filterNot { item ->
+            if (item.isBackgroundFold) {
+                item.hasOpeningIn(pageById) || safeBgFolds.any { it.id != item.id && it.coversFold(item) }
+            } else if (item.kind == "fold") {
+                safeBgFolds.any { it.id != item.id && it.coversFold(item) }
+            } else {
+                folds.any { fold -> !fold.isBackgroundFold && fold.covers(item) && item.isWork } ||
+                    safeBgFolds.any { fold -> fold.covers(item) }
+            }
+        }
+        val merged = LinkedHashMap<String, LineItem>(retained.size + incoming.size)
         for (item in retained) merged[item.id] = item
-        for (item in page) merged[item.id] = item
+        for (item in incoming) merged[item.id] = item
         items = merged.values.sortedWith(itemOrder)
     }
 
