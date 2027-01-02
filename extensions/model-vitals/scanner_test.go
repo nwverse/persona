@@ -1507,3 +1507,458 @@ func TestNodeStoreSizeCapEvictionProperty(t *testing.T) {
 	t.Logf("store-cap property coverage: seeds=%d noEvict=%d factEvict=%d tieBreaks=%d cursorEvict=%d idempotent=%d",
 		seedsRun, noEvictCases, factEvictCases, tieBreakChecks, cursorEvictCases, idempotentChecks)
 }
+
+func TestScannerUpgradeResetsAntigravityOnlyOnceAndPreservesOtherRuntimes(t *testing.T) {
+	type legacyCursor struct {
+		Inode       string
+		Pos         int64
+		Fingerprint string
+		StateJSON   []byte
+		SeenUnix    int64
+		Bad         int64
+	}
+	type legacyNodeStore struct {
+		Version int
+		Cursors map[string]legacyCursor
+		Facts   map[string]Fact
+	}
+
+	now := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+	atMs := now.UnixMilli()
+
+	writeFile := func(t *testing.T, path string, data []byte) (string, legacyCursor) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", path, err)
+		}
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+		_ = os.Chtimes(path, now, now)
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			t.Fatalf("EvalSymlinks %s: %v", path, err)
+		}
+		f, err := os.Open(resolved)
+		if err != nil {
+			t.Fatalf("open %s: %v", resolved, err)
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			t.Fatalf("stat %s: %v", resolved, err)
+		}
+		inode, _ := fileInodeKey(resolved, info)
+		fp, err := fileFingerprint(f, info.Size())
+		if err != nil {
+			t.Fatalf("fingerprint %s: %v", resolved, err)
+		}
+		return resolved, legacyCursor{
+			Inode:       inode,
+			Pos:         info.Size(),
+			Fingerprint: fp,
+			StateJSON:   []byte(`{}`),
+			SeenUnix:    now.Unix(),
+			Bad:         0,
+		}
+	}
+
+	codexContent := []byte(strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-27T12:00:00Z","payload":{"id":"sess-codex"}}`,
+		`{"type":"turn_context","timestamp":"2026-12-27T12:00:01Z","payload":{"turn_id":"turn-1","model":"codex-model","effort":"high"}}`,
+		`{"type":"event_msg","timestamp":"2026-12-27T12:00:05Z","payload":{"type":"token_count","turn_id":"turn-1","info":{"last_token_usage":{"output_tokens":111},"total_token_usage":{"output_tokens":111}}}}`,
+	}, "\n") + "\n")
+	claudeContent := []byte(
+		`{"type":"assistant","timestamp":"2026-12-27T12:01:00Z","message":{"id":"msg-claude-1","model":"claude-model","usage":{"output_tokens":222},"content":[{"type":"text","text":"done"}]}}` + "\n",
+	)
+	agyContentA := []byte(strings.Join([]string{
+		`{"type":"PLANNER_RESPONSE","status":"DONE","step_index":1,"created_at":"2026-12-27T12:02:00Z","model":"agy-valid-high","output_tokens":200,"thinking":"valid plan"}`,
+		`{"type":"PLANNER_RESPONSE","status":"DONE","error":"quota exceeded","step_index":2,"created_at":"2026-12-27T12:02:05Z","model":"agy-failed-high","output_tokens":444,"thinking":"aborted"}`,
+	}, "\n") + "\n")
+	agyContentB := []byte(strings.Join([]string{
+		`{"type":"PLANNER_RESPONSE","status":"DONE","step_index":1,"created_at":"2026-12-27T12:03:00Z","model":"agy-valid-medium","output_tokens":150}`,
+		`{"type":"PLANNER_RESPONSE","status":"CORTEX_STEP_STATUS_DONE","turn_error":{"turn_error":"rate limit exceeded"},"step_index":2,"created_at":"2026-12-27T12:03:05Z","model":"agy-failed-low","output_tokens":99}`,
+	}, "\n") + "\n")
+
+	seedLegacyStore := func(t *testing.T, stateDir string, cursors map[string]legacyCursor, facts map[string]Fact) {
+		t.Helper()
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			t.Fatalf("mkdir stateDir: %v", err)
+		}
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(&legacyNodeStore{
+			Version: 1,
+			Cursors: cursors,
+			Facts:   facts,
+		}); err != nil {
+			t.Fatalf("encode legacy store: %v", err)
+		}
+		if err := writeAtomicFile(filepath.Join(stateDir, "state.gob"), buf.Bytes(), 0o600); err != nil {
+			t.Fatalf("write legacy state.gob: %v", err)
+		}
+	}
+
+	t.Run("rebuilds_antigravity_once_and_preserves_claude_and_codex", func(t *testing.T) {
+		home := t.TempDir()
+		stateDir := filepath.Join(home, "state")
+
+		codexPath, codexCur := writeFile(t, filepath.Join(home, ".codex", "sessions", "2026", "12", "27", "codex.jsonl"), codexContent)
+		claudePath, claudeCur := writeFile(t, filepath.Join(home, ".claude", "projects", "demo", "claude.jsonl"), claudeContent)
+		agyPathA, agyCurA := writeFile(t, filepath.Join(home, ".gemini", "antigravity-cli", "brain", "conv-a", ".system_generated", "logs", "transcript.jsonl"), agyContentA)
+		agyPathB, agyCurB := writeFile(t, filepath.Join(home, ".gemini", "antigravity-cli", "brain", "conv-b", ".system_generated", "logs", "transcript.jsonl"), agyContentB)
+
+		seedLegacyStore(t, stateDir,
+			map[string]legacyCursor{
+				UID(RuntimeCodex, codexPath):       codexCur,
+				UID(RuntimeClaudeCode, claudePath): claudeCur,
+				UID(RuntimeAntigravity, agyPathA):  agyCurA,
+				UID(RuntimeAntigravity, agyPathB):  agyCurB,
+			},
+			map[string]Fact{
+				"codex-existing": {
+					Runtime:  RuntimeCodex,
+					Model:    "codex-model",
+					Effort:   "high",
+					AtMs:     atMs,
+					Counters: Counters{Steps: 1, OutN: 1, Out: 111},
+				},
+				"claude-existing": {
+					Runtime:  RuntimeClaudeCode,
+					Model:    "claude-model",
+					Effort:   UnknownLabel,
+					AtMs:     atMs,
+					Counters: Counters{Steps: 1, OutN: 1, Out: 222},
+				},
+				"agy-old-valid-a": {
+					Runtime:  RuntimeAntigravity,
+					Model:    "agy-valid",
+					Effort:   "high",
+					AtMs:     atMs,
+					Counters: Counters{Steps: 1, OutN: 1, Out: 200},
+				},
+				"agy-old-poison-a": {
+					Runtime:  RuntimeAntigravity,
+					Model:    "agy-failed",
+					Effort:   "high",
+					AtMs:     atMs,
+					Counters: Counters{Steps: 1, OutN: 1, Out: 444},
+				},
+				"agy-old-poison-b": {
+					Runtime:  RuntimeAntigravity,
+					Model:    "agy-failed",
+					Effort:   "low",
+					AtMs:     atMs,
+					Counters: Counters{Steps: 1, OutN: 1, Out: 99},
+				},
+			},
+		)
+
+		res1, err := RunLocalScan(home, stateDir, DefaultParsers(), now, "UTC", DefaultChunk)
+		if err != nil {
+			t.Fatalf("upgrade scan 1: %v", err)
+		}
+		wantAgyBytes := int64(len(agyContentA) + len(agyContentB))
+		if res1.Bytes != wantAgyBytes {
+			t.Fatalf("upgrade scan 1 bytes = %d, want only Antigravity bytes %d", res1.Bytes, wantAgyBytes)
+		}
+		if res1.Steps != 4 {
+			t.Fatalf("upgrade scan 1 steps = %d, want 4 (1 codex + 1 claude + 2 valid agy); rows=%+v", res1.Steps, res1.Snapshot.Rows)
+		}
+
+		byKey := map[string]AggRow{}
+		for _, r := range res1.Snapshot.Rows {
+			if r.Model == "agy-failed" {
+				t.Fatalf("stale failed Antigravity step survived upgrade: %+v", r)
+			}
+			byKey[r.Runtime+"/"+r.Model+"/"+r.Effort] = r
+		}
+		if r := byKey[RuntimeCodex+"/codex-model/high"]; r.Steps != 1 || r.Out != 111 {
+			t.Fatalf("Codex stats not preserved across upgrade: %+v", r)
+		}
+		if r := byKey[RuntimeClaudeCode+"/claude-model/"+UnknownLabel]; r.Steps != 1 || r.Out != 222 {
+			t.Fatalf("Claude stats not preserved across upgrade: %+v", r)
+		}
+		if r := byKey[RuntimeAntigravity+"/agy-valid/high"]; r.Steps != 1 || r.Out != 200 {
+			t.Fatalf("Antigravity conv-a rebuilt row mismatch: %+v", r)
+		}
+		if r := byKey[RuntimeAntigravity+"/agy-valid/medium"]; r.Steps != 1 || r.Out != 150 {
+			t.Fatalf("Antigravity conv-b rebuilt row mismatch: %+v", r)
+		}
+
+		persisted, err := loadNodeStore(filepath.Join(stateDir, "state.gob"))
+		if err != nil {
+			t.Fatalf("load upgraded state.gob: %v", err)
+		}
+		if persisted.Version != nodeStoreVersion {
+			t.Fatalf("upgraded store Version = %d, want %d", persisted.Version, nodeStoreVersion)
+		}
+		if persisted.Cursors[UID(RuntimeAntigravity, agyPathA)].ParserVersion != agyParserVersion ||
+			persisted.Cursors[UID(RuntimeAntigravity, agyPathB)].ParserVersion != agyParserVersion {
+			t.Fatalf("Antigravity cursors missing upgraded ParserVersion: %+v", persisted.Cursors)
+		}
+		if persisted.Cursors[UID(RuntimeCodex, codexPath)].ParserVersion != 0 ||
+			persisted.Cursors[UID(RuntimeClaudeCode, claudePath)].ParserVersion != 0 {
+			t.Fatalf("Codex/Claude cursors should keep ParserVersion=0: %+v", persisted.Cursors)
+		}
+
+		// Subsequent scan must not repeatedly re-scan Antigravity or any other runtime.
+		res2, err := RunLocalScan(home, stateDir, DefaultParsers(), now, "UTC", DefaultChunk)
+		if err != nil {
+			t.Fatalf("post-upgrade scan 2: %v", err)
+		}
+		if res2.Bytes != 0 || res2.Steps != 4 {
+			t.Fatalf("post-upgrade scan 2 should read 0 bytes and keep 4 steps, got bytes=%d steps=%d", res2.Bytes, res2.Steps)
+		}
+	})
+
+	t.Run("budget_capped_upgrade_completes_without_retriggering", func(t *testing.T) {
+		home := t.TempDir()
+		stateDir := filepath.Join(home, "state")
+
+		codexPath, codexCur := writeFile(t, filepath.Join(home, ".codex", "sessions", "2026", "12", "27", "codex.jsonl"), codexContent)
+		agyPathA, agyCurA := writeFile(t, filepath.Join(home, ".gemini", "antigravity-cli", "brain", "conv-a", ".system_generated", "logs", "transcript.jsonl"), agyContentA)
+		agyPathB, agyCurB := writeFile(t, filepath.Join(home, ".gemini", "antigravity-cli", "brain", "conv-b", ".system_generated", "logs", "transcript.jsonl"), agyContentB)
+		_ = os.Chtimes(agyPathA, now, now)
+		_ = os.Chtimes(agyPathB, now.Add(-time.Minute), now.Add(-time.Minute))
+
+		seedLegacyStore(t, stateDir,
+			map[string]legacyCursor{
+				UID(RuntimeCodex, codexPath):      codexCur,
+				UID(RuntimeAntigravity, agyPathA): agyCurA,
+				UID(RuntimeAntigravity, agyPathB): agyCurB,
+			},
+			map[string]Fact{
+				"codex-existing": {
+					Runtime:  RuntimeCodex,
+					Model:    "codex-model",
+					Effort:   "high",
+					AtMs:     atMs,
+					Counters: Counters{Steps: 1, OutN: 1, Out: 111},
+				},
+				"agy-old-poison": {
+					Runtime:  RuntimeAntigravity,
+					Model:    "agy-failed",
+					Effort:   "high",
+					AtMs:     atMs,
+					Counters: Counters{Steps: 1, OutN: 1, Out: 444},
+				},
+			},
+		)
+
+		// Budget fits conv-a completely, deferring conv-b to the second scan.
+		budget := int64(len(agyContentA))
+		res1, err := RunLocalScan(home, stateDir, DefaultParsers(), now, "UTC", budget)
+		if err != nil {
+			t.Fatalf("budgeted upgrade scan 1: %v", err)
+		}
+		if !res1.Partial || res1.Bytes != int64(len(agyContentA)) || res1.Steps != 2 {
+			t.Fatalf("scan 1 expected partial=true bytes=%d steps=2, got %+v", len(agyContentA), res1)
+		}
+
+		res2, err := RunLocalScan(home, stateDir, DefaultParsers(), now, "UTC", DefaultChunk)
+		if err != nil {
+			t.Fatalf("budgeted upgrade scan 2: %v", err)
+		}
+		if res2.Partial || res2.Bytes != int64(len(agyContentB)) || res2.Steps != 3 {
+			t.Fatalf("scan 2 expected partial=false bytes=%d steps=3, got %+v", len(agyContentB), res2)
+		}
+
+		res3, err := RunLocalScan(home, stateDir, DefaultParsers(), now, "UTC", DefaultChunk)
+		if err != nil {
+			t.Fatalf("budgeted upgrade scan 3: %v", err)
+		}
+		if res3.Bytes != 0 || res3.Steps != 3 {
+			t.Fatalf("scan 3 expected bytes=0 steps=3, got %+v", res3)
+		}
+	})
+
+	t.Run("temporarily_absent_antigravity_file_rebuilds_on_return", func(t *testing.T) {
+		home := t.TempDir()
+		stateDir := filepath.Join(home, "state")
+
+		agyPathB := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "conv-b", ".system_generated", "logs", "transcript.jsonl")
+		resolvedB, agyCurB := writeFile(t, agyPathB, agyContentB)
+
+		seedLegacyStore(t, stateDir,
+			map[string]legacyCursor{
+				UID(RuntimeAntigravity, resolvedB): agyCurB,
+			},
+			map[string]Fact{
+				"agy-old-poison-b": {
+					Runtime:  RuntimeAntigravity,
+					Model:    "agy-failed",
+					Effort:   "low",
+					AtMs:     atMs,
+					Counters: Counters{Steps: 1, OutN: 1, Out: 99},
+				},
+			},
+		)
+
+		// Move file away during scan 1 so upgrade sees 0 Antigravity files on disk.
+		parked := filepath.Join(home, "parked.jsonl")
+		if err := os.Rename(agyPathB, parked); err != nil {
+			t.Fatalf("park file: %v", err)
+		}
+		res1, err := RunLocalScan(home, stateDir, DefaultParsers(), now, "UTC", DefaultChunk)
+		if err != nil {
+			t.Fatalf("scan 1 while absent: %v", err)
+		}
+		if res1.Steps != 0 {
+			t.Fatalf("scan 1 should have cleared stale Antigravity facts, got %+v", res1.Snapshot.Rows)
+		}
+
+		// Restore file (same inode & fingerprint!) and scan again: legacy cursor ParserVersion=0 must trigger rebuild.
+		if err := os.Rename(parked, agyPathB); err != nil {
+			t.Fatalf("restore file: %v", err)
+		}
+		res2, err := RunLocalScan(home, stateDir, DefaultParsers(), now, "UTC", DefaultChunk)
+		if err != nil {
+			t.Fatalf("scan 2 after restore: %v", err)
+		}
+		if res2.Bytes != int64(len(agyContentB)) || res2.Steps != 1 {
+			t.Fatalf("scan 2 expected full rebuild of restored file (bytes=%d steps=1), got bytes=%d steps=%d rows=%+v",
+				len(agyContentB), res2.Bytes, res2.Steps, res2.Snapshot.Rows)
+		}
+		if res2.Snapshot.Rows[0].Model != "agy-valid" || res2.Snapshot.Rows[0].Out != 150 {
+			t.Fatalf("unexpected rebuilt row: %+v", res2.Snapshot.Rows[0])
+		}
+
+		res3, err := RunLocalScan(home, stateDir, DefaultParsers(), now, "UTC", DefaultChunk)
+		if err != nil {
+			t.Fatalf("scan 3 steady state: %v", err)
+		}
+		if res3.Bytes != 0 || res3.Steps != 1 {
+			t.Fatalf("scan 3 expected bytes=0 steps=1, got %+v", res3)
+		}
+	})
+
+	t.Run("rollback_and_reupgrade_clears_stale_antigravity_facts", func(t *testing.T) {
+		home := t.TempDir()
+		stateDir := filepath.Join(home, "state")
+
+		codexPath, codexCur := writeFile(t, filepath.Join(home, ".codex", "sessions", "2026", "12", "27", "codex.jsonl"), codexContent)
+		claudePath, claudeCur := writeFile(t, filepath.Join(home, ".claude", "projects", "demo", "claude.jsonl"), claudeContent)
+		agyPath := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "conv-a", ".system_generated", "logs", "transcript.jsonl")
+		agyResolved, agyCur := writeFile(t, agyPath, agyContentA)
+
+		// Step 1: Legacy v1 store upgraded to v2 drops the initial failed step (2 -> 1 Antigravity step).
+		seedLegacyStore(t, stateDir,
+			map[string]legacyCursor{
+				UID(RuntimeCodex, codexPath):         codexCur,
+				UID(RuntimeClaudeCode, claudePath):   claudeCur,
+				UID(RuntimeAntigravity, agyResolved): agyCur,
+			},
+			map[string]Fact{
+				"codex-existing": {
+					Runtime:  RuntimeCodex,
+					Model:    "codex-model",
+					Effort:   "high",
+					AtMs:     atMs,
+					Counters: Counters{Steps: 1, OutN: 1, Out: 111},
+				},
+				"claude-existing": {
+					Runtime:  RuntimeClaudeCode,
+					Model:    "claude-model",
+					Effort:   UnknownLabel,
+					AtMs:     atMs,
+					Counters: Counters{Steps: 1, OutN: 1, Out: 222},
+				},
+				"agy-old-valid-a": {
+					Runtime:  RuntimeAntigravity,
+					Model:    "agy-valid",
+					Effort:   "high",
+					AtMs:     atMs,
+					Counters: Counters{Steps: 1, OutN: 1, Out: 200},
+				},
+				"agy-old-poison-a": {
+					Runtime:  RuntimeAntigravity,
+					Model:    "agy-failed",
+					Effort:   "high",
+					AtMs:     atMs,
+					Counters: Counters{Steps: 1, OutN: 1, Out: 444},
+				},
+			},
+		)
+
+		up1, err := RunLocalScan(home, stateDir, DefaultParsers(), now, "UTC", DefaultChunk)
+		if err != nil {
+			t.Fatalf("initial upgrade scan: %v", err)
+		}
+		if up1.Steps != 3 || up1.Bytes != int64(len(agyContentA)) {
+			t.Fatalf("initial upgrade expected steps=3 bytes=%d, got steps=%d bytes=%d rows=%+v",
+				len(agyContentA), up1.Steps, up1.Bytes, up1.Snapshot.Rows)
+		}
+
+		// Step 2: Simulate rollback to old binary: append a failed step to the trace, decode
+		// state.gob through the legacy struct (preserving Version=2 while dropping Cursor.ParserVersion),
+		// write the failed fact and updated legacy cursor back to disk.
+		rollbackLine := `{"type":"PLANNER_RESPONSE","status":"DONE","error":"quota exceeded on rollback","step_index":3,"created_at":"2026-12-27T12:02:10Z","model":"agy-rollback-failed-high","output_tokens":333}` + "\n"
+		agyAfterRollback := append(append([]byte(nil), agyContentA...), []byte(rollbackLine)...)
+		_, rolledAgyCur := writeFile(t, agyPath, agyAfterRollback)
+
+		rawState, err := os.ReadFile(filepath.Join(stateDir, "state.gob"))
+		if err != nil {
+			t.Fatalf("read upgraded state.gob: %v", err)
+		}
+		var rolled legacyNodeStore
+		if err := gob.NewDecoder(bytes.NewReader(rawState)).Decode(&rolled); err != nil {
+			t.Fatalf("legacy decode state.gob: %v", err)
+		}
+		if rolled.Version != nodeStoreVersion {
+			t.Fatalf("legacy decoded Version = %d, want %d", rolled.Version, nodeStoreVersion)
+		}
+		rolled.Cursors[UID(RuntimeAntigravity, agyResolved)] = rolledAgyCur
+		rolled.Facts["agy-rollback-poison"] = Fact{
+			Runtime:  RuntimeAntigravity,
+			Model:    "agy-rollback-failed",
+			Effort:   "high",
+			AtMs:     atMs,
+			Counters: Counters{Steps: 1, OutN: 1, Out: 333},
+		}
+		var rolledBuf bytes.Buffer
+		if err := gob.NewEncoder(&rolledBuf).Encode(&rolled); err != nil {
+			t.Fatalf("legacy encode state.gob: %v", err)
+		}
+		if err := writeAtomicFile(filepath.Join(stateDir, "state.gob"), rolledBuf.Bytes(), 0o600); err != nil {
+			t.Fatalf("write rolled-back state.gob: %v", err)
+		}
+
+		// Step 3: Re-upgrade to new binary. Despite Version==2, the legacy cursor ParserVersion==0
+		// must trigger paired cleanup of Antigravity facts and cursors while preserving Codex/Claude.
+		up2, err := RunLocalScan(home, stateDir, DefaultParsers(), now, "UTC", DefaultChunk)
+		if err != nil {
+			t.Fatalf("re-upgrade scan: %v", err)
+		}
+		if up2.Bytes != int64(len(agyAfterRollback)) {
+			t.Fatalf("re-upgrade scan bytes = %d, want only Antigravity bytes %d", up2.Bytes, len(agyAfterRollback))
+		}
+		if up2.Steps != 3 {
+			t.Fatalf("re-upgrade scan steps = %d, want 3 (1 codex + 1 claude + 1 valid agy); rows=%+v", up2.Steps, up2.Snapshot.Rows)
+		}
+		byKey := map[string]AggRow{}
+		for _, r := range up2.Snapshot.Rows {
+			if r.Model == "agy-failed" || r.Model == "agy-rollback-failed" {
+				t.Fatalf("failed Antigravity step survived rollback re-upgrade: %+v", r)
+			}
+			byKey[r.Runtime+"/"+r.Model+"/"+r.Effort] = r
+		}
+		if r := byKey[RuntimeCodex+"/codex-model/high"]; r.Steps != 1 || r.Out != 111 {
+			t.Fatalf("Codex stats not preserved across rollback re-upgrade: %+v", r)
+		}
+		if r := byKey[RuntimeClaudeCode+"/claude-model/"+UnknownLabel]; r.Steps != 1 || r.Out != 222 {
+			t.Fatalf("Claude stats not preserved across rollback re-upgrade: %+v", r)
+		}
+		if r := byKey[RuntimeAntigravity+"/agy-valid/high"]; r.Steps != 1 || r.Out != 200 {
+			t.Fatalf("Antigravity rebuilt row mismatch after rollback re-upgrade: %+v", r)
+		}
+
+		// Step 4: Subsequent v2 scan must be strictly idempotent (0 bytes read).
+		up3, err := RunLocalScan(home, stateDir, DefaultParsers(), now, "UTC", DefaultChunk)
+		if err != nil {
+			t.Fatalf("steady-state scan after rollback re-upgrade: %v", err)
+		}
+		if up3.Bytes != 0 || up3.Steps != 3 {
+			t.Fatalf("steady-state scan expected bytes=0 steps=3, got bytes=%d steps=%d", up3.Bytes, up3.Steps)
+		}
+	})
+}

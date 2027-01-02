@@ -38,9 +38,85 @@ func agyStepType(record map[string]any) string {
 }
 
 func agyUserIdle(record map[string]any) bool {
-	source := strings.ToUpper(asString(record["source"]))
+	source := strings.ToUpper(strings.TrimSpace(asString(record["source"])))
+	source = strings.TrimPrefix(source, "CORTEX_STEP_SOURCE_")
 	kind := agyStepType(record)
 	return source == "USER_EXPLICIT" || kind == "USER_INPUT"
+}
+
+func agyIsSuccessFlagKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "ok", "success", "succeeded", "is_ok", "is_success":
+		return true
+	default:
+		return false
+	}
+}
+
+func agyIsBenignStatusField(key string, val any) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "status", "code":
+		s, ok := val.(string)
+		if !ok {
+			return false
+		}
+		switch strings.ToUpper(strings.TrimSpace(s)) {
+		case "", "0", "OK", "SUCCESS", "NONE":
+			return true
+		}
+	}
+	return false
+}
+
+func agyHasErrorValue(v any, depth int) bool {
+	if depth > 4 {
+		return true
+	}
+	switch x := v.(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(x) != ""
+	case bool:
+		return x
+	case map[string]any:
+		for k, val := range x {
+			if agyIsSuccessFlagKey(k) {
+				if b, ok := val.(bool); ok {
+					if !b {
+						return true
+					}
+					continue
+				}
+			}
+			if agyIsBenignStatusField(k, val) {
+				continue
+			}
+			if agyHasErrorValue(val, depth+1) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, val := range x {
+			if agyHasErrorValue(val, depth+1) {
+				return true
+			}
+		}
+		return false
+	default:
+		if n, ok := StrictNumber(x); ok {
+			return n != 0
+		}
+		return true
+	}
+}
+
+// agyHasError reports whether an Antigravity step carries a real error or turn_error
+// payload. Failed PLANNER_RESPONSE records can still carry status DONE alongside an error
+// message (for example quota exceeded or upstream timeout) and must not be counted.
+func agyHasError(record map[string]any) bool {
+	return agyHasErrorValue(record["error"], 0) || agyHasErrorValue(record["turn_error"], 0)
 }
 
 // agyStatusOK accepts the terminal success statuses in both bare and Cortex-prefixed forms,
@@ -115,10 +191,14 @@ func ParseAntigravity(record map[string]any, state map[string]any, emit EmitFunc
 		now = ParseTS(rawTS)
 	}
 
+	stepType := agyStepType(record)
+	hasErr := agyHasError(record)
+
 	if pending := asMap(state["agy_pending"]); pending != nil {
 		start, _ := StrictInt(pending["at"])
 		outVal, hasOut := StrictInt(pending["out"])
-		if agyStatusOK(record["status"]) && !agyUserIdle(record) && hasOut && validCounter(outVal) && agyPositiveInterval(start, now) {
+		pendingBlocked := stepType == "PLANNER_RESPONSE" && hasErr
+		if agyStatusOK(record["status"]) && !pendingBlocked && !agyUserIdle(record) && hasOut && validCounter(outVal) && agyPositiveInterval(start, now) {
 			c := agyCountersFromMap(asMap(pending["metrics"]))
 			c.EstimateN = 1
 			c.EstimateTokens = outVal
@@ -136,10 +216,10 @@ func ParseAntigravity(record map[string]any, state map[string]any, emit EmitFunc
 		delete(state, "agy_pending")
 	}
 
-	if agyStepType(record) != "PLANNER_RESPONSE" {
+	if stepType != "PLANNER_RESPONSE" {
 		return
 	}
-	if !agyStatusOK(record["status"]) {
+	if !agyStatusOK(record["status"]) || hasErr {
 		return
 	}
 
