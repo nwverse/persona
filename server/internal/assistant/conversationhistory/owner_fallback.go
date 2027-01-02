@@ -23,10 +23,11 @@ const (
 // ReceiptBatch is one read's local, mutable fallback matching state. OwnerReceipts stays immutable and safe for
 // concurrent single-item lookups; a ReceiptBatch itself is used by one projection and is not shared across goroutines.
 type ReceiptBatch struct {
-	receipts    OwnerReceipts
-	cardAnswers bool
-	occupied    map[int]bool
-	obs         []receiptObservation
+	receipts        OwnerReceipts
+	cardAnswers     bool
+	fallbackEnabled bool
+	occupied        map[int]bool
+	obs             []receiptObservation
 }
 
 type receiptObservation struct {
@@ -43,8 +44,12 @@ type receiptObservation struct {
 // NewReceiptBatch starts a whole-read batch over immutable receipts. cardAnswers must match the projection path
 // (true for Options.ReadMessages, which renders ask-card answers; false for the track messages API).
 func (r OwnerReceipts) NewReceiptBatch(cardAnswers bool) *ReceiptBatch {
-	return &ReceiptBatch{receipts: r, cardAnswers: cardAnswers, occupied: map[int]bool{}}
+	return &ReceiptBatch{receipts: r, cardAnswers: cardAnswers, fallbackEnabled: true, occupied: map[int]bool{}}
 }
+
+// SetFallbackEnabled turns unnumbered digest/window claims on or off. Partial reads (nonzero after_seq/since or a
+// limit/page truncation) disable them so a locally unique pairing cannot be persisted from incomplete history.
+func (b *ReceiptBatch) SetFallbackEnabled(enabled bool) { b.fallbackEnabled = enabled }
 
 // Observe records one scanned item in order. Exact id matches immediately consume their receipt rows; digest and
 // time-window candidates are resolved once after the whole batch is known. The returned index is used with
@@ -151,7 +156,7 @@ func (b *ReceiptBatch) Resolve() {
 	rowDegree := map[int]int{}
 	for i := range b.obs {
 		ob := &b.obs[i]
-		if !ob.candidate {
+		if !ob.candidate || !b.fallbackEnabled {
 			continue
 		}
 		for ri, row := range b.receipts.rows {

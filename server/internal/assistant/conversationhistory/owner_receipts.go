@@ -357,6 +357,12 @@ func (o Options) ReadMessages(
 	out := assistantwire.AssistantMessagesResult{Messages: []assistantwire.AssistantMessage{}}
 	receipts := o.LoadOwnerReceipts(ctx, store, c.MachineID, c.SessionID)
 	batch := receipts.NewReceiptBatch(true)
+	startAfter := after
+	// fallback claims are only durable when the scan covers the full eligible window. A nonzero after_seq/since or a
+	// page/limit truncation observes only part of history; exact item_id verification still runs, but no unnumbered
+	// window claim is persisted from the partial batch.
+	truncated := false
+	lastMore := false
 	seenUserItem := after > 0
 	type pendingItem struct {
 		it             proto.Item
@@ -365,6 +371,7 @@ func (o Options) ReadMessages(
 	}
 	var pending []pendingItem
 	flush := func() assistantwire.AssistantMessagesResult {
+		batch.SetFallbackEnabled(startAfter == 0 && since.IsZero() && !truncated)
 		batch.Resolve()
 		// Persist each unique fallback binding before projecting so the claim is cross-read one-to-one.
 		batch.Claim(ctx, store)
@@ -388,6 +395,7 @@ func (o Options) ReadMessages(
 			return out, err
 		}
 		more := page.MoreAfter
+		lastMore = more
 		lastEmittedSeq := 0
 		for _, it := range page.Items {
 			if it.Seq <= after { // a node that does not page by after_seq answers everything
@@ -429,8 +437,9 @@ func (o Options) ReadMessages(
 			}
 		}
 		if len(pending) == limit {
-			// The cursor is the last emitted message, not the last scanned item: the unemitted remainder of this
-			// page is fetched again from after_seq on the next read.
+			// Later pages may still hold window candidates; mark the scan truncated so the partial batch does not
+			// persist a fallback claim. The cursor is the last emitted message, not the last scanned item.
+			truncated = more
 			result := flush()
 			next := lastEmittedSeq
 			result.NextSeq = &next
@@ -440,6 +449,7 @@ func (o Options) ReadMessages(
 			return flush(), nil // natural end: NextSeq stays nil as the paging contract requires
 		}
 	}
+	truncated = lastMore
 	result := flush()
 	next := after // scanned as far as one call goes: more on the next
 	result.NextSeq = &next
