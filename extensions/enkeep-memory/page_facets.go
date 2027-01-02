@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/convsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
@@ -387,7 +388,11 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 	for _, part := range chunks(e.Shown(), 1900) {
 		info = append(info, text(part))
 	}
-	if state.Edit {
+	editable := utf8.RuneCountInString(e.Shown()) <= 2000
+	if !editable {
+		info = append(info, secondary(t.s("这条太长，不能在这里改；不对可以标「不对」", "This entry is too long to edit here. If it is wrong, mark it “Wrong”.")))
+	}
+	if state.Edit && editable {
 		info = append(info, wire.Component{Type: wire.ComponentField, Name: "text", Label: t.s("修改正文", "Edit text"), Kind: wire.FieldKindMultiline, Value: e.Shown()})
 	}
 	if e.User != nil {
@@ -481,9 +486,9 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 		v.Sections = append(v.Sections, wire.Section{Items: items})
 	}
 	acts := []wire.Component{}
-	if state.Edit {
+	if state.Edit && editable {
 		acts = append(acts, wire.Component{Type: wire.ComponentButton, Title: t.s("保存", "Save"), Action: &wire.Action{ID: "act:edit:" + e.ID, Submit: true}})
-	} else {
+	} else if !state.Edit && editable {
 		acts = append(acts, button(t.s("修改", "Edit"), "entry:edit", ""))
 	}
 	if e.Pinned {

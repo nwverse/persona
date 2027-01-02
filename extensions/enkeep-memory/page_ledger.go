@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -125,8 +126,8 @@ func (a *app) ledgerPageCtx(ctx context.Context, t tr, st *store.State) *wire.Vi
 		if r.CounterCount > 0 {
 			subParts = append(subParts, t.f("反例 %d", "counter %d", r.CounterCount))
 		}
-		if r.Scope != "" && r.Scope != "global" {
-			subParts = append(subParts, r.Scope)
+		if scope := exitline.HumanScopeLabel(r.Scope); scope != "" {
+			subParts = append(subParts, scope)
 		}
 		if ti, ok := traceByID[r.ID]; ok {
 			slotText := t.exitDispLabel(ti.Disposition)
@@ -280,7 +281,11 @@ func (a *app) ledgerRulePage(t tr, st *store.State, id string, states ...page) *
 		t.f("不符合 %d（近14天 %d）", "mismatches %d (14d %d)", r.ViolationCount, r.RecentViol14d),
 		t.f("反例 %d", "counters %d", r.CounterCount),
 	}
-	if scope := t.fieldLabel(r.Scope); scope != "" {
+	scope := exitline.HumanScopeLabel(r.Scope)
+	if strings.EqualFold(strings.TrimSpace(r.Scope), "global") {
+		scope = t.s("所有项目", "all projects")
+	}
+	if scope != "" {
 		facts = append(facts, t.s("范围 ", "scope ")+scope)
 	}
 	if r.FirstSeen != "" {
