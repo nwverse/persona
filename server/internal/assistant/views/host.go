@@ -16,9 +16,11 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,6 +57,22 @@ type TimelineModels interface {
 	PurposeModel(id string) *ai.Client
 	ModelFingerprint(ctx context.Context, id string) (string, error)
 }
+
+// LogicalHistory is the narrow logical-history collaborator views uses for logical timeline tail paging, canonical
+// machine ids, and physical machine equivalence. *logicalhistory.Component satisfies it directly.
+type LogicalHistory interface {
+	Page(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, p durablehistory.Params) (durablehistory.Page, error)
+	CanonicalMachine(machine string) string
+	PhysicalDevices() ports.Devices
+}
+
+// OutboundConfirmer asks the owner on the phone before a dashboard mutation leaves a privacy boundary.
+// *outboundonce.Gate satisfies it directly.
+type OutboundConfirmer interface {
+	ConfirmTo(ctx context.Context, machine, self, targetMachine, targetSession string, newDescendant bool, tool, words, summary string, input json.RawMessage) (allowed bool, outcome string, err error)
+}
+
+var _ LogicalHistory = (*logicalhistory.Component)(nil)
 
 // PageCallerGuard classifies whether a conversation is blocked from dashboard / web_publish tool visibility.
 // The zero value means allowed; non-zero values name the exact refusal reason preserved by PageCallerOf.
@@ -100,20 +118,12 @@ type Host interface {
 	platform.SessionLookup
 
 	AgentCallerSpace(ctx context.Context, machine string, self string) string
-	BroadcastFeedItem(ctx context.Context, conversation string, item assistantwire.FeedItem)
-	CanonicalMachine(machine string) string
-	ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error
 	ConversationAvailable(ctx context.Context, machine string, id string) error
 	ConversationEvent(ctx context.Context, conversation string, ev any)
-	LogicalTimelinePage(ctx context.Context, conversation *db.LogicalConversation, before *int, limit int) (items []proto.Item, hasMore bool, err error)
-	MainChat(ctx context.Context) (string, string)
-	OpenTaskPlansForSession(ctx context.Context, session string) []time.Time
 	PageCallerBlock(ctx context.Context, machine string, session string, listing bool, full bool) PageCallerGuard
 	PageOwnerSpaceHidden(ctx context.Context, callerSpace string, ownerRef string) bool
-	PendingInteractionsForSession(machine string, session string) []proto.Interaction
 	PrepareOwnerSend(ctx context.Context, machine string, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error
 	RedactPageAlert(ctx context.Context, l i18n.Lang, ownerRef string, title string, body string) (string, string)
-	SameMachine(a string, b string) bool
 	SendOnce(ctx context.Context, machine string, params map[string]any) error
 	ShowInSidebar(ctx context.Context, keys []string) error
 	ViewSettings(ctx context.Context) SettingsView
@@ -129,6 +139,11 @@ type Component struct {
 	timelineModelsFn          func() TimelineModels
 	timelineHistoryFn         func(context.Context) TimelineHistoryStore
 	moduleCardActionFn        ModuleCardActionHandler
+	logicalHistoryFn          func() LogicalHistory
+	outboundGateFn            func() OutboundConfirmer
+	pendingInteractionsFn     func(machine, session string) []proto.Interaction
+	openTaskPlansFn           func(ctx context.Context, session string) []time.Time
+	mainChatFn                func(ctx context.Context) (string, string)
 	inlineFull                inlineFullBook              // views_inline.go: truncated replies whose full text was already scanned
 	inlineReconcile           inlineReconcileState        // views_inline.go: coalesced working-session inline-view reconciles and bounded retries
 	pages                     pagesRuntime                // pages_actions.go, pages_events.go: the pages' events, taps and turns (Dashboards)

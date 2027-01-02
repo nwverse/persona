@@ -24,7 +24,7 @@ type entry struct {
 	Kind    string `json:"kind"`
 	SSHHost string `json:"ssh_host,omitempty"`
 	// Address is a service computer's connector, host:port (its pin and credential are in Postgres); Proxy an optional
-	// socks5://host:port the hub dials it through (a computer reachable only from behind another machine).
+	// http:// or socks5:// host:port the hub dials it through (a computer reachable only from behind another machine).
 	Address string `json:"address,omitempty"`
 	Proxy   string `json:"proxy,omitempty"`
 	// TailcatAddr is the machine's tailcat address (`personad node tailcat init` there): the way in when ssh does not

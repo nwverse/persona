@@ -823,7 +823,13 @@ func New(o Options) *Service {
 	s.recoveryBootEpoch.Store(&bootEpoch)
 	s.tasks.timings = o.TaskTimings
 	s.setStore(o.Store)
-	s.tevents = todoevents.New(s.book(), s.currentStore(), todoEventsHost{s: s})
+	s.tevents = todoevents.New(s.book(), s.currentStore(), todoEventsHost{Base: s, s: s},
+		todoevents.WithPublisher(func() todoevents.Publisher {
+			p, _ := s.currentHub().(todoevents.Publisher)
+			return p
+		}),
+		todoevents.WithAfter(s.tposts.later),
+	)
 	s.dismissals = newDismissals(s)
 	s.accept = newAcceptance(s)
 	s.writerLease.SetFence(o.WriterLeaseFence)
