@@ -38,20 +38,20 @@ func recoveryFail(m *fleetMem, failID string) (st *restoreOver, setFailID func(i
 	}
 	r := &restoreMem{fleetMem: m}
 	return &restoreOver{restoreMem: r, finishInteraction: func(ctx context.Context, id, status string, res *proto.Resolution) error {
-			if shouldFail(id) {
-				return errors.New("synthetic recovered interaction write failure")
-			}
-			return r.FinishInteraction(ctx, id, status, res)
-		}, finishOccurrence: func(ctx context.Context, ix proto.Interaction, status string, res *proto.Resolution) (bool, bool, error) {
-			if shouldFail(ix.ID) {
-				return false, false, errors.New("synthetic recovered interaction write failure")
-			}
-			return r.FinishInteractionOccurrence(ctx, ix, status, res)
-		}}, func(id string) {
-			mu.Lock()
-			failID = id
-			mu.Unlock()
+		if shouldFail(id) {
+			return errors.New("synthetic recovered interaction write failure")
 		}
+		return r.FinishInteraction(ctx, id, status, res)
+	}, finishOccurrence: func(ctx context.Context, ix proto.Interaction, status string, res *proto.Resolution) (bool, bool, error) {
+		if shouldFail(ix.ID) {
+			return false, false, errors.New("synthetic recovered interaction write failure")
+		}
+		return r.FinishInteractionOccurrence(ctx, ix, status, res)
+	}}, func(id string) {
+		mu.Lock()
+		failID = id
+		mu.Unlock()
+	}
 }
 
 // journalReadFail is m as the next manager reads it, whose approval journal reads fail while the flag is set.

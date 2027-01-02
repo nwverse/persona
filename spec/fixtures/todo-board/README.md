@@ -21,9 +21,9 @@ The wire definitions are in [todo-board.schema.json](../../../schema/wire/todo-b
 
 ## Consumers and replay
 
-- Go manager projection (`folded_goal`, `closed_history`): `server/internal/assistant/todo_board_fixture_test.go`
+- Go manager projection (`folded_goal`, `closed_history`): `server/internal/assistant/todo/readmodel/board_test.go`
   (`TestTodoBoardProjectionFixtures`)
-  - Run: `cd server && go test -count=1 -run TestTodoBoardProjectionFixtures ./internal/assistant`
+  - Run: `cd server && go test -count=1 -run TestTodoBoardProjectionFixtures ./internal/assistant/todo/readmodel`
 - Go hub merge and future-enum round-trip (`merged_managers`, `future_enums`):
   `server/internal/hub/routeowner/lists/todo_board_fixture_test.go` (`TestTodoBoardWireFixtures`)
   - Run: `cd server && go test -count=1 -run TestTodoBoardWireFixtures ./internal/hub/routeowner/lists`
