@@ -42,8 +42,8 @@ func (n *Node) RecentRollouts(home string) ([]string, bool) {
 	return paths, ok
 }
 func (n *Node) OpenRolloutTurn(path string, st os.FileInfo) bool {
-	m := n.meta(path, st)
-	return m.turnOpen && !m.turnClosed
+	m := n.metadata().Read(path, st)
+	return m.Tail().TurnOpen && !m.Tail().TurnClosed
 }
 func (n *Node) OpenFiles(processes []codexdiscovery.Process) (map[int][]string, bool) {
 	return scanOpenRollouts(processes)

@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -67,14 +68,14 @@ var desktopCatalog = codexdesktop.NewCatalog(func(ctx context.Context, home stri
 	return codexdesktop.ReadAppModels(ctx, home, codexAppCLI)
 })
 
-func (m quickMeta) desktopObservation(src codexdaemon.Source, pass *codexRound) codexdesktop.Observation {
+func desktopObservation(m metadata.Meta, src codexdaemon.Source, pass *codexRound) codexdesktop.Observation {
 	app := pass.rolloutFacts().appThreads(src.Home())[src.Thread()]
-	return codexdesktop.Observe(m.model, m.effort, app.Model, app.Effort, m.modelAt, m.effortAt)
+	return codexdesktop.Observe(m.Tail().Model, m.Tail().Effort, app.Model, app.Effort, m.Tail().ModelAt, m.Tail().EffortAt)
 }
 func (n *Node) Observation(id string, src codexdesktop.Source) codexdesktop.Observation {
 	m := n.metaOf(id)
 	app := codexAppThreads(src.Home())[src.Thread()]
-	return codexdesktop.Observe(m.model, m.effort, app.Model, app.Effort, m.modelAt, m.effortAt)
+	return codexdesktop.Observe(m.Tail().Model, m.Tail().Effort, app.Model, app.Effort, m.Tail().ModelAt, m.Tail().EffortAt)
 }
 func (n *Node) Saved(ctx context.Context, home, thread string) (string, string, bool, error) {
 	rows, err := readCodexThreads(ctx, codexAppDBPath(home), "archived = 0 AND id = '"+thread+"'")
@@ -100,15 +101,15 @@ func (n *Node) PrepareImages(text string, images []proto.Image) (string, []strin
 func (n *Node) Invalidate(home string) { invalidateCodexPaginated(home) }
 func (n *Node) Selection(id string) (string, string) {
 	m := n.metaOf(id)
-	return m.model, m.effort
+	return m.Tail().Model, m.Tail().Effort
 }
 func (n *Node) Current(path string, st os.FileInfo) (string, string) {
-	m := n.metaNow(path, st)
-	return m.model, m.effort
+	m := n.metadata().Fresh(path, st)
+	return m.Tail().Model, m.Tail().Effort
 }
 func (n *Node) Reload(id string) {
-	if f, err := n.file(id); err == nil {
-		n.refresh(id, f)
+	if f, err := n.files().Open(id); err == nil {
+		n.output().Refresh(id, f)
 	}
 }
 

@@ -54,8 +54,8 @@ func (n *Node) transcriptMeta(p string) (start, cwd, title string, ok bool) {
 		return "", "", "", false
 	}
 	if fi, err := os.Stat(p); err == nil {
-		m := n.meta(p, fi)
-		return m.start, m.cwd, m.title, true
+		m := n.metadata().Read(p, fi)
+		return m.Tail().Start, m.Tail().Cwd, m.Tail().Title, true
 	}
 	return "", "", "", false
 }

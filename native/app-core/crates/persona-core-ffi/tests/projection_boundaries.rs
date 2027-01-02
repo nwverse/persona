@@ -448,6 +448,43 @@ fn c_abi_chat_replays_distinguish_owned_empty_results_from_rejection() {
     assert_eq!(project(export, &document), "# Notes\n");
 }
 
+#[cfg(all(feature = "frame-replay", not(feature = "release-android")))]
+#[test]
+fn c_abi_lock_and_frame_replays_preserve_nulls_and_unsigned_numbers() {
+    use persona_core::{
+        persona_core_project_approval_policy as policy, persona_core_project_screen_link as link,
+        persona_core_project_screen_video as video,
+    };
+    use serde_json::json;
+
+    for replay in [policy, link, video] {
+        for bad in [b"".as_slice(), b"\xff", b"null", b"{}", b"[]", b"{", b"{}{}"] {
+            assert!(call(replay, bad).is_none());
+        }
+    }
+    let watch = json!({"profile":"ios_current","entry":"watch","kind":"plan","locked":true});
+    let result = project(policy, &watch);
+    let first = &result["actions"][0];
+    assert_eq!(first.get("available_now"), Some(&Value::Null));
+    assert_eq!(first.get("requires_unlock"), Some(&Value::Null));
+    for (codec, hex, message) in [
+        (
+            link as unsafe extern "C" fn(*const u8, usize) -> PersonaCoreBytes,
+            "0000000906ffffffffffffffff",
+            json!({"type":"ping","value":u64::MAX}),
+        ),
+        (
+            video,
+            "0000000e0300000000ffffffffffffffff01",
+            json!({"type":"frame","number":0,"capture_micros":u64::MAX,"flags":1,"sample_hex":""}),
+        ),
+    ] {
+        let input = json!({"frame_hex":hex});
+        assert_eq!(project(codec, &input), message);
+        assert_eq!(project(codec, &json!({"encode":message})), input);
+    }
+}
+
 #[test]
 fn c_abi_needs_you_distinguishes_zero_from_invalid_and_returns_owned_rows() {
     let doc: Value = serde_json::from_slice(&fs::read(fixtures().join("needs-you/cases.json")).unwrap()).unwrap();

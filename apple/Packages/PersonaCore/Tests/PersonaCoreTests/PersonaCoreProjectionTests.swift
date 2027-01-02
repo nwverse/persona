@@ -42,6 +42,37 @@ final class PersonaCoreProjectionTests: XCTestCase {
         print("PersonaCore Swift/C viewed_images: \(result.completeObjects) complete objects, \(result.noLineBoundaries) no-line boundaries")
     }
 
+    func testEveryNeedsYouFixtureThroughTheRealCBinding() throws {
+        let count = try ProjectionBindingReplay.needsYou()
+        XCTAssertEqual(count, 18)
+        print("PersonaCore Swift/C needs_you: \(count) complete objects plus the offset snapshot")
+    }
+
+    func testEverySidebarChatFixtureThroughTheRealCBinding() throws {
+        let count = try ProjectionBindingReplay.sidebarChats()
+        XCTAssertEqual(count, 39)
+        print("PersonaCore Swift/C sidebar_chats: \(count) complete ordered sections")
+    }
+
+    func testEverySessionSearchFixtureThroughTheRealCBinding() throws {
+        let result = try ProjectionBindingReplay.sessionSearch()
+        XCTAssertEqual(result.queries, 32)
+        XCTAssertEqual(result.webCompatibility, 2)
+        print("PersonaCore Swift/C session_search: \(result.queries) shared queries, \(result.webCompatibility) Web compatibility cases")
+    }
+
+    func testEveryChatSearchFixtureThroughTheRealCBinding() throws {
+        let count = try ProjectionBindingReplay.chatSearch()
+        XCTAssertEqual(count, 20)
+        print("PersonaCore Swift/C chat_search: \(count) ordered field objects plus tool-input and injected boundaries")
+    }
+
+    func testEveryInboxFixtureThroughTheRealCBinding() throws {
+        let count = try ProjectionBindingReplay.inbox()
+        XCTAssertEqual(count, 65)
+        print("PersonaCore Swift/C inbox: \(count) complete results across 10 fixture files")
+    }
+
     func testJSONComparisonKeepsLargeIntegersAndScalarFailuresExact() throws {
         let larger = try ProjectionFixture.decode("9007199254740993", "large integer")
         let smaller = try ProjectionFixture.decode("9007199254740992", "adjacent integer")
@@ -77,6 +108,11 @@ final class PersonaCoreProjectionTests: XCTestCase {
             PersonaCoreProjections.turns,
             PersonaCoreProjections.taskIndex,
             PersonaCoreProjections.viewedImages,
+            PersonaCoreProjections.needsYou,
+            PersonaCoreProjections.sidebarChats,
+            PersonaCoreProjections.sessionSearch,
+            PersonaCoreProjections.chatSearch,
+            PersonaCoreProjections.inbox,
         ] {
             XCTAssertThrowsError(try projection("")) { error in
                 XCTAssertEqual(error as? PersonaCoreProjectionError, .emptyResult)

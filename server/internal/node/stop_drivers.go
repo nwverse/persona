@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -87,9 +88,9 @@ func (n *Node) RetireDialogOpen(ctx context.Context, id string, a host.Agent) bo
 func (n *Node) CurrentSessionActivity(id string, a host.Agent) (rev int64, updatedAt time.Time, hasTranscript bool) {
 	if p := n.TranscriptPath(id); p != "" {
 		if st, err := os.Stat(p); err == nil {
-			m := n.meta(p, st)
+			m := n.metadata().Read(p, st)
 			rev = st.Size()
-			updatedAt = lastUsed(m, st)
+			updatedAt = metadata.LastUsed(m, st)
 			hasTranscript = true
 		}
 	}

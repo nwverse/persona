@@ -8,7 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["chat-replay", "chat-search", "link-routing", "session-search", "tool-names", "agent-bots"]
+default = ["chat-replay", "chat-search", "link-routing", "session-search", "tool-names", "agent-bots", "frame-replay"]
+frame-replay = []
 chat-replay = ["dep:regex-lite"]
 chat-search = ["dep:regex-lite"]
 link-routing = ["dep:idna"]
@@ -16,6 +17,10 @@ session-search = ["dep:comrak"]
 tool-names = ["dep:unicode-normalization"]
 agent-bots = ["dep:comrak", "dep:regex-lite"]
 markdown = ["dep:comrak"]
+
+[[test]]
+name = "frame_replay"
+required-features = ["frame-replay"]
 
 [[test]]
 name = "chat_projections"

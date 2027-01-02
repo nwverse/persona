@@ -15,7 +15,7 @@ const (
 )
 
 func readCodexOriginIn(path string, pass *codexRound) codexdesktop.Origin {
-	return codexdesktop.ReadOrigin(path, pass.rolloutFacts().files().stat)
+	return codexdesktop.ReadOrigin(path, pass.rolloutFacts().files().Stat)
 }
 
 // codexThreadOriginIn is where src's thread came from: its rollout's first line, or, once the App moved the rollout into

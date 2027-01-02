@@ -258,7 +258,7 @@ func (n *Node) takeOverInRuntime(ctx context.Context, h *runtimeowner.Conn, p ru
 	if p.Cwd == "" {
 		if path := n.TranscriptPath(p.Resume); path != "" {
 			if fi, err := os.Stat(path); err == nil {
-				p.Cwd = n.meta(path, fi).cwd
+				p.Cwd = n.metadata().Read(path, fi).Tail().Cwd
 			}
 		}
 	}
@@ -292,10 +292,10 @@ func (n *Node) watchTakenOver(h *runtimeowner.Conn, id string) {
 	n.mu.Lock()
 	w := n.watchBook.ActiveValue(id)
 	n.mu.Unlock()
-	if w == nil || w.parent == nil || w.ctx.Err() != nil || book.On(h.Serial(), id) {
+	if w == nil || w.Parent() == nil || w.Context().Err() != nil || book.On(h.Serial(), id) {
 		return
 	}
-	attempt, _ := book.Watch(h.Serial(), id, 0, "", w.parent)
+	attempt, _ := book.Watch(h.Serial(), id, 0, "", w.Parent())
 	n.runtimeWatch(h, id, attempt)
 }
 

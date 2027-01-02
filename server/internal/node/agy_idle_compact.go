@@ -364,8 +364,8 @@ func (n *Node) agyRevokedGuest(id string) error {
 	return assistantguest.ErrAgent
 }
 
-// eligibleAgyCompact reports whether row on h may run an explicit require_idle_compact compaction before an input.
-func (n *Node) eligibleAgyCompact(h *runtimeowner.Conn, row proto.Session) bool {
+// EligibleAgyCompact reports whether row on h may run an explicit require_idle_compact compaction before an input.
+func (n *Node) EligibleAgyCompact(h *runtimeowner.Conn, row proto.Session) bool {
 	return h != nil && agy.RowExplicitCompact(row) && localAgyCompactionRuntime(h) &&
 		!n.agyIdleAssistant(row.SessionID) && n.agySessionSafeIdle(h, row, true)
 }
@@ -380,7 +380,7 @@ func (n *Node) compactIdleAgyTask(ctx context.Context, h *runtimeowner.Conn, id 
 	live := func() bool {
 		return ctx.Err() == nil && h.CloseGenOf(id) == closeGen && n.ownsAgyIdle(h, id) && n.runtimes.OwnsLiveAtGen(h, id, gen)
 	}
-	if !ok || !live() || !n.eligibleAgyCompact(h, row) {
+	if !ok || !live() || !n.EligibleAgyCompact(h, row) {
 		return "", agyCompactFailed(ctx, "a running, idle local task is required")
 	}
 	if !proto.ContextNearlyFull(int(row.ContextTokens), n.agyIdleHardLimit(row)) {
@@ -416,7 +416,7 @@ func (n *Node) compactAgyInput(ctx context.Context, h *runtimeowner.Conn, row pr
 	}
 	if explicit {
 		current, ok := h.Row(id)
-		if !ok || !live() || !n.eligibleAgyCompact(h, current) || current.Rev != row.Rev {
+		if !ok || !live() || !n.EligibleAgyCompact(h, current) || current.Rev != row.Rev {
 			return "", finish(agyCompactFailed(ctx, "the session changed during admission"))
 		}
 	}

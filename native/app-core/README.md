@@ -7,7 +7,7 @@ One Rust library under the iOS, Android and HarmonyOS clients' native UIs. Desig
 
 | Crate | What it is |
 | --- | --- |
-| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents` / `agent_bots` / `attention`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `graph_layout` / `minutes_wait` / `prompt_cache`, `bot_sessions` / `passed_up_cards` / `chat_export`, `due_groups` / `attention_decay` / `screen_input`, `todo_writes` / `comments` / `map_tiles`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
+| `persona-core` | Pure logic: no IO, no clock, no FFI, no `unsafe`. It holds `continuity`, `sync`, `transport` / `wire_envelope`, `sort` / `state` / `needs_you` / `entries` / `triage` / `sidebar_chats` / `session_search` / `chat_search` / `inbox` / `deep_links` / `side_fold` / `card_actions` / `link_routing` / `permission_title` / `injected` / `star_prompt` / `model_names` / `file_kinds` / `counts_views` / `token_count` / `reply_language` / `look_colors` / `navigation` / `usage_windows` / `agent_names` / `todo_counts` / `pref_scope` / `file_types` / `recents` / `agent_bots` / `attention`, `forward` / `time_rule` / `input_clip` / `rewind_edit`, `graph_layout` / `minutes_wait` / `prompt_cache`, `bot_sessions` / `passed_up_cards` / `chat_export`, `due_groups` / `attention_decay` / `screen_input`, `approval_policy` / `screen_link` / `screen_video`, `todo_writes` / `comments` / `map_tiles`, `turns` / `task_index` / `tool_names` / `viewed_images` / `fold_changes` / `fold_sources` / `background_fold`, `answer`, `stream_chunks` and the bounded `stream_repair` slices. Each implements only the fixtures and source-derived behavior listed below; no domain is a complete client UI model. |
 | `persona-core-runtime` | Runs `persona-core` on one worker thread. `dispatch` is lock-free on the caller: it pushes an encoded action onto the worker's channel, with the pending count and stop flag in atomics. The worker applies actions, sends requests to the client and builds each chat's patch. `changed` wakes the client once per batch, and the client pulls the patch with `drain`. `wire` holds every type that crosses the boundary. |
 | `persona-core-ffi` | The entry points, built as `libpersona_core`: C functions for Swift (`include/persona_core.h`) and JNI functions for Android's `persona.core.rustcore.NativeBridge`. Each catches panics and returns its failure value. The JNI dispatch moves the action bytes into the worker's channel without a second copy. |
 | `persona-core-ohos` | HarmonyOS's single NAPI library. Its default host build tests the close-safe runtime registry and all shared fixtures; the `ohos` feature adds ohos-rs's NAPI entry points and thread-safe callbacks, supplied by the device runtime. |
@@ -151,6 +151,7 @@ emulator results never fill the physical-device column.
 | `todo_writes` / `comments` / `map_tiles` | [24 replies and three settlements](../../spec/fixtures/todo-writes/README.md), [14 comment blocks](../../spec/fixtures/comments/README.md), [nine descriptors and 11 coordinates](../../spec/fixtures/map-tiles/README.md) and bounded matrices | All 61 under CheckJNI, host/debug only | All 61, independent C11 client | | All 61 through the helper and optional hooks | Compile and declaration checks only | No production reader switch (#52982) | No device run |
 | `navigation` / `usage_windows` / `agent_names` | [Five catalogs](../../spec/fixtures/navigation/README.md), both alias spellings, four accounts and ten product names, bounded matrices | All fixtures under CheckJNI, debug/test only | All fixtures, independent C11 client | | All fixtures through the helper and registered hooks | Compile and declaration checks only | No production reader switch (#52648) | No device run |
 | `due_groups` / `attention_decay` / `screen_input` | [Nine lists](../../spec/fixtures/due-groups/cases.json), [four windows](../../spec/fixtures/attention-decay/cases.json), [11 policies](../../spec/fixtures/attention-decay-policy/cases.json), [15 records](../../spec/fixtures/screen-input/README.md) and bounded matrices | All 93 results under CheckJNI, host/debug only | All 93, independent C11 client | | All 93 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#52866) | No device run |
+| `approval_policy` / `screen_link` / `screen_video` | [80 approval cells](../../spec/fixtures/approval/README.md), [17 link](../../spec/fixtures/screen-link/README.md) and [20 video](../../spec/fixtures/screen-video/README.md) frames, bounds and malformed records | All 117 under CheckJNI, host/debug only | All 117, independent C11 client | | All 117 through the helper and optional hooks | Compile and declaration checks only | Offline replay only (#53038) | No device run |
 | `todo_counts` / `pref_scope` / `file_types` | [11 filed lists](../../spec/fixtures/todo-counts/README.md), [nine snapshots](../../spec/fixtures/pref-scope/cases.json), [two real files](../../spec/fixtures/file-types/README.md), bounded matrices and refusals | All 22, host/debug only | All 22, independent C11 client | | All 22 through the helper and optional hooks | Exports and declarations checked, module not loaded | Replay only (#52668) | No device run |
 | `turns` / `task_index` | 57 static turn cases and five task-index cases + receipt; four operation cases have host-JNI coverage | Turns 57 + 10 operation checkpoints; task index 5 + receipt | Turns 57; task index 5 + receipt | Turns 57; task index 5 + receipt on macOS (#8952) | Turns 57 + 10 operation checkpoints (#9235); task index 5 + receipt | Turns and task-index NAPI unexecuted; host turns is not #8808's Linux loader | Native everywhere | No domain-specific physical run; acceptance blocked |
 | `answer` | 15 question + 9 recommendation cases (#9233), including newline / NBSP / TAB trimming, and the draft each click leaves (#9238) | Full 15 + 9 | Full 15 + 9 | Full 15 + 9 on macOS (#8952 plus #9233) | Full 15 + 9 through host projection | Not measured | Native everywhere | No domain-specific physical run; acceptance blocked |
@@ -1300,6 +1301,48 @@ Node.js 24, the Go version in `server/go.mod` and Swift 6.2+ (`swiftc` on PATH o
 cargo test --locked -p persona-core --test todo_counts_pref_scope_file_types -- --include-ignored --nocapture
 ```
 
+## Approval policy and single-frame codecs (#53038)
+
+For client maintainers comparing existing contracts offline. These synchronous calls belong off the UI thread.
+The [manifest](tests/approval_screen_manifest.json) pins names and order, not answers. No caller changes the
+live approval flow, opens a transport or decodes media. Do not log route credentials or frame bodies.
+
+- `approval_policy` takes `{profile, entry, kind, locked}` and returns `{actions}` in fixture order. The two
+  profiles describe current iOS and the proposed unified behavior separately. A locked device without an
+  explicit authentication rule produces **null** for both `requires_unlock` and `available_now`. Only `true`
+  means immediately available on this dimension. Even then, content requirements and answer checks still
+  apply. An omitted `requirements` field differs from an explicit empty array.
+- `screen_link` and `screen_video` take `{frame_hex}` for decoding and `{encode: message}` for encoding.
+  Each call processes one frame. Its big-endian length includes the type byte, not the four-byte prefix;
+  the upper limits are 1 MiB and 4 MiB respectively. The host JSON budget is twice that limit plus 4 KiB.
+  A second frame, leftover bytes in a fixed layout, an invalid JSON body or an out-of-range integer fails
+  the call. The stream parser on a device may instead wait for the rest of an incomplete message.
+- The ordered channel lists reject duplicate and zero channels as the node does. Unknown link types project
+  only `type: "unknown"` and `code`; supply the original opaque `body_hex` separately to encode one. Unknown
+  video messages already include `body_hex`. Link codes 12 and 13 belong to the separate UDP negotiation
+  and remain opaque in this fixture vocabulary. Incoming JSON bodies ignore unrecognized fields. Local
+  `encode` requests reject unexpected keys, including nested keys, so a typo cannot silently drop a setting.
+  Both directions omit absent options and preserve finite measurement literals. Keep unsigned 64-bit values
+  as raw JSON when a host number cannot represent them exactly. `resumed` on the video wire encodes `{}`;
+  `keyframe` has no body.
+
+The `frame-replay` feature can be left out of the build. Android Release disables it and excludes all three
+replay exports. Malformed requests return empty C bytes or an empty JNI string. The optional HarmonyOS
+hooks use the caller's pure TypeScript fallback once on absence, exception, empty output or decoder rejection.
+
+Run the [seeded differential](tests/approval_screen_differential.mjs) with Node.js 24 and Go from the repository
+root. It loads the actual Web parser, encoder and decoder and runs two temporary Go test overlays. The Go
+resolution test validates a finite fixture table, not an OS authentication service: the comparison exhausts
+the 80 cells and varies request serialization. The Go fixture helper and Web reader share the exact integer
+range through `2^53 - 1`; separate Rust and binding tests cover wider integers. Of the 37 frame cases, 22
+require identical bytes. The other 15 require the same decoded contents after encoding.
+
+```sh
+(cd native/app-core && cargo build --locked -p persona-core-ohos --example host_replay)
+PERSONA_CORE_HOST_REPLAY="$PWD/native/app-core/target/debug/examples/host_replay" \
+  node --experimental-transform-types --test native/app-core/tests/approval_screen_differential.mjs
+```
+
 ## Due dates, attention and pixel scrolling (#52866)
 
 For native maintainers replaying existing contracts offline. Calls are synchronous and belong off the UI thread.
@@ -1740,6 +1783,8 @@ and 54 pastes, `persona_core_project_inbox_sources` for six presence cases and o
 `persona_core_project_chat_export` for five Markdown documents,
 `persona_core_project_due_groups` for 54 results, `persona_core_project_attention_decay` for 15 results and
 `persona_core_project_screen_input` for 24 results,
+`persona_core_project_approval_policy` for 80 cells, `persona_core_project_screen_link` for 17 frames and
+`persona_core_project_screen_video` for 20 frames, with both codecs checked in both directions,
 `persona_core_project_todo_writes` for 24 replies and three settlements, `persona_core_project_comments` for
 14 message cases, `persona_core_project_map_tiles` for nine sources and 11 points,
 `persona_core_project_navigation` for five catalogs and both saved spellings, `persona_core_project_usage_windows`
@@ -2068,6 +2113,7 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectGraphLayout`, `coreProjectMinutesWait`, `coreProjectPromptCache`,
 `coreProjectBotSessions`, `coreProjectPassedUpCards`, `coreProjectChatExport`,
 `coreProjectDueGroups`, `coreProjectAttentionDecay`, `coreProjectScreenInput`,
+`coreProjectApprovalPolicy`, `coreProjectScreenLink`, `coreProjectScreenVideo`,
 `coreProjectTodoCounts`, `coreProjectPrefScope`, `coreProjectFileTypesExt`, `coreProjectFileTypes`,
 `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),

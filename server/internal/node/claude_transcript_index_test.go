@@ -76,7 +76,7 @@ func TestFindOwnTranscriptPathUsesIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	uncached := n.findOwnTranscriptPath(id, nil)
+	uncached := n.paths().Find(id, nil)
 	if uncached == "" {
 		t.Fatal("uncached lookup found nothing")
 	}
@@ -87,7 +87,7 @@ func TestFindOwnTranscriptPathUsesIndex(t *testing.T) {
 	n.localTranscripts.Paths().ForgetFresh(id)
 	n.mu.Unlock()
 	pass := newListRound()
-	cached := n.findOwnTranscriptPath(id, pass)
+	cached := n.paths().Find(id, pass)
 	if cached != uncached {
 		t.Fatalf("pass/index lookup %q != uncached %q", cached, uncached)
 	}

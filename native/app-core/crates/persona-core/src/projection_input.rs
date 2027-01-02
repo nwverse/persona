@@ -318,7 +318,8 @@ pub(super) fn optional_record<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d:
     Option::<Record<T>>::deserialize(d).map(|record| record.map(|Record(value)| value))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
 pub(super) struct Record<T>(T);
 
 impl<T> Deref for Record<T> {

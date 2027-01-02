@@ -1,14 +1,15 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -23,7 +24,7 @@ func TestNodeContextBreakdownFromTranscriptAndLauncher(t *testing.T) {
 		`{"type":"assistant","uuid":"a2","timestamp":"2026-11-21T10:00:03Z","message":{"role":"assistant","id":"m2","model":"claude-sonnet-4-6","content":[{"type":"text","text":"Looks good."}],"usage":{"input_tokens":1500,"cache_read_input_tokens":20500,"output_tokens":20}}}`,
 	}
 	writeFile(t, path, strings.Join(lines, "\n")+"\n")
-	m := readQuickMeta(path, statOf(t, path))
+	m := metadata.Read(path, statOf(t, path))
 	n := &Node{home: t.TempDir()}
 	testSeedBySession(n, map[string]claude.ProcEnv{"s1": {ConfigDir: dir}})
 	writeFile(t, filepath.Join(dir, ".claude.json"), `{"mcpServers":{"scoped":{"command":"example"}}}`)
@@ -62,7 +63,7 @@ func TestNodeContextBreakdownFromTranscriptAndLauncher(t *testing.T) {
 func TestNodeContextBreakdownOmittedWhenUnknown(t *testing.T) {
 	var s proto.Session
 	s.SessionID = "s-empty"
-	setContext(&s, quickMeta{})
+	setContext(&s, metadata.Meta{})
 	if s.ContextBreakdown() != nil {
 		t.Fatalf("expected nil breakdown when context tokens are unknown, got %+v", s.ContextBreakdown())
 	}
@@ -140,15 +141,10 @@ func TestSetSessionContextPreservesExistingExactBreakdown(t *testing.T) {
 		Conversation:   proto.Int(9000),
 		ToolOutputs:    proto.Int(5000),
 	}
-	m := quickMeta{
-		model:             "claude-sonnet-4-6",
-		contextTokens:     25000,
-		contextFullWindow: true,
-		contextStats: transcript.ContextStats{
-			ConversationBytes: 4000,
-			ToolOutputBytes:   4000,
-		},
-	}
+	m := metadata.FromTail(transcripttail.QuickMeta{Model: "claude-sonnet-4-6", ContextTokens: 25000, ContextFullWindow: true, ContextStats: transcript.ContextStats{
+		ConversationBytes: 4000,
+		ToolOutputBytes:   4000,
+	}})
 
 	// Direct setContext preserves existing exact breakdown and derives free from fallback window.
 	direct := proto.Session{SessionID: "s-direct", Model: "claude-sonnet-4-6"}

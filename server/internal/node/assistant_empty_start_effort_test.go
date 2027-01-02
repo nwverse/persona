@@ -15,7 +15,7 @@ import (
 )
 
 // Empty assistant starts (e.g. clients that create the conversation before sending turn 1) have no transcript file
-// yet. assistantSessionsIn must still publish their persisted/acknowledged permission mode and effort so follow-up
+// yet. AssistantSessionsIn must still publish their persisted/acknowledged permission mode and effort so follow-up
 // sends do not see an empty effort and clear it.
 func TestAssistantSessionsPublishesEffortBeforeTranscriptExists(t *testing.T) {
 	const id = "21747000-aaaa-4bbb-8ccc-000000021747"
@@ -41,7 +41,7 @@ func TestAssistantSessionsPublishesEffortBeforeTranscriptExists(t *testing.T) {
 
 	var got proto.Session
 	found := false
-	for _, s := range n.assistantSessionsIn(nil) {
+	for _, s := range n.AssistantSessionsIn(nil) {
 		if s.SessionID == id {
 			got, found = s, true
 			break
@@ -60,13 +60,13 @@ func TestAssistantSessionsPublishesEffortBeforeTranscriptExists(t *testing.T) {
 		t.Fatalf("assistantSessions before transcript: permission_mode=%q, want %q", got.PermissionMode, proto.ModeBypass)
 	}
 
-	// Once the transcript exists, assistantSessionsIn still combines transcript metadata with currentModes.
+	// Once the transcript exists, AssistantSessionsIn still combines transcript metadata with currentModes.
 	path := writeAssistantTranscript(t, n.home, id)
 	if err := os.WriteFile(path, []byte(`{"type":"user","uuid":"u1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	found = false
-	for _, s := range n.assistantSessionsIn(nil) {
+	for _, s := range n.AssistantSessionsIn(nil) {
 		if s.SessionID == id {
 			got, found = s, true
 			break

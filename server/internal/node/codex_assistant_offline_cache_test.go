@@ -52,13 +52,13 @@ func TestOfflineCodexAssistantNegativeCache(t *testing.T) {
 			case "ordinary":
 				write(n.home)
 			}
-			if got := n.codexAssistantsAtRestIn(nil, newListRound()); len(got) != 0 {
+			if got := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, newListRound()); len(got) != 0 {
 				t.Fatalf("unexpected offline rows: %+v", got)
 			}
 			cache := codexhistory.CacheFor(home)
 			cache.Acquire("test-expire-offline-cache")
 			pass := newListRound()
-			rows := n.codexAssistantsAtRestIn(nil, pass)
+			rows := (codexCLI{plainCLI{n}}).CodexAssistantsAtRestIn(nil, pass)
 			cache.Release()
 			if pass.rolloutFacts().reads().HomeUnavailable(home) || len(rows) != 0 {
 				t.Fatalf("second poll reached the filesystem cache or returned rows: %+v", rows)

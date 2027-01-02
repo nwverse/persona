@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -120,29 +121,29 @@ func TestSubagentWatchesAreBounded(t *testing.T) {
 	n, jp := subagentFixture(t)
 	hub := withHub(t, n)
 	dir := filepath.Dir(jp)
-	for i := 0; i < maxSubagentWatches; i++ {
+	for i := 0; i < stream.MaxSubagentWatches; i++ {
 		agent := "agent" + string(rune('a'+i))
 		appendSubagentText(t, filepath.Join(dir, "agent-"+agent+".jsonl"), "x")
-		if err := n.watch(subParent+"@"+agent, 0); err != nil {
+		if err := n.WatchFor(context.Background(), subParent+"@"+agent, 0); err != nil {
 			t.Fatalf("watch %d: %v", i, err)
 		}
 	}
 	t.Cleanup(func() {
-		for i := 0; i < maxSubagentWatches; i++ {
+		for i := 0; i < stream.MaxSubagentWatches; i++ {
 			n.unwatch(subParent + "@agent" + string(rune('a'+i)))
 		}
 	})
 	appendSubagentText(t, jp, "over")
-	if err := n.watch(subID, 0); err == nil {
+	if err := n.WatchFor(context.Background(), subID, 0); err == nil {
 		t.Fatal("a watch past the bound was taken")
 	}
 	// A repeated watch of one followed is not a new one, and a freed place can be taken.
-	if err := n.watch(subParent+"@agenta", 0); err != nil {
+	if err := n.WatchFor(context.Background(), subParent+"@agenta", 0); err != nil {
 		t.Fatalf("watching a followed one again: %v", err)
 	}
 	n.unwatch(subParent + "@agentb")
 	appendSubagentText(t, jp, "after")
-	if err := n.watch(subID, 0); err != nil {
+	if err := n.WatchFor(context.Background(), subID, 0); err != nil {
 		t.Fatalf("a freed place was not taken: %v", err)
 	}
 	t.Cleanup(func() { n.unwatch(subID) })

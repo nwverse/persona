@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
 
@@ -38,11 +39,11 @@ func TestAssistantSendDoesNotWaitForTheList(t *testing.T) {
 	}
 	waitWithin(t, time.Minute, "the first send's list", func() bool { return !building() })
 
-	offlineCache.Lock() // no list can be built until it is let go
+	sessionlist.CachedScan().Lock() // no list can be built until it is let go
 	held := true
 	defer func() {
 		if held {
-			offlineCache.Unlock()
+			sessionlist.CachedScan().Unlock()
 		}
 	}()
 	done := make(chan error, 1)
@@ -56,7 +57,7 @@ func TestAssistantSendDoesNotWaitForTheList(t *testing.T) {
 			t.Fatal(err)
 		}
 	case <-time.After(5 * time.Second):
-		offlineCache.Unlock()
+		sessionlist.CachedScan().Unlock()
 		held = false
 		t.Fatal("the send waited for the session list")
 	}
@@ -65,7 +66,7 @@ func TestAssistantSendDoesNotWaitForTheList(t *testing.T) {
 		t.Fatal("the send asked for no list: its row would not show it working until the next poll")
 	}
 
-	offlineCache.Unlock()
+	sessionlist.CachedScan().Unlock()
 	held = false
 	waitWithin(t, time.Minute, "the list asked for by the send to be built and pushed", func() bool { return !building() })
 }
@@ -74,12 +75,12 @@ func TestAssistantSendDoesNotWaitForTheList(t *testing.T) {
 func TestNotifySessionsSoonFoldsAsks(t *testing.T) {
 	n := codexTestNode(t)
 	withFakeHub(t, n)
-	offlineCache.Lock()
+	sessionlist.CachedScan().Lock()
 	for range 20 {
 		n.notifySessionsSoon()
 	}
 	building, again := n.listPush.Building(), n.listPush.Again()
-	offlineCache.Unlock()
+	sessionlist.CachedScan().Unlock()
 	if !building || !again {
 		t.Fatalf("20 asks during a build: building %v, another after it %v; want one build running and one more after it", building, again)
 	}

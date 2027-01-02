@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"net"
 	"os"
 	"os/exec"
@@ -20,9 +19,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
@@ -65,7 +66,7 @@ func t3codeProviderThread(t *testing.T, db, thread, driver, instance, native str
 // t3-code): a prompt and answer, padded past the size under which a transcript is not listed as not running.
 func t3codeTranscript(t *testing.T, n *Node, id, answer string) {
 	t.Helper()
-	t.Cleanup(freshOffline)
+	t.Cleanup(sessionlist.ClearOfflineRows)
 	line := func(kind, uuid, msg string) string {
 		return `{"type":"` + kind + `","uuid":"` + uuid + `","sessionId":"` + id + `","entrypoint":"t3-code","cwd":"/code/demo",` +
 			`"timestamp":"2026-12-04T10:00:00Z","message":` + msg + `}`
@@ -112,7 +113,7 @@ func TestT3CodeClaudeThreadIsListedOnceAndTakesWhatIsSentToItsTranscript(t *test
 	useT3CodeEngine(t, n)
 
 	waitFor(t, "thr-1 listed with its transcript", func() bool { return listed(t, n)["t3code-thr-1"].LastText == answer })
-	freshOffline()
+	sessionlist.ClearOfflineRows()
 	got := listed(t, n)
 	if s := got["t3code-thr-1"]; s.Title != "Tidy the build" || s.Host != proto.EngineT3Code || s.Agent != "claude" {
 		t.Fatalf("thr-1 = %+v", s)
@@ -276,7 +277,7 @@ func t3codeCallerNode(t *testing.T, mode string) (n *Node, ask func(map[string]a
 	}
 	n, hub := runtimeNode(t)
 	noPaneEnv(t)
-	t.Cleanup(freshOffline) // the offline scan is the package's: the next test must not list this transcript
+	t.Cleanup(sessionlist.ClearOfflineRows) // the offline scan is the package's: the next test must not list this transcript
 	home := t.TempDir()
 	t.Setenv("T3CODE_HOME", home)
 	server = func(pid int) { writeT3ServerState(t, home, pid) }
