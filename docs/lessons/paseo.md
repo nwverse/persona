@@ -1,6 +1,6 @@
 # Lessons: Paseo engine (`integrations/paseo`)
 
-Read before changing the bridge (`integrations/paseo`), its node runner (`node/paseobridge.go`), or testing real Paseo. Design: docs/integrations/paseo.md.
+Read before changing the bridge (`integrations/paseo`), its node runner (`node/runtimehost/paseobridge.go`), or testing real Paseo. Design: docs/integrations/paseo.md.
 
 - **Expand home paths at the Paseo boundary** (#16985). The start, worktree creation, takeover, and launcher check
   all need the expanded directory for both local validation and Paseo's request. Reuse the worktrees-root helper,

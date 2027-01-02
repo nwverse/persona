@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -55,20 +56,20 @@ func (b *runtimeHub) listCount() int {
 }
 
 // runtimeNode is a node with a runtime socket in a short temp dir (unix socket paths are short on macOS) and a fake hub.
-func runtimeNode(t *testing.T) (*Node, *runtimeHub) {
+func runtimeNode(t *testing.T, options ...func(runtimehost.Config) runtimehost.Config) (*Node, *runtimeHub) {
 	t.Helper()
-	return runtimeNodeOn(t, nil)
+	return runtimeNodeTapped(t, nil, nil, options...)
 }
 
 // runtimeNodeOn is runtimeNode serving a hub connection on a resident node's shared runtime host (nil: its own socket).
-func runtimeNodeOn(t *testing.T, shared *RuntimeHost) (*Node, *runtimeHub) {
+func runtimeNodeOn(t *testing.T, shared *runtimehost.Host) (*Node, *runtimeHub) {
 	t.Helper()
 	return runtimeNodeTapped(t, shared, nil)
 }
 
 // runtimeNodeTapped is runtimeNodeOn writing whatever the node writes to the hub to tap first (nil: no tap). A write
 // that fails on tap fails, and the hub does not get it.
-func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node, *runtimeHub) {
+func runtimeNodeTapped(t *testing.T, shared *runtimehost.Host, tap io.Writer, options ...func(runtimehost.Config) runtimehost.Config) (*Node, *runtimeHub) {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "jb")
 	if err != nil {
@@ -158,11 +159,11 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 	}
 	go func() { _ = hub.Serve(ctx, n2hR) }()
 	go func() { _ = peer.Serve(ctx, h2nR) }()
-	var ownRH *RuntimeHost
+	var ownRH *runtimehost.Host
 	if shared != nil {
-		shared.attach(n)
+		n.attachRuntime(shared)
 	} else {
-		rh, err := listenNodeTestRuntime(ctx, n, filepath.Join(dir, "h.sock"))
+		rh, err := listenNodeTestRuntime(ctx, n, filepath.Join(dir, "h.sock"), options...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,7 +173,7 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 		cancel()
 		_ = n2hW.Close()
 		_ = h2nW.Close()
-		ownRH.waitDone()
+		ownRH.WaitDone()
 	})
 	// Drain both list producers while the hub reads, before later tests replace botmuxBin.
 	t.Cleanup(n.listPush.Drain)

@@ -80,7 +80,7 @@ func TestOmpEndToEndStartJoinSendExitResume(t *testing.T) {
 	if err := initial.conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the initial omp extension to exit", func() bool { return rh.reg.OwnerOf(id) == nil })
+	waitFor(t, "the initial omp extension to exit", func() bool { return rh.Directory().OwnerOf(id) == nil })
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 	offline := onlyRow(t, listSessions(t, n), id)
 	if offline.Agent != "omp" || offline.Status != proto.StatusOffline || offline.Cwd != cwd || offline.Title != "omp end to end" {

@@ -318,7 +318,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 
 	// 20s after the queued send (still no extra StatusWorking push): companion is still working, so delta/interrupt works.
 	setNow(getNow().Add(20 * time.Second))
-	n.runtimeEvent(companion, "session.delta", json.RawMessage(`{"session_id":"`+acpRow+`","text":"thinking"}`))
+	(runtimeLists{runtimeReports{n}, switchConnection{n}, livePort{n}}).Event(companion, "session.delta", json.RawMessage(`{"session_id":"`+acpRow+`","text":"thinking"}`))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyTranscriptPath, getNow())
 
 	// 3. Turn 1 finishes without needing any synthetic StatusWorking push; companion exports reply 3s later (inside settle window).

@@ -42,7 +42,7 @@ func TestA2ARuntimeMCPTicket(t *testing.T) {
 		return nil, nil, false
 	}
 	hub.mu.Unlock()
-	provider, err := helloAt(t, n.runtimeHost.path, withInstance(dshHello(), "provider"))
+	provider, err := helloAt(t, n.runtimeHost.Path(), withInstance(dshHello(), "provider"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestA2ARuntimeMCPTicket(t *testing.T) {
 	}
 	other := dshHello()
 	other["runtime"] = "other"
-	second, err := helloAt(t, n.runtimeHost.path, other)
+	second, err := helloAt(t, n.runtimeHost.Path(), other)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,13 +104,13 @@ func TestA2ARuntimeMCPTicket(t *testing.T) {
 	if got := n.scopedA2AMCP(t.Context(), expand).(proto.ToolResult); !got.IsError {
 		t.Fatal("event ticket attested a different recipient")
 	}
-	reconnected, err := helloAt(t, n.runtimeHost.path, withInstance(dshHello(), "provider"))
+	reconnected, err := helloAt(t, n.runtimeHost.Path(), withInstance(dshHello(), "provider"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	publish(reconnected, sessionID)
 	checkList(sessionID)
-	if _, err := n.runtimeHost.a2aMCPToken(linkDaemon(t, newRuntimeDir(), nil, "container", runtimewire.Hello{Runtime: "container"}), json.RawMessage(`{"session_id":"runtime-agent"}`)); err == nil {
+	if _, err := n.runtimeHost.Request(t.Context(), linkDaemon(t, newRuntimeDir(), nil, "container", runtimewire.Hello{Runtime: "container"}), "runtime.a2a_mcp", json.RawMessage(`{"session_id":"runtime-agent"}`)); err == nil {
 		t.Fatal("daemon minted a local MCP ticket")
 	}
 }

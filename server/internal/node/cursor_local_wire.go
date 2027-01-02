@@ -109,7 +109,7 @@ func (n *Node) cursorOfflineCalls(ctx context.Context, method, id string, params
 }
 
 func (n *Node) cursorHookKind(req sockRequest) map[string]any {
-	pane, ok, changed := n.cursor.ApplyHook(req.Input, req.Pane, n.home, n.cursorPreCompactPath(), n.activeCursorACPBridge(),
+	pane, ok, changed := n.cursor.ApplyHook(req.Input, req.Pane, n.home, n.cursorPreCompactPath(), n.runtimeHost.ActiveCursorACPBridge(),
 		time.Now(), n.ownPane)
 	if !ok {
 		return map[string]any{"ok": false}

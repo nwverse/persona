@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -48,7 +47,7 @@ type fakeDaemon struct {
 
 func startFakeDaemon(t *testing.T, token string, hello map[string]any) *fakeDaemon {
 	t.Helper()
-	f := &fakeDaemon{token: token, subproto: DaemonSubprotocol, hello: hello, calls: map[string][]json.RawMessage{}}
+	f := &fakeDaemon{token: token, subproto: runtimehost.DaemonSubprotocol, hello: hello, calls: map[string][]json.RawMessage{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
 	return f
@@ -72,10 +71,10 @@ func (f *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	c.SetReadLimit(daemonMaxMessage)
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stream := &wsStream{c: c, ctx: ctx}
+	stream := runtimehost.DaemonStream(ctx, c)
 	p := rpc.New("d", stream)
 	p.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 		f.mu.Lock()
@@ -170,7 +169,7 @@ func (s *syncBuffer) String() string {
 }
 
 // daemonHost is a resident node's runtime host whose daemons.json holds daemons (written before it starts; nil: none).
-func daemonHost(t *testing.T, daemons ...map[string]any) (*RuntimeHost, *syncBuffer) {
+func daemonHost(t *testing.T, daemons ...map[string]any) (*runtimehost.Host, *syncBuffer) {
 	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "jdh")
 	if err != nil {
@@ -180,12 +179,11 @@ func daemonHost(t *testing.T, daemons ...map[string]any) (*RuntimeHost, *syncBuf
 	if daemons != nil {
 		writeDaemons(t, dir, daemons...)
 	}
-	rh := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
-	rh.dtimes = daemonTimings{reload: 40 * time.Millisecond, backoffMin: 20 * time.Millisecond, backoffMax: time.Second, ping: time.Second, pingWait: time.Second}
+	rh := runtimehost.New("test", filepath.Join(dir, "runtime.sock"), RuntimeConfig(dir).WithDaemonTiming(40*time.Millisecond, 20*time.Millisecond, time.Second, time.Second, time.Second))
 	logs := &syncBuffer{}
-	rh.logger = log.New(logs, "", 0)
+	rh.Logger().SetOutput(logs)
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() { cancel(); rh.waitDone() })
+	t.Cleanup(func() { cancel(); rh.WaitDone() })
 	if err := listenTestRuntime(ctx, rh); err != nil {
 		t.Fatal(err)
 	}
@@ -205,66 +203,8 @@ func dshLikeHello() map[string]any {
 		"caps": map[string]any{"start": true, "send": true, "interrupt": true, "assistant": true}}
 }
 
-func daemonConn(rh *RuntimeHost, id string) *runtimeowner.Conn {
-	return rh.reg.Runtime(id)
-}
-
-func TestDaemonConfigIsChecked(t *testing.T) {
-	good := map[string]any{"id": "acme", "url": "ws://127.0.0.1:1/x", "token": "t"}
-	with := func(k string, v any) map[string]any {
-		m := map[string]any{}
-		for a, b := range good {
-			m[a] = b
-		}
-		if v == nil {
-			delete(m, k)
-		} else {
-			m[k] = v
-		}
-		return m
-	}
-	cases := []struct {
-		entry map[string]any
-		ok    bool
-	}{
-		{good, true},
-		{with("id", "Acme"), false},
-		{with("id", "a.b"), false}, // the first dot of a session id ends the daemon's id
-		{with("id", strings.Repeat("a", 33)), false},
-		{with("url", "http://127.0.0.1:1/x"), true},
-		{with("url", "ftp://127.0.0.1/x"), false},
-		{with("url", "ws://user:pw@127.0.0.1/x"), false},
-		{with("token", nil), false},
-		{with("token_file", "/tmp/x"), false}, // both
-		{with("launcher", "has space"), false},
-		{with("agent", "bad agent"), false},
-	}
-	for _, c := range cases {
-		b, _ := json.Marshal(map[string]any{"daemons": []any{c.entry}})
-		got, errs := parseDaemons(b)
-		if (len(got) == 1) != c.ok || (len(errs) == 0) != c.ok {
-			t.Errorf("%v: got %v, errors %v", c.entry, got, errs)
-		}
-		for _, e := range errs {
-			if strings.Contains(e.Error(), `"t"`) {
-				t.Errorf("an error shows the token: %v", e)
-			}
-		}
-	}
-	b, _ := json.Marshal(map[string]any{"daemons": []any{good, good, with("id", "other"), map[string]any{"id": "off", "url": "ws://h/x", "token": "t", "disabled": true}}})
-	got, errs := parseDaemons(b)
-	if _, ok := got["acme"]; ok || got["other"].ID != "other" || len(got) != 1 || len(errs) != 1 {
-		t.Fatalf("a twice-listed id connects neither, a disabled one is left out: %v %v", got, errs)
-	}
-	// Whichever of the two is disabled, and in either order, neither connects.
-	off := with("disabled", true)
-	for _, pair := range [][2]map[string]any{{off, good}, {good, off}, {off, off}} {
-		b, _ := json.Marshal(map[string]any{"daemons": []any{pair[0], pair[1]}})
-		got, errs := parseDaemons(b)
-		if len(got) != 0 || len(errs) != 1 {
-			t.Errorf("%v then %v: got %v, errors %v", pair[0]["disabled"], pair[1]["disabled"], got, errs)
-		}
-	}
+func daemonConn(rh *runtimehost.Host, id string) *runtimeowner.Conn {
+	return rh.Directory().Runtime(id)
 }
 
 // A daemon is a runtime under the config's names: its id, name and launcher, its sessions namespaced, only the
@@ -297,7 +237,7 @@ func TestDaemonIsARuntimeUnderTheConfigNames(t *testing.T) {
 		t.Fatalf("an invalid id was listed: %v", listed(t, n))
 	}
 	h := daemonConn(rh, "acme")
-	if h == nil || len(h.ResumeArgv("acme.s1")) != 0 || rh.reg.SessionInPane("w1:p1", func(p string) string { return p }) != "" {
+	if h == nil || len(h.ResumeArgv("acme.s1")) != 0 || rh.Directory().SessionInPane("w1:p1", func(p string) string { return p }) != "" {
 		t.Fatal("a daemon's resume_argv or pane was kept")
 	}
 	hello := h.Facts().Hello()
@@ -393,8 +333,8 @@ func TestDaemonPushesAndAsksCarryTheHubsIDs(t *testing.T) {
 	hub.mu.Lock()
 	ix := hub.asked[0]
 	hub.mu.Unlock()
-	link := &daemonLink{cfg: daemonConfig{ID: "acme"}}
-	if ix.SessionID != "acme.s1" || ix.ID != link.interactionID("ask-1") || ix.Agent != "acme" || ix.AgentLabel != "acme" || ix.SessionTitle != "t" {
+
+	if ix.SessionID != "acme.s1" || ix.ID != "dx_133cbf63da1bb5ee" || ix.Agent != "acme" || ix.AgentLabel != "acme" || ix.SessionTitle != "t" {
 		t.Fatalf("asked %+v", ix)
 	}
 	d.push(t, "interaction.cancel", map[string]any{"id": "ask-1"})
@@ -432,13 +372,13 @@ func TestDaemonStaysInItsCorner(t *testing.T) {
 		t.Fatalf("asked %v", asked)
 	}
 	// A send it hands over (Node.handOver) is refused, never offered to another runtime that might claim the id.
-	other := dialRuntimeAt(t, rh.path, map[string]any{"runtime": "other", "caps": map[string]any{"send": true}})
+	other := dialRuntimeAt(t, rh.Path(), map[string]any{"runtime": "other", "caps": map[string]any{"send": true}})
 	other.answer = func(string, json.RawMessage) (any, error) { return map[string]any{"items": []any{}}, nil }
 	d.push(t, "runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "s1", "status": "offline"}}})
 	waitFor(t, "listed", func() bool { _, ok := listed(t, n)["acme.s1"]; return ok })
 	d.answer = func(method string, _ json.RawMessage) (any, error) {
 		if method == "session.send" {
-			return nil, &rpc.Error{Message: "starting it elsewhere", Code: runtimeHandover}
+			return nil, &rpc.Error{Message: "starting it elsewhere", Code: runtimehost.Handover}
 		}
 		return map[string]any{"items": []any{}}, nil
 	}
@@ -465,13 +405,6 @@ func TestDaemonStaysInItsCorner(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	for _, m := range []string{"session.archive", "session.unarchive"} {
-		for _, id := range []string{"s1", "other.s1", "0a1b2c3d-unknown", "acme.", "acme.../bad"} {
-			if _, err := (&daemonLink{cfg: daemonConfig{ID: "acme"}}).toDaemon(ctx, m, rawJSON(map[string]any{"session_id": id})); runtimeextras.RPCCode(err) != "not_found" {
-				t.Fatalf("daemonLink(%s, %q): %v", m, id, err)
-			}
-		}
-	}
 	var tools struct{ Tools []any }
 	if err := d.current().Call(ctx, "mcp.tools", map[string]any{}, &tools); err != nil || len(tools.Tools) != 0 {
 		t.Fatalf("tools %v %v", tools, err)
@@ -567,20 +500,20 @@ func TestDaemonIDsAreReserved(t *testing.T) {
 	rh, _ := daemonHost(t, map[string]any{"id": "other", "url": d.url(), "token": "tok"})
 	waitFor(t, "the daemon connected", func() bool { return daemonConn(rh, "other") != nil })
 
-	c := dialRaw(t, rh.path)
+	c := dialRaw(t, rh.Path())
 	err := c.peer.Call(context.Background(), "runtime.hello", map[string]any{"runtime": "other"}, nil)
 	var re *rpc.Error
 	if !errors.As(err, &re) || re.Code != "runtime_conflict" {
 		t.Fatalf("a socket runtime took a daemon's id: %v", err)
 	}
-	if c2 := dialRuntimeAt(t, rh.path, map[string]any{"runtime": "free"}); c2 == nil {
+	if c2 := dialRuntimeAt(t, rh.Path(), map[string]any{"runtime": "free"}); c2 == nil {
 		t.Fatal("an unreserved id refused")
 	}
 
 	// The other way round: the socket runtime came first.
 	d2 := startFakeDaemon(t, "tok", map[string]any{"runtime": "x"})
-	taken := dialRuntimeAt(t, rh.path, map[string]any{"runtime": "late"})
-	writeDaemons(t, filepath.Dir(rh.path), map[string]any{"id": "other", "url": d.url(), "token": "tok"}, map[string]any{"id": "late", "url": d2.url(), "token": "tok"})
+	taken := dialRuntimeAt(t, rh.Path(), map[string]any{"runtime": "late"})
+	writeDaemons(t, filepath.Dir(rh.Path()), map[string]any{"id": "other", "url": d.url(), "token": "tok"}, map[string]any{"id": "late", "url": d2.url(), "token": "tok"})
 	waitFor(t, "the daemon refused", func() bool { _, err, done := d2.hellod(); return done && err != nil })
 	if _, err, _ := d2.hellod(); !strings.Contains(err.Error(), "in use") {
 		t.Fatalf("refusal %v", err)
@@ -627,18 +560,18 @@ func TestDaemonTokenAndSubprotocolAreRequired(t *testing.T) {
 	d.mu.Lock()
 	d.subproto = "" // a WebSocket endpoint that does not speak the protocol
 	d.mu.Unlock()
-	writeDaemons(t, filepath.Dir(rh.path), map[string]any{"id": "acme", "url": d.url(), "token": "right"})
+	writeDaemons(t, filepath.Dir(rh.Path()), map[string]any{"id": "acme", "url": d.url(), "token": "right"})
 	waitFor(t, "the subprotocol refusal", func() bool { return strings.Contains(logs.String(), "did not answer with subprotocol") })
 	if daemonConn(rh, "acme") != nil {
 		t.Fatal("connected without the subprotocol")
 	}
 
-	tokenFile := filepath.Join(filepath.Dir(rh.path), "token")
+	tokenFile := filepath.Join(filepath.Dir(rh.Path()), "token")
 	_ = os.WriteFile(tokenFile, []byte("right\n"), 0o600)
 	d.mu.Lock()
-	d.subproto = DaemonSubprotocol
+	d.subproto = runtimehost.DaemonSubprotocol
 	d.mu.Unlock()
-	writeDaemons(t, filepath.Dir(rh.path), map[string]any{"id": "acme", "url": d.url(), "token_file": tokenFile})
+	writeDaemons(t, filepath.Dir(rh.Path()), map[string]any{"id": "acme", "url": d.url(), "token_file": tokenFile})
 	waitFor(t, "connected with the token file", func() bool { return daemonConn(rh, "acme") != nil })
 }
 
@@ -648,7 +581,7 @@ func TestDaemonConfigReloads(t *testing.T) {
 	d := startFakeDaemon(t, "tok", map[string]any{"runtime": "x"})
 	rh, _ := daemonHost(t)
 	n, _ := runtimeNodeOn(t, rh)
-	dir := filepath.Dir(rh.path)
+	dir := filepath.Dir(rh.Path())
 	writeDaemons(t, dir, map[string]any{"id": "acme", "name": "One", "url": d.url(), "token": "tok"})
 	d.push(t, "runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "s1"}}})
 	waitFor(t, "listed", func() bool { return listed(t, n)["acme.s1"].AgentLabel == "One" })
@@ -659,7 +592,7 @@ func TestDaemonConfigReloads(t *testing.T) {
 
 	_ = os.Remove(filepath.Join(dir, "daemons.json"))
 	waitFor(t, "gone", func() bool { return daemonConn(rh, "acme") == nil && len(listed(t, n)) == 0 })
-	if rh.reservedID("acme") {
+	if rh.Reserved("acme") {
 		t.Fatal("a removed daemon's id is still reserved")
 	}
 }
@@ -672,7 +605,7 @@ func TestDaemonReconnectsAndOutlivesHubConnections(t *testing.T) {
 	d.push(t, "runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "s1"}}})
 	waitFor(t, "listed", func() bool { _, ok := listed(t, a)["acme.s1"]; return ok })
 
-	detachTestHub(rh, a)
+	a.runtimeLink.Load().Detach()
 	b, _ := runtimeNodeOn(t, rh)
 	if _, ok := listed(t, b)["acme.s1"]; !ok || d.connections() != 1 {
 		t.Fatalf("the next hub connection lost the daemon (connections %d)", d.connections())
@@ -692,61 +625,6 @@ func TestDaemonReconnectsAndOutlivesHubConnections(t *testing.T) {
 	waitFor(t, "listed again", func() bool { _, ok := listed(t, b)["acme.s1"]; return ok })
 	if _, err := nodeCall(t, b, "session.send", map[string]any{"session_id": "acme.s1", "text": "back", "client_msg_id": "m-2"}); err != nil {
 		t.Fatal(err)
-	}
-}
-
-// wsStream turns messages into lines and lines into messages, whatever the sizes.
-func TestDaemonStreamFramesLines(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		ctx := context.Background()
-		_ = c.Write(ctx, websocket.MessageText, []byte(`{"a":1}`))
-		_ = c.Write(ctx, websocket.MessageText, []byte(`{"b":"`+strings.Repeat("x", 100000)+`"}`))
-		_, got, err := c.Read(ctx)
-		if err == nil {
-			_ = c.Write(ctx, websocket.MessageText, got) // echo what the stream wrote
-		}
-		_, _, _ = c.Read(ctx)
-	}))
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	c, _, err := websocket.Dial(ctx, srv.URL, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.SetReadLimit(daemonMaxMessage)
-	s := &wsStream{c: c, ctx: ctx}
-	if _, err := s.Write([]byte("{\"c\":3}\n")); err != nil {
-		t.Fatal(err)
-	}
-	var lines []string
-	buf := make([]byte, 7) // smaller than any message
-	var cur []byte
-	for len(lines) < 3 {
-		n, err := s.Read(buf)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, b := range buf[:n] {
-			if b == '\n' {
-				lines = append(lines, string(cur))
-				cur = nil
-			} else {
-				cur = append(cur, b)
-			}
-		}
-	}
-	if lines[0] != `{"a":1}` || len(lines[1]) != 100008 || lines[2] != `{"c":3}` {
-		t.Fatalf("lines %q / %d / %q", lines[0], len(lines[1]), lines[2])
-	}
-	_ = s.Close()
-	_, err = s.Read(buf)
-	if err == nil || errors.Is(err, io.ErrShortBuffer) {
-		t.Fatalf("read after close: %v", err)
 	}
 }
 
@@ -774,12 +652,7 @@ func TestDaemonSubagentIDs(t *testing.T) {
 		defer hub.mu.Unlock()
 		return len(hub.items) == 1 && strings.Contains(string(hub.items[0]), `"session_id":"acme.s1@c1"`)
 	})
-	link := &daemonLink{cfg: daemonConfig{ID: "acme"}}
-	for _, id := range []string{"other.s1@c1", "acme.s1@", "acme.@c1"} {
-		if in, ok := link.inner(id); ok {
-			t.Fatalf("%q is the daemon's %q", id, in)
-		}
-	}
+
 }
 
 // A daemon's code is not this machine's to replace: its hello gets no package offer, and runtime.package is refused.
@@ -803,66 +676,5 @@ func TestDaemonGetsNoPackage(t *testing.T) {
 	var out map[string]any
 	if err := d.current().Call(ctx, "runtime.package", map[string]any{"name": "persona-dsh-runtime"}, &out); err == nil {
 		t.Fatalf("a daemon fetched a package: %v", out)
-	}
-}
-
-// A message is one JSON object whatever its whitespace (docs/integrations/daemons.md "Frames"): a daemon that pretty-prints its JSON
-// is still heard, and a message that ends without a newline is still its own line.
-func TestDaemonMessagesMaySpanLines(t *testing.T) {
-	got := make(chan json.RawMessage, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer c.CloseNow()
-		ctx := r.Context()
-		_ = c.Write(ctx, websocket.MessageText, []byte("{\n  \"id\": \"d1\",\n  \"method\": \"ping\",\r\n  \"params\": {\"a\": [1,\n 2]}\n}"))
-		_ = c.Write(ctx, websocket.MessageText, []byte(`{"id":"d2","method":"ping","params":{"b":true}}`))
-		for range 2 {
-			_, b, err := c.Read(ctx)
-			if err != nil {
-				return
-			}
-			got <- b
-		}
-		<-ctx.Done()
-	}))
-	defer srv.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ws.CloseNow()
-	stream := &wsStream{c: ws, ctx: ctx}
-	p := rpc.New("n", stream)
-	p.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
-		return map[string]any{"method": method, "params": params}, nil
-	}
-	go func() { _ = p.Serve(ctx, stream) }()
-	want := map[string]string{"d1": `{"a":[1,2]}`, "d2": `{"b":true}`}
-	for range 2 {
-		select {
-		case b := <-got:
-			var m struct {
-				ID     string `json:"id"`
-				Result struct {
-					Params json.RawMessage `json:"params"`
-				} `json:"result"`
-			}
-			if err := json.Unmarshal(b, &m); err != nil {
-				t.Fatalf("%s: %v", b, err)
-			}
-			var c bytes.Buffer
-			_ = json.Compact(&c, m.Result.Params)
-			if w, ok := want[m.ID]; !ok || c.String() != w {
-				t.Fatalf("answer %s", b)
-			}
-			delete(want, m.ID)
-		case <-time.After(5 * time.Second):
-			t.Fatalf("no answer to %v: a message with newlines in it was dropped", want)
-		}
 	}
 }

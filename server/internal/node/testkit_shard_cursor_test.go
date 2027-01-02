@@ -5,9 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"io"
 	"log"
 	"net"
@@ -19,6 +16,11 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Universal cursor helpers for every node compile shard. Mechanically split from the former
@@ -772,13 +774,13 @@ func appendCursorACPTrace(path string, entry map[string]any) {
 	_, _ = f.Write(append(b, '\n'))
 }
 
-func setupCursorACPTestNode(t *testing.T, home string, onAsk func(proto.Interaction) proto.Resolution) (*Node, *RuntimeHost, *[]proto.Interaction, context.CancelFunc) {
+func setupCursorACPTestNode(t *testing.T, home string, onAsk func(proto.Interaction) proto.Resolution) (*Node, *runtimehost.Host, *[]proto.Interaction, context.CancelFunc) {
 	t.Helper()
 	n, rh, asked, _, cleanup := setupCursorACPTestNodeWithEvents(t, home, onAsk)
 	return n, rh, asked, cleanup
 }
 
-func setupCursorACPTestNodeWithEvents(t *testing.T, home string, onAsk func(proto.Interaction) proto.Resolution) (*Node, *RuntimeHost, *[]proto.Interaction, func() []cursorACPTestNotify, context.CancelFunc) {
+func setupCursorACPTestNodeWithEvents(t *testing.T, home string, onAsk func(proto.Interaction) proto.Resolution) (*Node, *runtimehost.Host, *[]proto.Interaction, func() []cursorACPTestNotify, context.CancelFunc) {
 	t.Helper()
 	n, _ := testNode(t)
 	n.home = home
@@ -834,9 +836,9 @@ func setupCursorACPTestNodeWithEvents(t *testing.T, home string, onAsk func(prot
 		cancel()
 		t.Fatalf("listenNodeTestRuntime: %v", err)
 	}
-	n.runtimes = rh.reg
+	n.runtimes = rh.Directory()
 	n.runtimeHost = rh
-	rh.setCursorACPBridge(true)
+	rh.EnableBridge(cursor.ECursorACPRuntimeID, true)
 
 	// Wait for cursor-acp bridge to complete runtime.hello.
 	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {
@@ -844,11 +846,11 @@ func setupCursorACPTestNodeWithEvents(t *testing.T, home string, onAsk func(prot
 	})
 
 	cleanup := func() {
-		rh.stopBridges()
+		rh.Stop()
 		cancel()
 		_ = nodeEnd.Close()
 		_ = hubEnd.Close()
-		rh.waitDone()
+		rh.WaitDone()
 	}
 	t.Cleanup(cleanup)
 	getNotifies := func() []cursorACPTestNotify {
@@ -887,7 +889,7 @@ func pollCursorACPCondition(t *testing.T, timeout, interval time.Duration, cond 
 	}
 }
 
-// setupCursorACPTestNode wires a Node + RuntimeHost + in-process cursorACPBridge
+// setupCursorACPTestNode wires a Node + runtimehost.Host + in-process cursorACPBridge
 // connected over net.Pipe(), with a controllable hub interaction handler.
 type cursorACPTestNotify struct {
 	Method string

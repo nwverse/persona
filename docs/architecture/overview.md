@@ -136,7 +136,7 @@ and [task workflow](../assistant/unified-entry.md).
 
 | Role | Source |
 | --- | --- |
-| Engine interaction adapter | [`node/hooks/dispatch.go`](../../server/internal/node/hooks/dispatch.go), [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go) |
+| Engine interaction adapter | [`node/hooks/dispatch.go`](../../server/internal/node/hooks/dispatch.go), [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go), [`node/runtimehost/host.go`](../../server/internal/node/runtimehost/host.go) |
 | Owning service / gate | [`assistant/`](../../server/internal/assistant/), [`node/larkgate/gate_proxy.go`](../../server/internal/node/larkgate/gate_proxy.go) |
 | Client decision routing | [`hub/`](../../server/internal/hub/), [interaction protocol](../protocol/protocol.md) |
 
@@ -270,7 +270,7 @@ is not automatically served. Disabling a module retains its data.
 | Entrypoints | [`apple/`](../../apple/), [`android/`](../../android/), [`harmony/`](../../harmony/), [`web/`](../../web/), [`desktop/`](../../desktop/) |
 | Hub control plane | [`hub/`](../../server/internal/hub/) for transport; [`assistant/`](../../server/internal/assistant/), [`devices/`](../../server/internal/devices/), [`extmgr/`](../../server/internal/extmgr/) for business domains |
 | Machine / node | [`node/`](../../server/internal/node/), [`link/`](../../server/internal/link/), [`nodeclient/`](../../server/internal/nodeclient/) |
-| Session hosting | [`host/`](../../server/internal/host/), [`node/hostherdr.go`](../../server/internal/node/hostherdr.go); headless paths in [`node/assistant.go`](../../server/internal/node/assistant.go), [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go) |
+| Session hosting | [`host/`](../../server/internal/host/), [`node/hostherdr.go`](../../server/internal/node/hostherdr.go); headless paths in [`node/assistant.go`](../../server/internal/node/assistant.go), [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go), [`node/runtimehost/host.go`](../../server/internal/node/runtimehost/host.go) |
 | Agent engine | Node adapters above and [`integrations/`](../../integrations/); engine selection follows the [launcher contract](../integrations/launchers.md) |
 | Models / tools | [`node/machineops/launchers/launcherenv.go`](../../server/internal/node/machineops/launchers/launcherenv.go), [`node/larkgate/gate_proxy.go`](../../server/internal/node/larkgate/gate_proxy.go), [`node/assistant/mcp_mounts.go`](../../server/internal/node/assistant/mcp_mounts.go), [`mcpserver/`](../../server/internal/mcpserver/) |
 
@@ -317,7 +317,7 @@ Persona supervisors/workers: separate sessions, via managers.
 | --- | --- |
 | Node and session identities | [`node/node.go`](../../server/internal/node/node.go), [`node/runtimes.go`](../../server/internal/node/runtimes.go) |
 | Terminal sessions | [`host/`](../../server/internal/host/), [`node/hostherdr.go`](../../server/internal/node/hostherdr.go) |
-| Headless runtime sessions | [`node/runtimehost.go`](../../server/internal/node/runtimehost.go), [`integrations/`](../../integrations/) |
+| Headless runtime sessions | [`node/runtimehost/host.go`](../../server/internal/node/runtimehost/host.go), [`integrations/`](../../integrations/) |
 | Local history and workspaces | [`transcript/`](../../server/internal/transcript/), [`node/taskworkspace/local/task_workspace.go`](../../server/internal/node/taskworkspace/local/task_workspace.go), [`node/taskworkspace/local/task_workspace_session.go`](../../server/internal/node/taskworkspace/local/task_workspace_session.go) |
 | Manager scheduling | [`assistant/admission.go`](../../server/internal/assistant/admission.go), [`assistant/placement_queue.go`](../../server/internal/assistant/placement_queue.go), [`assistant/sharedresources/`](../../server/internal/assistant/sharedresources/) |
 
@@ -396,7 +396,7 @@ also deliver real values into an Agent environment.
 | Proposed responsibility | Existing source boundary to extend |
 | --- | --- |
 | Owning control-plane services | [`assistant/`](../../server/internal/assistant/), [`devices/`](../../server/internal/devices/), [`extmgr/`](../../server/internal/extmgr/) |
-| Node and sandbox | [`node/machineops/launchers/managed.go`](../../server/internal/node/machineops/launchers/managed.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go), [`extension/sandbox/`](../../server/internal/extension/sandbox/) |
+| Node and sandbox | [`node/machineops/launchers/managed.go`](../../server/internal/node/machineops/launchers/managed.go), [`node/runtimehost/host.go`](../../server/internal/node/runtimehost/host.go), [`extension/sandbox/`](../../server/internal/extension/sandbox/) |
 | Scoped proxies and tool processes | [`node/larkgate/gate_proxy.go`](../../server/internal/node/larkgate/gate_proxy.go), [`node/assistant/mcp_mounts.go`](../../server/internal/node/assistant/mcp_mounts.go), [`mcpserver/`](../../server/internal/mcpserver/) |
 
 **Current:** the opt-in Agent sandbox masks selected secrets. Linux retains
@@ -496,7 +496,7 @@ Manager == start / send / interrupt ==> Node session adapter
 | Role | Source |
 | --- | --- |
 | Manager | [`assistant/`](../../server/internal/assistant/) |
-| Node session adapter / runtime connection | [`node/runtimehost.go`](../../server/internal/node/runtimehost.go), [`node/runtimes.go`](../../server/internal/node/runtimes.go) |
+| Node session adapter / runtime connection | [`node/runtimehost/host.go`](../../server/internal/node/runtimehost/host.go), [`node/runtimes.go`](../../server/internal/node/runtimes.go) |
 | Runtime driver | [`integrations/runtime-sdk/`](../../integrations/runtime-sdk/), [runtime integration](../integrations/runtimes.md) |
 
 The runtime advertises capabilities/sessions; the node routes to their owner.

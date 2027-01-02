@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
@@ -113,7 +114,7 @@ func (n *Node) modelRun(ctx context.Context, params json.RawMessage) (any, error
 }
 
 // drives: rt is still its runtime's connection and driver, looked up before this, is rt's own. A runtime that
-// reconnects becomes the current connection first and replaces the driver after (RuntimeHost.request), so a driver that
+// reconnects becomes the current connection first and replaces the driver after (runtimehost.Host.request), so a driver that
 // passes is never another connection's.
 
 func (n *Node) modelInvoker(agent string) (agentexec.ModelInvoker, error) {
@@ -144,7 +145,7 @@ func (n *Node) isBuiltinAgyRuntime(h *runtimeowner.Conn) bool {
 		return false
 	}
 	if n.runtimeHost != nil {
-		if cur := n.runtimeHost.companions.AgyStatus().Instance(); cur != "" && cur != at.Hello().Instance {
+		if cur := n.runtimeHost.Companions().AgyStatus().Instance(); cur != "" && cur != at.Hello().Instance {
 			return false
 		}
 	}
@@ -152,15 +153,15 @@ func (n *Node) isBuiltinAgyRuntime(h *runtimeowner.Conn) bool {
 }
 
 // localAgyRuntime: h is a ready external agy companion verified to be the node's own local agy sign-in when it said
-// hello (RuntimeHost.localAgyAccount).
+// hello (runtimehost.Host.localAgyAccount).
 
 func (n *Node) builtinAgyExecutable() string {
 	if n.runtimeHost != nil {
-		if bin := n.runtimeHost.companions.AgyStatus().Bin(); bin != "" {
+		if bin := n.runtimeHost.Companions().AgyStatus().Bin(); bin != "" {
 			return bin
 		}
 	}
-	return companions.FindAgyExecutable(userHome(), agentSystemDirs)
+	return companions.FindAgyExecutable(light.Home(), agentSystemDirs)
 }
 
 // tomlString formats s as a TOML basic string (JSON string escaping is a strict subset of TOML basic strings).

@@ -1,6 +1,6 @@
-//go:build windows && (!node_shard || node_runtime)
+//go:build windows
 
-package node
+package runtimehost
 
 import (
 	"errors"

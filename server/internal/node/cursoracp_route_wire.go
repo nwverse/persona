@@ -32,12 +32,15 @@ import (
 func (n *Node) setCursorDefaultPermissionMode(mode string) {
 	mode = n.cursorStarts.SetDefaultMode(mode)
 	if n.runtimeHost != nil { // outlives this connection: its bridge starts with the mode while no hub is connected
-		n.runtimeHost.setCursorACPDefaultMode(mode)
+		n.runtimeHost.SetCursorACPDefaultMode(mode)
 	}
 }
 
-// cursorDefaultPermissionMode is what a bridge that starts during this connection takes (runtimeEndpoint).
-func (n *Node) cursorDefaultPermissionMode() string { return n.cursorStarts.DefaultMode() }
+// CursorDefaultPermissionMode is what a bridge that starts during this connection takes (manager binding).
+func (port runtimeLocal) CursorDefaultPermissionMode() string {
+	n := port.n
+	return n.cursorStarts.DefaultMode()
+}
 
 func (n *Node) cursorACPEnabled() bool {
 	return n != nil && n.cursorStarts.ACP() && cursor.ACPEnabled(n.dir)
@@ -175,17 +178,6 @@ func (n *Node) cursorPreCompactPath() string {
 	return filepath.Join(n.dir, "run", cursor.PreCompactSnapshotsFile)
 }
 
-func (n *Node) activeCursorACPBridge() *cursor.ACPBridge {
-	if n == nil || n.runtimeHost == nil {
-		return nil
-	}
-	st := n.runtimeHost.cursorACP()
-	st.mu.Lock()
-	b := st.active
-	st.mu.Unlock()
-	return b
-}
-
 func (n *Node) cursorACPRuntime() *runtimeowner.Conn {
 	if n == nil || n.runtimes == nil {
 		return nil
@@ -236,7 +228,9 @@ func (n *Node) closeCursorACPAssistantSession(ctx context.Context, h *runtimeown
 	return err
 }
 
-func (n *Node) cursorBridgeBindings() *cursor.AssistantBridgeBindings {
+func (port runtimeLocal) CursorBridgeBindings() *cursor.AssistantBridgeBindings {
+	n := port.n
+
 	if n == nil {
 		return nil
 	}
@@ -248,8 +242,7 @@ type nodeCursorBridgeHost struct{ n *Node }
 
 func (h nodeCursorBridgeHost) CursorACPEnabled() bool { return h.n.cursorACPEnabled() }
 func (h nodeCursorBridgeHost) NodeInfo() (bin, dir string) {
-	_, bin, dir = h.n.runtimePaths()
-	return bin, dir
+	return h.n.bin, h.n.dir
 }
 func (h nodeCursorBridgeHost) CursorAssistantRootsPath() string {
 	if strings.TrimSpace(h.n.dir) == "" {

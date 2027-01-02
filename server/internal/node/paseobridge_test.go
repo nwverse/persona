@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,12 +15,13 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Pure Paseo package store, JS runtime selection/env, Electron layouts, app paths, bridge error lines, logLines,
 // version notes, and monitor backoff tests live in server/internal/node/agentexec/light/.
-// The tests below cover root processExecutable, darwinExecPath, RuntimeHost pipe/mcpConfig args, and Node engine
+// The tests below cover root processExecutable, darwinExecPath, runtimehost.Host pipe/mcpConfig args, and Node engine
 // lifecycle integration.
 
 // The Paseo daemon's runtime is its process's executable only while that daemon answers at paseo.pid's address, and
@@ -97,37 +97,21 @@ func TestPaseoDaemonRuntimeOnlyWhilePaseoAnswers(t *testing.T) {
 	}
 }
 
-// The bridge is told the node's mcp.json, the one beside the runtime socket, to give its new Agents the Persona tools,
-// and which of them its Agents call without a card: the same as a Claude Agent's start allows (#4966). On Windows it
-// dials the runtime pipe, but mcp.json still sits beside the socket, not in \\.\pipe.
-func TestPaseoBridgeArgsNameTheNodesMCPConfig(t *testing.T) {
-	sock := filepath.FromSlash("/data/persona/runtime.sock")
-	for _, pipe := range []string{"", `\\.\pipe\persona-runtime-0123456789abcdef`} {
-		rh := &RuntimeHost{dataDir: filepath.FromSlash("/data/persona"), path: sock, pipe: pipe}
-		got := light.PaseoBridgeArgs("/pkg", rh.dialPath(), rh.mcpConfig(), "/home/u/.paseo")
-		want := []string{filepath.FromSlash("/pkg/paseo/bridge.mjs"), "--socket", rh.dialPath(), "--paseo-home", "/home/u/.paseo",
-			"--mcp-config", filepath.FromSlash("/data/persona/mcp.json"), "--allow-tools", ownToolsRule}
-		if !slices.Equal(got, want) {
-			t.Fatalf("pipe %q: got %q, want %q", pipe, got, want)
-		}
-	}
-}
-
 // fakeBridge makes the bridge a shell script that marks each start in dir and lives until stopped (or exits at once
 // when quit is set).
-func fakeBridge(t *testing.T, rh *RuntimeHost, quit bool) string {
+func fakeBridge(t *testing.T, monitor *light.PaseoMonitor, quit bool) string {
 	t.Helper()
 	dir := t.TempDir()
 	old := paseoBridgeCommand
 	t.Cleanup(func() { paseoBridgeCommand = old })
-	paseoBridgeCommand = func(ctx context.Context, rh *RuntimeHost) (*exec.Cmd, error) {
+	paseoBridgeCommand = func(ctx context.Context, p runtimehost.PaseoLaunch) (*exec.Cmd, error) {
 		script := fmt.Sprintf("echo started >> %q; echo hello from the bridge", filepath.Join(dir, "starts"))
 		if !quit { // the trap first, as in markedUntilTerm
 			script = fmt.Sprintf("trap 'echo stopped >> %q; exit 0' TERM; %s; while :; do sleep 0.05; done", filepath.Join(dir, "starts"), script)
 		}
 		return exec.Command("/bin/sh", "-c", script), nil
 	}
-	rh.paseo().mon.SetRestartMin(20 * time.Millisecond)
+	monitor.SetRestartMin(20 * time.Millisecond)
 	return filepath.Join(dir, "starts")
 }
 
@@ -148,8 +132,9 @@ func markedUntilTerm(marks, mark string) *exec.Cmd {
 // The bridge runs while the engine is Paseo: engine.use starts it, another engine stops it; one that exits is run
 // again.
 func TestPaseoBridgeFollowsTheEngine(t *testing.T) {
-	n, _ := runtimeNode(t)
-	marks := fakeBridge(t, n.runtimeHost, false)
+	monitor := new(light.PaseoMonitor)
+	n, _ := runtimeNode(t, func(c runtimehost.Config) runtimehost.Config { return c.WithPaseoMonitor(monitor) })
+	marks := fakeBridge(t, monitor, false)
 	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EnginePaseo}); err != nil {
 		t.Fatal(err)
 	}
@@ -168,12 +153,12 @@ func TestPaseoBridgeFollowsTheEngine(t *testing.T) {
 		t.Fatalf("not stopped: %v", got)
 	}
 
-	quitting := fakeBridge(t, n.runtimeHost, true)
+	quitting := fakeBridge(t, monitor, true)
 	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EnginePaseo}); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "run again after it exited", func() bool { return len(starts(quitting)) >= 2 })
-	n.runtimeHost.setPaseoBridge(false)
+	n.runtimeHost.EnableBridge(proto.EnginePaseo, false)
 }
 
 // node.info's Paseo: available when its daemon answers at paseo.pid's address, or its bridge is connected (then with
@@ -216,14 +201,14 @@ func TestPaseoEngineDetected(t *testing.T) {
 }
 
 // scriptBridge makes the bridge a shell script (run again soon after it exits).
-func scriptBridge(t *testing.T, rh *RuntimeHost, script string) {
+func scriptBridge(t *testing.T, monitor *light.PaseoMonitor, script string) {
 	t.Helper()
 	old := paseoBridgeCommand
 	t.Cleanup(func() { paseoBridgeCommand = old })
-	paseoBridgeCommand = func(ctx context.Context, rh *RuntimeHost) (*exec.Cmd, error) {
+	paseoBridgeCommand = func(ctx context.Context, p runtimehost.PaseoLaunch) (*exec.Cmd, error) {
 		return exec.Command("/bin/sh", "-c", script), nil
 	}
-	rh.paseo().mon.SetRestartMin(20 * time.Millisecond)
+	monitor.SetRestartMin(20 * time.Millisecond)
 }
 
 // paseoAnswering is a Paseo home whose daemon answers at its paseo.pid's address, as PASEO_HOME.
@@ -244,14 +229,15 @@ func paseoAnswering(t *testing.T) {
 // trailer, rather than "exited: exit status 1". It is the canonical Chinese the hub words for each reader.
 func TestPaseoBridgeExitSaysWhy(t *testing.T) {
 	paseoAnswering(t)
-	n, _ := runtimeNode(t)
-	scriptBridge(t, n.runtimeHost, `{ echo 'file:///pkg/paseo/bridge.mjs:7'; echo "import { parseArgs } from 'node:util'"; echo '         ^^^^^^^^^';
+	monitor := new(light.PaseoMonitor)
+	n, _ := runtimeNode(t, func(c runtimehost.Config) runtimehost.Config { return c.WithPaseoMonitor(monitor) })
+	scriptBridge(t, monitor, `{ echo 'file:///pkg/paseo/bridge.mjs:7'; echo "import { parseArgs } from 'node:util'"; echo '         ^^^^^^^^^';
 echo "SyntaxError: The requested module 'node:util' does not provide an export named 'parseArgs'";
 echo '    at ModuleJob._instantiate (node:internal/modules/esm/module_job:123:21)'; echo; echo 'Node.js v16.20.2'; } >&2; exit 1`)
 	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EnginePaseo}); err != nil {
 		t.Fatal(err)
 	}
-	defer n.runtimeHost.setPaseoBridge(false)
+	defer n.runtimeHost.EnableBridge(proto.EnginePaseo, false)
 	want := i18n.T(i18n.Default, "node-engine.paseo_unreachable",
 		i18n.Args{"reason": "SyntaxError: The requested module 'node:util' does not provide an export named 'parseArgs'"})
 	waitFor(t, "the bridge's error as the note", func() bool { return n.paseoEngine(context.Background()).Note == want })
@@ -264,24 +250,25 @@ echo '    at ModuleJob._instantiate (node:internal/modules/esm/module_job:123:21
 // and once it is connected, there is no note.
 func TestPaseoBridgeRunningButNotConnectedSaysSo(t *testing.T) {
 	paseoAnswering(t)
-	n, _ := runtimeNode(t)
-	scriptBridge(t, n.runtimeHost, `echo 'paseo: Paseo refused the connection (4401 unauthorized); trying again' >&2; trap 'exit 0' TERM; while :; do sleep 0.05; done`)
-	n.runtimeHost.paseo().mon.SetConnectWait(time.Hour)
+	monitor := new(light.PaseoMonitor)
+	n, _ := runtimeNode(t, func(c runtimehost.Config) runtimehost.Config { return c.WithPaseoMonitor(monitor) })
+	scriptBridge(t, monitor, `echo 'paseo: Paseo refused the connection (4401 unauthorized); trying again' >&2; trap 'exit 0' TERM; while :; do sleep 0.05; done`)
+	monitor.SetConnectWait(time.Hour)
 	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EnginePaseo}); err != nil {
 		t.Fatal(err)
 	}
-	defer n.runtimeHost.setPaseoBridge(false)
-	waitFor(t, "the bridge's line", func() bool { return n.runtimeHost.paseo().mon.TailLen() == 1 })
+	defer n.runtimeHost.EnableBridge(proto.EnginePaseo, false)
+	waitFor(t, "the bridge's line", func() bool { return monitor.TailLen() == 1 })
 	if e := n.paseoEngine(context.Background()); !e.Available || e.Note != "" {
 		t.Fatalf("a bridge still starting: %+v", e)
 	}
-	n.runtimeHost.paseo().mon.SetConnectWait(0)
+	monitor.SetConnectWait(0)
 	want := i18n.T(i18n.Default, "node-engine.paseo_not_connected_why",
 		i18n.Args{"reason": "paseo: Paseo refused the connection (4401 unauthorized); trying again"})
 	if e := n.paseoEngine(context.Background()); !e.Available || e.Note != want {
 		t.Fatalf("a bridge that does not connect: %+v", e)
 	}
-	n.runtimeHost.paseo().mon.ClearTail() // one that printed nothing
+	monitor.ClearTail() // one that printed nothing
 	if e := n.paseoEngine(context.Background()); e.Note != i18n.T(i18n.Default, "node-engine.paseo_not_connected") {
 		t.Fatalf("a silent bridge: %+v", e)
 	}

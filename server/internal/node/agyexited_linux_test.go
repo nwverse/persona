@@ -68,7 +68,7 @@ func TestAgyExitedConversationsListOffline(t *testing.T) {
 	}
 	n.runtimes = newRuntimeDir()
 	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: agyRuntimeID})
-	newNodeTestRuntime(n, "").event(h, "runtime.sessions", json.RawMessage(`{"sessions":[`+strings.Join(rows, ",")+`]}`))
+	newNodeTestRuntime(n, "").Event(h, "runtime.sessions", json.RawMessage(`{"sessions":[`+strings.Join(rows, ",")+`]}`))
 
 	listed := listed(t, n)
 	for _, c := range convs {
@@ -116,7 +116,7 @@ func TestAgyExternalBackgroundAfterCLIExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	const sid = "agy-" + agyTestID
-	newNodeTestRuntime(n, "").event(h, "runtime.sessions", json.RawMessage(fmt.Sprintf(
+	newNodeTestRuntime(n, "").Event(h, "runtime.sessions", json.RawMessage(fmt.Sprintf(
 		`{"sessions":[{"session_id":%q,"cwd":%q,"agy_native":true,"status":"working","background":%s}]}`, sid, home, background)))
 
 	unlock := agyPresenceLockFile(t, root, agyTestID)

@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
-
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,9 +24,9 @@ import (
 var tabStartRE = regexp.MustCompile(` tab-start '?([^' ]+?)'?$`)
 
 // ompExtensionIdle is an omp extension connected with no session open yet (nothing to resume).
-func ompExtensionIdle(t *testing.T, rh *RuntimeHost, runtime string) *fakeRuntime {
+func ompExtensionIdle(t *testing.T, rh *runtimehost.Host, runtime string) *fakeRuntime {
 	t.Helper()
-	return dialRuntimeAt(t, rh.path, map[string]any{"runtime": runtime, "agent": "omp", "name": "omp",
+	return dialRuntimeAt(t, rh.Path(), map[string]any{"runtime": runtime, "agent": "omp", "name": "omp",
 		"caps": map[string]any{"send": true, "interrupt": true, "rename": true}})
 }
 
@@ -136,7 +136,7 @@ func TestOmpResumeTwoSendsOneTab(t *testing.T) {
 
 // stoppedOmpForStart is a stopped omp on disk with an idle extension connected, whose resume tab herdr then reports as
 // that omp's pane (what herdr's omp integration does once omp writes its session file).
-func stoppedOmpForStart(t *testing.T, id string) (*Node, *fakeHerdr, *fakeRuntime, string, *RuntimeHost) {
+func stoppedOmpForStart(t *testing.T, id string) (*Node, *fakeHerdr, *fakeRuntime, string, *runtimehost.Host) {
 	t.Helper()
 	t.Setenv("PI_CODING_AGENT_DIR", "")
 	n, f, home, rh := piHerdrNode(t)
@@ -256,11 +256,11 @@ func TestOmpStartResumeRacingASendOneTab(t *testing.T) {
 
 // leftExtension is an omp whose extension listed id while it ran and then left with it (omp exited): the node still
 // knows which runtime listed the session, but that runtime is gone.
-func leftExtension(t *testing.T, n *Node, rh *RuntimeHost, id, cwd string) {
+func leftExtension(t *testing.T, n *Node, rh *runtimehost.Host, id, cwd string) {
 	t.Helper()
 	old := ompExtension(t, rh, "omp-gone", map[string]any{"session_id": id, "status": "idle", "pane_id": "w1:p9", "cwd": cwd})
 	_ = old.conn.Close()
-	waitFor(t, "the omp extension to leave", func() bool { return rh.reg.OwnerOf(id) == nil })
+	waitFor(t, "the omp extension to leave", func() bool { return rh.Directory().OwnerOf(id) == nil })
 	if h, _, known := n.runtimes.Belongs(id); h != nil || !known {
 		t.Fatalf("the left extension: connection %v, known %v", h, known)
 	}

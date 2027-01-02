@@ -8,6 +8,7 @@ import (
 	"time"
 
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -26,13 +27,13 @@ func ocPaneAgent(pane, cwd, session, status string) map[string]any {
 }
 
 // ocExtension is the Persona plugin in an opencode server process: a runtime listing the sessions it serves.
-func ocExtension(t *testing.T, rh *RuntimeHost, runtime string, rows ...map[string]any) *fakeRuntime {
+func ocExtension(t *testing.T, rh *runtimehost.Host, runtime string, rows ...map[string]any) *fakeRuntime {
 	t.Helper()
-	rt := dialRuntimeAt(t, rh.path, map[string]any{"runtime": runtime, "agent": "opencode", "name": "opencode", "caps": map[string]any{"send": true, "interrupt": true}})
+	rt := dialRuntimeAt(t, rh.Path(), map[string]any{"runtime": runtime, "agent": "opencode", "name": "opencode", "caps": map[string]any{"send": true, "interrupt": true}})
 	_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": rows})
 	waitFor(t, "the plugin's list", func() bool {
 		for _, r := range rows {
-			if rh.reg.OwnerOf(r["session_id"].(string)) == nil {
+			if rh.Directory().OwnerOf(r["session_id"].(string)) == nil {
 				return false
 			}
 		}
@@ -208,7 +209,7 @@ func TestOpencodePaneWithoutASessionID(t *testing.T) {
 // answers launchers.models, starts new Agent sessions via session.start, and stays compatible with herdr TUI merging.
 func TestOpencodeLauncherStartModelsAndHerdrMerge(t *testing.T) {
 	n, f, _, rh := piHerdrNode(t)
-	rt := dialRuntimeAt(t, rh.path, map[string]any{
+	rt := dialRuntimeAt(t, rh.Path(), map[string]any{
 		"runtime":  "opencode",
 		"agent":    "opencode",
 		"name":     "opencode",
@@ -269,7 +270,7 @@ func TestOpencodeLauncherStartModelsAndHerdrMerge(t *testing.T) {
 	_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{
 		"session_id": ocSID, "status": "idle", "title": "Herdr TUI session", "cwd": "/w", "model": "openai/gpt-5", "rev": 3,
 	}}})
-	waitFor(t, "opencode listed", func() bool { return rh.reg.OwnerOf(ocSID) != nil })
+	waitFor(t, "opencode listed", func() bool { return rh.Directory().OwnerOf(ocSID) != nil })
 	seedAgents(t, n, f, ocPaneAgent("w1:p3", "/w", ocSID, proto.StatusIdle))
 
 	// launchers.list exposes opencode with assistant: true and its models.
@@ -418,7 +419,7 @@ func TestOpencodePluginModesAndMergeParity(t *testing.T) {
 	started, endedAt := now.Add(-10*time.Minute).Format(time.RFC3339), now.Add(-time.Minute).Format(time.RFC3339)
 	bg := []map[string]any{{"id": "sh_1", "kind": "shell", "command": "npm test", "output_file": "/x", "started_at": started}}
 	ended := []map[string]any{{"id": "sh_0", "kind": "shell", "status": "completed", "output_file": "/y", "started_at": started, "ended_at": endedAt}}
-	rt := dialRuntimeAt(t, rh.path, map[string]any{
+	rt := dialRuntimeAt(t, rh.Path(), map[string]any{
 		"runtime": "opencode-7777",
 		"agent":   "opencode",
 		"name":    "opencode",
@@ -438,7 +439,7 @@ func TestOpencodePluginModesAndMergeParity(t *testing.T) {
 		},
 	}})
 	waitFor(t, "plugin rows listed", func() bool {
-		return rh.reg.OwnerOf("ses_oc_standalone_1") != nil && rh.reg.OwnerOf(ocSID) != nil
+		return rh.Directory().OwnerOf("ses_oc_standalone_1") != nil && rh.Directory().OwnerOf(ocSID) != nil
 	})
 	seedAgents(t, n, f, ocPaneAgent("w1:p9", "/w", ocSID, proto.StatusDone))
 
@@ -473,7 +474,7 @@ func TestOpencodePluginModesAndMergeParity(t *testing.T) {
 		"background_ended": []map[string]any{{"id": "sh_1", "kind": "shell", "status": "failed", "started_at": started, "ended_at": endedAt}},
 	}}})
 	waitFor(t, "runtime background cleared", func() bool {
-		r, _, ok := rh.reg.RowOf(ocSID)
+		r, _, ok := rh.Directory().RowOf(ocSID)
 		return ok && len(r.Background) == 0 && len(r.BackgroundEnded()) == 1 && r.BackgroundEnded()[0].ID == "sh_1"
 	})
 	if settled := onlyRow(t, listSessions(t, n), ocSID); len(settled.Background) != 0 || settled.BackgroundWaiting || len(settled.BackgroundEnded()) != 1 || settled.BackgroundEnded()[0].Status != proto.BackgroundTaskStatusFailed {

@@ -152,7 +152,7 @@ func (n *Node) resolveAgyContextWindowIn(s *proto.Session, pass *agyRound) {
 	if s.SourceInstanceID != runtimeowner.AgyRemoteRuntimeID {
 		if h := n.runtimes.OwnerOf(s.SessionID); h != nil {
 			if dir := h.AgyDataDir(); dir != "" {
-				n.rememberAgyRoot(dir)
+				runtimeLocal{n}.RememberAgyRoot(dir)
 			}
 			if conv, _, ok := n.agyRuntimeConversation(h, s.SessionID); ok {
 				conversation = conv

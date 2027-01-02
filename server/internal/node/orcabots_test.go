@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -22,8 +23,8 @@ func orcaBotsBridge(t *testing.T, resolve func(proto.Interaction) proto.Resoluti
 	saved, savedPoll, savedBots, savedBook := orcaClient, orcaBridgePoll, orcaBotsPoll, orcaBookPath
 	orcaClient = func() *orcart.Client { return &orcart.Client{MetaPath: o.Fake.MetaPath} }
 	orcaBridgePoll, orcaBotsPoll, orcaBookPath = 50*time.Millisecond, 100*time.Millisecond, func() string { return o.Fake.MetaPath + ".chats" }
-	n, hub := runtimeNode(t)
-	n.runtimeHost.orca().setTabsPoll(50 * time.Millisecond)
+	n, hub := runtimeNode(t, func(cfg runtimehost.Config) runtimehost.Config { return cfg.WithOrcaTabsPoll(50 * time.Millisecond) })
+
 	release := make(chan struct{})
 	if resolve == nil {
 		resolve = func(proto.Interaction) proto.Resolution { <-release; return proto.Resolution{Dismiss: true} }
@@ -31,10 +32,10 @@ func orcaBotsBridge(t *testing.T, resolve func(proto.Interaction) proto.Resoluti
 	hub.mu.Lock()
 	hub.resolve = resolve
 	hub.mu.Unlock()
-	n.runtimeHost.setOrcaBridge(true)
+	n.runtimeHost.EnableBridge(proto.EngineOrca, true)
 	t.Cleanup(func() {
 		close(release)
-		n.runtimeHost.setOrcaBridge(false)
+		n.runtimeHost.EnableBridge(proto.EngineOrca, false)
 		orcaClient, orcaBridgePoll, orcaBotsPoll, orcaBookPath = saved, savedPoll, savedBots, savedBook
 	})
 	waitFor(t, "the Home Chat listed", func() bool { _, ok := listed(t, n)[orcaisotest.BotHomeUUID]; return ok })
@@ -127,6 +128,6 @@ func TestOrcaBridgePublishesItsChats(t *testing.T) {
 	settles(orcaisotest.BotHomeUUID)
 	o.Set(func(o *orcaisotest.Bots) { o.Home, o.Closed = orcaisotest.BotNewHome, true })
 	settles(orcaisotest.BotNewHomeUUID)
-	n.runtimeHost.setOrcaBridge(false)
+	n.runtimeHost.EnableBridge(proto.EngineOrca, false)
 	settles("")
 }

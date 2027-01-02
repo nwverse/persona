@@ -254,13 +254,12 @@ func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
 		safeAsk, _ := json.Marshal(map[string]any{"interaction": proto.Interaction{
 			ID: "ix_agy_safe", SessionID: inboxSID, Kind: proto.IxPermission, ToolName: "Bash",
 			ToolInput: safeInput, Cwd: repo, AlwaysKeys: []string{"tool:Bash"}}})
-		resAny, err := n.runtimeAsk(context.Background(), h, safeAsk)
+		res, err := (runtimeCalls{n}).Ask(context.Background(), h, safeAsk)
 		if err != nil {
 			t.Fatal(err)
 		}
-		res, ok := resAny.(proto.Resolution)
-		if !ok || res.Allow == nil || !*res.Allow {
-			t.Fatalf("Antigravity readonly got %#v, want Allow=true", resAny)
+		if res.Allow == nil || !*res.Allow {
+			t.Fatalf("Antigravity readonly got %#v, want Allow=true", res)
 		}
 		hub.mu.Lock()
 		safeAsked := len(hub.asked)
@@ -273,13 +272,12 @@ func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
 		writeAsk, _ := json.Marshal(map[string]any{"interaction": proto.Interaction{
 			ID: "ix_agy_write", SessionID: inboxSID, Kind: proto.IxPermission, ToolName: "Bash",
 			ToolInput: writeInput, Cwd: repo, AlwaysKeys: []string{"tool:Bash", "runtime:antigravity:tool:Bash"}}})
-		resAny, err = n.runtimeAsk(context.Background(), h, writeAsk)
+		res, err = (runtimeCalls{n}).Ask(context.Background(), h, writeAsk)
 		if err != nil {
 			t.Fatal(err)
 		}
-		res, ok = resAny.(proto.Resolution)
-		if !ok || res.Allow == nil || *res.Allow {
-			t.Fatalf("Antigravity mutation got %#v, want Allow=false from card", resAny)
+		if res.Allow == nil || *res.Allow {
+			t.Fatalf("Antigravity mutation got %#v, want Allow=false from card", res)
 		}
 		hub.mu.Lock()
 		asked := append([]proto.Interaction(nil), hub.asked...)

@@ -219,7 +219,7 @@ func TestCindyBridgeSessionsAndOperations(t *testing.T) {
 	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EngineCindy}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { n.runtimeHost.setCindyBridge(false) })
+	t.Cleanup(func() { n.runtimeHost.EnableBridge(proto.EngineCindy, false) })
 
 	waitFor(t, "Cindy sessions listed", func() bool {
 		m := listed(t, n)

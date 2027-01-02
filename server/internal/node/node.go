@@ -76,7 +76,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/hooks"
-	"github.com/nwverse/persona/server/internal/node/hubwatch"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/machineops"
@@ -97,6 +96,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/resident/update"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/hubwatch"
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
@@ -317,7 +318,7 @@ type Node struct {
 	listingDrops        hooks.ListingDrops
 	sent                listpush.SentList       // the last sessions.changed as written, not written twice (resident/listpush)
 	inventory           listpush.Inventory      // published key, probe inventory and revisions (resident/listpush)
-	orcaHeads           orcaWorkerHeads         // transcripts that open with Orca's dispatch preamble (orcaworkers.go)
+	orcaHeads           orca.WorkerHeads        // transcripts that open with Orca's dispatch preamble (orcaworkers.go)
 	panePIDs            map[string]panePID      // pane -> its claude pid (machines without herdr's claude integration)
 	observations        scan.Processes          // terminal process observations owned by termhost/scan
 	paneProcessesSeen   codexterminal.Processes // pane -> its running codex pid
@@ -435,7 +436,8 @@ type Node struct {
 	pendingIxSessions atomic.Pointer[map[string]bool]
 	// The active manager session uses the registry belonging to its process's runtime services.
 	runtimes       *runtimeowner.Directory
-	runtimeHost    *RuntimeHost
+	runtimeLink    runtimehost.Link
+	runtimeHost    *runtimehost.Host
 	autoCompanions bool
 	// resident is the process-long L1 kernel shared by every Node generation (nil on standalone/test Nodes).
 	resident *resident.Resident
@@ -727,9 +729,8 @@ func serveStandalone(ctx context.Context, n *Node, config LocalConfig, in io.Rea
 		config.OnStandaloneClaimed(ctx)
 	}
 	n.prepareAgentFiles()
-	rh := NewRuntimeHost(n.Version, config.DataDir, config.RuntimePath)
-	rh.autoCompanions = n.autoCompanions
-	rh.slotRelease = osproc.LocalSlotRelease(config.DataDir)
+	rh := runtimehost.New(n.Version, config.RuntimePath, RuntimeConfig(config.DataDir))
+	rh.ConfigureLocal(n.autoCompanions, osproc.LocalSlotRelease(config.DataDir))
 	services, stopLocal := owner.startLocal(ctx, config, rh, nil, n.logf)
 	defer stopLocal()
 	// A hub that pings and then falls silent is gone (a half-open link, #30255): the connection ends so that this
@@ -855,7 +856,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer n.filesService().WatchClose()
 	if local != nil {
 		n.runtimeHost = local.runtime
-		n.runtimes = local.runtime.reg
+		n.runtimes = local.runtime.Directory()
 		n.runtimes.NoteCodexHomes(n.codexPool.KnownExternalHomes()...)
 	}
 
@@ -873,7 +874,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	startLocalSession := func() {
 		n.startState(ctx, adopted)
 		if rh := n.runtimeHost; rh != nil {
-			detachRuntime = rh.attach(n, n.listPolicy.KeepSessionIDs())
+			detachRuntime = n.attachRuntime(rh).Detach
 		}
 	}
 	if local == nil {
@@ -1943,15 +1944,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err != nil {
 			return nil, err
 		}
-		if n.runtimeHost != nil { // engine bridges the node runs (paseo/orca/cindy/t3code)
-			// Drive every engine row of the AdapterKey bridge table from the same
-			// engine-enable predicate; adding an engine is a table row, not a call here.
-			for _, d := range bridgeDrivers {
-				if d.engine == "" {
-					continue
-				}
-				d.enable(n.runtimeHost, n.hostEnabled(d.engine))
-			}
+		if n.runtimeHost != nil {
+			n.runtimeHost.ConfigureEngines(n.hostEnabled)
 		}
 		n.configured()
 		c := n.engineChoice()
@@ -3562,7 +3556,7 @@ func (n *Node) nodeConfigure(ctx context.Context, params json.RawMessage) (any, 
 		n.setCursorHistory(false) // the manager's own call follows a new connection's configuration
 	}
 	if c.CursorACP != nil {
-		n.cursorStarts.SetACP(*c.CursorACP, n.runtimePeer())
+		n.cursorStarts.SetACP(*c.CursorACP, n.peer)
 	}
 	if c.CursorDefaultPermissionMode != nil {
 		n.setCursorDefaultPermissionMode(*c.CursorDefaultPermissionMode)

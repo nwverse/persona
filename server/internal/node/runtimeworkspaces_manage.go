@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -67,7 +68,7 @@ func (n *Node) runtimeRenameWorkspace(ctx context.Context, h *runtimeowner.Conn,
 		return runtimeErr(h, err)
 	}
 	if res.Workspace != nil {
-		if w := cleanWorkspaces([]runtimeowner.Workspace{*res.Workspace}); len(w) == 1 && w[0].ID() == id {
+		if w := runtimehost.CleanWorkspaces([]runtimeowner.Workspace{*res.Workspace}); len(w) == 1 && w[0].ID() == id {
 			h.KeepWorkspace(w[0])
 			return nil
 		}

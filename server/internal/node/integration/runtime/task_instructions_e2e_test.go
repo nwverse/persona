@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -59,7 +60,7 @@ func TestRuntimeTaskInstructionsCapabilityNegotiationAndFallback(t *testing.T) {
 			transport.Close()
 			t.Fatalf("register builtins: %v", err)
 		}
-		rh := node.NewRuntimeHost("test", cfg.DataDir, cfg.RuntimePath)
+		rh := runtimehost.New("test", cfg.RuntimePath, node.RuntimeConfig(cfg.DataDir))
 		rh.SetDriverRegistry(registry)
 
 		hubConn, nodeConn := net.Pipe()

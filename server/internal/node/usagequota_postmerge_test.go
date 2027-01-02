@@ -46,14 +46,14 @@ exec agy --remote-agent --project research-1 "$@"
 	}
 }
 
-// RuntimeHost still forwards usage.windows events to the quota owner with the
+// runtimehost.Host still forwards usage.windows events to the quota owner with the
 // connection's locked report snapshot.
 func TestRuntimeHostUsageWindowsWiring(t *testing.T) {
 	n, _ := testNode(t)
 	n.runtimes = newRuntimeDir()
 	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "agy"})
-	host := &RuntimeHost{reg: n.runtimes}
-	host.hub.Bind(n)
+	host := newNodeTestRuntime(n, "")
+	n.attachRuntime(host)
 
 	body, err := json.Marshal(proto.UsageAccount{
 		Provider: "agy", Name: "Antigravity", SampledAt: time.Now().UTC().Truncate(time.Second),
@@ -62,7 +62,7 @@ func TestRuntimeHostUsageWindowsWiring(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	host.event(h, "usage.windows", body)
+	host.Event(h, "usage.windows", body)
 	snap := n.quotaWindows().Snapshot()
 	if !snap.Enabled || len(snap.Accounts) != 1 || snap.Accounts[0].Windows[0].UsedPercent != 40 {
 		t.Fatalf("usage.windows event did not reach quota owner: %+v", snap)

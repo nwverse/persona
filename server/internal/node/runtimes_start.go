@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/secgate/runtimebind"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -38,7 +39,7 @@ import (
 // name: a managed launcher made from a Paseo provider of the same name is started with personad launch, not through
 // Paseo. nil when no runtime runs it. Where every start goes to an engine runtime that runs only its own launchers
 // (Paseo with caps.same_kind) its provider of that name runs instead, whatever else has it: RuntimeOfIn. Engine
-// runtimes this machine does not enable never offer launchers (runtimeRegistry.hostOff), so they cannot take a name
+// runtimes this machine does not enable never offer launchers, so they cannot take a name
 // from an enabled runtime.
 func (n *Node) runtimeOf(name string) *runtimeowner.Conn {
 	if strings.HasPrefix(name, agyProfilePrefix) {
@@ -59,9 +60,11 @@ func (n *Node) runtimeOf(name string) *runtimeowner.Conn {
 	return n.runtimes.LauncherRuntime(name)
 }
 
-// engineHostOff: runtime is an engine host (Paseo, Cindy) this machine does not enable. Its providers start nothing
+// EngineHostOff: runtime is an engine host (Paseo, Cindy) this machine does not enable. Its providers start nothing
 // here and are not listed (launchers.list), even while its runtime is connected.
-func (n *Node) engineHostOff(runtime string) bool {
+func (port runtimeLocal) EngineHostOff(runtime string) bool {
+	n := port.n
+
 	engine := runtimeowner.IsEngine(runtime)
 	return engine && !n.hostEnabled(runtime)
 }
@@ -476,7 +479,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeowner.Conn, p runti
 			s.StartedByPersona = true
 		}
 	}
-	instead := runtimereg.CleanInstead(res.Instead, func(effort string) bool { return validModes("", effort) == nil }, maxLauncherText)
+	instead := runtimereg.CleanInstead(res.Instead, func(effort string) bool { return validModes("", effort) == nil }, runtimehost.MaxLauncherText)
 	taskChannel, echoPrompt := nodekit.ApplyRuntimeTaskInstructionFallback(res.TaskInstructionsFallback, p.DeferMCP, p.Prompt, p.TaskInstructions, p.TaskAttachments, wirePrompt, taskChannel)
 	roEvidence := recordwire.AcceptedStart{
 		Runtime: runtimeextras.ReadonlyRuntimeBinding(enforceRO, h.ID()), Sandbox: account.sandboxed,
@@ -550,7 +553,7 @@ func (n *Node) listStartedAtGen(h *runtimeowner.Conn, startGen uint64, started p
 	return n.listStartedAtGenWith(h, startGen, 0, runtimebind.Start{}, false, false, started, transcript, nil)
 }
 func (n *Node) listStartedAtGenWith(h *runtimeowner.Conn, startGen, startCapGen uint64, start runtimebind.Start, allowDispatchRO, forkClaim bool, started proto.Session, transcript string, onAccepted func(*proto.Session)) (*proto.Session, error) {
-	list, notes := n.normalizeRuntimeSessionsWithForkDenied(h, []proto.Session{started}, nil)
+	list, notes := runtimeReports{n}.Normalize(h, []proto.Session{started}, nil)
 	if len(list) == 0 {
 		return nil, fmt.Errorf("%s started a session without a valid id", h.Label())
 	}

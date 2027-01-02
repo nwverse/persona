@@ -81,7 +81,7 @@ func t3codeRefreshed(t *testing.T, f *fakeT3Code) {
 func t3codeKept(t *testing.T, n *Node) t3codeKeptWaitingFile {
 	t.Helper()
 	var body t3codeKeptWaitingFile
-	raw, err := os.ReadFile(filepath.Join(n.runtimeHost.dataDir, t3code.WaitingFile))
+	raw, err := os.ReadFile(filepath.Join(n.runtimeHost.DataDir(), t3code.WaitingFile))
 	if err != nil {
 		t.Fatalf("reading %s: %v", t3code.WaitingFile, err)
 	}
@@ -102,8 +102,8 @@ func TestT3CodeWaitingSessionKeepsItsIDAcrossABridgeRestart(t *testing.T) {
 	}
 
 	// The bridge restarts: the new one lists the thread under the same id, and a message to that id goes to the thread.
-	n.runtimeHost.setT3CodeBridge(false)
-	n.runtimeHost.setT3CodeBridge(true)
+	n.runtimeHost.EnableBridge(proto.EngineT3Code, false)
+	n.runtimeHost.EnableBridge(proto.EngineT3Code, true)
 	t3codeRefreshed(t, f)
 	t3codeListedUnder(t, n, sid, "the thread under the waiting session's id after the restart")
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "and the tests", "client_msg_id": "next-1"}); err != nil {
@@ -146,8 +146,8 @@ func TestT3CodeWaitingSessionOutlivesAThreadListCutShort(t *testing.T) {
 		t.Fatalf("a message past the cap: %v", err)
 	}
 
-	n.runtimeHost.setT3CodeBridge(false)
-	n.runtimeHost.setT3CodeBridge(true)
+	n.runtimeHost.EnableBridge(proto.EngineT3Code, false)
+	n.runtimeHost.EnableBridge(proto.EngineT3Code, true)
 	t3codeRefreshed(t, f)
 	if body := t3codeKept(t, n); len(body.Sessions) != 1 || body.Sessions[0].SessionID != sid {
 		t.Fatalf("restarted past the cap, kept = %+v; want %s", body, sid)

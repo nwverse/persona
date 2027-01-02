@@ -33,7 +33,7 @@ func (n *Node) visualizationHTML(ctx context.Context, sessionID, itemID string) 
 	src, _ := n.codexPool.Source(sessionID)
 	if page, ok := transcript.OrcaVisualFile(it.Visualization.Path); ok {
 		parent, _, _ := strings.Cut(sessionID, stream.SubagentSep)
-		return orcahost.ReadVisual(ctx, orcaClient(), orca.ChatOf(n.orcaChatSessions(), orcaBookPath(), parent, src.Thread()), page, filelocal.PreviewSessionImage)
+		return orcahost.ReadVisual(ctx, orcaClient(), orca.ChatOf(n.runtimeHost.OrcaChatSessions(), orcaBookPath(), parent, src.Thread()), page, filelocal.PreviewSessionImage)
 	}
 	if !f.Meta().Codex {
 		return secgate.ReadClaude(f.Where(), sessionID, it.Visualization.Path)

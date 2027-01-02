@@ -17,9 +17,13 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
+	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -155,16 +159,33 @@ func rememberRuntimeSession(t testing.TB, b *runtimeowner.Directory, rt, label, 
 func dialRuntimeAs(t *testing.T, n *Node, daemon string, pid int, sameUser bool, hello map[string]any) *fakeRuntime {
 	t.Helper()
 	serverEnd, clientEnd := net.Pipe()
-	n.runtimeHost.bgWG.Go(func() { n.runtimeHost.serveStream(n.runtimeHost.ctx, serverEnd, daemon, pid, sameUser) })
+	ctx, cancel := context.WithCancel(t.Context())
+	peer := rpc.New("r", serverEnd)
+	peer.TrackReplies = true
+	h := n.runtimes.Open(runtimeowner.NewOpenConn(peer).WithDrop(cancel).WithDaemon(daemon).WithPID(pid).WithProcID(osproc.Identify(pid)).WithProc(nodekit.NewRuntimeProcess(toolgate.Lineage(pid, parentPID))).WithSameUser(sameUser))
+	peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		return n.runtimeHost.Request(ctx, h, method, params)
+	}
+	peer.OnEvent = func(event string, params json.RawMessage) { n.runtimeHost.Event(h, event, params) }
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer serverEnd.Close()
+		err := peer.Serve(ctx, serverEnd)
+		n.runtimes.Remove(h)
+		peer.Close(err)
+		h.StopNotifying()
+	}()
+	t.Cleanup(func() { cancel(); serverEnd.Close(); <-done })
 	return runtimeOn(t, clientEnd, hello)
 }
 
 func runtimeNodeTimed(t *testing.T, timing runtimeowner.Timing) (*Node, *runtimeHub) {
 	t.Helper()
-	rh := testRuntimeHost(t, "test", filepath.Join(shortTempDir(t), "r.sock"))
-	rh.logger, rh.reg = log.New(io.Discard, "", 0), runtimeowner.NewWith(resident.NewCardTimes(""), nil, timing)
+	dir := shortTempDir(t)
+	rh := runtimehost.New("test", filepath.Join(dir, "r.sock"), runtimeConfig(dir, log.New(io.Discard, "", 0), runtimeowner.NewWith(resident.NewCardTimes(""), nil, timing), companionEnv{}, companions.AgySettings{}))
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(func() { cancel(); rh.waitDone() })
+	t.Cleanup(func() { cancel(); rh.WaitDone() })
 	if err := listenTestRuntime(ctx, rh); err != nil {
 		t.Fatal(err)
 	}

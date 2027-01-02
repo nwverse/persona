@@ -80,17 +80,17 @@ func TestRuntimeLiveForwardSanitizeAndCleanup(t *testing.T) {
 	n.peer = rpc.New("test", &out)
 	n.runtimes = newRuntimeDir()
 	host := newNodeTestRuntime(n, "")
-	host.hub.Bind(n)
+	n.attachRuntime(host)
 
 	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "agy", Agent: "agy"})
 
 	sendSessions := func(rows ...proto.Session) {
 		b, _ := json.Marshal(map[string]any{"sessions": rows})
-		host.event(h, "runtime.sessions", b)
+		host.Event(h, "runtime.sessions", b)
 	}
 	sendLive := func(sid string, live any) {
 		b, _ := json.Marshal(map[string]any{"session_id": sid, "live": live})
-		host.event(h, "session.live", b)
+		host.Event(h, "session.live", b)
 	}
 
 	sendSessions(
@@ -185,14 +185,15 @@ func TestRuntimeLiveCleanupOnUnwatchDisconnectAndHelloFeature(t *testing.T) {
 	var out liveTestBuf
 	n.peer = rpc.New("test", &out)
 	rh := newNodeTestRuntime(n, "")
-	rh.attach(n)
+	n.attachRuntime(rh)
 
 	clientConn, serverConn := net.Pipe()
 	defer clientConn.Close()
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		rh.serve(context.Background(), serverConn)
+		rh.Accept(context.Background(), serverConn)
+		rh.WaitDone()
 	}()
 
 	rtPeer := rpc.New("d", clientConn)
@@ -281,16 +282,6 @@ func TestRuntimeLiveCleanupOnUnwatchDisconnectAndHelloFeature(t *testing.T) {
 	}
 }
 
-func TestDaemonLinkForwardsSessionLive(t *testing.T) {
-	var out liveTestBuf
-	l := &daemonLink{cfg: daemonConfig{ID: "remote"}, rp: rpc.New("d", &out)}
-	l.fromDaemonEvent("session.live", json.RawMessage(`{"session_id":"s1","live":{"verb":"Thinking","tokens_down":55,"at":"2026-12-02T07:00:01.500Z"}}`))
-	evs := decodeLiveEvents(t, &out)
-	if len(evs) != 1 || evs[0].SessionID != "remote.s1" || evs[0].Live == nil || evs[0].Live.TokensDown != 55 {
-		t.Fatalf("unexpected daemon live relay: %+v", evs)
-	}
-}
-
 func TestRuntimeLiveDoesNotOverrideClaudePane(t *testing.T) {
 	n, f, _ := herdrNode(t)
 	seedAgents(t, n, f, workingClaude())
@@ -299,14 +290,14 @@ func TestRuntimeLiveDoesNotOverrideClaudePane(t *testing.T) {
 	n.peer = rpc.New("test", &out)
 	n.runtimes = newRuntimeDir()
 	host := newNodeTestRuntime(n, "")
-	host.hub.Bind(n)
+	n.attachRuntime(host)
 	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "ext"})
 	b, _ := json.Marshal(map[string]any{"sessions": []proto.Session{{SessionID: sidA, Agent: "claude", Status: proto.StatusWorking}}})
-	host.event(h, "runtime.sessions", b)
+	host.Event(h, "runtime.sessions", b)
 	n.runtimes.Book().Watch(h.Serial(), sidA, 0, "", context.Background())
 
 	lb, _ := json.Marshal(map[string]any{"session_id": sidA, "live": map[string]any{"verb": "Fake", "tokens_down": 123, "at": "2026-12-02T07:00:01.500Z"}})
-	host.event(h, "session.live", lb)
+	host.Event(h, "session.live", lb)
 	if got := decodeLiveEvents(t, &out); len(got) != 0 {
 		t.Fatalf("runtime live must not override Claude pane: %+v", got)
 	}

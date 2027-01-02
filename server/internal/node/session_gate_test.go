@@ -14,11 +14,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
@@ -45,7 +44,7 @@ func TestRuntimeNewSessionPushedAfterHubReconnect(t *testing.T) {
 	rh := sharedHost(t)
 	a, hubA := runtimeNodeOn(t, rh)
 	listed(t, a) // the manager's first sessions.list clears the listing gate
-	rt := dialGateRuntime(t, rh.path)
+	rt := dialGateRuntime(t, rh.Path())
 	old := "agy-11111111-1111-4111-8111-111111111111"
 	fresh := "agy-22222222-2222-4222-8222-222222222222"
 	row := func(id string) map[string]any { return gateRow(id, "idle", id[:12]) }
@@ -65,7 +64,7 @@ func TestRuntimeNewSessionPushedAfterHubReconnect(t *testing.T) {
 	})
 
 	// The manager restarts: the old connection ends, a new one attaches; the runtime connection stays.
-	detachTestHub(rh, a)
+	a.runtimeLink.Load().Detach()
 	b, hubB := runtimeNodeOn(t, rh)
 	listed(t, b)
 	waitFor(t, "runtime told hub back", func() bool {
@@ -92,8 +91,8 @@ func TestSessionGateClosedLogsRateLimitedWarning(t *testing.T) {
 	rh := sharedHost(t)
 	a, _ := runtimeNodeOn(t, rh)
 	listed(t, a)
-	rt := dialGateRuntime(t, rh.path)
-	detachTestHub(rh, a)
+	rt := dialGateRuntime(t, rh.Path())
+	a.runtimeLink.Load().Detach()
 	b, hubB := runtimeNodeOn(t, rh)
 	logs := &lockedLogBuffer{}
 	b.logger = log.New(logs, "", 0)
@@ -110,7 +109,7 @@ func TestSessionGateClosedLogsRateLimitedWarning(t *testing.T) {
 		pushFresh("burst-" + strings.Repeat("x", i+1))
 	}
 	waitFor(t, "the registry has the fresh row", func() bool {
-		return slices.ContainsFunc(rh.reg.AppendSessions(nil), func(s proto.Session) bool { return s.SessionID == fresh })
+		return slices.ContainsFunc(rh.Directory().AppendSessions(nil), func(s proto.Session) bool { return s.SessionID == fresh })
 	})
 	waitFor(t, "closed session listing gate logged", func() bool {
 		return strings.Contains(logs.String(), "sessionListingPending")

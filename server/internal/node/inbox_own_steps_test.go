@@ -126,13 +126,9 @@ func TestAgyInboxReadsOwnStepOutputs(t *testing.T) {
 		params, _ := json.Marshal(map[string]any{"interaction": proto.Interaction{
 			SessionID: session, Kind: proto.IxPermission, ToolName: tool, ToolInput: in, ToolUseID: newUUID(),
 		}})
-		resAny, err := n.runtimeAsk(context.Background(), conn, params)
+		res, err := (runtimeCalls{n}).Ask(context.Background(), conn, params)
 		if err != nil {
 			t.Fatalf("runtimeAsk(%s): %v", tool, err)
-		}
-		res, ok := resAny.(proto.Resolution)
-		if !ok {
-			t.Fatalf("runtimeAsk(%s) returned %T", tool, resAny)
 		}
 		return res
 	}

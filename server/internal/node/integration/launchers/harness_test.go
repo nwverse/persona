@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -121,7 +122,7 @@ func startWithSessions(t *testing.T, home string, sessions map[string]any) *fixt
 	if err := agentexec.RegisterBuiltins(registry); err != nil {
 		t.Fatal(err)
 	}
-	rh := node.NewRuntimeHost("test", dir, cfg.RuntimePath)
+	rh := runtimehost.New("test", cfg.RuntimePath, node.RuntimeConfig(dir))
 	rh.SetDriverRegistry(registry)
 	if os.Getenv("TEST_LAUNCHER_COMPANION") != "" {
 		node.AdoptOrReclaimRunners(ctx, "test", t.Logf)

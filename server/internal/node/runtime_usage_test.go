@@ -22,13 +22,13 @@ func TestRuntimeUsageReport(t *testing.T) {
 	n.runtimes = newRuntimeDir()
 	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "toy", Agent: "grok"})
 	n.runtimes.SetSessions(h, []proto.Session{{SessionID: "s1", Agent: "grok"}, {SessionID: "s2", Agent: "grok"}})
-	host := &RuntimeHost{reg: n.runtimes}
-	host.hub.Bind(n)
+	host := newNodeTestRuntime(n, "")
+	n.attachRuntime(host)
 	stamp := time.Now().UTC().Format(time.RFC3339Nano)
 	report := func(id, key string) map[string]any {
 		return map[string]any{"session_id": id, "request_id": key, "ts": stamp, "model": "model", "input": 10, "output": 20, "cache_read": 30, "cache_write": 40, "reasoning": 7}
 	}
-	push := func(p map[string]any) { b, _ := json.Marshal(p); host.event(h, "usage.report", b) }
+	push := func(p map[string]any) { b, _ := json.Marshal(p); host.Event(h, "usage.report", b) }
 	push(report("s1", "r1"))
 	push(report("s1", "r1"))
 	push(report("s2", "r1"))
@@ -56,7 +56,7 @@ func TestRuntimeUsageReport(t *testing.T) {
 		fh := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: "toy-" + agent, Agent: agent})
 		n.runtimes.SetSessions(fh, []proto.Session{{SessionID: "s1", Agent: agent}})
 		b, _ := json.Marshal(report("s1", agent))
-		host.event(fh, "usage.report", b)
+		host.Event(fh, "usage.report", b)
 		n.runtimes.Remove(fh)
 	}
 	n.runtimes.SetSessions(h, []proto.Session{{SessionID: "s1", Agent: "unregistered"}})
@@ -71,7 +71,7 @@ func TestRuntimeUsageReport(t *testing.T) {
 	}
 	unready := n.runtimes.Add(nil)
 	ub, _ := json.Marshal(report("s1", "before-hello"))
-	host.event(unready, "usage.report", ub)
+	host.Event(unready, "usage.report", ub)
 	n.runtimes.Remove(unready)
 	n.flushRuntimeUsage()
 	if out.Len() != 0 {
@@ -87,35 +87,10 @@ func TestRuntimeUsageReport(t *testing.T) {
 	reconnected := linkRuntime(t, n.runtimes, nil, 0, h.Facts().Hello())
 	n.runtimes.SetSessions(reconnected, []proto.Session{{SessionID: "s1", Agent: "grok"}})
 	body, _ := json.Marshal(report("s1", "r1"))
-	host.event(reconnected, "usage.report", body)
+	host.Event(reconnected, "usage.report", body)
 	n.flushRuntimeUsage()
 	if !bytes.Contains(out.Bytes(), []byte(`"req":1`)) {
 		t.Fatalf("request ID was retired across runtime connections: %s", out.String())
-	}
-}
-
-func TestDaemonUsageReportNamespace(t *testing.T) {
-	var out bytes.Buffer
-	l := daemonLink{cfg: daemonConfig{ID: "remote"}, rp: rpc.New("test", &out)}
-	l.fromDaemonEvent("usage.report", json.RawMessage(`{"session_id":"s1","request_id":"r1","output":3}`))
-	var event struct {
-		Event  string
-		Params struct {
-			SessionID string `json:"session_id"`
-			RequestID string `json:"request_id"`
-			Output    int
-		}
-	}
-	if err := json.Unmarshal(out.Bytes(), &event); err != nil {
-		t.Fatal(err)
-	}
-	if event.Event != "usage.report" || event.Params.SessionID != "remote.s1" || event.Params.RequestID != "r1" || event.Params.Output != 3 {
-		t.Fatalf("event %+v", event)
-	}
-	out.Reset()
-	l.fromDaemonEvent("usage.report", json.RawMessage(`{"session_id":"invalid id"}`))
-	if out.Len() != 0 {
-		t.Fatal("invalid id forwarded")
 	}
 }
 

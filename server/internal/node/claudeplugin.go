@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,7 +25,7 @@ var claudePluginAuto = runtime.GOOS == "darwin" || runtime.GOOS == "windows" || 
 
 // ClaudePluginManager builds the plugin's manager for this computer (config dirs, CLI, carried bundle).
 func ClaudePluginManager(logf func(string, ...any)) *claudeplugin.Manager {
-	home := userHome()
+	home := light.Home()
 	data := identity.DataDir(home)
 	bundle, err := claudeplugin.Embedded()
 	if err != nil && logf != nil {
@@ -75,7 +76,7 @@ var claudePluginDirs = func(home, data, env string, extra ...string) []string {
 
 // findClaudeCLI picks the newest CLI on PATH (agentExecutable) or the desktop app's copy.
 var findClaudeCLI = func(ctx context.Context) (claudeplugin.Claude, bool) {
-	return claude.FindClaudeCLI(ctx, func() (string, error) { return agentPrograms.Lookup("claude", localShell, bundledCodexCLI) }, userHome())
+	return claude.FindClaudeCLI(ctx, func() (string, error) { return agentPrograms.Lookup("claude", localShell, bundledCodexCLI) }, light.Home())
 }
 
 // claudeDesktopCLIs are the desktop app's bundled CLIs, newest first; the glob/order core is in the sink.

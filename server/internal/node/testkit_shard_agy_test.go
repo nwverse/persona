@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/noderunner"
@@ -34,11 +35,11 @@ import (
 // Universal agy helpers for every node compile shard. Mechanically split from the former
 // monolithic testkit_node_shard_test.go (Refs #33387); helpers only, no Test/Benchmark/Fuzz/Example.
 
-func dialAgyPeer(t *testing.T, ctx context.Context, host *RuntimeHost) (*rpc.Peer, net.Conn) {
+func dialAgyPeer(t *testing.T, ctx context.Context, host *runtimehost.Host) (*rpc.Peer, net.Conn) {
 	t.Helper()
 	server, client := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
-	go host.serve(ctx, server)
+	host.Accept(ctx, server)
 	peer := rpc.New("test", client)
 	go peer.Serve(ctx, client)
 	return peer, client
@@ -59,11 +60,11 @@ func writeAgy(t *testing.T, path, body string) {
 	}
 }
 
-func startAgyHello(t *testing.T, ctx context.Context, host *RuntimeHost, instance string, metadata ...map[string]any) (net.Conn, <-chan error) {
+func startAgyHello(t *testing.T, ctx context.Context, host *runtimehost.Host, instance string, metadata ...map[string]any) (net.Conn, <-chan error) {
 	t.Helper()
 	server, client := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
-	go host.serve(ctx, server)
+	host.Accept(ctx, server)
 	peer := rpc.New("test", client)
 	go peer.Serve(ctx, client)
 	hello := make(chan error, 1)

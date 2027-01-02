@@ -504,7 +504,6 @@ internal/node/echomatch legacy
 internal/node/engineport legacy
 internal/node/execpolicy refactor-split Wave 10 W10-2a (#33387) re-home device-plane execution policy leaf domain under internal/node
 internal/node/hooks refactor-split Wave 10 W10-2f (#33387) re-home the hook receipt, wire, read-only guard and report-index execution domain from internal/hooks under internal/node
-internal/node/hubwatch legacy
 internal/node/imessageport legacy
 internal/node/iphoneport legacy
 internal/node/larkgate refactor-split mechanically re-homed the Lark gate engine from internal/larkgate under the W10-2 device-plane namespace (#33387 W10-2c)
@@ -517,6 +516,7 @@ internal/node/netdiag refactor-split coarse network and machine-diagnostics doma
 internal/node/nodekit legacy
 internal/node/resident refactor-split process-long resident kernel skeleton, injectable Handle/Table containers and the extracted private record store moved from the node root hot-upgrade globals in issue-33387 Wave6-1
 internal/node/runtimeextras legacy
+internal/node/runtimehost refactor-split resident listeners, manager bindings and engine bridges from internal/node, including its hubwatch connection monitor (#33387)
 internal/node/screenport legacy
 internal/node/secgate refactor-split coarse security-gate domain (#33387 W8-1d) absorbing the read-only command classifier from node/readonlyguard, the visualization fragment guard from node/vizguard, and the pure secret-redaction engine from the node root (secretenv scrub core)
 internal/node/sessionexec refactor-split Wave 10 W10-2g (#33387) re-home the session execution root with its assistant, goal-pause and transcript-tail packages under internal/node

@@ -49,7 +49,7 @@ func (n *Node) observeAgyCompactions(h *runtimeowner.Conn, id string, startedNew
 	var ok bool
 	if localAgyCompactionRuntime(h) {
 		dir = h.AgyDataDir()
-		n.rememberAgyRoot(dir)
+		runtimeLocal{n}.RememberAgyRoot(dir)
 		conversation, _, ok = n.agyRuntimeConversation(h, id)
 	} else {
 		conversation, ok = agy.CompactionConversationID(id, validID)

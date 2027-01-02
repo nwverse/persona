@@ -17,10 +17,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
-
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -38,7 +38,7 @@ func piPaneAgent(pane, cwd, file string) map[string]any {
 }
 
 // piHerdrNode is a node on a fake herdr with a runtime socket (a resident node's host) for the pi extensions.
-func piHerdrNode(t *testing.T) (*Node, *fakeHerdr, string, *RuntimeHost) {
+func piHerdrNode(t *testing.T) (*Node, *fakeHerdr, string, *runtimehost.Host) {
 	t.Helper()
 	n, f, home := herdrNode(t)
 	dir, err := os.MkdirTemp("/tmp", "jpi")
@@ -47,27 +47,27 @@ func piHerdrNode(t *testing.T) (*Node, *fakeHerdr, string, *RuntimeHost) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	rh := testRuntimeHost(t, "test", filepath.Join(dir, "r.sock"))
-	rh.logger = log.New(io.Discard, "", 0)
+	rh.Logger().SetOutput(io.Discard)
 	n.logger = log.New(io.Discard, "", 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	if err := listenTestRuntime(ctx, rh); err != nil {
 		t.Fatal(err)
 	}
-	rh.attach(n)
+	n.attachRuntime(rh)
 	return n, f, home, rh
 }
 
 // piExtension is the extension in a pi process: a runtime listing the session it runs (in pane, when in herdr).
-func piExtension(t *testing.T, rh *RuntimeHost, runtime string, rows ...map[string]any) *fakeRuntime {
+func piExtension(t *testing.T, rh *runtimehost.Host, runtime string, rows ...map[string]any) *fakeRuntime {
 	t.Helper()
-	rt := dialRuntimeAt(t, rh.path, map[string]any{"runtime": runtime, "agent": "pi", "name": "pi", "caps": map[string]any{
+	rt := dialRuntimeAt(t, rh.Path(), map[string]any{"runtime": runtime, "agent": "pi", "name": "pi", "caps": map[string]any{
 		"send": true, "interrupt": true, "rename": true, "models": true, "model": true, "modes": true,
 	}})
 	_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": rows})
 	waitFor(t, "the extension's list", func() bool {
 		for _, r := range rows {
-			if rh.reg.OwnerOf(r["session_id"].(string)) == nil {
+			if rh.Directory().OwnerOf(r["session_id"].(string)) == nil {
 				return false
 			}
 		}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -42,7 +43,7 @@ func TestCursorProbeWireConnectsNodeInboxPolicy(t *testing.T) {
 		t.Fatal("LocalCommandAllowed allowed mutating rm")
 	}
 	n := &Node{home: home}
-	if p := n.cursorBridgeBindings().ReadonlyPolicy(); p == nil {
+	if p := (runtimeLocal{n}).CursorBridgeBindings().ReadonlyPolicy(); p == nil {
 		t.Fatal("cursor bridge bindings do not expose the explicit readonly policy")
 	}
 }
@@ -87,7 +88,7 @@ func TestCursorACPRealLivePermissionsReadOnlyAndAlwaysAllow(t *testing.T) {
 	if os.Getenv("PERSONA_REAL_CURSOR_ACP") == "" {
 		t.Skip("set PERSONA_REAL_CURSOR_ACP=1 to run live cursor-agent acp permission verification")
 	}
-	realHome := userHome()
+	realHome := light.Home()
 	t.Setenv("PERSONA_CURSOR_HOME", filepath.Join(realHome, ".cursor"))
 	home := t.TempDir()
 	if cursor.FindAgentExecutable() == "" {

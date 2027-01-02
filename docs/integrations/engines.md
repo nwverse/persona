@@ -596,7 +596,7 @@ so probing and snapshotting never launch a Rex server.
 ## T3 Code
 
 [T3 Code](https://github.com/pingdotgg/t3code) runs coding agents in threads that its own server owns; its desktop, web and phone clients
-all talk to that server. With T3 Code enabled, the node runs an in-process runtime bridge to it (`server/internal/node/t3codebridge.go`, #11784):
+all talk to that server. With T3 Code enabled, the node runs an in-process runtime bridge to it (`server/internal/node/runtimehost/t3codebridge.go`, #11784):
 
 - **Finding the server**: the state file the server writes while it runs, `<T3 home>/userdata/server-runtime.json` (the T3 home is
   `$T3CODE_HOME`, else `~/.t3`), names its origin, process and version. Only a loopback `http` origin whose process is alive counts.

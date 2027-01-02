@@ -71,7 +71,7 @@ func TestT3CodeThreadSeenInPersonaIsVisitedInT3Code(t *testing.T) {
 	if got := f.seen.Threads(); !slices.Equal(got, []string{"thr-1"}) || f.seen.Live() != 1 {
 		t.Fatalf("visited in T3 Code: %q with %d sessions, want thr-1 with one", got, f.seen.Live())
 	}
-	n.runtimeHost.setT3CodeBridge(false)
+	n.runtimeHost.EnableBridge(proto.EngineT3Code, false)
 	if f.seen.Live() != 0 {
 		t.Fatal("the session the visit was sent with was not revoked when the bridge stopped")
 	}

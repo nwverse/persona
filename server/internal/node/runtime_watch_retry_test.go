@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -357,11 +358,11 @@ func TestRuntimeWatchMovedOnFirstListAsksOnce(t *testing.T) {
 
 // switchingEndpoint is a hub connection replaced while a list is taken in for it, once the list was bound to it.
 type switchingEndpoint struct {
-	*Node
+	runtimeLists
 	replace func()
 }
 
-func (e switchingEndpoint) foundTranscripts(m map[string]string) map[string]string {
+func (e switchingEndpoint) FoundTranscripts(m map[string]string) map[string]string {
 	e.replace()
 	return m
 }
@@ -372,15 +373,18 @@ func TestRuntimeListForReplacedHubLeavesTheNextWatches(t *testing.T) {
 	rh, h, _ := runtimePush(t, 0)
 	var book *runtimereg.Watches
 	var attempt runtimereg.Attempt
-	rh.attach(switchingEndpoint{old, func() {
-		rh.attach(next)
-		book = rh.reg.Book()
+	old.runtimes = rh.Directory()
+	old.runtimeHost = rh
+	lists := switchingEndpoint{runtimeLists{runtimeReports{old}, switchConnection{old}, livePort{old}}, func() {
+		next.attachRuntime(rh)
+		book = rh.Directory().Book()
 		attempt, _ = book.Watch(h.Serial(), "watched", 5, "", t.Context())
 		book.ShowLive(h.Serial(), "watched", proto.SessionLive{Verb: "Working"})
 		book.Watch(h.Serial()+1, "due", 6, "", t.Context()) // on another connection: h is still to be asked
-	}})
-	rh.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"watched","status":"done","transcript":"`+sdkSession+`"},{"session_id":"due"}]}`))
-	if rh.reg.OwnerOf("watched") != h {
+	}}
+	rh.Attach(runtimehost.NewHub(&old.runtimeLink, old.peer, old.home, old.dir, runtimeCalls{old}, runtimeProofs{old}, lists, runtimeLocal{old}, runtimeFlights{old}), nil)
+	rh.Event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"watched","status":"done","transcript":"`+sdkSession+`"},{"session_id":"due"}]}`))
+	if rh.Directory().OwnerOf("watched") != h {
 		t.Fatal("the list's rows were not taken in")
 	}
 	if since, _, ok := attempt.Request(); !ok || since != 5 || book.LiveFrom()["watched"] != h.Serial() || book.On(h.Serial(), "due") {
@@ -391,13 +395,13 @@ func TestRuntimeListForReplacedHubLeavesTheNextWatches(t *testing.T) {
 func TestRuntimeWatchMovedAfterItsHubWentIsNotAsked(t *testing.T) {
 	n, _ := testNode(t)
 	rh, h, _ := runtimePush(t, 0)
-	rh.attach(n)
+	n.attachRuntime(rh)
 	parent, cancel := context.WithCancel(t.Context())
-	book, rows := rh.reg.Book(), []proto.Session{{SessionID: "moved"}}
+	book, rows := rh.Directory().Book(), []proto.Session{{SessionID: "moved"}}
 	attempt, _ := book.Watch(h.Serial(), "moved", 7, "", parent)
-	rewatch, _ := rh.reg.TakeSessionList(h, runtimeowner.NewListPush(rows), book)
+	rewatch, _ := rh.Directory().TakeSessionList(h, runtimeowner.NewListPush(rows), book)
 	cancel() // after the list was taken in, before what moved in it is followed
-	n.publishRuntimeList(h, nil, rows, []string{"moved"}, rewatch.Rewatch(), nil)
+	(runtimeLists{runtimeReports{n}, switchConnection{n}, livePort{n}}).Publish(h, nil, rows, []string{"moved"}, rewatch.Rewatch(), nil)
 	if _, _, ok := attempt.Request(); !ok {
 		t.Fatal("asked again for a hub connection that is gone")
 	}

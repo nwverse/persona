@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cindy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
@@ -51,8 +52,10 @@ func (n *Node) terminalModelQueueRow(s *proto.Session) {
 	runtimeextras.MarkTerminalModelQueue(s, isGuest)
 }
 
-// runtimeEvent takes a runtime's push for the hub (its list is the host's: RuntimeHost.event).
-func (n *Node) runtimeEvent(h *runtimeowner.Conn, event string, params json.RawMessage) {
+// Event takes a runtime's push for the hub (its list is the host's: runtimehost.Host.event).
+func (port runtimeLists) Event(h *runtimeowner.Conn, event string, params json.RawMessage) {
+	n := port.runtimeReports.n
+
 	ready := h.Facts().Ready()
 	if !ready {
 		return // hello first
@@ -181,12 +184,14 @@ func (n *Node) runtimeEvent(h *runtimeowner.Conn, event string, params json.RawM
 
 // normalizeRuntimeSessions prepares a live row update, using the preceding snapshot from this connection.
 func normalizeRuntimeSessions(h *runtimeowner.Conn, list []proto.Session) []proto.Session {
-	rows, notes := (*Node)(nil).normalizeRuntimeSessionsWithForkDenied(h, list, nil)
+	rows, notes := runtimeReports{}.Normalize(h, list, nil)
 	h.Note(notes)
 	return rows
 }
 
-func (n *Node) normalizeRuntimeSessionsWithForkDenied(h *runtimeowner.Conn, list []proto.Session, forkDenied map[string]bool) ([]proto.Session, runtimeowner.RowNotes) {
+func (port runtimeReports) Normalize(h *runtimeowner.Conn, list []proto.Session, forkDenied map[string]bool) ([]proto.Session, runtimeowner.RowNotes) {
+	n := port.n
+
 	return n.NormalizeRuntimeRowsWithForkDenied(h, list, h.RuntimePreviews(), forkDenied)
 }
 
@@ -222,10 +227,10 @@ func (n *Node) NormalizeRuntimeRowsWithForkDenied(h *runtimeowner.Conn, list []p
 	noSendReason := label + " 没有开放从手机发消息"
 	engine := runtimeowner.IsEngine(rt)
 	ownWorkspaces := engine && caps.Workspaces && !daemon
-	hostRuntime := rt == paseoRuntimeID || rt == cindyRuntimeID || rt == t3code.RuntimeID || (rt == orcaRuntimeID && !daemon)
+	hostRuntime := rt == proto.EnginePaseo || rt == cindy.RuntimeID || rt == t3code.RuntimeID || (rt == proto.EngineOrca && !daemon)
 	panesMap := map[string]string{}
 	rows = runtimeextras.NormalizeRuntimeRows(
-		list, panesMap, prevUpdated, rt, agent, label, agyProfilePrefix, cursorAgent, paseoRuntimeID, stream.SubagentSep,
+		list, panesMap, prevUpdated, rt, agent, label, agyProfilePrefix, cursorAgent, proto.EnginePaseo, stream.SubagentSep,
 		daemon, ownWorkspaces, hostRuntime, noSendReason,
 		caps.Send, caps.Interrupt, caps.Assistant, caps.SupervisionPolicy, caps.Close, caps.ReversibleClose,
 		caps.Rename, caps.Rewind, caps.Fork, caps.QueueEdit, caps.QueueSendNow, caps.RemoteAgent, caps.Modes,
@@ -249,14 +254,12 @@ func (n *Node) NormalizeRuntimeRowsWithForkDenied(h *runtimeowner.Conn, list []p
 	return rows, notes
 }
 
-// hubWatches is the book of watched sessions of n's own hub connection, nil (an ended book) once another connection is
-// served or n's has ended: what n still runs then must not touch the next one's watches.
+// hubWatches never borrows the book of a replacement manager.
 func (n *Node) hubWatches() *runtimereg.Watches {
-	book := n.runtimes.Book() // before the look at the binding: attach binds first, then renews the book
-	if rh := n.runtimeHost; rh != nil && rh.hub.Load() != runtimeEndpoint(n) {
-		return nil
+	if n.runtimeHost != nil {
+		return n.runtimeLink.Load().Watches()
 	}
-	return book
+	return n.runtimes.Book()
 }
 
 // acceptItems moves the cursor of session id to the end of a push from h, made while h answered for id under profile
@@ -284,14 +287,16 @@ func (n *Node) runtimeWatch(h *runtimeowner.Conn, id string, attempt runtimereg.
 	}
 }
 
-// runtimeAsk forwards a runtime's question / plan / permission to the phone and returns the answer; {dismiss: true}
+// Ask forwards a runtime's question / plan / permission to the phone and returns the answer; {dismiss: true}
 // when nobody answered (expired, handed back to the computer, no hub). A hub link that drops under a resumable
 // interaction (one with an id the runtime chose or a tool call id) answers with code node_gone: the runtime asks the
 // next node with the same id.
-func (n *Node) runtimeAsk(ctx context.Context, h *runtimeowner.Conn, params json.RawMessage) (any, error) {
+func (port runtimeCalls) Ask(ctx context.Context, h *runtimeowner.Conn, params json.RawMessage) (proto.Resolution, error) {
+	n := port.n
+
 	ix, interactionPermissionMode, interactionEnforceReadonly, timeoutSeconds, err := runtimeextras.DecodeAskInteraction(params)
 	if err != nil {
-		return nil, err
+		return proto.Resolution{}, err
 	}
 	// Folded-call permissions (#23568): a runtime permission card for a folded meta-call
 	// (persona_tool_call / persona_call) must present the real inner tool and
@@ -300,7 +305,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeowner.Conn, params json
 	// CC hook, tool-view correlation and Codex live-tool reader.
 	canonicalizeFoldInteraction(&ix)
 	if !n.runtimes.Owns(h, ix.SessionID) {
-		return nil, fmt.Errorf("session %s is not listed by this runtime", ix.SessionID)
+		return proto.Resolution{}, fmt.Errorf("session %s is not listed by this runtime", ix.SessionID)
 	}
 	rt := h.ID()
 	// An id the runtime chose is the same when it asks again (the runtime SDK's interactionId derives it from the tool call).
@@ -355,7 +360,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeowner.Conn, params json
 	at := h.Facts()
 	hello := at.Hello()
 	helloAgent, helloName, instance := hello.Agent, hello.Name, hello.Instance
-	ofBots := instance != "" && instance == n.runtimeHost.orcaBridgeInstance()
+	ofBots := instance != "" && instance == n.runtimeHost.OrcaInstance()
 	runtimeextras.ResolveAskCardIdentity(&ix, helloAgent, helloName, rt, ofBots, hasRow, s)
 	ix = runtimeextras.SanitizeAskInteraction(ix, isAsstSession, sessionCwd, execCwd)
 	// "Always allow for this session" kept by the hub for a runtime's permission card (#3974): what it grants is the node's word, never
@@ -418,10 +423,10 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeowner.Conn, params json
 	}
 	res, ok, err := n.ask(ctx, ix)
 	if errors.Is(err, hooks.ErrDisconnected) {
-		return nil, &rpc.Error{Message: "node going away", Code: "node_gone"}
+		return proto.Resolution{}, &rpc.Error{Message: "node going away", Code: "node_gone"}
 	}
 	if err != nil {
-		return nil, err
+		return proto.Resolution{}, err
 	}
 	if !ok {
 		if ix.Kind == proto.IxPlan {

@@ -3,9 +3,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-
 	"context"
 	"encoding/json"
 	"io"
@@ -18,6 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -172,7 +172,7 @@ func TestStdioNodeMovesToAResidentNodeThatStartsLater(t *testing.T) {
 		}
 	}
 	config := resident.config
-	rh := NewRuntimeHost("test", config.DataDir, config.RuntimePath)
+	rh := runtimehost.New("test", config.RuntimePath, RuntimeConfig(config.DataDir))
 	_, stopLocal := resident.sockets.startLocal(t.Context(), config, rh, newStandby(nil, t.Logf), t.Logf)
 	defer stopLocal()
 	quiet("while ending would cut work")

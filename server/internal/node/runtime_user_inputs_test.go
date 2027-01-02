@@ -689,7 +689,7 @@ func TestRuntimeUserInputsSingleflightCoalescesIsolatesCancelAndInvalidates(t *t
 		}()
 		<-started1
 
-		n.runtimeEvent(h, "session.items", json.RawMessage(`{"session_id":"agy-sf-2","items":[{"id":"u2","seq":2}],"history":"gen-2"}`))
+		(runtimeLists{runtimeReports{n}, switchConnection{n}, livePort{n}}).Event(h, "session.items", json.RawMessage(`{"session_id":"agy-sf-2","items":[{"id":"u2","seq":2}],"history":"gen-2"}`))
 
 		wg.Add(1)
 		go func() {

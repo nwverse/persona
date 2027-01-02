@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func writeLaunch(t *testing.T, dir, body string) string {
@@ -84,7 +85,7 @@ func paseoWorkspaceOn(n *Node, id, dir string) {
 		n.runtimes = newRuntimeDir()
 	}
 	h := n.runtimes.Open(runtimeowner.OpenConn{})
-	hello := runtimewire.Hello{Runtime: paseoRuntimeID}
+	hello := runtimewire.Hello{Runtime: proto.EnginePaseo}
 	hello.Caps.Workspaces = true
 	_, _, _ = n.runtimes.RegisterHello(h, hello, nil, nil)
 	n.runtimes.SetWorkspaces(h, []runtimeowner.Workspace{runtimeowner.NewWorkspace(id, dir, runtimeowner.WorkspaceCheckout)})

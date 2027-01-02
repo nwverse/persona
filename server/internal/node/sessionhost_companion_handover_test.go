@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/resident/hosted"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -36,7 +37,7 @@ type hostedAgyCompanion struct {
 	data     string // the data directory holding its runner
 	socket   string // the runtime socket path both node processes use
 	marks    string // the companion writes "start" when it starts and "stopped" when it is stopped
-	host     *RuntimeHost
+	host     *runtimehost.Host
 	conv     string
 	instance string
 	childPID int
@@ -45,7 +46,7 @@ type hostedAgyCompanion struct {
 // startHostedAgyCompanion launches the built-in companion (a shell loop standing for companion.mjs) through the
 // bridge of a first node process, and waits until that process supervises it.
 func startHostedAgyCompanion(t *testing.T) *hostedAgyCompanion {
-	return startHostedAgy(t, "/opt/agent/bin/agy", nil, nil)
+	return startHostedAgy(t, "/opt/agent/bin/agy", t.Context(), nil)
 }
 
 func startHostedAgy(t *testing.T, bin string, ctx context.Context, release func() bool, proxy ...func(context.Context) string) *hostedAgyCompanion {
@@ -63,12 +64,13 @@ func startHostedAgy(t *testing.T, bin string, ctx context.Context, release func(
 	}
 	co.prog = prog
 	co.host = prog.host("test", co.data, co.socket)
-	co.host.ctx, co.host.slotRelease = ctx, release
+	co.host.ConfigureLocal(false, release)
+	co.host.Start(ctx, nil)
 	enableAgy(co.host, true)
 	t.Cleanup(func() { enableAgy(co.host, false) })
 	waitFor(t, "the companion started", func() bool { return slices.Equal(starts(co.marks), []string{"start"}) })
 	waitFor(t, "the companion supervised", func() bool {
-		pid := co.host.companions.AgyStatus().PID()
+		pid := co.host.Companions().AgyStatus().PID()
 		hosted.Range(func(k string, c *hosted.Companion) bool {
 			if c.Runner().Runtime() == agy.CompanionRuntime && c.Runner().Meta().ChildPID == pid && pid > 0 {
 				co.conv, co.childPID = k, pid
@@ -78,7 +80,7 @@ func startHostedAgy(t *testing.T, bin string, ctx context.Context, release func(
 		})
 		return co.conv != ""
 	})
-	co.instance = co.host.companions.AgyStatus().Instance()
+	co.instance = co.host.Companions().AgyStatus().Instance()
 	return co
 }
 
@@ -91,7 +93,7 @@ func adoptingGeneration(snap sessionhost.Snapshot) {
 }
 
 // takenOverBy checks that next supervises the companion co launched, as the same process under the same instance.
-func (co *hostedAgyCompanion) takenOverBy(t *testing.T, next *RuntimeHost) {
+func (co *hostedAgyCompanion) takenOverBy(t *testing.T, next *runtimehost.Host) {
 	t.Helper()
 	runnerHandover.Lock()
 	runnerHandover.adopting = false
@@ -100,7 +102,7 @@ func (co *hostedAgyCompanion) takenOverBy(t *testing.T, next *RuntimeHost) {
 		v, ok := hosted.Live(co.conv)
 		return ok && !v.Runner().HandedOff()
 	})
-	instance, pid, expected := next.companions.AgyStatus().Instance(), next.companions.AgyStatus().PID(), next.companions.AgyStatus().Expected()
+	instance, pid, expected := next.Companions().AgyStatus().Instance(), next.Companions().AgyStatus().PID(), next.Companions().AgyStatus().Expected()
 	if instance != co.instance || pid != co.childPID || expected != "" {
 		t.Fatalf("supervising %q pid %d (expected %q), want %q pid %d", instance, pid, expected, co.instance, co.childPID)
 	}
@@ -194,7 +196,7 @@ func TestAgyCompanionHotHandoverVerifiesBesideAnotherSession(t *testing.T) {
 	// The next node process is a deployment restart of the same image: TakeBack.
 	adoptingGeneration(snap)
 	next := co.prog.host("test", co.data, co.socket)
-	next.autoCompanions = true
+	next.EnableAutoCompanions()
 	enableAgy(next, true)
 	t.Cleanup(func() { enableAgy(next, false) })
 	host := runnerSessionHost{dataDir: co.data}
@@ -291,7 +293,7 @@ func TestAgyCompanionSurvivesANodeKilledOutright(t *testing.T) {
 	}
 
 	next := co.prog.host("test", co.data, co.socket)
-	next.autoCompanions = true
+	next.EnableAutoCompanions()
 	enableAgy(next, true)
 	t.Cleanup(func() { enableAgy(next, false) })
 	time.Sleep(10 * testProbe) // sleep-ok: proves no second companion is launched while it is being taken over
@@ -369,24 +371,26 @@ func TestAgyBridgeAdoptedPackageUpgradeWaitsForSessionList(t *testing.T) {
 	socket := filepath.Join(data, "runtime.sock")
 	ctx, end := context.WithCancel(t.Context())
 	first := prog.host("old", data, socket)
-	first.ctx, first.slotRelease = ctx, func() bool { return true }
+	first.ConfigureLocal(false, func() bool { return true })
+	first.Start(ctx, nil)
 	enableAgy(first, true)
 	t.Cleanup(func() { end(); enableAgy(first, false) })
 	waitFor(t, "first companion", func() bool { return agySupervised(first) && len(starts(marks)) == 1 })
-	instance := first.companions.AgyStatus().Instance()
-	pid := first.companions.AgyStatus().PID()
+	instance := first.Companions().AgyStatus().Instance()
+	pid := first.Companions().AgyStatus().PID()
 	end()
 	enableAgy(first, false)
 	writeAgy(t, pkgPath, `{"type":"module","version":"0.2.0"}`)
 	newHash := companions.PackageHash()
 	prog.watch = agy.WatchHooks{Now: clk.Now, OnProbe: func() { probes.Add(1) }, WaitLogEvery: time.Minute}
 	host := prog.host("new", data, socket)
-	host.ctx, host.slotRelease = t.Context(), func() bool { return true }
+	host.ConfigureLocal(false, func() bool { return true })
+	host.Start(t.Context(), nil)
 	logs := &syncBuffer{}
-	host.logger.SetOutput(logs)
+	host.Logger().SetOutput(logs)
 	enableAgy(host, true)
 	t.Cleanup(func() { enableAgy(host, false) })
-	if at := host.companions.AgyStatus(); at.PID() != pid || at.Instance() != instance {
+	if at := host.Companions().AgyStatus(); at.PID() != pid || at.Instance() != instance {
 		t.Fatalf("slot successor did not take over child %d", pid)
 	}
 	waitFor(t, "adopted running", func() bool { return strings.Contains(logs.String(), "agy runtime: running") })
@@ -400,14 +404,14 @@ func TestAgyBridgeAdoptedPackageUpgradeWaitsForSessionList(t *testing.T) {
 	base := probes.Load()
 	clk.Advance(5 * time.Minute)
 	waitFor(t, "probes without session list", func() bool { return probes.Load() >= base+3 })
-	if host.companions.AgyStatus().PackageDraining() || !slices.Equal(starts(marks), []string{"start"}) || strings.Contains(logs.String(), "companion package") {
-		t.Fatalf("adopted companion acted before initial runtime.sessions: draining=%v marks=%v logs:\n%s", host.companions.AgyStatus().PackageDraining(), starts(marks), logs.String())
+	if host.Companions().AgyStatus().PackageDraining() || !slices.Equal(starts(marks), []string{"start"}) || strings.Contains(logs.String(), "companion package") {
+		t.Fatalf("adopted companion acted before initial runtime.sessions: draining=%v marks=%v logs:\n%s", host.Companions().AgyStatus().PackageDraining(), starts(marks), logs.String())
 	}
-	host.event(builtin, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"s1","status":"working"}]}`))
+	host.Event(builtin, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"s1","status":"working"}]}`))
 	waitFor(t, "drain starts at waited=0s after session list", func() bool {
 		return strings.Contains(logs.String(), "waited=0s") && strings.Contains(logs.String(), "state=draining")
 	})
-	host.event(builtin, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"s1","status":"idle"}]}`))
+	host.Event(builtin, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"s1","status":"idle"}]}`))
 	waitFor(t, "adopted restarts on idle", func() bool {
 		return slices.Contains(starts(marks), "stopped") && strings.Contains(logs.String(), "replaced by "+agytest.ShortHash12(newHash))
 	})
@@ -473,30 +477,31 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 			for i := range 2 {
 				version := fmt.Sprint(i)
 				if mode == "rollback" {
-					version = co.host.version
+					version = "test"
 				}
 				next := co.prog.host(version, co.data, co.socket)
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				next.ctx, next.slotRelease, next.autoCompanions = ctx, release, true
+				next.ConfigureLocal(true, release)
 				// A rollback may own the sockets without a live slot ancestor.
 				if strings.HasPrefix(mode, "rollback") && mode != "rollback" {
-					next.slotRelease = nil
+					next.ConfigureLocal(true, nil)
 				}
+				next.Start(ctx, nil)
 				if mode == "queued" && i == 0 {
-					next.logger.SetOutput(agytest.OnTakeover(cancel))
+					next.Logger().SetOutput(agytest.OnTakeover(cancel))
 				}
 				enableAgy(next, true)
 				defer enableAgy(next, false)
 				switch mode {
 				case "unknownChild", "missingMetadata", "rollbackMissingMetadata", "rollbackUnknownChild", "rollbackLostPID":
 					time.Sleep(300 * time.Millisecond) // sleep-ok: allow startup retries while the old child is alive
-					if next.companions.AgyStatus().PID() != 0 || len(starts(co.marks)) != 1 {
+					if next.Companions().AgyStatus().PID() != 0 || len(starts(co.marks)) != 1 {
 						t.Fatalf("parallel launch: %v", starts(co.marks))
 					}
 					finish()
 					waitFor(t, "automatic recovery", func() bool {
-						return next.companions.AgyStatus().PID() > 1 && slices.Equal(starts(co.marks), []string{"start", "start"})
+						return next.Companions().AgyStatus().PID() > 1 && slices.Equal(starts(co.marks), []string{"start", "start"})
 					})
 					return
 				case "queued":
@@ -530,7 +535,7 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 						t.Fatal(err)
 					}
 					builtin := agyPeer(next, co.instance)
-					next.reg.SetSessions(builtin, []proto.Session{{SessionID: "turn", Status: proto.StatusWorking}})
+					next.Directory().SetSessions(builtin, []proto.Session{{SessionID: "turn", Status: proto.StatusWorking}})
 					if probe != nil {
 						probe(func() {
 							_ = client.Close()
@@ -542,12 +547,12 @@ func TestLocalAgySlotSwitch(t *testing.T) {
 					if probe != nil {
 						return
 					}
-					next.reg.SetSessions(builtin, []proto.Session{{SessionID: "turn", Status: proto.StatusIdle}})
+					next.Directory().SetSessions(builtin, []proto.Session{{SessionID: "turn", Status: proto.StatusIdle}})
 					waitFor(t, "upgrade after idle", stopped)
 					_ = client.Close()
 				}
 				if strings.HasPrefix(mode, "rollback") {
-					waitFor(t, "rollback launch", func() bool { return next.companions.AgyStatus().PID() > 1 })
+					waitFor(t, "rollback launch", func() bool { return next.Companions().AgyStatus().PID() > 1 })
 					if marks := starts(co.marks); len(marks) < 2 || marks[1] != "stopped" {
 						t.Fatalf("rollback skipped reclaim: %v", marks)
 					}
@@ -571,7 +576,7 @@ func TestAgyCompanionConsecutiveHandover(t *testing.T) {
 	adoptOrReclaimRunnersIn(t.Context(), co.data, "middle", t.Logf)
 	forwardUnconnected(t, co.data, 2)
 	next := co.prog.host("test", co.data, co.socket)
-	next.autoCompanions = true
+	next.EnableAutoCompanions()
 	enableAgy(next, true)
 	t.Cleanup(func() { enableAgy(next, false) })
 	n := joinTestResident(&Node{runtimeHost: next, dir: co.data}, newResidentShare())

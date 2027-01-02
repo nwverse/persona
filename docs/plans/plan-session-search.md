@@ -41,7 +41,7 @@ It also rules out writing a second indexer inside Persona. This plan answers how
   writes the history back as rollout lines in its own state directory (`codexAppHistoryPath`,
   `server/internal/node/codex_apphistory_shim.go`), so one reader serves both.
 - **Other programs** answer `session.items` through their own APIs (`server/internal/node/opencode.go`,
-  `server/internal/node/ompcalls.go`, `server/internal/node/daemons.go`). This plan does not cover them in its first
+  `server/internal/node/ompcalls.go`, `server/internal/node/runtimehost/daemons.go`). This plan does not cover them in its first
   version (see "Coverage" below).
 - **One parser**: `transcript.File` (`server/internal/transcript/file.go`) reads a transcript incrementally, line by
   line. An item's `seq` is its line number (`ParseLine(seq, line, meta)` in `server/internal/transcript/transcript.go`),

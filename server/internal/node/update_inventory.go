@@ -72,19 +72,17 @@ func (o inventoryOwners) Runtimes(add func(ready, updateOnly, hostRead bool)) (d
 	if n.runtimes == nil {
 		return 0, false
 	}
-	orcaBridge, orcaRead := n.runtimeHost.orcaBridgeInstance(), n.orcaUpdateRead()
+	orcaBridge, orcaRead := n.runtimeHost.OrcaInstance(), n.orcaUpdateRead()
 	conns, known := n.runtimes.Holders()
 	for _, at := range conns {
 		hello := at.Hello()
-		add(at.Ready(), at.UpdateOnly(), orcaRead && orcaBridge != "" && hello.Runtime == orcaRuntimeID && hello.Instance == orcaBridge)
+		add(at.Ready(), at.UpdateOnly(), orcaRead && orcaBridge != "" && hello.Runtime == proto.EngineOrca && hello.Instance == orcaBridge)
 	}
 	for _, runtime := range known {
-		add(true, false, orcaRead && runtime == orcaRuntimeID)
+		add(true, false, orcaRead && runtime == proto.EngineOrca)
 	}
 	if n.runtimeHost != nil {
-		n.runtimeHost.dmu.Lock()
-		daemons = len(n.runtimeHost.daemons)
-		n.runtimeHost.dmu.Unlock()
+		daemons = n.runtimeHost.DaemonCount()
 	}
 	return daemons, true
 }

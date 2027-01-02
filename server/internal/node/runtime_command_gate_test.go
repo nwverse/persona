@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -176,28 +175,10 @@ func TestRuntimeHelloAdvertisesAssistantCommandGate(t *testing.T) {
 
 	t.Run("daemon assistant runtime omits assistant_command_gate", func(t *testing.T) {
 		n, _ := runtimeNode(t)
-		clientConn, serverConn := net.Pipe()
-		t.Cleanup(func() {
-			_ = clientConn.Close()
-			_ = serverConn.Close()
-		})
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(cancel)
-		go n.runtimeHost.serveConn(ctx, serverConn, "remote-daemon")
-
-		peer := rpc.New("t", clientConn)
-		go func() { _ = peer.Serve(ctx, clientConn) }()
-		t.Cleanup(func() { peer.Close(nil) })
-
 		daemonHello := assistantRuntimeHello()
 		daemonHello["runtime"] = "remote-daemon"
 		daemonHello["caps"].(map[string]any)["assistant_environment"] = true
-		var helloR map[string]any
-		callCtx, callCancel := context.WithTimeout(ctx, 5*time.Second)
-		defer callCancel()
-		if err := peer.Call(callCtx, "runtime.hello", daemonHello, &helloR); err != nil {
-			t.Fatal(err)
-		}
+		helloR := dialRuntimeAs(t, n, "remote-daemon", 0, false, daemonHello).helloR
 		features, _ := helloR["features"].([]any)
 		if slices.Contains(features, any("assistant_command_gate")) {
 			t.Fatalf("daemon runtime unexpectedly got assistant_command_gate: %v", features)
@@ -860,13 +841,12 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resAny, err := lightNode.runtimeAsk(ctx, h3, rawParams)
+		res3, err := (runtimeCalls{lightNode}).Ask(ctx, h3, rawParams)
 		if err != nil {
 			t.Fatal(err)
 		}
-		res3, ok := resAny.(proto.Resolution)
-		if !ok || res3.Allow == nil || !*res3.Allow {
-			t.Fatalf("nil-state runtimeAsk = %#v, want allow=true", resAny)
+		if res3.Allow == nil || !*res3.Allow {
+			t.Fatalf("nil-state runtimeAsk = %#v, want allow=true", res3)
 		}
 	})
 }

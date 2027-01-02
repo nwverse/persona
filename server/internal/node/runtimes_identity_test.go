@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,14 +31,14 @@ func readyIDs(n *Node) map[string]int {
 
 func TestRuntimeIDHeldByAnotherProcessIsRefused(t *testing.T) {
 	n, _ := runtimeNode(t)
-	first, err := helloAt(t, n.runtimeHost.path, withInstance(dshHello(), "proc-a"))
+	first, err := helloAt(t, n.runtimeHost.Path(), withInstance(dshHello(), "proc-a"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = first.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "session-a", "status": "idle"}}})
 	waitFor(t, "listed", func() bool { _, ok := listed(t, n)["session-a"]; return ok })
 
-	_, err = helloAt(t, n.runtimeHost.path, withInstance(dshHello(), "proc-b"))
+	_, err = helloAt(t, n.runtimeHost.Path(), withInstance(dshHello(), "proc-b"))
 	var re *rpc.Error
 	if !errors.As(err, &re) || re.Code != "runtime_conflict" {
 		t.Fatalf("a second process with the same runtime id: %v", err)
@@ -52,11 +53,11 @@ func TestRuntimeIDHeldByAnotherProcessIsRefused(t *testing.T) {
 
 func TestRuntimeReconnectReplacesItsOldConnection(t *testing.T) {
 	n, _ := runtimeNode(t)
-	old, err := helloAt(t, n.runtimeHost.path, withInstance(dshHello(), "proc-a"))
+	old, err := helloAt(t, n.runtimeHost.Path(), withInstance(dshHello(), "proc-a"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := helloAt(t, n.runtimeHost.path, withInstance(dshHello(), "proc-a")); err != nil {
+	if _, err := helloAt(t, n.runtimeHost.Path(), withInstance(dshHello(), "proc-a")); err != nil {
 		t.Fatalf("the same process reconnecting: %v", err)
 	}
 	select {
@@ -76,7 +77,7 @@ func replacedRuntime(t *testing.T, n *Node) (old, next *runtimeowner.Conn) {
 		t.Fatal(err)
 	}
 	for _, h := range []**runtimeowner.Conn{&old, &next} {
-		peer := rpc.New("r", &hubEventRecorder{})
+		peer := rpc.New("r", io.Discard)
 		t.Cleanup(func() { peer.Close(io.EOF) })
 		*h = n.runtimes.Open(runtimeowner.NewOpenConn(peer).WithPID(os.Getpid()).WithProcID(osproc.Identify(os.Getpid())))
 		if _, _, err := n.runtimes.RegisterHello(*h, hello, nil, nil); err != nil {
@@ -94,7 +95,7 @@ func TestReplacedRuntimeConnectionSaysNothingMore(t *testing.T) {
 	old, next := replacedRuntime(t, n)
 	say := func(h *runtimeowner.Conn, event string, params map[string]any) {
 		raw, _ := json.Marshal(params)
-		n.runtimeHost.event(h, event, raw)
+		n.runtimeHost.Event(h, event, raw)
 	}
 	say(next, "runtime.sessions", map[string]any{"sessions": []any{}, "unlisted_transcripts": []string{kept}})
 	before := len(old.LauncherList())
@@ -169,7 +170,7 @@ func TestRetireRuntimeEndsOnlyWhatWasJudged(t *testing.T) {
 func TestRuntimeWithoutInstanceConnectsAsBefore(t *testing.T) {
 	n, _ := runtimeNode(t)
 	for i := 0; i < 2; i++ {
-		if _, err := helloAt(t, n.runtimeHost.path, dshHello()); err != nil {
+		if _, err := helloAt(t, n.runtimeHost.Path(), dshHello()); err != nil {
 			t.Fatalf("an older runtime (no instance), #%d: %v", i+1, err)
 		}
 	}
@@ -250,7 +251,7 @@ func companion(t *testing.T, n *Node, ids ...string) *fakeRuntime {
 }
 
 func handoverError() error {
-	return &rpc.Error{Code: runtimeHandover, Message: "DSH is starting", Data: json.RawMessage(`{"delivered":"none"}`)}
+	return &rpc.Error{Code: runtimehost.Handover, Message: "DSH is starting", Data: json.RawMessage(`{"delivered":"none"}`)}
 }
 
 func TestRuntimeHandoverReachesTheRuntimeThatRunsIt(t *testing.T) {

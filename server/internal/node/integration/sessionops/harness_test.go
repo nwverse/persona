@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -305,7 +306,7 @@ func (n *testNode) serve(done *sync.WaitGroup, data string, conn net.Conn) {
 	if err != nil {
 		n.t.Fatal(err)
 	}
-	runtimes := node.NewRuntimeHost("test", config.DataDir, config.RuntimePath)
+	runtimes := runtimehost.New("test", config.RuntimePath, node.RuntimeConfig(config.DataDir))
 	runtimes.SetDriverRegistry(n.drivers)
 	n.managers = make(chan net.Conn, 1)
 	n.managers <- conn

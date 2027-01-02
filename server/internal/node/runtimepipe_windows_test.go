@@ -3,44 +3,40 @@
 package node
 
 import (
-	"bytes"
 	"context"
-	"github.com/tailscale/go-winio"
 	"io"
-	"log"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"golang.org/x/sys/windows"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
+	"github.com/tailscale/go-winio"
 )
 
 // Node.js on Windows cannot reach the Unix socket, so the host also listens on a named pipe, tells the runtimes it
 // starts that pipe, and serves a runtime that dials it as it serves one on the socket.
 func TestRuntimePipeServesRuntimes(t *testing.T) {
 	rh := sharedHost(t)
-	if !strings.HasPrefix(rh.pipe, `\\.\pipe\persona-runtime-`) {
-		t.Fatalf("pipe %q", rh.pipe)
+	if !strings.HasPrefix(rh.PipeName(), `\\.\pipe\persona-runtime-`) {
+		t.Fatalf("pipe %q", rh.PipeName())
 	}
-	if rh.dialPath() != rh.pipe {
-		t.Fatalf("runtimes are told %q, not the pipe %q", rh.dialPath(), rh.pipe)
+	if rh.DialPath() != rh.PipeName() {
+		t.Fatalf("runtimes are told %q, not the pipe %q", rh.DialPath(), rh.PipeName())
 	}
 	timeout := 5 * time.Second
-	c, err := winio.DialPipe(rh.pipe, &timeout)
+	c, err := winio.DialPipe(rh.PipeName(), &timeout)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rt := runtimeOn(t, c, dshHello())
-	if p, _ := rt.helloR["protocol"].(float64); int(p) != RuntimeProtocol {
+	if p, _ := rt.helloR["protocol"].(float64); int(p) != runtimehost.Protocol {
 		t.Fatalf("hello over the pipe answered %v", rt.helloR)
 	}
-	waitFor(t, "the runtime on the pipe listed as ready", func() bool { return len(rh.reg.Ready()) == 1 })
-	if s := rh.reg.Launchers(); len(s) != 1 || s[0].Name != "dsh" {
+	waitFor(t, "the runtime on the pipe listed as ready", func() bool { return len(rh.Directory().Ready()) == 1 })
+	if s := rh.Directory().Launchers(); len(s) != 1 || s[0].Name != "dsh" {
 		t.Fatalf("launchers %+v", s)
 	}
 }
@@ -48,28 +44,13 @@ func TestRuntimePipeServesRuntimes(t *testing.T) {
 // Each host gets a pipe of its own, so two nodes (or a name someone made first) never meet.
 func TestRuntimePipeNamesDiffer(t *testing.T) {
 	a, b := sharedHost(t), sharedHost(t)
-	if a.pipe == "" || a.pipe == b.pipe {
-		t.Fatalf("pipes %q and %q", a.pipe, b.pipe)
+	if a.PipeName() == "" || a.PipeName() == b.PipeName() {
+		t.Fatalf("pipes %q and %q", a.PipeName(), b.PipeName())
 	}
 }
 
-// The pipe's DACL is protected and allows this account alone.
-func TestRuntimePipeOnlyThisAccount(t *testing.T) {
-	sd, err := currentUserOnlySDDL()
-	if err != nil {
-		t.Fatal(err)
-	}
-	u, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := "D:P(A;;GA;;;" + u.User.Sid.String() + ")"; sd != want {
-		t.Fatalf("SDDL %q, want %q", sd, want)
-	}
-}
-
-// Across a Windows Spawn handover, the outgoing RuntimeHost saves its pipe name inside the protected
-// handover directory and closes its listener cleanly, and the replacement RuntimeHost reclaims the
+// Across a Windows Spawn handover, the outgoing runtimehost.Host saves its pipe name inside the protected
+// handover directory and closes its listener cleanly, and the replacement runtimehost.Host reclaims the
 // exact same pipe name so surviving companion runtimes can reconnect.
 func TestRuntimePipeHandoverCleanRebuild(t *testing.T) {
 	root := shortTempDir(t) // its runtime socket, <root>\run\sock\runtime.sock, stays under 108 bytes (#32723)
@@ -81,7 +62,7 @@ func TestRuntimePipeHandoverCleanRebuild(t *testing.T) {
 
 	ctx1, cancel1 := context.WithCancel(context.Background())
 	rh1 := testRuntimeHost(t, "v1", filepath.Join(sockDir, "runtime.sock"))
-	rh1.logger = log.New(io.Discard, "", 0)
+	rh1.Logger().SetOutput(io.Discard)
 	if err := listenTestRuntime(ctx1, rh1); err != nil {
 		cancel1()
 		t.Fatal(err)
@@ -110,7 +91,7 @@ func TestRuntimePipeHandoverCleanRebuild(t *testing.T) {
 
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	rh2 := testRuntimeHost(t, "v2", filepath.Join(sockDir, "runtime.sock"))
-	rh2.logger = log.New(io.Discard, "", 0)
+	rh2.Logger().SetOutput(io.Discard)
 	rh2.SetHandoverPipe(reclaimed)
 	if err := listenTestRuntime(ctx2, rh2); err != nil {
 		cancel2()
@@ -130,45 +111,7 @@ func TestRuntimePipeHandoverCleanRebuild(t *testing.T) {
 		t.Fatalf("dial rebuilt runtime pipe %q: %v", pipe1, err)
 	}
 	rt := runtimeOn(t, c, dshHello())
-	if p, _ := rt.helloR["protocol"].(float64); int(p) != RuntimeProtocol {
+	if p, _ := rt.helloR["protocol"].(float64); int(p) != runtimehost.Protocol {
 		t.Fatalf("hello over rebuilt pipe answered %v", rt.helloR)
-	}
-}
-
-func TestRuntimePipeHandoverRejectsInvalidPipeNames(t *testing.T) {
-	for _, bad := range []string{"", `\\.\pipe\other-0123456789abcdef`, `\\.\pipe\persona-runtime-short`,
-		`\\.\pipe\persona-runtime-0123456789ABCDEF`, `\\.\pipe\persona-runtime-0123456789abcdef\..\x`} {
-		if agy.ValidRuntimePipeName(bad) {
-			t.Errorf("ValidRuntimePipeName(%q) = true, want false", bad)
-		}
-	}
-	dir := filepath.Join(t.TempDir(), "handover")
-	if err := agy.SaveRuntimePipeHandover(dir, `\\.\pipe\evil`, nodekit.EnsurePrivateDir); err == nil {
-		t.Fatal("SaveRuntimePipeHandover accepted an invalid pipe name")
-	}
-	if err := nodekit.EnsurePrivateDir(dir); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, agy.RuntimePipeHandoverFile), []byte(`{"pipe":"\\\\.\\pipe\\evil"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := agy.TakeRuntimePipeHandover(dir); err != nil || got != "" {
-		t.Fatalf("TakeRuntimePipeHandover on invalid record = (%q, %v), want empty", got, err)
-	}
-}
-
-func TestRuntimeHostWaitClosedReturnsOnTimeout(t *testing.T) {
-	var buf bytes.Buffer
-	rh := &RuntimeHost{logger: log.New(&buf, "", 0), closeWait: 50 * time.Millisecond}
-	rh.bgWG.Add(1)
-	t.Cleanup(func() { rh.bgWG.Done() })
-
-	started := time.Now()
-	rh.WaitClosed()
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("WaitClosed blocked for %s, want bounded return around %s", elapsed, rh.closeWait)
-	}
-	if !strings.Contains(buf.String(), "timed out") {
-		t.Fatalf("WaitClosed timeout log = %q, want timeout warning", buf.String())
 	}
 }

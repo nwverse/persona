@@ -1,10 +1,9 @@
-package node
+package runtimehost
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"net"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
@@ -12,25 +11,22 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Thin RuntimeHost wiring for the in-process T3 Code bridge. The bridge protocol
+// Thin Host wiring for the in-process T3 Code bridge. The bridge protocol
 // and adapter logic live in server/internal/node/agentexec/t3code; this file owns the
-// RuntimeHost lifecycle state and the Node engine probe.
+// Host lifecycle state.
 
-// t3codeBridgeState is the RuntimeHost-owned lifecycle wrapper for the T3 Code bridge.
+// t3codeBridgeState is the Host-owned lifecycle wrapper for the T3 Code bridge.
 type t3codeBridgeState struct {
-	lifecycleMu sync.Mutex
-	mu          sync.Mutex
-	cancel      context.CancelFunc
-	done        chan struct{}
-	status      string
+	lifecycle
+	status string
 }
 
-func (rh *RuntimeHost) setT3CodeBridge(on bool) {
+func (rh *Host) setT3CodeBridge(on bool) {
 	if !on {
 		rh.stopT3CodeBridge("the engine is not T3 Code any more")
 		return
 	}
-	b := rh.t3code()
+	b := bridgeState[t3codeBridgeState](rh, proto.EngineT3Code)
 	b.lifecycleMu.Lock()
 	defer b.lifecycleMu.Unlock()
 	b.mu.Lock()
@@ -44,27 +40,29 @@ func (rh *RuntimeHost) setT3CodeBridge(on bool) {
 	go rh.t3codeBridgeLoop(ctx, done)
 }
 
-func (rh *RuntimeHost) stopT3CodeBridge(reason string) {
-	b := rh.t3code()
-	rh.stopEngineBridge("t3code", &b.lifecycleMu, &b.mu, &b.cancel, &b.done, reason)
+func (rh *Host) stopT3CodeBridge(reason string) {
+	b := bridgeState[t3codeBridgeState](rh, proto.EngineT3Code)
+	b.stop(rh.logger, "t3code", reason)
 }
 
-func (rh *RuntimeHost) t3codeBridgeStatus() string {
-	rh.t3code().mu.Lock()
-	defer rh.t3code().mu.Unlock()
-	if rh.t3code().cancel == nil {
+func (rh *Host) T3CodeStatus() string {
+	state := bridgeState[t3codeBridgeState](rh, proto.EngineT3Code)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.cancel == nil {
 		return ""
 	}
-	return rh.t3code().status
+	return state.status
 }
 
-func (rh *RuntimeHost) setT3CodeStatus(s string) {
-	rh.t3code().mu.Lock()
-	rh.t3code().status = s
-	rh.t3code().mu.Unlock()
+func (rh *Host) setT3CodeStatus(s string) {
+	state := bridgeState[t3codeBridgeState](rh, proto.EngineT3Code)
+	state.mu.Lock()
+	state.status = s
+	state.mu.Unlock()
 }
 
-func (rh *RuntimeHost) t3codeBridgeLoop(ctx context.Context, done chan struct{}) {
+func (rh *Host) t3codeBridgeLoop(ctx context.Context, done chan struct{}) {
 	defer close(done)
 	for ctx.Err() == nil {
 		if st, ok := t3code.ServerOf(t3code.Home()); ok {
@@ -87,7 +85,7 @@ func (rh *RuntimeHost) t3codeBridgeLoop(ctx context.Context, done chan struct{})
 	}
 }
 
-func (rh *RuntimeHost) runT3CodeBridge(ctx context.Context, st t3code.ServerState) error {
+func (rh *Host) runT3CodeBridge(ctx context.Context, st t3code.ServerState) error {
 	// If an external runtime connection already owns "t3code", yield until it leaves.
 	if rh.reg != nil {
 		existing := rh.reg.Runtime(t3code.RuntimeID)
@@ -106,15 +104,11 @@ func (rh *RuntimeHost) runT3CodeBridge(ctx context.Context, st t3code.ServerStat
 	defer visitor.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	hostEnd, bridgeEnd := net.Pipe()
-	go func() {
-		rh.serveConn(ctx, hostEnd, "")
-		cancel()
-	}()
+	bridgeEnd := rh.bridgePipe(ctx, cancel)
 	b := t3code.NewBridge(t3code.NewMCP(st.MCPEndpoint(), token), bridgeEnd, rh.logger.Printf,
 		visitor, st.Settings(), st.StateDB(), rh.dataDir)
 	rh.setT3CodeStatus("")
-	ver := firstOf(st.ServerVersion, rh.version)
+	ver := cmp.Or(st.ServerVersion, rh.version)
 	return b.Run(ctx, ver)
 }
 
@@ -125,32 +119,4 @@ func issueT3CodeSession(ctx context.Context) (id, token string, err error) {
 		err = errors.New("t3 auth session issue 没有给出会话")
 	}
 	return id, token, err
-}
-
-// t3codeEngine is T3 Code as found on this machine.
-func (n *Node) t3codeEngine(ctx context.Context) proto.Engine {
-	e := proto.Engine{ID: proto.EngineT3Code, Name: proto.EngineNames[proto.EngineT3Code]}
-	if n.runtimes != nil {
-		h := n.runtimes.Runtime(t3code.RuntimeID)
-		if h != nil {
-			e.Version = h.Facts().Hello().Version
-			e.Available = true
-			return e
-		}
-	}
-	st, running := t3code.ServerOf(t3code.Home())
-	bin := t3code.Bin()
-	e.Available = running || bin != ""
-	if running {
-		e.Version = st.ServerVersion
-		switch {
-		case bin == "":
-			e.Note = "T3 Code 在运行，但这台电脑上找不到 t3 命令行"
-		case n.runtimeHost != nil:
-			if s := n.runtimeHost.t3codeBridgeStatus(); s != "" {
-				e.Note = "T3 Code 在运行，但 Persona 连不上它：" + s
-			}
-		}
-	}
-	return e
 }

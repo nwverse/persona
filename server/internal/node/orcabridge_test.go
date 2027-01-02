@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -33,14 +34,14 @@ func orcaBridgeNodeOn(t *testing.T, o *orcaisotest.Chats) (*Node, *runtimeHub) {
 	saved, savedPoll := orcaClient, orcaBridgePoll
 	orcaClient = func() *orcart.Client { return &orcart.Client{MetaPath: o.Fake.MetaPath} }
 	orcaBridgePoll = 50 * time.Millisecond
-	n, hub := runtimeNode(t)
+	n, hub := runtimeNode(t, func(cfg runtimehost.Config) runtimehost.Config { return cfg.WithOrcaTabsPoll(50 * time.Millisecond) })
 	if n.runtimeHost == nil {
 		t.Fatal("no runtime host")
 	}
-	n.runtimeHost.orca().setTabsPoll(50 * time.Millisecond)
-	n.runtimeHost.setOrcaBridge(true)
+
+	n.runtimeHost.EnableBridge(proto.EngineOrca, true)
 	t.Cleanup(func() {
-		n.runtimeHost.setOrcaBridge(false)
+		n.runtimeHost.EnableBridge(proto.EngineOrca, false)
 		orcaClient, orcaBridgePoll = saved, savedPoll
 	})
 	return n, hub
@@ -174,7 +175,8 @@ func TestOrcaBridgeCodexChat(t *testing.T) {
 	}
 	call("session.watch", `{"since_seq":2,"history":"orca:ep-1.items4"}`, &struct{}{})
 	waitFor(t, "what the hub missed", func() bool { hub.mu.Lock(); defer hub.mu.Unlock(); return len(hub.items) > 0 })
-	if n.runtimes.RenewWatches(); (orcaBridgeLocal{runtime: n.runtimeHost}).Watched(orcaisotest.CodexID) {
+	n.runtimes.RenewWatches()
+	if _, watched := n.runtimes.Book().Watched(orcaisotest.CodexID); watched {
 		t.Fatal("the chat is open without a hub")
 	}
 	if bad := o.Fake.Invalid(); len(bad) > 0 {
@@ -227,7 +229,7 @@ func TestOrcaBridgeKeepsClosedChatsAcrossRestarts(t *testing.T) {
 	o := orcaisotest.NewChats(t)
 	n, _ := orcaBridgeNodeOn(t, o)
 	waitFor(t, "the chat listed", func() bool { _, ok := listed(t, n)[orcaisotest.ChatUUID]; return ok })
-	n.runtimeHost.setOrcaBridge(false) // the book is written when the bridge stops
+	n.runtimeHost.EnableBridge(proto.EngineOrca, false) // the book is written when the bridge stops
 	o.With(func(o *orcaisotest.Chats) { o.Claude = false })
 
 	n2, _ := orcaBridgeNodeOn(t, o) // the node again, after a restart: only the book knows the chat
@@ -285,7 +287,7 @@ func TestOrcaChatPageComesFromOrca(t *testing.T) {
 	if got := page("a1#2"); !strings.Contains(got, "not_found") {
 		t.Errorf("a page that is gone: %s", got)
 	}
-	n.runtimeHost.setOrcaBridge(false) // the book is written when the bridge stops
+	n.runtimeHost.EnableBridge(proto.EngineOrca, false) // the book is written when the bridge stops
 	if got := page("a1#1"); !strings.HasSuffix(got, "<h1>Latency</h1><nil>") {
 		t.Errorf("with the bridge gone: %s", got)
 	}

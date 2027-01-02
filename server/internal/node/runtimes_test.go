@@ -79,8 +79,8 @@ func TestRuntimeBotmuxSentinelPreviews(t *testing.T) {
 			slices.Reverse(children)
 		}
 		rows := []proto.Session{{SessionID: "sample", LastText: text, Rev: rev, Subagents: children}}
-		rh.event(h, "runtime.sessions", mustJSON(map[string]any{"sessions": rows}))
-		s := onlyRow(t, rh.reg.AppendSessions(nil), "sample")
+		rh.Event(h, "runtime.sessions", mustJSON(map[string]any{"sessions": rows}))
+		s := onlyRow(t, rh.Directory().AppendSessions(nil), "sample")
 		if s.Rev != rev || len(s.Subagents) != 2 {
 			t.Fatalf("got revision %d with %d children, want %d with two children", s.Rev, len(s.Subagents), rev)
 		}
@@ -101,10 +101,10 @@ func TestRuntimeBotmuxSentinelPreviews(t *testing.T) {
 }
 func TestRuntimeBotmuxSentinelNewOwner(t *testing.T) {
 	rh, h, _ := runtimePush(t, 0)
-	rh.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"sample","last_text":"first owner's words","subagents":[{"id":"child","last_text":"earlier child"}]}]}`))
-	other := linkRuntime(t, rh.reg, nil, 0, runtimewire.Hello{Runtime: "other"})
-	rh.event(other, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"sample","last_text":"BOTMUX_NOTHING_TO_SEND","subagents":[{"id":"child","last_text":"BOTMUX_NOTHING_TO_SEND"}]}]}`))
-	s := onlyRow(t, rh.reg.AppendSessions(nil), "sample")
+	rh.Event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"sample","last_text":"first owner's words","subagents":[{"id":"child","last_text":"earlier child"}]}]}`))
+	other := linkRuntime(t, rh.Directory(), nil, 0, runtimewire.Hello{Runtime: "other"})
+	rh.Event(other, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"sample","last_text":"BOTMUX_NOTHING_TO_SEND","subagents":[{"id":"child","last_text":"BOTMUX_NOTHING_TO_SEND"}]}]}`))
+	s := onlyRow(t, rh.Directory().AppendSessions(nil), "sample")
 	if s.SourceInstanceID != "other" || s.LastText != "" || len(s.Subagents) != 1 || s.Subagents[0].LastText != "" {
 		t.Errorf("new owner's preview: got owner %q, text %q, children %+v", s.SourceInstanceID, s.LastText, s.Subagents)
 	}
@@ -113,13 +113,13 @@ func TestRuntimeBotmuxSentinelPaneMerges(t *testing.T) {
 	for name, merge := range map[string]func(*Node, *proto.Session){"opencode": (*Node).mergeOpencodeRow, "pi": (*Node).mergePiRow} {
 		t.Run(name, func(t *testing.T) {
 			rh, h, _ := runtimePush(t, 0)
-			n := &Node{runtimes: rh.reg}
+			n := &Node{runtimes: rh.Directory()}
 			for _, tc := range []struct{ reported, want string }{
 				{"BOTMUX_NOTHING_TO_SEND", "host words"},
 				{"", "host words"},
 				{"plugin words\nBOTMUX_NOTHING_TO_SEND", "plugin words"},
 			} {
-				rh.event(h, "runtime.sessions", mustJSON(map[string]any{"sessions": []map[string]any{{
+				rh.Event(h, "runtime.sessions", mustJSON(map[string]any{"sessions": []map[string]any{{
 					"session_id": "sample", "last_text": tc.reported, "model": "sample-model", "rev": 2,
 				}}}))
 				s := proto.Session{SessionID: "sample", LastText: "host words"}
@@ -182,7 +182,7 @@ func TestRuntimeAgentAndLabel(t *testing.T) {
 		t.Fatalf("c2 %+v", s)
 	}
 
-	c, err := net.Dial("unix", n.runtimeHost.path)
+	c, err := net.Dial("unix", n.runtimeHost.Path())
 	if err != nil {
 		t.Fatal(err)
 	}

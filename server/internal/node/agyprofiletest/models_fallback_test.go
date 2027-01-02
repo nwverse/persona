@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -160,7 +161,7 @@ fi
 		cancel()
 		t.Fatal(err)
 	}
-	rh := node.NewRuntimeHost("test", cfg.DataDir, cfg.RuntimePath)
+	rh := runtimehost.New("test", cfg.RuntimePath, node.RuntimeConfig(cfg.DataDir))
 	c1, c2 := net.Pipe()
 	extra := make(chan net.Conn, 1)
 	extra <- c1

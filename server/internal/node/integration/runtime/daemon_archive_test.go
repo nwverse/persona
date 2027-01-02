@@ -17,8 +17,8 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -98,7 +98,7 @@ func startFakeArchiveDaemon(t *testing.T, token string, hello map[string]any) *f
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{node.DaemonSubprotocol}})
+		c, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{runtimehost.DaemonSubprotocol}})
 		if err != nil {
 			return
 		}
@@ -210,7 +210,7 @@ func TestDaemonArchiveCapabilityParity(t *testing.T) {
 	}
 	defer transport.Close()
 
-	rh := node.NewRuntimeHost("test", cfg.DataDir, cfg.RuntimePath)
+	rh := runtimehost.New("test", cfg.RuntimePath, node.RuntimeConfig(cfg.DataDir))
 	hubConn, nodeConn := net.Pipe()
 	extra := make(chan net.Conn, 1)
 	extra <- nodeConn

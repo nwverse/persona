@@ -27,7 +27,7 @@ func TestCompanionSessionWhileCompanionConnecting(t *testing.T) {
 			if mode == "stdio" {
 				n.autoCompanions = true
 			} else {
-				n.runtimeHost.autoCompanions = true // set after Listen: no real companion is started
+				n.runtimeHost.EnableAutoCompanions() // set after Listen: no real companion is started
 			}
 			recordtest.Put(n.state, sid, recordtest.Row{Cwd: identity.AssistantDir(n.home)}) // the assistant's conversation
 			item := map[string]any{"session_id": sid, "item_id": "1"}

@@ -7,12 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
-	"time"
 )
 
 func findSessionRow(t *testing.T, n *Node, sid string) map[string]any {
@@ -156,9 +156,7 @@ func TestCursorACPNodeStateCatalogFoldingAndLegacyModelRecovery(t *testing.T) {
 		Model:       "gemini-4-neon-high",
 		ModelEffort: "high",
 	})
-	rh.cursorACP().mu.Lock()
-	bridge := rh.cursorACP().active
-	rh.cursorACP().mu.Unlock()
+	bridge := rh.ActiveCursorACPBridge()
 	if bridge == nil {
 		t.Fatal("cursorACPBridge not active")
 	}

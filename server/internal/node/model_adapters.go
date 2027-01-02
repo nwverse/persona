@@ -25,6 +25,7 @@ import (
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/secretref"
@@ -313,7 +314,7 @@ func (c nativeAgyCompanion) Models(ctx context.Context, refresh bool) (proto.Lau
 	defer cancel()
 	var res proto.LauncherModels
 	err := c.h.Peer().Call(ctx, "launchers.models", map[string]any{"launcher": agyAgent, "refresh": refresh}, &res)
-	res.Models = runtimeextras.CleanLauncherModels(res.Models, maxLauncherModels, maxLauncherText, runtimeextras.ClipText, validModes)
+	res.Models = runtimeextras.CleanLauncherModels(res.Models, runtimehost.MaxLauncherModels, runtimehost.MaxLauncherText, runtimeextras.ClipText, validModes)
 	return res, err
 }
 

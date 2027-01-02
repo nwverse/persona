@@ -3133,7 +3133,7 @@ prompt, Orca's dispatch preamble, which also names the coordinator's Orca sessio
 `parentPaneKey` or by the preamble, maps a chat coordinator through the bridge's chat map, and lists the worker as
 a child (`is_subagent`): a child whose coordinator is gone is an orphan the Agents list leaves out, where a side
 session stayed a row with its own Unread. A fork the user branches off a worker copies the preamble too; its records
-name `forkedFrom`, which tells it apart (`server/internal/node/orcaworkers.go`).
+name `forkedFrom`, which tells it apart (`server/internal/node/agentexec/termhost/orca/workers.go`).
 
 ## Node tests with runners: short homes, and a teardown that stops only what a runner hosts (#24971)
 

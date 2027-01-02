@@ -4,12 +4,12 @@ package node
 
 import (
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"slices"
 	"testing"
 	"time"
 
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 )
 
 type agyLiveDeltaFixture struct {
@@ -37,7 +37,7 @@ func (f *agyLiveDeltaFixture) send(t *testing.T, text string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.n.runtimeEvent(f.conn, "session.delta", params)
+	(runtimeLists{runtimeReports{f.n}, switchConnection{f.n}, livePort{f.n}}).Event(f.conn, "session.delta", params)
 }
 
 func (f *agyLiveDeltaFixture) texts() []string {

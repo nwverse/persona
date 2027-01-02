@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -169,7 +170,7 @@ func startAgyHandoverResident(t *testing.T, cfg node.LocalConfig) func() {
 		cancel()
 		t.Fatalf("OpenResidentTransport: %v", err)
 	}
-	rh := node.NewRuntimeHost("test", cfg.DataDir, cfg.RuntimePath)
+	rh := runtimehost.New("test", cfg.RuntimePath, node.RuntimeConfig(cfg.DataDir))
 	rh.EnableAutoCompanions()
 	hubs := make(chan net.Conn, 2)
 	ended := make(chan struct{})

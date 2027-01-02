@@ -5,7 +5,6 @@ package node
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
@@ -148,7 +148,7 @@ func TestAgyDesktopMCPReconcileAndInvariants(t *testing.T) {
 
 	// ensureAgyDesktopMCP and ensureAgyDesktopMCPForRuntime both respect opt-out.
 	n.ensureAgyDesktopMCP()
-	n.ensureAgyDesktopMCPForRuntime()
+	runtimeLocal{n}.EnsureDesktopMCP()
 	if st, err := agyDesktopMCPState(cfgPath, want); err != nil || st != "missing" {
 		t.Fatalf("state after opted-out ensure = (%q, %v), want (missing, nil)", st, err)
 	}
@@ -228,7 +228,7 @@ func TestAgyDesktopMCPMalformedSymlinkAndCustomDir(t *testing.T) {
 	}
 	scoped := &Node{home: scopedHome, dir: customDir, bin: bin, sessionScope: &nodeSessionScope{claude: scopedHome}}
 	scoped.ensureAgyDesktopMCP()
-	scoped.ensureAgyDesktopMCPForRuntime()
+	runtimeLocal{scoped}.EnsureDesktopMCP()
 	if _, err := os.Stat(scoped.agyDesktopMCPConfigFile()); !os.IsNotExist(err) {
 		t.Fatalf("scoped node wrote mcp_config.json: err=%v", err)
 	}

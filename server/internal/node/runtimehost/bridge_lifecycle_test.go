@@ -1,4 +1,4 @@
-package node
+package runtimehost
 
 import (
 	"context"
@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type bridgeGate struct {
@@ -91,45 +93,44 @@ func bridgeCancelClear(mu *sync.Mutex, cancel *context.CancelFunc) bool {
 func TestBridgeLifecycleConcurrentStopAndToggle(t *testing.T) {
 	type bridgeCase struct {
 		name          string
-		setup         func(t *testing.T, gate *bridgeGate) *RuntimeHost
-		start         func(rh *RuntimeHost)
-		stop          func(rh *RuntimeHost)
-		cancelCleared func(rh *RuntimeHost) bool
+		setup         func(t *testing.T, gate *bridgeGate) *Host
+		start         func(rh *Host)
+		stop          func(rh *Host)
+		cancelCleared func(rh *Host) bool
 	}
 
 	cases := []bridgeCase{
 		{
 			name: "paseo",
-			setup: func(t *testing.T, gate *bridgeGate) *RuntimeHost {
-				swap(t, &paseoBridgeCommand, func(context.Context, *RuntimeHost) (*exec.Cmd, error) {
-					gate.hold()
-					return nil, errors.New("test stop")
-				})
+			setup: func(t *testing.T, gate *bridgeGate) *Host {
 				t.Cleanup(gate.releaseAll)
-				return testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
+				rh := testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
+				rh.programs = gatedPrograms{gate, filepath.Join(t.TempDir(), "missing-orca-meta.json")}
+				return rh
 			},
-			start:         func(rh *RuntimeHost) { rh.setPaseoBridge(true) },
-			stop:          func(rh *RuntimeHost) { rh.stopPaseoBridge("test stop") },
-			cancelCleared: func(rh *RuntimeHost) bool { return bridgeCancelClear(&rh.paseo().mu, &rh.paseo().cancel) },
+			start: func(rh *Host) { rh.setPaseoBridge(true) },
+			stop:  func(rh *Host) { rh.stopPaseoBridge("test stop") },
+			cancelCleared: func(rh *Host) bool {
+				return bridgeCancelClear(&bridgeState[paseoBridge](rh, proto.EnginePaseo).mu, &bridgeState[paseoBridge](rh, proto.EnginePaseo).cancel)
+			},
 		},
 		{
 			name: "orca",
-			setup: func(t *testing.T, gate *bridgeGate) *RuntimeHost {
-				missing := filepath.Join(t.TempDir(), "missing-orca-meta.json")
-				swap(t, &orcaClient, func() *orcart.Client {
-					gate.hold()
-					return &orcart.Client{MetaPath: missing}
-				})
+			setup: func(t *testing.T, gate *bridgeGate) *Host {
 				t.Cleanup(gate.releaseAll)
-				return testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
+				rh := testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
+				rh.programs = gatedPrograms{gate, filepath.Join(t.TempDir(), "missing-orca-meta.json")}
+				return rh
 			},
-			start:         func(rh *RuntimeHost) { rh.setOrcaBridge(true) },
-			stop:          func(rh *RuntimeHost) { rh.stopOrcaBridge("test stop") },
-			cancelCleared: func(rh *RuntimeHost) bool { return bridgeCancelClear(&rh.orca().mu, &rh.orca().cancel) },
+			start: func(rh *Host) { rh.setOrcaBridge(true) },
+			stop:  func(rh *Host) { rh.stopOrcaBridge("test stop") },
+			cancelCleared: func(rh *Host) bool {
+				return bridgeCancelClear(&bridgeState[orcaBridgeState](rh, proto.EngineOrca).mu, &bridgeState[orcaBridgeState](rh, proto.EngineOrca).cancel)
+			},
 		},
 		{
 			name: "cindy",
-			setup: func(t *testing.T, gate *bridgeGate) *RuntimeHost {
+			setup: func(t *testing.T, gate *bridgeGate) *Host {
 				home := t.TempDir()
 				t.Setenv("CINDY_HOME", home)
 				t.Setenv("CINDY_BIN", "")
@@ -145,20 +146,20 @@ func TestBridgeLifecycleConcurrentStopAndToggle(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(home, "host-endpoint.json"), epBytes, 0o600); err != nil {
 					t.Fatal(err)
 				}
-				swap(t, &cindyBin, func() string {
-					gate.hold()
-					return ""
-				})
 				t.Cleanup(gate.releaseAll)
-				return testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
+				rh := testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
+				rh.programs = gatedPrograms{gate, filepath.Join(t.TempDir(), "missing-orca-meta.json")}
+				return rh
 			},
-			start:         func(rh *RuntimeHost) { rh.setCindyBridge(true) },
-			stop:          func(rh *RuntimeHost) { rh.stopCindyBridge("test stop") },
-			cancelCleared: func(rh *RuntimeHost) bool { return bridgeCancelClear(&rh.cindy().mu, &rh.cindy().cancel) },
+			start: func(rh *Host) { rh.setCindyBridge(true) },
+			stop:  func(rh *Host) { rh.stopCindyBridge("test stop") },
+			cancelCleared: func(rh *Host) bool {
+				return bridgeCancelClear(&bridgeState[cindyBridgeState](rh, proto.EngineCindy).mu, &bridgeState[cindyBridgeState](rh, proto.EngineCindy).cancel)
+			},
 		},
 		{
 			name: "t3code",
-			setup: func(t *testing.T, gate *bridgeGate) *RuntimeHost {
+			setup: func(t *testing.T, gate *bridgeGate) *Host {
 				home := t.TempDir()
 				t.Setenv("T3CODE_HOME", home)
 				userDir := filepath.Join(home, "userdata")
@@ -180,11 +181,15 @@ func TestBridgeLifecycleConcurrentStopAndToggle(t *testing.T) {
 					return nil, errors.New("test stop")
 				})
 				t.Cleanup(gate.releaseAll)
-				return testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
+				rh := testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
+				rh.programs = gatedPrograms{gate, filepath.Join(t.TempDir(), "missing-orca-meta.json")}
+				return rh
 			},
-			start:         func(rh *RuntimeHost) { rh.setT3CodeBridge(true) },
-			stop:          func(rh *RuntimeHost) { rh.stopT3CodeBridge("test stop") },
-			cancelCleared: func(rh *RuntimeHost) bool { return bridgeCancelClear(&rh.t3code().mu, &rh.t3code().cancel) },
+			start: func(rh *Host) { rh.setT3CodeBridge(true) },
+			stop:  func(rh *Host) { rh.stopT3CodeBridge("test stop") },
+			cancelCleared: func(rh *Host) bool {
+				return bridgeCancelClear(&bridgeState[t3codeBridgeState](rh, proto.EngineT3Code).mu, &bridgeState[t3codeBridgeState](rh, proto.EngineT3Code).cancel)
+			},
 		},
 	}
 
@@ -195,7 +200,7 @@ func TestBridgeLifecycleConcurrentStopAndToggle(t *testing.T) {
 			t.Cleanup(func() {
 				gate.releaseAll()
 				tc.stop(rh)
-				rh.waitDone()
+				rh.WaitDone()
 			})
 
 			tc.start(rh)
@@ -248,7 +253,7 @@ func TestBridgeLifecycleConcurrentStopAndToggle(t *testing.T) {
 			t.Cleanup(func() {
 				gate.releaseAll()
 				tc.stop(rh)
-				rh.waitDone()
+				rh.WaitDone()
 			})
 
 			tc.start(rh)
@@ -300,4 +305,24 @@ func TestBridgeLifecycleConcurrentStopAndToggle(t *testing.T) {
 			}
 		})
 	}
+}
+
+type gatedPrograms struct {
+	gate    *bridgeGate
+	missing string
+}
+
+func (g gatedPrograms) Paseo(context.Context, PaseoLaunch) (*exec.Cmd, error) {
+	g.gate.hold()
+	return nil, errors.New("test stop")
+}
+func (g gatedPrograms) Orca() (*orcahost.Runtime, string, time.Duration, time.Duration) {
+	g.gate.hold()
+	return &orcart.Client{MetaPath: g.missing}, "", time.Second, time.Second
+}
+func (g gatedPrograms) CindyBin() string { g.gate.hold(); return "" }
+func swap[T any](t testing.TB, target *T, value T) {
+	old := *target
+	*target = value
+	t.Cleanup(func() { *target = old })
 }

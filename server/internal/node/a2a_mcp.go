@@ -2,8 +2,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -12,24 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// A local runtime can give its provider process a narrowly scoped MCP ticket.
-// Providers discover tools during startup. Calls require a session owned by
-// the runtime that issued the ticket.
-func (rh *RuntimeHost) a2aMCPToken(h *runtimeowner.Conn, params json.RawMessage) (any, error) {
-	n := rh.current()
-	return agentbrowsermcp.MintA2AToken(params, h.ID(), h.IsDaemon(), n != nil, func(id string) error { return n.allowRuntimeToken(h, id) })
-}
-
-// agentBrowserMCPToken mints the separate, default-off read-only browser ticket scope.
-func (rh *RuntimeHost) agentBrowserMCPToken(h *runtimeowner.Conn, params json.RawMessage) (any, error) {
-	n := rh.current()
-	if n == nil {
-		return nil, errors.New("agent browser MCP is temporarily unavailable")
-	}
-	_, _, dir := n.runtimePaths()
-	return agentbrowsermcp.GateFor(dir).MintBrowserTicket(h.ID(), h.IsDaemon(), params, func(id string) error { return n.allowRuntimeToken(h, id) })
-}
 
 func (n *Node) scopedA2AMCP(ctx context.Context, req sockRequest) any {
 	list := req.Kind == "mcp.tools"
@@ -102,7 +82,9 @@ func (n *Node) scopedAgentBrowserMCP(ctx context.Context, req sockRequest) any {
 		n.awaitStateLoaded, n.peer, in)
 }
 
-func (n *Node) allowRuntimeToken(h *runtimeowner.Conn, id string) error {
+func (port runtimeProofs) AuthorizeToken(h *runtimeowner.Conn, id string) error {
+	n := port.n
+
 	loading := n.state != nil && !n.RecordsLoaded()
 	return agentbrowsermcp.AllowRuntimeToken(loading,
 		func() bool { guest, _, _, _, _ := n.guests(nil).Resolve(id, ""); return guest },

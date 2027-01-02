@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -125,7 +126,7 @@ func TestStandbyOnTheSocket(t *testing.T) {
 	}
 	defer tr.Close()
 	sb := newStandby(hooks.OpenSpool(hooks.SpoolPath()), t.Logf)
-	rh := NewRuntimeHost("test", config.DataDir, config.RuntimePath)
+	rh := runtimehost.New("test", config.RuntimePath, RuntimeConfig(config.DataDir))
 	_, stop := tr.sockets.startLocal(ctx, config, rh, sb, t.Logf)
 	defer stop()
 	if _, err := nodeclient.Dial(ctx, sockRequest{Kind: "launcher.env"}); !errors.Is(err, nodeclient.ErrNoNode) {

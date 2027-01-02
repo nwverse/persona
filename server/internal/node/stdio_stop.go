@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/hubwatch"
+	"github.com/nwverse/persona/server/internal/node/runtimehost/hubwatch"
 )
 
 // A variable so the standalone node test can doctor.Shorten it.

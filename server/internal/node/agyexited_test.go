@@ -20,7 +20,7 @@ import (
 
 // Pure companion-row offline / view-only projection matrix tests live in
 // server/internal/node/agentexec/agy/exited_test.go. Keep the runtimeRegistry,
-// RuntimeHost, and listed() Node integration tests and shared helpers here.
+// runtimehost.Host, and listed() Node integration tests and shared helpers here.
 
 // Only the companion's own rows, on its connection now: a row it no longer lists as agy_native keeps its status, though
 // its lock is read (a terminal may hold it, #22517); one another runtime lists, a daemon's and a pane's are left alone
@@ -216,7 +216,7 @@ func TestAgyExitedBackgroundLiveness(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			newNodeTestRuntime(n, "").event(h, "runtime.sessions", push)
+			newNodeTestRuntime(n, "").Event(h, "runtime.sessions", push)
 			if c.inFlight {
 				finish := n.runtimes.AgyWorkBegin(h, "session.send", sid)
 				defer finish(nil, false)

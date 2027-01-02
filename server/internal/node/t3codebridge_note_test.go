@@ -3,8 +3,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -12,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -46,7 +45,7 @@ func TestT3CodeNoteGoesFromTheLineOfAPersonaSend(t *testing.T) {
 	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EngineT3Code}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { n.runtimeHost.setT3CodeBridge(false) })
+	t.Cleanup(func() { n.runtimeHost.EnableBridge(proto.EngineT3Code, false) })
 	waitFor(t, "thr-1 listed with its transcript", func() bool { return listed(t, n)["t3code-thr-1"].LastText == answer })
 
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": "t3code-thr-1", "text": owner, "client_msg_id": "m-owner"}); err != nil {

@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
@@ -582,9 +583,8 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		}
 
 		// P0-1: runtimehost mcp.tools and mcp.call fail closed on guest @child and corrupted .persona/guest.
-		rh := &RuntimeHost{reg: n.runtimes}
-		rh.hub.Bind(n)
-		resTools, err := rh.request(context.Background(), h, "mcp.tools", mustHistoryJSON(t, map[string]any{
+		rh := n.runtimeHost
+		resTools, err := rh.Request(context.Background(), h, "mcp.tools", mustHistoryJSON(t, map[string]any{
 			"session_id": subID,
 			"assistant":  true,
 		}))
@@ -595,7 +595,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		if strings.Contains(string(rawTools), "memory_") || strings.Contains(string(rawTools), "lark_") {
 			t.Fatalf("runtimehost mcp.tools(guest@sub1) leaked owner tools: %s", string(rawTools))
 		}
-		resCall, err := rh.request(context.Background(), h, "mcp.call", mustHistoryJSON(t, map[string]any{
+		resCall, err := rh.Request(context.Background(), h, "mcp.call", mustHistoryJSON(t, map[string]any{
 			"session_id": subID,
 			"assistant":  true,
 			"name":       "owner_only_tool",
@@ -619,7 +619,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		if isG, _, _, _, _ := n.guests(nil).Resolve(corruptExtID, ""); !isG {
 			t.Fatal("guestSessionInfo did not detect nested .persona/guest/nested directory")
 		}
-		corruptTools, err := rh.request(context.Background(), h, "mcp.tools", mustHistoryJSON(t, map[string]any{
+		corruptTools, err := rh.Request(context.Background(), h, "mcp.tools", mustHistoryJSON(t, map[string]any{
 			"session_id": corruptExtID,
 			"assistant":  true,
 		}))
@@ -709,16 +709,15 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		// P2-3: runtimeAsk dismisses IxPlan before n.ask for guest & @child; runtimeAlwaysKeys clears AlwaysLabel even when keep_always == false;
 		// valid guest assistantCompactRuntime sends mode=default.
 		for _, planSID := range []string{sid, subID} {
-			resAny, err := n.runtimeAsk(context.Background(), h, mustHistoryJSON(t, map[string]any{
+			res, err := (runtimeCalls{n}).Ask(context.Background(), h, mustHistoryJSON(t, map[string]any{
 				"interaction": proto.Interaction{
 					Kind:      proto.IxPlan,
 					SessionID: planSID,
 					Cwd:       cwd,
 				},
 			}))
-			res, _ := resAny.(proto.Resolution)
 			if err != nil || !res.Dismiss {
-				t.Fatalf("runtimeAsk(IxPlan, %q) = (%+v, %v), want Dismiss=true", planSID, resAny, err)
+				t.Fatalf("runtimeAsk(IxPlan, %q) = (%+v, %v), want Dismiss=true", planSID, res, err)
 			}
 		}
 		noKeep := h.Facts().Hello()
@@ -888,9 +887,8 @@ func TestGuestRuntimeGuardsRound5Regressions(t *testing.T) {
 	}
 
 	// P1-4: a2aMCPToken refuses guest; memory tools/dir refuse corrupted guest; assistantCompactRuntime closes worker on escalated mode.
-	rh := &RuntimeHost{}
-	rh.hub.Bind(n)
-	if _, err := rh.a2aMCPToken(h, mustHistoryJSON(t, map[string]any{"session_id": corruptGuestID})); err == nil {
+	rh := n.runtimeHost
+	if _, err := rh.Request(t.Context(), h, "runtime.a2a_mcp", mustHistoryJSON(t, map[string]any{"session_id": corruptGuestID})); err == nil {
 		t.Fatal("a2aMCPToken minted A2A token for guest session")
 	}
 	if _, ok := nodeassistant.SessionAllowsMemoryTools(memoryToolsDeps{n}, corruptGuestID); ok {
@@ -1118,13 +1116,12 @@ func TestGuestRuntimeGuardsRound7Regressions(t *testing.T) {
 	if _, err := n.admitAssistant(shortCtx, assistantMessage{id: loadingGuestID, text: "hi"}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("admitAssistant during state.isLoading() = %v, want DeadlineExceeded", err)
 	}
-	rh := &RuntimeHost{}
-	rh.hub.Bind(n)
-	if _, err := rh.a2aMCPToken(linkRuntime(t, newRuntimeDir(), nil, 0, runtimewire.Hello{Runtime: agyRuntimeID}), json.RawMessage(`{"session_id":"`+loadingGuestID+`"}`)); err == nil {
+	rh := n.runtimeHost
+	if _, err := rh.Request(t.Context(), linkRuntime(t, newRuntimeDir(), nil, 0, runtimewire.Hello{Runtime: agyRuntimeID}), "runtime.a2a_mcp", json.RawMessage(`{"session_id":"`+loadingGuestID+`"}`)); err == nil {
 		t.Fatalf("a2aMCPToken during state.isLoading() = nil, want error")
 	}
 	// P2-3: a2aMCPToken with nil rh.node fails closed.
-	if _, err := (&RuntimeHost{}).a2aMCPToken(linkRuntime(t, newRuntimeDir(), nil, 0, runtimewire.Hello{Runtime: agyRuntimeID}), json.RawMessage(`{"session_id":"`+loadingGuestID+`"}`)); err == nil {
+	if _, err := (&runtimehost.Host{}).Request(t.Context(), linkRuntime(t, newRuntimeDir(), nil, 0, runtimewire.Hello{Runtime: agyRuntimeID}), "runtime.a2a_mcp", json.RawMessage(`{"session_id":"`+loadingGuestID+`"}`)); err == nil {
 		t.Fatalf("a2aMCPToken with nil node = nil, want error")
 	}
 	// saveStoppedClaudeMode blocks while state is loading and re-checks guestSessionInfo AFTER state.loaded(ctx).
@@ -1410,9 +1407,8 @@ func TestGuestRuntimeGuardsRound9Regressions(t *testing.T) {
 	if err := missedNode.awaitStateLoaded(context.Background()); err == nil {
 		t.Fatal("awaitStateLoaded() returned nil when stateMissed is closed and stateReady is open")
 	}
-	rh := &RuntimeHost{reg: missedNode.runtimes}
-	rh.hub.Bind(missedNode)
-	if _, err := rh.a2aMCPToken(linkRuntime(t, newRuntimeDir(), nil, 0, runtimewire.Hello{Runtime: "rt-1", Agent: agyAgent}), json.RawMessage(`{"session_id":"agy-r9-missed"}`)); err == nil {
+	rh := missedNode.runtimeHost
+	if _, err := rh.Request(t.Context(), linkRuntime(t, newRuntimeDir(), nil, 0, runtimewire.Hello{Runtime: "rt-1", Agent: agyAgent}), "runtime.a2a_mcp", json.RawMessage(`{"session_id":"agy-r9-missed"}`)); err == nil {
 		t.Fatal("a2aMCPToken() succeeded while recordsLoaded() is false (stateMissed)")
 	}
 	if _, err := missedNode.handle(context.Background(), "session.queue.send_now", json.RawMessage(`{"session_id":"agy-r9-missed"}`)); err == nil || !strings.Contains(err.Error(), "session state unavailable") {
@@ -1483,13 +1479,12 @@ func TestGuestRuntimeGuardsRound10Regressions(t *testing.T) {
 	})
 	const tok = "tok-r10-tombstone"
 	n.runtimes.BeginGuestStart(h, tok, sessionassistant.GuestMeeting, []string{"meeting_say"}, agyAgent, filepath.Join(home, ".persona", "guest"), "", staleTombstoneID)
-	rh := &RuntimeHost{reg: n.runtimes}
-	rh.hub.Bind(n)
+	rh := n.runtimeHost
 	params, _ := json.Marshal(map[string]any{
 		"session_id": staleTombstoneID, "guest_token": tok,
 		"kind": sessionassistant.GuestMeeting, "tools": []string{"meeting_say"}, "worker_pid": os.Getpid(),
 	})
-	if _, err := rh.attestSessionGuest(h, params); err == nil {
+	if _, err := rh.Request(t.Context(), h, "session.attest_guest", params); err == nil {
 		t.Fatal("attestSessionGuest(!requireFresh) unexpectedly accepted an empty-allowlist tombstone")
 	}
 
@@ -1543,12 +1538,11 @@ func TestGuestRuntimeGuardsRound10Regressions(t *testing.T) {
 	missedNode, _ := runtimeNode(t)
 	missedNode.stateReady, missedNode.stateMissed = make(chan struct{}), make(chan struct{})
 	close(missedNode.stateMissed)
-	missedRH := &RuntimeHost{reg: missedNode.runtimes}
-	missedRH.hub.Bind(missedNode)
-	if _, err := missedRH.attestSessionOrigin(h, json.RawMessage(`{"session_id":"agy-r10-o","origin":"inbox","origin_token":"tok","worker_pid":1}`)); err == nil || !strings.Contains(err.Error(), "session state is temporarily unavailable") {
+	missedRH := missedNode.runtimeHost
+	if _, err := missedRH.Request(t.Context(), h, "session.attest_origin", json.RawMessage(`{"session_id":"agy-r10-o","origin":"inbox","origin_token":"tok","worker_pid":1}`)); err == nil || !strings.Contains(err.Error(), "session state is temporarily unavailable") {
 		t.Fatalf("attestSessionOrigin while !recordsLoaded() = %v, want state_loading error", err)
 	}
-	if _, err := missedRH.attestSessionGuest(h, json.RawMessage(`{"session_id":"agy-r10-g","kind":"meeting","tools":["meeting_say"],"guest_token":"tok","worker_pid":1}`)); err == nil || !strings.Contains(err.Error(), "session state is temporarily unavailable") {
+	if _, err := missedRH.Request(t.Context(), h, "session.attest_guest", json.RawMessage(`{"session_id":"agy-r10-g","kind":"meeting","tools":["meeting_say"],"guest_token":"tok","worker_pid":1}`)); err == nil || !strings.Contains(err.Error(), "session state is temporarily unavailable") {
 		t.Fatalf("attestSessionGuest while !recordsLoaded() = %v, want state_loading error", err)
 	}
 
@@ -2083,18 +2077,17 @@ func TestGuestRuntimeGuardsRound13Regressions(t *testing.T) {
 	// P1-3: Aborted re-attestation on an EXISTING live guest session (!requireFresh) must NOT revoke/tombstone state.
 	t.Run("P1-3 aborted re-attestation preserves existing live guest session", func(t *testing.T) {
 		n, _ := runtimeNode(t)
+		rh := n.runtimeHost
 		n.runtimeHost = nil
 		const guestID = "agy-r13-p1-3-existing"
 		guestCwd := filepath.Join(n.home, ".persona", "guest")
 		recordtest.Put(n.state, guestID, recordtest.Row{Launcher: agyAgent, RuntimeAssistant: true, Guest: []string{"meeting_say"}, GuestKind: sessionassistant.GuestMeeting, GuestRoomID: "room-keep-alive", Cwd: guestCwd})
 		h := linkAgy(t, n.runtimes, os.Getppid(), "", "builtin env guest")
-		rh := &RuntimeHost{reg: n.runtimes}
-		rh.hub.Bind(n)
 
 		const tok = "tok-r13-existing"
 		rec := n.runtimes.BeginGuestStart(h, tok, sessionassistant.GuestMeeting, []string{"meeting_say"}, agyAgent, guestCwd, "room-keep-alive", guestID)
 		// Abort record mid-attestation inside n.state.persist so attestSessionGuest reaches recordGuestAttested
-		// after passing bindAttestedAssistantWorkerChecked, directly exercising runtimehost.go's !requireFresh guard.
+		// after passing bindAttestedAssistantWorkerChecked, directly exercising the guest attestation !requireFresh guard.
 		persistFired := false
 		recordtest.OnSave(n.state, func(id string, v recordtest.Row) {
 			// The registry and connection locks are released before the synchronous save callback, else this never returns.
@@ -2112,7 +2105,7 @@ func TestGuestRuntimeGuardsRound13Regressions(t *testing.T) {
 			"tools":       []string{"meeting_say"},
 			"worker_pid":  os.Getpid(),
 		})
-		_, rpcErr := rh.attestSessionGuest(h, raw)
+		_, rpcErr := rh.Request(t.Context(), h, "session.attest_guest", raw)
 		if rpcErr == nil {
 			t.Fatal("attestSessionGuest succeeded on aborted token, want error")
 		}
@@ -2327,7 +2320,7 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 
 		// Non-owning runtime hOther calling mcp.call with assistant=false and assistant=true must be denied.
 		for _, asst := range []bool{false, true} {
-			resCall, err := rh.request(context.Background(), hOther, "mcp.call", mustHistoryJSON(t, map[string]any{
+			resCall, err := rh.Request(context.Background(), hOther, "mcp.call", mustHistoryJSON(t, map[string]any{
 				"session_id": guestID,
 				"assistant":  asst,
 				"name":       "meeting_say",
@@ -2342,14 +2335,14 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 		}
 
 		// Owning built-in guest-capable runtime hBuiltin succeeds on mcp.tools and mcp.call.
-		okTools, err := rh.request(context.Background(), hBuiltin, "mcp.tools", mustHistoryJSON(t, map[string]any{
+		okTools, err := rh.Request(context.Background(), hBuiltin, "mcp.tools", mustHistoryJSON(t, map[string]any{
 			"session_id": guestID,
 			"assistant":  true,
 		}))
 		if err != nil || !strings.Contains(string(mustHistoryJSON(t, okTools)), `"meeting_say"`) {
 			t.Fatalf("owning hBuiltin mcp.tools = (%s, %v), want meeting_say", string(mustHistoryJSON(t, okTools)), err)
 		}
-		okCall, err := rh.request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{
+		okCall, err := rh.Request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{
 			"session_id": guestID,
 			"assistant":  true,
 			"name":       "meeting_say",
@@ -2363,7 +2356,7 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 		// yet mcp.tools must return empty and mcp.call must deny without reaching hub.
 		n.runtimes.Remove(hBuiltin)
 		hExt := linkAgy(t, n.runtimes, 0, "", "env guest")
-		extTools, err := rh.request(context.Background(), hExt, "mcp.tools", mustHistoryJSON(t, map[string]any{
+		extTools, err := rh.Request(context.Background(), hExt, "mcp.tools", mustHistoryJSON(t, map[string]any{
 			"session_id": guestID,
 			"assistant":  true,
 		}))
@@ -2371,7 +2364,7 @@ func TestGuestRuntimeGuardsRound15Regressions(t *testing.T) {
 			t.Fatalf("external agy hExt mcp.tools leaked guest tools: (%s, %v)", string(mustHistoryJSON(t, extTools)), err)
 		}
 		for _, asst := range []bool{false, true} {
-			extCall, err := rh.request(context.Background(), hExt, "mcp.call", mustHistoryJSON(t, map[string]any{
+			extCall, err := rh.Request(context.Background(), hExt, "mcp.call", mustHistoryJSON(t, map[string]any{
 				"session_id": guestID,
 				"assistant":  asst,
 				"name":       "meeting_say",
@@ -2601,7 +2594,7 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		stageAgy(t, rh, "inst-r16-p13", 0, "")
 
 		// runtime.sock mcp.call naming revoked roomUUID must be denied without hitting Hub.
-		resRT, err := rh.request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{
+		resRT, err := rh.Request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{
 			"session_id": roomUUID,
 			"assistant":  false,
 			"name":       "meeting_lines",
@@ -2630,7 +2623,7 @@ func TestGuestRuntimeGuardsRound16Regressions(t *testing.T) {
 		}
 
 		// Unowned non-guest session_id on runtime.sock mcp.call must strip session_id before calling Hub.
-		resUnowned, err := rh.request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{
+		resUnowned, err := rh.Request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{
 			"session_id": "some-unowned-hub-id",
 			"assistant":  false,
 			"name":       "kb_search",
@@ -2788,13 +2781,13 @@ func TestGuestRuntimeGuardsRound17Regressions(t *testing.T) {
 		if n.assistantCallers().RuntimeMayName(hBuiltin, claudeGuestUUID) {
 			t.Fatalf("runtimeMayName allowed runtime to claim non-runtime Claude guest UUID %q", claudeGuestUUID)
 		}
-		resCall, err := rh.request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{
+		resCall, err := rh.Request(context.Background(), hBuiltin, "mcp.call", mustHistoryJSON(t, map[string]any{
 			"session_id": claudeGuestUUID, "assistant": true, "name": "meeting_say", "args": map[string]any{},
 		}))
 		if err != nil || !strings.Contains(string(mustHistoryJSON(t, resCall)), `"is_error":true`) {
 			t.Fatalf("runtime.sock mcp.call(Claude guest UUID) = (%s, %v), want denied", string(mustHistoryJSON(t, resCall)), err)
 		}
-		resTools, err := rh.request(context.Background(), hBuiltin, "mcp.tools", mustHistoryJSON(t, map[string]any{
+		resTools, err := rh.Request(context.Background(), hBuiltin, "mcp.tools", mustHistoryJSON(t, map[string]any{
 			"session_id": claudeGuestUUID, "assistant": true,
 		}))
 		if err != nil || strings.Contains(string(mustHistoryJSON(t, resTools)), `"meeting_say"`) {

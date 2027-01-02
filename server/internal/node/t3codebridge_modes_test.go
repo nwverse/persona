@@ -22,7 +22,7 @@ func TestT3CodeWaitingSessionShowsWhatItWillStartWith(t *testing.T) {
 	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EngineT3Code}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { n.runtimeHost.setT3CodeBridge(false) })
+	t.Cleanup(func() { n.runtimeHost.EnableBridge(proto.EngineT3Code, false) })
 	waitFor(t, "T3 Code threads listed", func() bool { return listed(t, n)["t3code-thr-1"].SessionID != "" })
 
 	start := func(params map[string]any) proto.Session {
@@ -90,7 +90,7 @@ func TestT3CodeWaitingSessionShowsTheDefaultsEffort(t *testing.T) {
 	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EngineT3Code}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { n.runtimeHost.setT3CodeBridge(false) })
+	t.Cleanup(func() { n.runtimeHost.EnableBridge(proto.EngineT3Code, false) })
 	waitFor(t, "T3 Code threads listed", func() bool { return listed(t, n)["t3code-thr-1"].SessionID != "" })
 
 	raw, err := nodeCall(t, n, "session.start", map[string]any{"cwd": "/code/demo/src", "launcher": "claude"})

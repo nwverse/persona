@@ -11,7 +11,7 @@ Some Agent runtimes cannot do that. They are resident services (daemons) with th
 
 These services are connected the other way around: **the daemon opens a WebSocket endpoint, and the node connects to it according to its config**. Once connected, they speak the same runtime protocol as before (`docs/protocol/protocol.md` ("Runtime ↔ node")); the data model is unchanged, there is just one more way to connect. The hub and App need no changes, and Persona contains no code for any specific daemon: integrators implement this spec on their side.
 
-Supported since 2026-11-02 (issue #325). The node-side code is in `server/internal/node/daemons.go`; JS daemons use the SDK's listen mode (`integrations/runtime-sdk`, see the "SDK" section below).
+Supported since 2026-11-02 (issue #325). The node-side code is in `server/internal/node/runtimehost/daemons.go`; JS daemons use the SDK's listen mode (`integrations/runtime-sdk`, see the "SDK" section below).
 
 ```
  App ── hub ── node ──┬── ~/.persona/runtime.sock ◄── runtimes on this machine, same user (DSH plugin, pi extension…)

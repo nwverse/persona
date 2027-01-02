@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,14 +23,14 @@ func ompPaneAgent(pane, cwd, file string) map[string]any {
 }
 
 // ompExtension is the Persona omp extension in an omp process: a runtime listing what it runs.
-func ompExtension(t *testing.T, rh *RuntimeHost, runtime string, rows ...map[string]any) *fakeRuntime {
+func ompExtension(t *testing.T, rh *runtimehost.Host, runtime string, rows ...map[string]any) *fakeRuntime {
 	t.Helper()
-	rt := dialRuntimeAt(t, rh.path, map[string]any{"runtime": runtime, "agent": "omp", "name": "omp",
+	rt := dialRuntimeAt(t, rh.Path(), map[string]any{"runtime": runtime, "agent": "omp", "name": "omp",
 		"caps": map[string]any{"send": true, "interrupt": true, "rename": true}})
 	_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": rows})
 	waitFor(t, "the omp extension's list", func() bool {
 		for _, r := range rows {
-			if rh.reg.OwnerOf(r["session_id"].(string)) == nil {
+			if rh.Directory().OwnerOf(r["session_id"].(string)) == nil {
 				return false
 			}
 		}

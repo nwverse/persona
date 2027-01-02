@@ -1,21 +1,4 @@
-package node
-
-// Daemons (docs/integrations/daemons.md): agent runtimes that are long-running services of their own — another system user, a
-// container, another machine — and so cannot reach runtime.sock. The node dials them instead: each one in
-// ~/.persona/daemons.json (beside runtime.sock) is a WebSocket endpoint with a bearer token, and once connected it speaks
-// the runtime protocol unchanged (docs/protocol/protocol.md "Runtime ↔ node"), one JSON object per text message. Nothing here
-// knows any particular daemon: an integration implements the spec on its side (the runtime SDK's listen mode does it
-// for JS).
-//
-// A daemon is trusted less than a runtime on the socket (the same user, by the socket's mode). Between it and the
-// runtime host sits a link that keeps it to its own corner:
-//   - its runtime id, name and launcher are the config's, not what it says (two daemons cannot collide, and the
-//     config's ids are reserved against runtimes on the socket: runtimeRegistry.admit);
-//   - its session ids reach the hub as "<id>.<its id>" and its interaction ids are replaced, so its sessions never
-//     collide with this machine's or another runtime's — and a call about a session without its prefix (the node
-//     asking every runtime who has an unknown session) is answered by the link, never shown to the daemon;
-//   - only approved runtime capabilities and opt-in A2A tools for their own sessions, with no
-//     pane_id / resume_argv / transcript (a pane to claim, a command to run in the terminal engine, a transcript to read).
+package runtimehost
 
 import (
 	"bytes"
@@ -49,6 +32,23 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// Daemons (docs/integrations/daemons.md): agent runtimes that are long-running services of their own — another system user, a
+// container, another machine — and so cannot reach runtime.sock. The node dials them instead: each one in
+// ~/.persona/daemons.json (beside runtime.sock) is a WebSocket endpoint with a bearer token, and once connected it speaks
+// the runtime protocol unchanged (docs/protocol/protocol.md "Runtime ↔ node"), one JSON object per text message. Nothing here
+// knows any particular daemon: an integration implements the spec on its side (the runtime SDK's listen mode does it
+// for JS).
+//
+// A daemon is trusted less than a runtime on the socket (the same user, by the socket's mode). Between it and the
+// runtime host sits a link that keeps it to its own corner:
+//   - its runtime id, name and launcher are the config's, not what it says (two daemons cannot collide, and the
+//     config's ids are reserved against runtimes on the socket: runtimeRegistry.admit);
+//   - its session ids reach the hub as "<id>.<its id>" and its interaction ids are replaced, so its sessions never
+//     collide with this machine's or another runtime's — and a call about a session without its prefix (the node
+//     asking every runtime who has an unknown session) is answered by the link, never shown to the daemon;
+//   - only approved runtime capabilities and opt-in A2A tools for their own sessions, with no
+//     pane_id / resume_argv / transcript (a pane to claim, a command to run in the terminal engine, a transcript to read).
+
 // DaemonSubprotocol is the WebSocket subprotocol a daemon's endpoint must answer with.
 const DaemonSubprotocol = "persona-runtime.v1"
 
@@ -75,7 +75,7 @@ type daemonTimings struct {
 var defaultDaemonTimings = daemonTimings{reload: 10 * time.Second, backoffMin: time.Second, backoffMax: time.Minute,
 	ping: 30 * time.Second, pingWait: 15 * time.Second}
 
-func (rh *RuntimeHost) daemonTimings() daemonTimings {
+func (rh *Host) daemonTimings() daemonTimings {
 	if rh.dtimes.reload == 0 {
 		return defaultDaemonTimings
 	}
@@ -217,12 +217,12 @@ type daemonRun struct {
 }
 
 // daemonsPath is the config beside the runtime socket: ~/.persona/daemons.json for the node's own socket.
-func (rh *RuntimeHost) daemonsPath() string {
+func (rh *Host) daemonsPath() string {
 	return filepath.Join(rh.dataDir, "daemons.json")
 }
 
-// reservedID: id belongs to a daemon in the config (a runtime on the socket may not use it).
-func (rh *RuntimeHost) reservedID(id string) bool {
+// Reserved: id belongs to a daemon in the config (a runtime on the socket may not use it).
+func (rh *Host) Reserved(id string) bool {
 	rh.dmu.Lock()
 	defer rh.dmu.Unlock()
 	_, ok := rh.daemons[id]
@@ -230,7 +230,7 @@ func (rh *RuntimeHost) reservedID(id string) bool {
 }
 
 // startDaemons dials the configured daemons until ctx ends, reading the config again every so often (daemonTimings).
-func (rh *RuntimeHost) startDaemons(ctx context.Context) {
+func (rh *Host) startDaemons(ctx context.Context) {
 	rh.syncDaemons(ctx)
 	rh.bgWG.Add(1)
 	go func() {
@@ -249,7 +249,7 @@ func (rh *RuntimeHost) startDaemons(ctx context.Context) {
 }
 
 // syncDaemons applies the config if it changed: daemons that went away or changed are disconnected, new ones dialed.
-func (rh *RuntimeHost) syncDaemons(ctx context.Context) {
+func (rh *Host) syncDaemons(ctx context.Context) {
 	path := rh.daemonsPath()
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
@@ -331,7 +331,7 @@ func (rh *RuntimeHost) syncDaemons(ctx context.Context) {
 }
 
 // runDaemon dials one daemon until ctx ends, backing off while it is not there.
-func (rh *RuntimeHost) runDaemon(ctx context.Context, r *daemonRun) {
+func (rh *Host) runDaemon(ctx context.Context, r *daemonRun) {
 	defer close(r.done)
 	c := r.cfg
 	tm := rh.daemonTimings()
@@ -372,7 +372,7 @@ var daemonHTTP = func() *http.Client {
 
 // dialDaemon connects to one daemon and serves it as a runtime until the connection ends. connected: the handshake
 // went through (the error is then why it ended).
-func (rh *RuntimeHost) dialDaemon(ctx context.Context, c daemonConfig) (connected bool, err error) {
+func (rh *Host) dialDaemon(ctx context.Context, c daemonConfig) (connected bool, err error) {
 	token, err := c.token()
 	if err != nil {
 		return false, err
@@ -394,13 +394,13 @@ func (rh *RuntimeHost) dialDaemon(ctx context.Context, c daemonConfig) (connecte
 		ws.Close(websocket.StatusPolicyViolation, "expected subprotocol "+DaemonSubprotocol)
 		return false, fmt.Errorf("the endpoint did not answer with subprotocol %s", DaemonSubprotocol)
 	}
-	ws.SetReadLimit(daemonMaxMessage)
+
 	runtimeextras.LogDaemon(rh.logger.Printf, "connected", c.ID, c.endpoint(), nil)
 
 	lctx, lcancel := context.WithCancel(ctx)
 	defer lcancel()
 	nodeEnd, linkEnd := net.Pipe()
-	stream := &wsStream{c: ws, ctx: lctx}
+	stream := DaemonStream(lctx, ws)
 	l := &daemonLink{cfg: c, dp: rpc.New("n", stream), rp: rpc.New("d", linkEnd)}
 	l.rp.AcceptTrace = true
 	runtimeextras.ApplyRuntimeLimits(l.dp, "daemon:"+c.ID, rh.logger.Printf)
@@ -443,6 +443,12 @@ func (rh *RuntimeHost) dialDaemon(ctx context.Context, c daemonConfig) (connecte
 	l.dp.Close(io.EOF)
 	l.rp.Close(io.EOF)
 	return true, why
+}
+
+// DaemonStream applies daemon frame limits and adapts one message per RPC line.
+func DaemonStream(ctx context.Context, c *websocket.Conn) io.ReadWriteCloser {
+	c.SetReadLimit(daemonMaxMessage)
+	return &wsStream{c: c, ctx: ctx}
 }
 
 // wsStream is a WebSocket as the JSON-lines stream internal/rpc reads and writes: every message read is followed by a
@@ -547,7 +553,7 @@ func (l *daemonLink) interactionID(id string) string {
 	return "dx_" + hex.EncodeToString(sum[:])[:16]
 }
 
-func errUnsupportedForDaemons(what string) error {
+func UnsupportedForDaemons(what string) error {
 	return &rpc.Error{Message: "unsupported: daemons get no " + what, Code: "unsupported"}
 }
 
@@ -577,7 +583,7 @@ func (l *daemonLink) fromDaemon(ctx context.Context, method string, params json.
 		if f, ok := res["features"].([]any); ok {
 			kept := []any{}
 			for _, x := range f {
-				if !slices.Contains([]any{"resume_argv", runtimeHandover, "transcript", "launchers", "modes", "resume", "codex_thread", "agy_conversation", "unlisted_transcripts", "workspaces"}, x) {
+				if !slices.Contains([]any{"resume_argv", Handover, "transcript", "launchers", "modes", "resume", "codex_thread", "agy_conversation", "unlisted_transcripts", "workspaces"}, x) {
 					kept = append(kept, x)
 				}
 			}
@@ -617,7 +623,7 @@ func (l *daemonLink) fromDaemon(ctx context.Context, method string, params json.
 		if l.cfg.A2A {
 			return l.a2aTool(ctx, method, params)
 		}
-		return nil, errUnsupportedForDaemons("Persona tools")
+		return nil, UnsupportedForDaemons("Persona tools")
 	}
 	return nil, &rpc.Error{Message: "unsupported: unknown method " + method, Code: "unsupported"}
 }
@@ -633,11 +639,11 @@ func (l *daemonLink) a2aTool(ctx context.Context, method string, params json.Raw
 	}
 	sid, ok := l.outer(p.SessionID)
 	if !ok {
-		return nil, errUnsupportedForDaemons("tools without an owned session")
+		return nil, UnsupportedForDaemons("tools without an owned session")
 	}
 	p.Name = compat.MCPToolIdentity(p.Name)
 	if method == "mcp.call" && !assistantwire.IsA2ATool(p.Name) && p.Name != assistantwire.ExpandEventTool {
-		return nil, errUnsupportedForDaemons("non-A2A tools")
+		return nil, UnsupportedForDaemons("non-A2A tools")
 	}
 	var res json.RawMessage
 	err := l.rp.Call(ctx, method, map[string]any{"name": p.Name, "session_id": sid, "args": p.Args}, &res)
@@ -798,7 +804,7 @@ func (l *daemonLink) toDaemon(ctx context.Context, method string, params json.Ra
 	if err := l.dp.Call(runtimeextras.PropagateRuntimeTrace(cctx), method, p, &out); err != nil {
 		// A send handed over goes to another runtime that answers for the session (Node.handOver): never out of the
 		// daemon's corner. It is refused here instead, with nothing sent.
-		if runtimeextras.RPCCode(err) == runtimeHandover {
+		if runtimeextras.RPCCode(err) == Handover {
 			return nil, sessionexec.Refusal("not_running", fmt.Sprintf("daemon %s did not take the message; nothing was sent", l.cfg.ID), nil)
 		}
 		return nil, err
@@ -859,3 +865,7 @@ func rawJSON(v any) json.RawMessage {
 	b, _ := json.Marshal(v)
 	return b
 }
+
+// Handover is the code of a send a runtime hands over instead of taking (it lists the session from disk, and
+// has asked the program that runs it to start): handOver delivers it to the runtime that takes the session.
+const Handover = "handover"

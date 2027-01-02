@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 )
@@ -14,11 +15,11 @@ import (
 // localServices gives a manager session the local protocols. The listeners
 // and the authority to change them stay with the process that started them.
 type localServices struct {
-	runtime *RuntimeHost
+	runtime *runtimehost.Host
 	hooks   *hookDispatch
 }
 
-func (o *socketOwner) startLocal(ctx context.Context, config LocalConfig, rh *RuntimeHost, offline *standby, logf func(string, ...any)) (*localServices, func()) {
+func (o *socketOwner) startLocal(ctx context.Context, config LocalConfig, rh *runtimehost.Host, offline *standby, logf func(string, ...any)) (*localServices, func()) {
 	o.setLogf(logf)
 	ctx, cancel := context.WithCancel(ctx)
 	wake := make(chan struct{}, 1)
@@ -47,7 +48,7 @@ func (o *socketOwner) startLocal(ctx context.Context, config LocalConfig, rh *Ru
 	}
 	check(config.HookPath, true)
 	check(config.RuntimePath, false)
-	rh.start(ctx, wake)
+	rh.Start(ctx, wake)
 	hooks := &hookDispatch{offline: offline, started: make(chan struct{}), refresh: func(ctx context.Context, n *Node) {
 		readonlyreport.RefreshSocket(ctx, o, config.HookPath, n.hookSource(), n.codexPool, n.logger)
 	}}
@@ -67,10 +68,8 @@ func (o *socketOwner) startLocal(ctx context.Context, config LocalConfig, rh *Ru
 			}
 		}, func(c net.Conn, binding *socketBinding) { hooks.accept(ctx, c, binding) })
 	})
-	workers.Go(func() {
-		o.serve(ctx, config.RuntimePath, logf, rh.startAutoCompanions, func(c net.Conn, _ *socketBinding) {
-			rh.bgWG.Go(func() { rh.serve(ctx, c) })
-		})
+	listenerDone := rh.Listen(func(accept func(net.Conn)) {
+		o.serve(ctx, config.RuntimePath, logf, rh.StartAutoCompanions, func(c net.Conn, _ *socketBinding) { accept(c) })
 	})
 	workers.Go(func() {
 		tick := time.NewTicker(socketCheckEvery)
@@ -96,8 +95,9 @@ func (o *socketOwner) startLocal(ctx context.Context, config LocalConfig, rh *Ru
 	return &localServices{runtime: rh, hooks: hooks}, func() {
 		cancel()
 		workers.Wait()
+		<-listenerDone
 		hooks.offlineCalls.Wait()
-		rh.stop()
+		rh.Stop()
 	}
 }
 

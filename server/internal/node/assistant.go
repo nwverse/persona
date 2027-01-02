@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
@@ -206,7 +207,7 @@ func (n *Node) isManagedRuntimeLauncher(name string) bool {
 // this node supervises the built-in companions; it does not say whether that companion is connected now.
 func (n *Node) pendingAutoCompanionRuntime(id string) (string, bool) {
 	if runtimeowner.IsAgyDesktopSessionID(id) {
-		if n.runtimeHost != nil && n.runtimeHost.companions.DesktopStarting() {
+		if n.runtimeHost != nil && n.runtimeHost.Companions().DesktopStarting() {
 			return agyDesktopRuntimeID, true
 		}
 		return "", false
@@ -225,7 +226,7 @@ func (n *Node) pendingAutoCompanionRuntime(id string) (string, bool) {
 // autoCompanionsOn: this node supervises the built-in companions: a stdio node sets it on itself, a resident node
 // (`personad node --attach`) on the runtime host its connections share.
 func (n *Node) autoCompanionsOn() bool {
-	return n.autoCompanions || (n.runtimeHost != nil && n.runtimeHost.autoCompanions)
+	return n.autoCompanions || (n.runtimeHost != nil && n.runtimeHost.AutoCompanions())
 }
 
 // resumeRuntime is the connected runtime that takes conversation id of record st, nil when none does, and the launcher
@@ -1942,7 +1943,7 @@ func (e assistantClaudeSend) Written(ctx context.Context, p *nodeassistant.Proce
 // node the assistant directory is its own (assistantFallbackDir), and a stored built-in one goes back to it
 // (unlistedAssistantDir): resumed outside the scope, the conversation was never listed.
 func (n *Node) storedCwd(stored string) string {
-	return nodeassistant.StoredCwd(stored, n.home, dirExists, n.unlistedAssistantDir, n.assistantFallbackDir)
+	return nodeassistant.StoredCwd(stored, n.home, light.DirExists, n.unlistedAssistantDir, n.assistantFallbackDir)
 }
 
 // AssistantLine turns one line p printed into live deltas and turn-finished signals: of Claude Code's stream-json, or of

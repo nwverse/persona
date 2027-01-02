@@ -4,6 +4,7 @@ import (
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -71,11 +72,11 @@ func (p *listedPanes) FinishInventory(out []proto.Session, listing claudedesktop
 		return
 	}
 	// Orca's workers as their coordinator's children (orcaworkers.go, #25242).
-	linkOrcaWorkers(out, orcaWorkerSigns{agents: agents, chats: n.orcaChatSessions(), dispatched: func(s *proto.Session) (string, bool) { return n.orcaDispatchedRow(s, agyRuntimeIDs) }})
-	linkHostChildren(out, agents)                                                                                                     // herdr's sub-agent terminals under the pane that started them
-	orca.MarkBots(out, orca.NewChats(orcaBookPath, n.codexPool.Inventory, codexhome.SourceID), n.orcaBotHomes(), n.claudeDirsOwner()) // whose chats they are (#16891)
-	listing.Place(out, n.home, physicalRoot)                                                                                          // and in their projects (#8521)
-	n.joinFolderSpaces(out, agents)                                                                                                   // one folder, one space, whichever app placed a session there (folderspace.go)
+	orcahost.LinkWorkers(out, agents, n.runtimeHost.OrcaChatSessions(), func(s *proto.Session) (string, bool) { return n.orcaDispatchedRow(s, agyRuntimeIDs) })
+	linkHostChildren(out, agents)                                                                                                                 // herdr's sub-agent terminals under the pane that started them
+	orca.MarkBots(out, orca.NewChats(orcaBookPath, n.codexPool.Inventory, codexhome.SourceID), n.runtimeHost.OrcaBotHomes(), n.claudeDirsOwner()) // whose chats they are (#16891)
+	listing.Place(out, n.home, physicalRoot)                                                                                                      // and in their projects (#8521)
+	n.joinFolderSpaces(out, agents)                                                                                                               // one folder, one space, whichever app placed a session there (folderspace.go)
 	if n.peer != nil {
 		n.checkpoints.NoteEnds(checkpointPort{n: n}, n.logf, out)
 	}

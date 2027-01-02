@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,7 +37,7 @@ func TestRuntimeWorkspaceNativePinsReachCatalogAndClear(t *testing.T) {
 
 func TestRuntimeWorkspaceNativePinValidation(t *testing.T) {
 	for _, pin := range []string{"", "invalid", "2026-11-16", "2026-02-30T00:00:00Z", "0001-01-01T00:00:00Z"} {
-		rows := cleanWorkspaces([]runtimeowner.Workspace{runtimeowner.NewWorkspace("sample", "/w/app", "").WithPinnedAt(pin)})
+		rows := runtimehost.CleanWorkspaces([]runtimeowner.Workspace{runtimeowner.NewWorkspace("sample", "/w/app", "").WithPinnedAt(pin)})
 		if len(rows) != 1 || rows[0].PinnedAt() != "" {
 			t.Fatalf("invalid pin %q removed the workspace or survived: %+v", pin, rows)
 		}

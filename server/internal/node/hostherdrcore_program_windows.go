@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -78,7 +79,7 @@ func herdrCoreNativeExecutable(name string) string {
 		return ""
 	}
 	for _, path := range []string{
-		filepath.Join(userHome(), ".local", "bin", name+".exe"),
+		filepath.Join(light.Home(), ".local", "bin", name+".exe"),
 		filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "OpenAI", "Codex", "bin", name+".exe"),
 	} {
 		if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() {

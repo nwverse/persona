@@ -175,12 +175,11 @@ func TestOrcaUpdateInventoryRefusesWhatItCannotCover(t *testing.T) {
 			case "scan-fails":
 				procs.err = errors.New("process table unavailable")
 			case "foreign-orca-runtime":
-				n.runtimeHost = &RuntimeHost{}
-				n.runtimeHost.orca().instance = "bridge-instance"
-				linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: orcaRuntimeID, Instance: "another-instance"})
+				n.runtimeHost = newNodeTestRuntime(n, "")
+				linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: proto.EngineOrca, Instance: "another-instance"})
 			case "orca-known-without-orca-host":
 				n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr}})
-				h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: orcaRuntimeID})
+				h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: proto.EngineOrca})
 				n.runtimes.Claim(h, "chat-session")
 				n.runtimes.Remove(h)
 			}
@@ -199,9 +198,12 @@ func TestOrcaUpdateInventoryRefusesWhatItCannotCover(t *testing.T) {
 func TestOrcaUpdateInventoryCoversTheOrcaBridge(t *testing.T) {
 	n, target, o, _, _ := orcaUpdateFixture(t)
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x"))
-	n.runtimeHost = &RuntimeHost{}
-	n.runtimeHost.orca().instance = "bridge-instance"
-	h := linkRuntime(t, n.runtimes, nil, 0, runtimewire.Hello{Runtime: orcaRuntimeID, Instance: "bridge-instance"})
+	n.runtimeHost = newNodeTestRuntime(n, "")
+	swap(t, &orcaClient, func() *orcart.Client { return &orcart.Client{MetaPath: o.MetaPath} })
+	n.runtimeHost.EnableBridge(proto.EngineOrca, true)
+	t.Cleanup(func() { n.runtimeHost.EnableBridge(proto.EngineOrca, false) })
+	waitFor(t, "Orca bridge", func() bool { return n.runtimeHost.OrcaInstance() != "" && n.runtimes.Runtime(proto.EngineOrca) != nil })
+	h := n.runtimes.Runtime(proto.EngineOrca)
 	n.runtimes.Claim(h, "chat-session")
 	out, err := doctor.CollectUpdateInventory(context.Background(), inventoryOwners{n}, target, emptyUpdateCensus)
 	if err != nil || !out.Complete {
@@ -243,13 +245,13 @@ func TestOrcaUpdateInventoryWithTheRunningBridge(t *testing.T) {
 	h := newOrcaHost(&orcart.Client{MetaPath: o.MetaPath})
 	h.scan = (&fakeProcs{}).scan
 	n.hosts = host.NewRegistry(h)
-	n.runtimeHost.setOrcaBridge(true)
+	n.runtimeHost.EnableBridge(proto.EngineOrca, true)
 	t.Cleanup(func() {
-		n.runtimeHost.setOrcaBridge(false)
+		n.runtimeHost.EnableBridge(proto.EngineOrca, false)
 		orcaClient, orcaBridgePoll = saved, savedPoll
 	})
 	waitFor(t, "the bridge connected", func() bool {
-		instance := n.runtimeHost.orcaBridgeInstance()
+		instance := n.runtimeHost.OrcaInstance()
 		if instance == "" {
 			return false
 		}

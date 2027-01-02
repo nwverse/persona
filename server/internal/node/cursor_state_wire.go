@@ -1,9 +1,7 @@
 package node
 
 import (
-	"context"
 	"strings"
-	"sync"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -11,15 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-type cursorACPBridgeState struct {
-	mu          sync.Mutex
-	cancel      context.CancelFunc
-	done        chan struct{}
-	instance    string
-	defaultMode string
-	active      *cursor.ACPBridge
-}
 
 // cursorRuntime is Cursor CLI behind a connection.
 type cursorRuntime struct{ plainRuntime }

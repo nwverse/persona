@@ -84,7 +84,7 @@ func TestWaitWorkAgentOtherKindRegisterDeadlineBounded(t *testing.T) {
 // The bridge keeps its latest startup reason under its mutex and clears it once a companion is healthy.
 func TestAgyBridgeLastErrorHolder(t *testing.T) {
 	rh := failedAgy(t, "boom")
-	if got := rh.companions.AgyFailure(); got != "boom" {
+	if got := rh.Companions().AgyFailure(); got != "boom" {
 		t.Fatalf("launch failure = %q", got)
 	}
 	client, hello := startAgyHello(t, t.Context(), rh, "healthy")
@@ -92,7 +92,7 @@ func TestAgyBridgeLastErrorHolder(t *testing.T) {
 	if err := <-hello; err != nil {
 		t.Fatal(err)
 	}
-	if got := rh.companions.AgyFailure(); got != "" {
+	if got := rh.Companions().AgyFailure(); got != "" {
 		t.Fatalf("stale failure after connection: %q", got)
 	}
 }

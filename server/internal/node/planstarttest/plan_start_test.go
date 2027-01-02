@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/procinfo"
@@ -1530,7 +1531,7 @@ func TestReadonlyClaudeSecretTicketSessionClearAndFork(t *testing.T) {
 			cancel()
 			t.Fatal(err)
 		}
-		runtimes := node.NewRuntimeHost("0.15.0-test", cfg.DataDir, cfg.RuntimePath)
+		runtimes := runtimehost.New("0.15.0-test", cfg.RuntimePath, node.RuntimeConfig(cfg.DataDir))
 		extra := make(chan net.Conn, 1)
 		attachDone := make(chan error, 1)
 		go func() {
