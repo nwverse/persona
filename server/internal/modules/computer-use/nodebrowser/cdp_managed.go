@@ -31,6 +31,8 @@ import (
 const (
 	managedProfileBase   = "managed-browser"
 	managedProcessMarker = "persona-managed-browser.pid"
+	managedOwnerLockDir  = "persona-managed-browser.owner"
+	managedOwnerRecord   = "owner"
 )
 
 var managedProfileLockEntries = []string{"SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"}
@@ -98,6 +100,7 @@ type managedBrowser struct {
 	profile      browserhost.Profile
 	proxy        *browserhost.Proxy
 	cfg          cdpConfig
+	ownerLock    *managedProfileOwnerLock
 	stopProc     func()
 	proxyClose   func()
 	exited       chan struct{}
@@ -125,6 +128,9 @@ func (b *managedBrowser) stop() {
 	b.stopOnce.Do(func() {
 		if b.stopProc != nil {
 			b.stopProc()
+		}
+		if b.ownerLock != nil {
+			b.ownerLock.release()
 		}
 		if b.proxyClose != nil {
 			b.proxyClose()
@@ -448,14 +454,32 @@ func managedProcessIdentityLive(pid int, id osproc.ProcIdentity) bool {
 	return canonical.StillIs(pid) && osproc.AliveMine(pid)
 }
 
-func writeManagedProcessMarker(profileDir string, pid int) error {
-	start := osproc.Identify(pid).Canonical().Start
-	if start == "" {
-		return fmt.Errorf("managed browser process %d has no verifiable start identity", pid)
+type managedProcessMarkerRecord struct {
+	ownerPID   int
+	ownerID    osproc.ProcIdentity
+	ownerKnown bool
+	browserPID int
+	browserID  osproc.ProcIdentity
+}
+
+// managedProfileOwnerLock serializes managed profile ownership across node processes for the browser's lifetime. The
+// lock directory records the owning node's pid and exact process-start identity, so a later node recovers only after
+// that owner is gone instead of stopping a live node's browser.
+type managedProfileOwnerLock struct {
+	dir  string
+	pid  int
+	id   osproc.ProcIdentity
+	once sync.Once
+}
+
+func writeManagedOwnerRecord(dir string, pid int, id osproc.ProcIdentity) error {
+	canonical := id.Canonical()
+	if pid <= 1 || canonical.Start == "" {
+		return fmt.Errorf("managed profile owner process %d has no verified start identity", pid)
 	}
-	path := filepath.Join(profileDir, managedProcessMarker)
+	path := filepath.Join(dir, managedOwnerRecord)
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%d %s\n", pid, start)), 0o600); err != nil {
+	if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%d %s\n", pid, canonical.Start)), 0o600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {
@@ -465,27 +489,149 @@ func writeManagedProcessMarker(profileDir string, pid int) error {
 	return nil
 }
 
-func readManagedProcessMarker(profileDir string) (int, osproc.ProcIdentity, bool, error) {
-	path := filepath.Join(profileDir, managedProcessMarker)
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, osproc.ProcIdentity{}, false, nil
-	}
+func readManagedOwnerRecord(dir string) (int, osproc.ProcIdentity, error) {
+	data, err := os.ReadFile(filepath.Join(dir, managedOwnerRecord))
 	if err != nil {
-		return 0, osproc.ProcIdentity{}, true, err
+		return 0, osproc.ProcIdentity{}, err
 	}
 	fields := strings.Fields(string(data))
 	if len(fields) != 2 {
-		return 0, osproc.ProcIdentity{}, true, fmt.Errorf("invalid managed browser process marker")
+		return 0, osproc.ProcIdentity{}, fmt.Errorf("invalid managed profile owner record")
 	}
 	pid, err := strconv.Atoi(fields[0])
 	if err != nil || pid <= 1 {
-		return 0, osproc.ProcIdentity{}, true, fmt.Errorf("invalid managed browser process marker pid %q", fields[0])
+		return 0, osproc.ProcIdentity{}, fmt.Errorf("invalid managed profile owner pid %q", fields[0])
 	}
-	if fields[1] == "-" {
-		return pid, osproc.ProcIdentity{}, true, nil
+	id := osproc.ProcIdentity{Start: fields[1]}.Canonical()
+	if id.Start == "" {
+		return 0, osproc.ProcIdentity{}, fmt.Errorf("invalid managed profile owner start identity")
 	}
-	return pid, osproc.ProcIdentity{Start: fields[1]}.Canonical(), true, nil
+	return pid, id, nil
+}
+
+func acquireManagedProfileOwnerLock(profileDir string) (*managedProfileOwnerLock, error) {
+	selfPID := os.Getpid()
+	selfID := osproc.Identify(selfPID).Canonical()
+	if selfID.Start == "" {
+		return nil, fmt.Errorf("cannot verify the current node process %d start identity", selfPID)
+	}
+	dir := filepath.Join(profileDir, managedOwnerLockDir)
+	for attempt := 0; attempt < 20; attempt++ {
+		err := os.Mkdir(dir, 0o700)
+		if err == nil {
+			lock := &managedProfileOwnerLock{dir: dir, pid: selfPID, id: selfID}
+			if err := writeManagedOwnerRecord(dir, selfPID, selfID); err != nil {
+				_ = os.RemoveAll(dir)
+				return nil, fmt.Errorf("record managed profile owner: %w", err)
+			}
+			return lock, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("claim managed profile ownership: %w", err)
+		}
+		ownerPID, ownerID, err := readManagedOwnerRecord(dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			return nil, fmt.Errorf("managed browser profile %s ownership lock: %w; refusing to stop or replace it", profileDir, err)
+		}
+		if ownerID.StillIs(ownerPID) {
+			return nil, fmt.Errorf("managed browser profile %s is owned by live node process %d; refusing to stop or replace it", profileDir, ownerPID)
+		}
+		stale := fmt.Sprintf("%s.stale.%d.%d", dir, selfPID, time.Now().UnixNano())
+		if err := os.Rename(dir, stale); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("recover stale managed browser profile ownership: %w", err)
+		}
+		_ = os.RemoveAll(stale)
+	}
+	return nil, fmt.Errorf("managed browser profile %s ownership is busy; refusing to stop or replace it", profileDir)
+}
+
+func (l *managedProfileOwnerLock) release() {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		pid, id, err := readManagedOwnerRecord(l.dir)
+		if err != nil || pid != l.pid || !id.Matches(l.id) {
+			return
+		}
+		_ = os.RemoveAll(l.dir)
+	})
+}
+
+func writeManagedProcessMarker(profileDir string, pid, ownerPID int, ownerID osproc.ProcIdentity) error {
+	start := osproc.Identify(pid).Canonical().Start
+	if start == "" {
+		return fmt.Errorf("managed browser process %d has no verifiable start identity", pid)
+	}
+	ownerCanonical := ownerID.Canonical()
+	if ownerPID <= 1 || ownerCanonical.Start == "" {
+		return fmt.Errorf("managed browser owner process %d has no verified start identity", ownerPID)
+	}
+	path := filepath.Join(profileDir, managedProcessMarker)
+	tmp := path + ".tmp"
+	line := fmt.Sprintf("%d %s %d %s\n", ownerPID, ownerCanonical.Start, pid, start)
+	if err := os.WriteFile(tmp, []byte(line), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func readManagedProcessMarker(profileDir string) (managedProcessMarkerRecord, bool, error) {
+	path := filepath.Join(profileDir, managedProcessMarker)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return managedProcessMarkerRecord{}, false, nil
+	}
+	if err != nil {
+		return managedProcessMarkerRecord{}, true, err
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) == 2 {
+		// Legacy marker without an owner lifetime: only a dead browser instance may be cleared.
+		pid, err := strconv.Atoi(fields[0])
+		if err != nil || pid <= 1 {
+			return managedProcessMarkerRecord{}, true, fmt.Errorf("invalid managed browser process marker pid %q", fields[0])
+		}
+		id := osproc.ProcIdentity{}
+		if fields[1] != "-" {
+			id = osproc.ProcIdentity{Start: fields[1]}.Canonical()
+		}
+		return managedProcessMarkerRecord{ownerKnown: false, browserPID: pid, browserID: id}, true, nil
+	}
+	if len(fields) != 4 {
+		return managedProcessMarkerRecord{}, true, fmt.Errorf("invalid managed browser process marker")
+	}
+	ownerPID, err := strconv.Atoi(fields[0])
+	if err != nil || ownerPID <= 1 {
+		return managedProcessMarkerRecord{}, true, fmt.Errorf("invalid managed browser owner pid %q", fields[0])
+	}
+	ownerID := osproc.ProcIdentity{Start: fields[1]}.Canonical()
+	if ownerID.Start == "" {
+		return managedProcessMarkerRecord{}, true, fmt.Errorf("invalid managed browser owner start identity")
+	}
+	pid, err := strconv.Atoi(fields[2])
+	if err != nil || pid <= 1 {
+		return managedProcessMarkerRecord{}, true, fmt.Errorf("invalid managed browser process marker pid %q", fields[2])
+	}
+	if fields[3] == "-" {
+		return managedProcessMarkerRecord{ownerPID: ownerPID, ownerID: ownerID, ownerKnown: true, browserPID: pid}, true, nil
+	}
+	id := osproc.ProcIdentity{Start: fields[3]}.Canonical()
+	if id.Start == "" {
+		return managedProcessMarkerRecord{}, true, fmt.Errorf("invalid managed browser process start identity")
+	}
+	return managedProcessMarkerRecord{ownerPID: ownerPID, ownerID: ownerID, ownerKnown: true, browserPID: pid, browserID: id}, true, nil
 }
 
 func removeManagedProcessMarker(profileDir string) {
@@ -719,37 +865,43 @@ func stopManagedOrphanProcessGroup(pid int, id osproc.ProcIdentity) error {
 }
 
 // recoverManagedProfile stops a managed Chromium left running on this profile by an abnormal node exit, and only then
-// clears the stale port and singleton lock files before a new browser starts. A recorded marker and a profile
-// singleton lock are accepted only with a verified process-start identity and, for the lock, exact proof that the
-// process command line uses this profile directory. Any unprovable live owner fails closed and leaves the profile
-// files untouched.
+// clears the stale port and singleton lock files before a new browser starts. The caller holds profile ownership for
+// its node process lifetime. A recorded live owning node is never disturbed; a recorded dead owner is stopped only
+// with a verified process-start identity and exact proof that its command line uses this profile directory. Any
+// unprovable live owner fails closed and leaves the profile files untouched.
 func recoverManagedProfile(ctx context.Context, profileDir string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	stoppedPID := 0
 	markerPresent := false
-	pid, id, present, err := readManagedProcessMarker(profileDir)
+	rec, present, err := readManagedProcessMarker(profileDir)
 	if err != nil {
 		return fmt.Errorf("managed browser profile %s process marker: %w", profileDir, err)
 	}
 	if present {
 		markerPresent = true
-		canonical := id.Canonical()
-		if canonical.Start == "" {
-			return fmt.Errorf("managed browser profile %s process marker pid %d has no verified process start identity; refusing to stop or replace it", profileDir, pid)
+		if rec.ownerKnown && rec.ownerID.StillIs(rec.ownerPID) {
+			return fmt.Errorf("managed browser profile %s is owned by live node process %d; refusing to stop or replace it", profileDir, rec.ownerPID)
 		}
-		if canonical.StillIs(pid) {
-			if err := validateManagedSignalTarget(pid, canonical); err != nil {
+		canonical := rec.browserID.Canonical()
+		if canonical.Start == "" {
+			return fmt.Errorf("managed browser profile %s process marker pid %d has no verified process start identity; refusing to stop or replace it", profileDir, rec.browserPID)
+		}
+		if !rec.ownerKnown && canonical.StillIs(rec.browserPID) {
+			return fmt.Errorf("managed browser profile %s legacy process marker pid %d has no owner lifetime; refusing to stop or replace it", profileDir, rec.browserPID)
+		}
+		if canonical.StillIs(rec.browserPID) {
+			if err := validateManagedSignalTarget(rec.browserPID, canonical); err != nil {
 				return err
 			}
-			if err := managedProcessOwnsProfile(pid, profileDir); err != nil {
-				return fmt.Errorf("managed browser profile %s process marker pid %d: %w; refusing to stop or replace it", profileDir, pid, err)
+			if err := managedProcessOwnsProfile(rec.browserPID, profileDir); err != nil {
+				return fmt.Errorf("managed browser profile %s process marker pid %d: %w; refusing to stop or replace it", profileDir, rec.browserPID, err)
 			}
-			if err := stopManagedOrphanProcessGroup(pid, canonical); err != nil {
+			if err := stopManagedOrphanProcessGroup(rec.browserPID, canonical); err != nil {
 				return err
 			}
-			stoppedPID = pid
+			stoppedPID = rec.browserPID
 		}
 	}
 	lockPID, lockKnown := managedChromiumLockPID(profileDir)
@@ -829,11 +981,21 @@ func startManagedProcessOnce(ctx context.Context, bin browserhost.BrowserBin, ar
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ownerLock, err := acquireManagedProfileOwnerLock(profileDir)
+	if err != nil {
+		return nil, &managedProcessError{err: fmt.Errorf("recover managed browser profile: %w", err)}
+	}
+	ownerHeld := true
+	defer func() {
+		if ownerHeld {
+			ownerLock.release()
+		}
+	}()
 	if err := recoverManagedProfile(ctx, profileDir); err != nil {
 		return nil, fmt.Errorf("recover managed browser profile: %w", err)
 	}
 	portFile := filepath.Join(profileDir, "DevToolsActivePort")
-	b := &managedBrowser{exited: make(chan struct{}), stderr: &osproc.TailBuffer{}}
+	b := &managedBrowser{exited: make(chan struct{}), stderr: &osproc.TailBuffer{}, ownerLock: ownerLock}
 	cmd := exec.Command(bin.Path(), args...)
 	cmd.Stdout = b.stderr
 	cmd.Stderr = b.stderr
@@ -847,7 +1009,7 @@ func startManagedProcessOnce(ctx context.Context, bin browserhost.BrowserBin, ar
 	}()
 	pid := cmd.Process.Pid
 	procID := osproc.Identify(pid).Canonical()
-	if err := writeManagedProcessMarker(profileDir, pid); err != nil {
+	if err := writeManagedProcessMarker(profileDir, pid, ownerLock.pid, ownerLock.id); err != nil {
 		if !managedProcessExited(b.exited) && validateManagedSignalTarget(pid, procID) == nil {
 			_ = osproc.StopGroup(pid, true)
 		}
@@ -875,6 +1037,7 @@ func startManagedProcessOnce(ctx context.Context, bin browserhost.BrowserBin, ar
 		}
 		if waitErr := waitManagedEndpoint(ctx, cfg, b.exited); waitErr == nil {
 			b.cfg = cfg
+			ownerHeld = false
 			return b, nil
 		} else {
 			err = waitErr

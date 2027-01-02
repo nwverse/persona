@@ -554,6 +554,15 @@ func TestManagedLinuxCDPRealChromiumLifecycle(t *testing.T) {
 	if _, err := os.Lstat(markerPath); err != nil {
 		t.Fatalf("real managed process marker missing: %v", err)
 	}
+	rec, present, err := readManagedProcessMarker(b.profile.Dir())
+	if err != nil || !present {
+		t.Fatalf("real managed process marker unreadable: present=%v err=%v", present, err)
+	}
+	selfID := osproc.Identify(os.Getpid()).Canonical()
+	if !rec.ownerKnown || rec.ownerPID != os.Getpid() || !rec.ownerID.Matches(selfID) {
+		t.Fatalf("real managed process marker owner = %d %q known=%v, want current node %d %q",
+			rec.ownerPID, rec.ownerID.Start, rec.ownerKnown, os.Getpid(), selfID.Start)
+	}
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		slot.mu.Lock()
@@ -644,7 +653,8 @@ func TestManagedLinuxCDPRecoversLiveProfileOrphan(t *testing.T) {
 		case <-time.After(2 * time.Second):
 		}
 	})
-	if err := writeManagedProcessMarker(dir, pid); err != nil {
+	deadOwnerPID, deadOwnerID := deadManagedProcessIdentity(t)
+	if err := writeManagedProcessMarker(dir, pid, deadOwnerPID, deadOwnerID); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(portFile, []byte(fmt.Sprintf("%d\n/devtools/browser/stale\n", closedPort())), 0o600); err != nil {
@@ -696,6 +706,22 @@ func startManagedSleepFixture(t *testing.T, ownGroup bool) (int, <-chan struct{}
 	return pid, done
 }
 
+func deadManagedProcessIdentity(t *testing.T) (int, osproc.ProcIdentity) {
+	t.Helper()
+	pid, done := startManagedSleepFixture(t, true)
+	id := osproc.Identify(pid).Canonical()
+	if id.Start == "" {
+		t.Fatal("sleep fixture has no start identity")
+	}
+	_ = osproc.StopGroup(pid, true)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sleep fixture did not exit")
+	}
+	return pid, id
+}
+
 func writeManagedLockAndPort(t *testing.T, dir string, host string, pid int) (string, string) {
 	t.Helper()
 	lock := filepath.Join(dir, "SingletonLock")
@@ -736,7 +762,8 @@ func TestManagedLinuxCDPRecoveryRejectsSelfPID(t *testing.T) {
 		t.Fatal(err)
 	}
 	self := os.Getpid()
-	if err := writeManagedProcessMarker(dir, self); err != nil {
+	deadOwnerPID, deadOwnerID := deadManagedProcessIdentity(t)
+	if err := writeManagedProcessMarker(dir, self, deadOwnerPID, deadOwnerID); err != nil {
 		t.Fatal(err)
 	}
 	lock, port := writeManagedLockAndPort(t, dir, host, self)
@@ -753,7 +780,8 @@ func TestManagedLinuxCDPRecoveryRejectsOwnProcessGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeManagedProcessMarker(dir, pid); err != nil {
+	deadOwnerPID, deadOwnerID := deadManagedProcessIdentity(t)
+	if err := writeManagedProcessMarker(dir, pid, deadOwnerPID, deadOwnerID); err != nil {
 		t.Fatal(err)
 	}
 	lock, port := writeManagedLockAndPort(t, dir, host, pid)
@@ -877,7 +905,8 @@ func TestManagedLinuxCDPRecoveryMarkerRequiresProfileOwnership(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeManagedProcessMarker(dir, pid); err != nil {
+	deadOwnerPID, deadOwnerID := deadManagedProcessIdentity(t)
+	if err := writeManagedProcessMarker(dir, pid, deadOwnerPID, deadOwnerID); err != nil {
 		t.Fatal(err)
 	}
 	lock, port := writeManagedLockAndPort(t, dir, host, pid)
@@ -940,6 +969,64 @@ func TestManagedStopChildProcessSkipsExitedProcess(t *testing.T) {
 	if !osproc.AliveMine(pid) {
 		t.Fatal("exited child path signaled a live process with a reused PID")
 	}
+}
+
+func TestManagedLinuxCDPRecoveryRejectsLiveOwner(t *testing.T) {
+	ownerPID, _ := startManagedSleepFixture(t, true)
+	browserPID, _ := startManagedSleepFixture(t, true)
+	ownerID := osproc.Identify(ownerPID).Canonical()
+	if ownerID.Start == "" {
+		t.Fatal("owner fixture has no start identity")
+	}
+	dir := t.TempDir()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeManagedProcessMarker(dir, browserPID, ownerPID, ownerID); err != nil {
+		t.Fatal(err)
+	}
+	lock, port := writeManagedLockAndPort(t, dir, host, browserPID)
+	err = recoverManagedProfile(context.Background(), dir)
+	if err == nil || !strings.Contains(err.Error(), "owned by live node process") {
+		t.Fatalf("live-owner recovery error = %v, want active-owner refusal", err)
+	}
+	if !osproc.AliveMine(browserPID) {
+		t.Fatal("another live node's browser was signaled during recovery")
+	}
+	if !osproc.AliveMine(ownerPID) {
+		t.Fatal("live owning node was signaled during recovery")
+	}
+	assertManagedProfileEntriesPresent(t, dir, managedProcessMarker, filepath.Base(lock), filepath.Base(port))
+}
+
+func TestManagedLinuxCDPProfileOwnershipLock(t *testing.T) {
+	dir := t.TempDir()
+	lock, err := acquireManagedProfileOwnerLock(dir)
+	if err != nil {
+		t.Fatalf("first owner lock: %v", err)
+	}
+	if _, err := acquireManagedProfileOwnerLock(dir); err == nil || !strings.Contains(err.Error(), "owned by live node process") {
+		t.Fatalf("second owner lock error = %v, want active-owner refusal", err)
+	}
+	lock.release()
+	if _, err := os.Lstat(filepath.Join(dir, managedOwnerLockDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("owner lock directory still present after release: %v", err)
+	}
+
+	deadPID, deadID := deadManagedProcessIdentity(t)
+	lockDir := filepath.Join(dir, managedOwnerLockDir)
+	if err := os.Mkdir(lockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeManagedOwnerRecord(lockDir, deadPID, deadID); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := acquireManagedProfileOwnerLock(dir)
+	if err != nil {
+		t.Fatalf("stale owner lock takeover: %v", err)
+	}
+	recovered.release()
 }
 
 func TestManagedCmdlineOwnsProfile(t *testing.T) {
