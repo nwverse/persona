@@ -7,7 +7,7 @@ import { writeSidebarDerivedNav } from "../lib/labs";
 import { join } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 const screen = vi.hoisted(() => ({ narrow: false }));
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -64,11 +64,28 @@ let pinnedTags: string[] | undefined;
 
 let host: HTMLDivElement;
 let root: Root;
+// Warm the lazy chunks this file's flows reach before any test body runs. Under the core-only CI shard the worker is
+// heavily contended; cold transforms of the two-level direction chain (SidebarDirectionContents ->
+// SidebarDirectionTodoTree) and the tag groups chunk could cross the 15s test timeout, and a timed-out test's
+// continuation then leaked into later tests. The 30s hook budget covers the cold transform.
+beforeAll(async () => {
+  await Promise.all([
+    import("./SidebarDirectionContents"),
+    import("./SidebarDirectionTodoTree"),
+    import("./SidebarTagGroups"),
+  ]);
+}, 30_000);
 const flush = async () => {
-  await act(async () => { await vi.dynamicImportSettled(); });
+  // Contents mounts its own lazy TodoTree only after the first chunk resolves and React re-renders, so settle dynamic
+  // imports across a few act rounds instead of a single snapshot that can miss the chained import.
+  for (let i = 0; i < 3; i++) {
+    await act(async () => { await vi.dynamicImportSettled(); });
+  }
   for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
 };
 const direction = (id: string) => host.querySelector<HTMLElement>(`[data-direction="${id}"]`);
+const waitForDirection = (id: string) =>
+  vi.waitFor(() => expect(direction(id)).not.toBeNull(), { timeout: 5_000 });
 const disclosure = (id: string) => direction(id)!.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
 const taskLinks = () => [...host.querySelectorAll<HTMLAnchorElement>('a[href^="/todos?id="]')].map((a) => a.textContent);
 const mainChatRow = () => host.querySelector<HTMLAnchorElement>("[data-main-chat-row]")!;
@@ -946,6 +963,7 @@ describe("ordinary conversation disclosure", () => {
       ],
     };
     await renderSidebar();
+    await waitForDirection("lead-a");
     // Default folded state is preserved; lead-b with only waiting tasks shows no running arc.
     expect(disclosure("lead-a").getAttribute("aria-expanded")).toBe("false");
     expect(direction("lead-b")!.querySelector('[data-shape="arc"][data-state="working"]')).toBeNull();
@@ -1027,7 +1045,8 @@ describe("ordinary conversation disclosure", () => {
     await flush();
 
     // lead-b only had a hidden filed session and no tasks: disclosure arrow must NOT appear.
-    expect(disclosure("lead-b")).toBeNull();
+    await waitForDirection("lead-b");
+    expect(direction("lead-b")!.querySelector("button[aria-expanded]")).toBeNull();
 
     // lead-a deduplicates shared-1 across tasks and filed sessions, omits in-session subagent split, and renders queued placeholder cleanly.
     act(() => disclosure("lead-a").click());
@@ -1104,6 +1123,7 @@ describe("ordinary conversation disclosure", () => {
       );
     });
     await flush();
+    await waitForDirection("lead-a");
     await act(async () => { disclosure("lead-a").click(); });
     await flush();
     await flush();
@@ -1165,7 +1185,7 @@ describe("SidebarDirectionsSection create-direction action", () => {
     };
   };
 
-  it("renders nothing for 0 directions when hidden or without onCreateDirection, and shows the heading + button when enabled", () => {
+  it("renders nothing for 0 directions when hidden or without onCreateDirection, and shows the heading + button when enabled", async () => {
     const onCreate = vi.fn();
 
     // 1. Default hidden: 0 directions returns null even if callback is provided.
@@ -1202,6 +1222,7 @@ describe("SidebarDirectionsSection create-direction action", () => {
         />,
       );
     });
+    await act(async () => { await vi.dynamicImportSettled(); });
     expect(host.querySelector("[data-directions-section]")).not.toBeNull();
     const btn = host.querySelector<HTMLButtonElement>(`[data-ui-placement="${NAV_CONVERSATION_CREATE_DIRECTION}"]`)!;
     expect(btn).not.toBeNull();
