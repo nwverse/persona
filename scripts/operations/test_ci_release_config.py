@@ -60,6 +60,36 @@ class CIReleaseConfigTests(unittest.TestCase):
             self.assertNotIn("private-key-text", path.read_text())
             file_modes.assert_mode(self, root / "AuthKey.p8", 0o600)
 
+    def test_apple_homekit_switch_is_off_by_default_and_changes_nothing_else(self):
+        base = {"GITHUB_REPOSITORY": "nwverse/persona", "PERSONA_APPLE_API_KEY": "private-key-text",
+                "PERSONA_APPLE_API_KEY_ID": "key", "PERSONA_APPLE_API_ISSUER": "issuer",
+                "PERSONA_APPLE_APP_ID": "123", "PERSONA_APPLE_TEAM_ID": "team",
+                "PERSONA_APP_BUNDLE_ID": "example.app", "PERSONA_TESTFLIGHT_FEEDBACK_EMAIL": "me@example.com",
+                "PERSONA_TESTFLIGHT_EXTERNAL_JSON": "{}", "PERSONA_APP_GROUP": "group.example.app",
+                "PERSONA_PUSH_RELAY": "https://relay.example.com/relay"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            # What the release configuration was before the switch existed, byte for byte.
+            before = json.dumps({
+                "app": {"bundle_id": "example.app", "team_id": "team", "push_relay": "https://relay.example.com/relay",
+                        "app_group": "group.example.app"},
+                "app_store": {"key_id": "key", "issuer_id": "issuer", "key_path": str(root / "AuthKey.p8"),
+                              "app_id": "123", "testers": [], "feedback_email": "me@example.com", "external": {}},
+                "publish": {"update_url": "https://github.com/nwverse/persona/releases/latest/download"},
+                "xcode": "",
+            }, indent=2) + "\n"
+            for value in (None, "", " ", "NO"):  # an unset GitHub variable arrives as an empty string
+                with self.subTest(value=value):
+                    env = dict(base) if value is None else {**base, "PERSONA_HOMEKIT": value}
+                    self.assertEqual(config.prepare_apple(root, env).read_text(), before)
+            data = json.loads(config.prepare_apple(root, {**base, "PERSONA_HOMEKIT": "YES"}).read_text())
+            # JSON true, the only value persona_config.opted_in takes; everything else as before.
+            self.assertIs(data["app"].pop("homekit"), True)
+            self.assertEqual(data, json.loads(before))
+            for value in ("true", "yes", "1", "ON"):
+                with self.subTest(value=value), self.assertRaisesRegex(config.ConfigurationError, "PERSONA_HOMEKIT"):
+                    config.prepare_apple(root, {**base, "PERSONA_HOMEKIT": value})
+
     def test_apple_configuration_without_a_usable_push_relay_fails_before_building(self):
         # The hosted release shipped a TestFlight build with an empty PersonaPushRelay (#25892): a missing or unusable
         # relay stops the job here, before any file is written, and the message never repeats the value.
