@@ -1598,7 +1598,7 @@ struct ChatView: View {
 
     private func answerPartLineView(_ line: ChatLine, item: Item, part: ChatAnswerParts.Part, index: Int, count: Int) -> AnyView {
         VStack(alignment: .leading, spacing: 0) {
-            AssistantTextPart(item: item, part: part, index: index, count: count).equatable()
+            AssistantTextPart(item: item, part: part, index: index, count: count, showsFooter: index == count - 1).equatable()
                 .chatMark(index == 0 ? "chat.answer." + item.id : "chat.answer.\(item.id).\(index)")
             if index == count - 1 {
                 #if os(iOS)
@@ -1607,7 +1607,6 @@ struct ChatView: View {
                 }
                 #endif
                 if let replyModel = line.replyModel { ReplyModelLabel(model: replyModel, itemID: item.id).equatable() }
-                ReplyUsageFooter(item: item)
             }
         }
         .unfolding(Unfolding(revealing: minimalReplies && scratch.revealingReply?.id == item.id

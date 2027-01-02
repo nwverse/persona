@@ -1013,29 +1013,24 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			ConversationMachine: func(context.Context, string, string) string { return "m1" },
 			ConversationSpace:   func(context.Context, string, bool) (string, bool) { return "", false },
 			EnsureTodosLoaded:   func(context.Context) error { return nil },
-			InteractionStore:    func(string) (feed.InteractionStore, string) { return nil, "" },
 			LaterTodos:          func(context.Context) (map[string]string, bool) { return nil, false },
-			MachineAllowed:      func(context.Context, string, string) bool { return true },
 			PendingInteractions: func() []proto.Interaction { return nil },
 			PresentItem:         func(context.Context, assistantwire.FeedItem) assistantwire.FeedItem { return assistantwire.FeedItem{} },
-			SessionTodos:        func(map[[2]string]bool) map[[2]string][]string { return nil },
-			Todo:                func(string) (bool, bool) { return false, false },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewFeed(nil, full) })
 		assertRequiredPorts(t, full, []portDrop[FeedPorts]{
 			{"ConversationMachine", func(p *FeedPorts) { p.ConversationMachine = nil }},
 			{"ConversationSpace", func(p *FeedPorts) { p.ConversationSpace = nil }},
 			{"EnsureTodosLoaded", func(p *FeedPorts) { p.EnsureTodosLoaded = nil }},
-			{"InteractionStore", func(p *FeedPorts) { p.InteractionStore = nil }},
 			{"LaterTodos", func(p *FeedPorts) { p.LaterTodos = nil }},
-			{"MachineAllowed", func(p *FeedPorts) { p.MachineAllowed = nil }},
 			{"PendingInteractions", func(p *FeedPorts) { p.PendingInteractions = nil }},
 			{"PresentItem", func(p *FeedPorts) { p.PresentItem = nil }},
-			{"SessionTodos", func(p *FeedPorts) { p.SessionTodos = nil }},
-			{"Todo", func(p *FeedPorts) { p.Todo = nil }},
 		}, func(p FeedPorts) { NewFeed(nonNilBase, p) })
 		if NewFeed(nonNilBase, full) == nil {
 			t.Fatal("NewFeed returned nil")
+		}
+		if NewFeed(nonNilBase, full, feed.WithCollaborators(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)) == nil {
+			t.Fatal("NewFeed with collaborators returned nil")
 		}
 	})
 	t.Run("NewInfoTag", func(t *testing.T) {

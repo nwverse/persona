@@ -199,13 +199,17 @@ func (n Gate) checkCore(ctx context.Context, session, cwd, command string, ix pr
 	if origin == originInbox && larkgate.InboxOutbound(cfg, v, analysisCommand) {
 		return Outcome{decision: "deny", reason: InboxRefusal}, nil
 	}
-	if v.Deny != "" {
+	// Unreadable flags are refused below either way; a document write among them still gets its own guidance first.
+	if v.Deny != "" && v.Deny != larkgate.LarkCLIFlagsUnresolved {
 		return Outcome{decision: "deny", reason: v.Deny}, nil
 	}
 	if !slices.ContainsFunc(v.Calls, func(c larkgate.LarkCall) bool { return larkgate.LarkDecision(cfg, c) == "deny" }) {
 		if reason, deny := n.DocWriteRedirect(ctx, session, cwd, command, ""); deny {
 			return Outcome{decision: "deny", reason: reason}, nil
 		}
+	}
+	if v.Deny != "" {
+		return Outcome{decision: "deny", reason: v.Deny}, nil
 	}
 	// Prepared CLI-only scripts defer to actual argv checks. Keep any identified
 	// explicit deny here; other shell-dependent validation belongs to execution.

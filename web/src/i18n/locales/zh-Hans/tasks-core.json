@@ -223,6 +223,7 @@
   "meta_manager": "助手：{name}",
   "view_workspace": "工作台",
   "view_list": "列表",
+  "view_request": "按要求",
   "view_mode_label": "任务视图切换",
   "more_options": "更多操作",
   "detail_breadcrumb_label": "任务层级",

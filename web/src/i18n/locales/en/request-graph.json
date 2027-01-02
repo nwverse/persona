@@ -5,6 +5,7 @@
   "state_planned": "Not started",
   "list_sep": ", ",
   "waits_for": "Waits for {names}",
+  "hidden_blocker": "Another prerequisite task",
   "waits_start": "Waits for you to press Start",
   "no_agent": "No Agent yet",
   "root_words": "Your words",

@@ -559,6 +559,21 @@ var movedClusters = []struct {
 		"ClaimHeldOperation", "SettleHeldOperation", "SettleHeldTry", "DeleteHeldTry",
 		"RetryHeldOperation", "DeleteUnsureHeld", "RenewHeldOperation", "DeleteHeldOperation",
 	}},
+	// Artifact provenance version chains and staged automated writes (#34788, #53321): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d) and package-level db.CheckProjectionWriterTx /
+	// db.VerifyWriterLease helpers.
+	{"db", "assistant/memorycontrols/provenance/provenancestore", []string{"artifact_provenance.go"}, []string{
+		"ArtifactTextSnapshotMaxBytes", "ArtifactSkillArchiveMaxRawBytes", "ArtifactSkillSnapshotMaxBytes",
+		"ErrArtifactProvenanceNotFound", "ErrArtifactVersionConflict", "ErrArtifactContentTooLarge",
+		"ErrArtifactDigestMismatch", "ErrArtifactStagedAlreadyDecided", "ErrArtifactInvalidInput",
+		"ArtifactProvenanceAppend", "ArtifactProvenanceFilter", "ArtifactProvenanceStageCreate",
+		"ArtifactContentDigest",
+		"AppendArtifactProvenanceVersion", "EraseArtifactHistory",
+		"LatestArtifactProvenanceVersion", "GetArtifactProvenanceVersion",
+		"ListArtifactProvenanceArtifacts", "ListArtifactProvenanceHistory",
+		"CreateArtifactProvenanceStaged", "GetArtifactProvenanceStaged", "ListArtifactProvenanceStaged",
+		"DecideArtifactProvenanceStaged", "ApproveAndAppendArtifactProvenanceStaged",
+	}},
 	// Space document persistence (#34788, #53283): extracted out of internal/db onto
 	// db.Executor / db.NewExecutor(d).
 	{"db", "assistant/spacestore/spacedocstore", []string{"space_docs.go"}, []string{
