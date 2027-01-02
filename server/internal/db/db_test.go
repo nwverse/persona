@@ -528,101 +528,6 @@ func TestDeviceSessions(t *testing.T) {
 	}
 }
 
-func TestClientOps(t *testing.T) {
-	d, ctx := open(t), context.Background()
-	op := ClientOp{ID: "00000000-0000-4000-8000-000000000001", DeviceID: "device", Kind: "message",
-		Target: json.RawMessage(`{"path":"/api/v1/sessions/m/s/messages"}`), Digest: "digest"}
-	var wg sync.WaitGroup
-	claims := make(chan bool, 8)
-	for i := 0; i < cap(claims); i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			stored, claimed, err := d.BeginClientOp(ctx, op)
-			if err != nil || stored == nil || stored.State != "pending" || stored.Digest != op.Digest {
-				t.Errorf("claim = %+v, %v", stored, err)
-			}
-			claims <- claimed
-		}()
-	}
-	wg.Wait()
-	close(claims)
-	count := 0
-	for claimed := range claims {
-		if claimed {
-			count++
-		}
-	}
-	if count != 1 {
-		t.Fatalf("executors = %d", count)
-	}
-	result := json.RawMessage(`{"status":201,"body":"eyAib2siOiB0cnVlIH0K"}`)
-	if err := d.FinishClientOp(ctx, op.ID, "done", result); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.FinishClientOp(ctx, op.ID, "unknown", nil); err != nil {
-		t.Fatal(err)
-	}
-	op.Digest = "changed"
-	stored, claimed, err := d.BeginClientOp(ctx, op)
-	if err != nil || claimed || stored.State != "done" || stored.Digest != "digest" {
-		t.Fatalf("existing = %+v, claimed = %v, err = %v", stored, claimed, err)
-	}
-	var saved struct {
-		Status int
-		Body   []byte
-	}
-	if err := json.Unmarshal(stored.Result, &saved); err != nil || saved.Status != 201 || string(saved.Body) != "{ \"ok\": true }\n" {
-		t.Fatalf("saved result = %s, %v", stored.Result, err)
-	}
-	op.ID = "00000000-0000-4000-8000-000000000002"
-	if _, _, err := d.BeginClientOp(ctx, op); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.RecoverClientOps(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if stored, err := d.ClientOp(ctx, op.ID); err != nil || stored.State != "unknown" {
-		t.Fatalf("recovered = %+v, %v", stored, err)
-	}
-	if _, err := d.pool.Exec(ctx, `UPDATE client_ops SET created_at = now() - interval '31 days' WHERE id = $1`, op.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.CleanupClientOps(ctx, time.Now().AddDate(0, 0, -30)); err != nil {
-		t.Fatal(err)
-	}
-	if stored, err := d.ClientOp(ctx, op.ID); err != nil || stored != nil {
-		t.Fatalf("expired = %+v, %v", stored, err)
-	}
-	if stored, err := d.ClientOp(ctx, "00000000-0000-4000-8000-000000000001"); err != nil || stored == nil {
-		t.Fatalf("recent receipt removed: %+v, %v", stored, err)
-	}
-
-	// A finished receipt is taken back only from the state it was read in, by one retry, and loses its answer.
-	op.ID = "00000000-0000-4000-8000-000000000003"
-	if _, _, err := d.BeginClientOp(ctx, op); err != nil {
-		t.Fatal(err)
-	}
-	if taken, err := d.ReopenClientOp(ctx, op.ID, "pending"); err != nil || taken {
-		t.Fatalf("reopened a pending receipt: %v, %v", taken, err)
-	}
-	if err := d.FinishClientOp(ctx, op.ID, "failed", json.RawMessage(`{"status":409,"body":"e30K"}`)); err != nil {
-		t.Fatal(err)
-	}
-	if taken, err := d.ReopenClientOp(ctx, op.ID, "unknown"); err != nil || taken {
-		t.Fatalf("reopened from a state it is not in: %v, %v", taken, err)
-	}
-	if taken, err := d.ReopenClientOp(ctx, op.ID, "failed"); err != nil || !taken {
-		t.Fatalf("reopen = %v, %v", taken, err)
-	}
-	if taken, err := d.ReopenClientOp(ctx, op.ID, "failed"); err != nil || taken {
-		t.Fatalf("a second retry reopened it too: %v, %v", taken, err)
-	}
-	if stored, err := d.ClientOp(ctx, op.ID); err != nil || stored.State != "pending" || stored.Result != nil {
-		t.Fatalf("reopened = %+v, %v", stored, err)
-	}
-}
-
 func TestDevices(t *testing.T) {
 	d, ctx := open(t), context.Background()
 	if err := d.UpsertDevice(ctx, Device{DeviceID: "a", Name: "iPhone", APNSToken: "t1"}); err != nil {
@@ -2056,30 +1961,6 @@ func TestInteractionsNotCached(t *testing.T) {
 	// machine+session is cached as usual, which shows the lookup sees the statements of this connection.
 	if alone != 0 || both != 1 {
 		t.Fatalf("prepared: machine or session alone %d (want 0), machine+session %d (want 1)", alone, both)
-	}
-}
-
-func TestPendingClientOpsIndexed(t *testing.T) {
-	d, ctx := open(t), context.Background()
-	tx, err := d.pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	// A test table is too small for the planner to prefer any index on its own; rule the scan out to see the choice.
-	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := tx.Query(ctx, `EXPLAIN `+recoverClientOpsSQL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if plan := strings.Join(lines, "\n"); !strings.Contains(plan, "client_ops_pending") {
-		t.Fatalf("%s\nplan:\n%s", recoverClientOpsSQL, plan)
 	}
 }
 

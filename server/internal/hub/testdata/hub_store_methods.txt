@@ -6,12 +6,6 @@ FinishDeviceSession
 StopDeviceSessions
 PruneDeviceSessions
 DeviceSessions
-BeginClientOp
-ClientOp
-FinishClientOp
-SettleClientOps
-RecoverClientOps
-CleanupClientOps
 ReplacePhoneTools
 PhoneTools
 ClaimSend

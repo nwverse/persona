@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -112,7 +113,7 @@ func TestSessionStartReceipt(t *testing.T) {
 			r.Header = http.Header{"Authorization": {"Bearer " + restarted.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 			w := httptest.NewRecorder()
 			restarted.routes().ServeHTTP(w, r)
-			var receipt db.ClientOp
+			var receipt clientopstore.ClientOp
 			if json.Unmarshal(w.Body.Bytes(), &receipt) != nil || receipt.Kind != "start" || receipt.State != wantState {
 				t.Fatalf("receipt = %d %s", w.Code, w.Body)
 			}

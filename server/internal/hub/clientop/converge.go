@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -41,12 +41,12 @@ type strictClientOpConverger interface {
 }
 
 type clientOpReader interface {
-	ClientOp(ctx context.Context, id string) (*db.ClientOp, error)
+	ClientOp(ctx context.Context, id string) (*clientopstore.ClientOp, error)
 }
 
 // ActivityAt returns the latest lifecycle timestamp of op (UpdatedAt when set, falling back to CreatedAt).
 // Using UpdatedAt protects a previously failed or unknown operation that was legitimately reopened to pending.
-func ActivityAt(op *db.ClientOp) time.Time {
+func ActivityAt(op *clientopstore.ClientOp) time.Time {
 	if op == nil {
 		return time.Time{}
 	}
@@ -58,7 +58,7 @@ func ActivityAt(op *db.ClientOp) time.Time {
 
 // IsStalePending reports whether op is stuck in pending past PendingStaleAfter.
 // Operations with zero timestamps are never expired so synthetic fixtures are unaffected.
-func IsStalePending(op *db.ClientOp, now time.Time) bool {
+func IsStalePending(op *clientopstore.ClientOp, now time.Time) bool {
 	if op == nil || op.State != "pending" {
 		return false
 	}
@@ -68,7 +68,7 @@ func IsStalePending(op *db.ClientOp, now time.Time) bool {
 
 // IsStaleRecovered reports whether op is an abandoned restart-recovered unknown receipt with no recorded
 // result whose slot-switch grace (LateFinish) and PendingStaleAfter have both elapsed.
-func IsStaleRecovered(op *db.ClientOp, now time.Time) bool {
+func IsStaleRecovered(op *clientopstore.ClientOp, now time.Time) bool {
 	if op == nil || op.State != "unknown" || len(op.Result) != 0 || op.RecoveredAt == nil {
 		return false
 	}
@@ -96,7 +96,7 @@ func hasPendingSettle(result json.RawMessage) bool {
 // IsTerminal reports whether op's receipt state will no longer change spontaneously on subsequent polls.
 // Active in-flight pending ops, recently recovered slot-switch ops (MayStillFinish), and active to-do
 // delivery settlements return false.
-func IsTerminal(op *db.ClientOp, now time.Time) bool {
+func IsTerminal(op *clientopstore.ClientOp, now time.Time) bool {
 	if op == nil {
 		return false
 	}
@@ -144,7 +144,7 @@ func timeoutResultJSON() json.RawMessage {
 // Converge durably settles a stale pending or abandoned recovered-unknown operation to state "unknown"
 // with an explicit timeout result, using FinishClientOp's conditional guard so a concurrently recorded
 // terminal outcome is never overwritten. Active in-flight operations are returned untouched.
-func Converge(ctx context.Context, store any, op *db.ClientOp, now time.Time) *db.ClientOp {
+func Converge(ctx context.Context, store any, op *clientopstore.ClientOp, now time.Time) *clientopstore.ClientOp {
 	if !IsStalePending(op, now) && !IsStaleRecovered(op, now) {
 		return op
 	}
@@ -153,7 +153,7 @@ func Converge(ctx context.Context, store any, op *db.ClientOp, now time.Time) *d
 	// strictReady reports whether the snapshot carries the token the strict predicate needs for its state.
 	strictReady := (op.State == "pending" && !op.UpdatedAt.IsZero()) ||
 		(op.State == "unknown" && op.RecoveredAt != nil)
-	if converger, ok := store.(strictClientOpConverger); ok && strictReady {
+	if converger, ok := clientopstore.Resolve[strictClientOpConverger](store); ok && strictReady {
 		writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		applied, err := converger.ConvergeClientOpFenced(writeCtx, op.ID, "unknown", result, op.State, op.UpdatedAt, op.RecoveredAt)
 		cancel()
@@ -164,7 +164,7 @@ func Converge(ctx context.Context, store any, op *db.ClientOp, now time.Time) *d
 			return missFreshOrNonTerminal(ctx, store, op, now)
 		}
 		// A write error falls through to the read-side fallback below.
-	} else if fencer, ok := store.(fencedClientOpFinisher); ok && !op.UpdatedAt.IsZero() {
+	} else if fencer, ok := clientopstore.Resolve[fencedClientOpFinisher](store); ok && !op.UpdatedAt.IsZero() {
 		writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		applied, err := fencer.FinishClientOpFenced(writeCtx, op.ID, "unknown", result, op.UpdatedAt)
 		cancel()
@@ -174,7 +174,7 @@ func Converge(ctx context.Context, store any, op *db.ClientOp, now time.Time) *d
 		case err == nil && !applied:
 			return missFreshOrNonTerminal(ctx, store, op, now)
 		}
-	} else if finisher, ok := store.(clientOpFinisher); ok {
+	} else if finisher, ok := clientopstore.Resolve[clientOpFinisher](store); ok {
 		writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := finisher.FinishClientOp(writeCtx, op.ID, "unknown", result)
 		cancel()
@@ -196,7 +196,7 @@ func Converge(ctx context.Context, store any, op *db.ClientOp, now time.Time) *d
 
 // missFreshOrNonTerminal returns the authoritative row after a fence miss when it can be read; otherwise it returns a
 // non-terminal projection of the snapshot so a GET does not report terminal:true with no recorded outcome.
-func missFreshOrNonTerminal(ctx context.Context, store any, op *db.ClientOp, now time.Time) *db.ClientOp {
+func missFreshOrNonTerminal(ctx context.Context, store any, op *clientopstore.ClientOp, now time.Time) *clientopstore.ClientOp {
 	if fresh := readFreshClientOp(ctx, store, op.ID); fresh != nil {
 		return fresh
 	}
@@ -205,7 +205,7 @@ func missFreshOrNonTerminal(ctx context.Context, store any, op *db.ClientOp, now
 
 // nonTerminalConvergenceCopy refreshes the projection clock. A pending receipt is no longer stale; an unknown
 // recovered receipt is kept inside the late-finish grace, which is what IsTerminal checks before declaring it terminal.
-func nonTerminalConvergenceCopy(op *db.ClientOp, now time.Time) *db.ClientOp {
+func nonTerminalConvergenceCopy(op *clientopstore.ClientOp, now time.Time) *clientopstore.ClientOp {
 	copyOp := *op
 	copyOp.UpdatedAt = now
 	if op.State == "unknown" {
@@ -219,8 +219,8 @@ func nonTerminalConvergenceCopy(op *db.ClientOp, now time.Time) *db.ClientOp {
 
 // readFreshClientOp returns the row as the store now holds it, or nil when the
 // store cannot be read so the caller keeps the in-memory fallback.
-func readFreshClientOp(ctx context.Context, store any, id string) *db.ClientOp {
-	reader, ok := store.(clientOpReader)
+func readFreshClientOp(ctx context.Context, store any, id string) *clientopstore.ClientOp {
+	reader, ok := clientopstore.Resolve[clientOpReader](store)
 	if !ok {
 		return nil
 	}
@@ -233,7 +233,7 @@ func readFreshClientOp(ctx context.Context, store any, id string) *db.ClientOp {
 	return fresh
 }
 
-func stripReconcileStart(op *db.ClientOp) *db.ClientOp {
+func stripReconcileStart(op *clientopstore.ClientOp) *clientopstore.ClientOp {
 	if op == nil || op.Kind != "assistant_start" || op.State != "unknown" || len(op.Result) == 0 {
 		return op
 	}
@@ -261,7 +261,7 @@ func stripReconcileStart(op *db.ClientOp) *db.ClientOp {
 
 // ReadView converges a stale operation if needed, strips internal-only receipt markers, and builds the
 // GET /api/v1/ops/{id} JSON response including terminal status and message model-input proof.
-func ReadView(ctx context.Context, store any, op *db.ClientOp, lang i18n.Lang, now time.Time) any {
+func ReadView(ctx context.Context, store any, op *clientopstore.ClientOp, lang i18n.Lang, now time.Time) any {
 	if op == nil {
 		return nil
 	}
@@ -269,13 +269,13 @@ func ReadView(ctx context.Context, store any, op *db.ClientOp, lang i18n.Lang, n
 	terminal := IsTerminal(op, now)
 	if op.Kind != "message" {
 		return struct {
-			*db.ClientOp
+			*clientopstore.ClientOp
 			Terminal bool `json:"terminal,omitempty"`
 		}{ClientOp: op, Terminal: terminal}
 	}
 	state := messageModelInput(ctx, store, op)
 	reply := struct {
-		*db.ClientOp
+		*clientopstore.ClientOp
 		Terminal         bool                       `json:"terminal,omitempty"`
 		ModelInput       devicewire.ModelInputState `json:"model_input"`
 		ModelInputNotice string                     `json:"model_input_notice,omitempty"`

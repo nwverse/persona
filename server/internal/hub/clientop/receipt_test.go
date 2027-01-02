@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 )
 
 func TestClientOpState(t *testing.T) {
@@ -65,14 +66,14 @@ func TestClientOpMayStillFinish(t *testing.T) {
 	recent, old := now.Add(-time.Second), now.Add(-LateFinish-time.Second)
 	for _, tc := range []struct {
 		name    string
-		receipt db.ClientOp
+		receipt clientopstore.ClientOp
 		want    bool
 	}{
-		{"recovered recently", db.ClientOp{State: "unknown", RecoveredAt: &recent}, true},
-		{"recovered long ago", db.ClientOp{State: "unknown", RecoveredAt: &old}, false},
-		{"unknown by its executor", db.ClientOp{State: "unknown"}, false},
-		{"unknown with a result", db.ClientOp{State: "unknown", Result: json.RawMessage(`{}`), RecoveredAt: &recent}, false},
-		{"done", db.ClientOp{State: "done", RecoveredAt: &recent}, false},
+		{"recovered recently", clientopstore.ClientOp{State: "unknown", RecoveredAt: &recent}, true},
+		{"recovered long ago", clientopstore.ClientOp{State: "unknown", RecoveredAt: &old}, false},
+		{"unknown by its executor", clientopstore.ClientOp{State: "unknown"}, false},
+		{"unknown with a result", clientopstore.ClientOp{State: "unknown", Result: json.RawMessage(`{}`), RecoveredAt: &recent}, false},
+		{"done", clientopstore.ClientOp{State: "done", RecoveredAt: &recent}, false},
 	} {
 		if got := MayStillFinish(&tc.receipt, now); got != tc.want {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)

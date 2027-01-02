@@ -15,8 +15,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/hub/clientop/clientoptest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -193,7 +193,7 @@ func TestSendRetryAfterRestartAndRefusal(t *testing.T) {
 
 func TestSendMessageDeliveryRefusalReturns409AndFailedClientOp(t *testing.T) {
 	clientoptest.CheckDeliveryRefusal(t, func(t *testing.T, reply rpc.Handler) (http.Handler, string, clientoptest.OpReader) {
-		store := &clientOpsStore{sharedStore: newSentStore(), ops: map[string]db.ClientOp{}}
+		store := &clientOpsStore{sharedStore: newSentStore(), ops: map[string]clientopstore.ClientOp{}}
 		h := newTestHub(t)
 		h.store = store
 		pipeNodeRPC(t, h, "box", reply)
@@ -207,16 +207,16 @@ type sendReceiptStore struct {
 	ops *clientOpsStore
 }
 
-func (s *sendReceiptStore) BeginClientOp(ctx context.Context, op db.ClientOp) (*db.ClientOp, bool, error) {
+func (s *sendReceiptStore) BeginClientOp(ctx context.Context, op clientopstore.ClientOp) (*clientopstore.ClientOp, bool, error) {
 	return s.ops.BeginClientOp(ctx, op)
 }
-func (s *sendReceiptStore) ClientOp(ctx context.Context, id string) (*db.ClientOp, error) {
+func (s *sendReceiptStore) ClientOp(ctx context.Context, id string) (*clientopstore.ClientOp, error) {
 	return s.ops.ClientOp(ctx, id)
 }
 func (s *sendReceiptStore) FinishClientOp(ctx context.Context, id, state string, result json.RawMessage) error {
 	return s.ops.FinishClientOp(ctx, id, state, result)
 }
-func (s *sendReceiptStore) SettleClientOps(ctx context.Context, kinds []string, manager, ref, state string) ([]db.SettledOp, error) {
+func (s *sendReceiptStore) SettleClientOps(ctx context.Context, kinds []string, manager, ref, state string) ([]clientopstore.SettledOp, error) {
 	return s.ops.SettleClientOps(ctx, kinds, manager, ref, state)
 }
 func (s *sendReceiptStore) ForgetClientOp(_ context.Context, id string) error {
@@ -228,7 +228,7 @@ func (s *sendReceiptStore) ForgetClientOp(_ context.Context, id string) error {
 
 func TestSendMessageAssistantOfflineReleasesClientOpAndRetriesWithSameID(t *testing.T) {
 	clientoptest.CheckOfflineRetry(t, func(t *testing.T, assistant bool) (http.Handler, string, clientoptest.OpReader, func() int32, clientoptest.ConnectManager) {
-		store := &sendReceiptStore{sentStore: newSentStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+		store := &sendReceiptStore{sentStore: newSentStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 		h := newTestHub(t)
 		h.store = store
 		var typed atomic.Int32

@@ -6,8 +6,8 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -25,7 +25,7 @@ func RecordModelInput(ctx context.Context, receiptStore any, machine string, raw
 	return nil, store.RecordModelInput(ctx, machine, proof)
 }
 
-func messageModelInput(ctx context.Context, receiptStore any, op *db.ClientOp) devicewire.ModelInputState {
+func messageModelInput(ctx context.Context, receiptStore any, op *clientopstore.ClientOp) devicewire.ModelInputState {
 	store, ok := receiptStore.(interface {
 		MessageModelInput(context.Context, string, string, string) (devicewire.ModelInputState, error)
 	})
@@ -56,13 +56,13 @@ func modelInputTarget(raw json.RawMessage) (string, string) {
 }
 
 // WithModelInput projects the persisted consumption proof without changing the saved transport response.
-func WithModelInput(ctx context.Context, store any, op *db.ClientOp, lang i18n.Lang) any {
+func WithModelInput(ctx context.Context, store any, op *clientopstore.ClientOp, lang i18n.Lang) any {
 	if op.Kind != "message" {
 		return op
 	}
 	state := messageModelInput(ctx, store, op)
 	reply := struct {
-		*db.ClientOp
+		*clientopstore.ClientOp
 		ModelInput       devicewire.ModelInputState `json:"model_input"`
 		ModelInputNotice string                     `json:"model_input_notice,omitempty"`
 	}{ClientOp: op, ModelInput: state}

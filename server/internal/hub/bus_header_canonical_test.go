@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -223,11 +224,11 @@ type busHeaderHubStore struct {
 	ops *clientOpsStore
 }
 
-func (s *busHeaderHubStore) BeginClientOp(ctx context.Context, op db.ClientOp) (*db.ClientOp, bool, error) {
+func (s *busHeaderHubStore) BeginClientOp(ctx context.Context, op clientopstore.ClientOp) (*clientopstore.ClientOp, bool, error) {
 	return s.ops.BeginClientOp(ctx, op)
 }
 
-func (s *busHeaderHubStore) ClientOp(ctx context.Context, id string) (*db.ClientOp, error) {
+func (s *busHeaderHubStore) ClientOp(ctx context.Context, id string) (*clientopstore.ClientOp, error) {
 	return s.ops.ClientOp(ctx, id)
 }
 
@@ -250,7 +251,7 @@ func TestBusHeaderCanonicalEndToEnd(t *testing.T) {
 	h := newTestHub(t)
 	tokStore := &busHeaderHubStore{
 		pairStore: newPairStore(),
-		ops:       &clientOpsStore{ops: map[string]db.ClientOp{}},
+		ops:       &clientOpsStore{ops: map[string]clientopstore.ClientOp{}},
 	}
 	h.store = tokStore
 	h.cfg.Token = "master-bus-header-tok"

@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -111,7 +111,7 @@ func TestTodoSendStateProcessingThenDelivered(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newTestHub(t)
-			store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}, read: make(chan struct{}, 1)}}
+			store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}, read: make(chan struct{}, 1)}}
 			h.store = store
 			manager, _ := connectInboxManager(t, h)
 			var calls atomic.Int32
@@ -183,7 +183,7 @@ func TestTodoSendStateProcessingThenDelivered(t *testing.T) {
 // what the final state says.
 func TestTodoSendStateFinalStates(t *testing.T) {
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 	h.store = store
 	apps := newTodoSendApps(t, h)
 	mux := h.routes()
@@ -274,7 +274,7 @@ func (s *finishStore) FinishClientOp(ctx context.Context, id, state string, resu
 // app's HTTP answer (503 state unknown) and a Check of the op id are, though the manager took the message.
 func TestTodoSendStateAfterTheReceipt(t *testing.T) {
 	h := newTestHub(t)
-	store := &finishStore{receiptStore: &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}},
+	store := &finishStore{receiptStore: &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}},
 		finishing: make(chan struct{}, 1), release: make(chan struct{})}
 	h.store = store
 	manager, _ := connectInboxManager(t, h)
@@ -326,7 +326,7 @@ func TestTodoSendStateAfterTheReceipt(t *testing.T) {
 // send, as the asks route is.
 func TestTodoSendStateUnknownWhenCutOff(t *testing.T) {
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 	h.store = store
 	manager, link := connectInboxManager(t, h)
 	got := make(chan struct{}, 1)
@@ -382,7 +382,7 @@ func TestTodoSendStateUnknownWhenCutOff(t *testing.T) {
 // out and no receipt is kept. One whose body names no to-do says nothing either.
 func TestTodoRouteWithoutOpIDIsUnchanged(t *testing.T) {
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 	h.store = store
 	apps := newTodoSendApps(t, h)
 	routed := http.NewServeMux()
@@ -573,7 +573,7 @@ func TestTodoRelayWaitsPastTheManager(t *testing.T) {
 		t.Fatalf("todoRelayWait %s is not past the manager's %s", todoRelayWait, managerLongest)
 	}
 	h := newTestHub(t)
-	h.store = &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	h.store = &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 	var left time.Duration
 	var bounded bool
 	relay := h.withTodoReceipt(todoRouteOp, func(w http.ResponseWriter, r *http.Request) {
@@ -636,7 +636,7 @@ func TestTodoWriteOutcomeFixtures(t *testing.T) {
 		t.Fatalf("spec/fixtures/todo-writes/outcomes.json: version %d, %d cases, %v", doc.Version, len(doc.Cases), err)
 	}
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 	h.store = store
 	apps := newTodoSendApps(t, h)
 	manager, link := connectInboxManager(t, h)

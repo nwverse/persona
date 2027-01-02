@@ -276,7 +276,7 @@ parameters form its digest. Reusing the ID with different parameters or from ano
 `409 op_id_reused`. Without the header, legacy behavior remains; this is not a universal idempotency wrapper on every
 route.
 
-`server/internal/hub/clientops.go` and `server/internal/db/client_ops.go` define the receipt protocol:
+`server/internal/hub/clientops.go` and `server/internal/hub/clientop/clientopstore/store.go` define the receipt protocol:
 
 - an atomic insert lets only one caller execute; a concurrent duplicate waits instead of executing again;
 - a duplicate waits at most 10 seconds, then receives `202 {state:"pending"}`;
@@ -290,7 +290,7 @@ The default web `apiOp` creates the UUID outside its retry loop and reuses it on
 
 | Operation | HTTP route | Data and state contract | Source evidence |
 | --- | --- | --- | --- |
-| Read an operation receipt | `GET /api/v1/ops/{id}` | Returns `{id,device_id,kind,target,digest,state,result,created_at,updated_at}`. `result` stores the original HTTP status, body bytes, and optional content type. A different device cannot read it. | `server/internal/hub/http.go`, `server/internal/db/client_ops.go` |
+| Read an operation receipt | `GET /api/v1/ops/{id}` | Returns `{id,device_id,kind,target,digest,state,result,created_at,updated_at}`. `result` stores the original HTTP status, body bytes, and optional content type. A different device cannot read it. | `server/internal/hub/http.go`, `server/internal/hub/clientop/clientopstore/store.go` |
 
 Messages have a second boundary, `client_msg_id`. Concurrent sends with that ID join one in-process flight, while the
 durable `sent_messages` ledger records `sending`, `delivered`, or `unknown`; a definite no-send settlement releases

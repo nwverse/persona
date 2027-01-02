@@ -108,7 +108,7 @@ func TestChooseValidation(t *testing.T) {
 
 func TestChooseAnswersAndReceipts(t *testing.T) {
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := newReceiptStore()
 	h.store = store
 	manager, _ := connectInboxManager(t, h)
 	requests := make(chan assistantwire.HTTPRequest, 8)
@@ -170,7 +170,7 @@ func TestChooseAnswersAndReceipts(t *testing.T) {
 
 func TestChooseOfflineRetryAndEndedSnapshot(t *testing.T) {
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := newReceiptStore()
 	h.store = store
 	card := chooseCard("one", false)
 	reportInteraction(t, h, card)
@@ -238,7 +238,7 @@ func TestChooseAuthentication(t *testing.T) {
 // Reconnecting and retrying the same tap cannot answer the card a second time.
 func TestChooseDroppedReplyKeepsReceipt(t *testing.T) {
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := newReceiptStore()
 	h.store = store
 	manager, link := connectInboxManager(t, h)
 	arrived := make(chan struct{}, 1)

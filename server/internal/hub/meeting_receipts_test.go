@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/clientop/clientoptest"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
@@ -31,7 +30,7 @@ func (s reclaimingStore) ReclaimClientOp(_ context.Context, id string) (bool, er
 	return true, nil
 }
 func TestMeetingBodyIDReceipts(t *testing.T) {
-	store := reclaimingStore{&clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := reclaimingStore{newClientOpsStore()}
 	clientoptest.CheckNoReceiptStore(t, (&Hub{}).withBodyIDReceipt)
 	clientoptest.CheckBodyIDReceipts(t, (&Hub{store: store}).withBodyIDReceipt, string(assistantwire.RecordingJustMeKind), string(assistantwire.RecordingFollowupKind), func() {
 		store.mu.Lock()
@@ -219,7 +218,7 @@ func TestNativeMeetingReceiptsBindResolvedManager(t *testing.T) {
 }
 func TestMeetingJustMeReceiptReplaysFailures(t *testing.T) {
 	clientoptest.CheckBodyIDFailureReplays(t, string(assistantwire.RecordingJustMeKind), func() clientoptest.BodyIDFailureHarness {
-		return clientoptest.BodyIDFailureHarness{Wrap: (&Hub{store: reclaimingStore{&clientOpsStore{ops: map[string]db.ClientOp{}}}}).withBodyIDReceipt, Calls: &atomic.Int32{}}
+		return clientoptest.BodyIDFailureHarness{Wrap: (&Hub{store: reclaimingStore{newClientOpsStore()}}).withBodyIDReceipt, Calls: &atomic.Int32{}}
 	})
 }
 
@@ -270,7 +269,7 @@ func checkMeetingFollowupRerunGate(t *testing.T, bound, other string) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newTestHub(t)
-			store := &recordingGateStore{clientOpsStore: &clientOpsStore{ops: map[string]db.ClientOp{}}, take: true}
+			store := &recordingGateStore{clientOpsStore: newClientOpsStore(), take: true}
 			h.store = store
 			features := []string{}
 			if tc.marker {
@@ -354,7 +353,7 @@ func TestReceiptFeatureGateIsGeneric(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			h := newTestHub(t)
-			store := &recordingGateStore{clientOpsStore: &clientOpsStore{ops: map[string]db.ClientOp{}}, take: true}
+			store := &recordingGateStore{clientOpsStore: newClientOpsStore(), take: true}
 			h.store = store
 			conn := helloManager(t, h, assistantwire.AssistantID, taskcaps.ModulesMarker)
 			if on {

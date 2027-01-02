@@ -59,18 +59,6 @@ func (s *meshStore) PruneDeviceSessions(context.Context, time.Time) error { retu
 func (s *meshStore) DeviceSessions(context.Context, string, time.Time, time.Time) (db.DeviceSessionHistory, error) {
 	return db.DeviceSessionHistory{}, nil
 }
-func (s *meshStore) BeginClientOp(_ context.Context, op db.ClientOp) (*db.ClientOp, bool, error) {
-	return &op, true, nil
-}
-func (s *meshStore) ClientOp(context.Context, string) (*db.ClientOp, error) { return nil, nil }
-func (s *meshStore) FinishClientOp(context.Context, string, string, json.RawMessage) error {
-	return nil
-}
-func (s *meshStore) SettleClientOps(context.Context, []string, string, string, string) ([]db.SettledOp, error) {
-	return nil, nil
-}
-func (s *meshStore) RecoverClientOps(context.Context) error                            { return nil }
-func (s *meshStore) CleanupClientOps(context.Context, time.Time) error                 { return nil }
 func (s *meshStore) ReplacePhoneTools(context.Context, db.PhoneToolRegistration) error { return nil }
 func (s *meshStore) PhoneTools(context.Context) ([]db.PhoneToolRegistration, error)    { return nil, nil }
 func (s *meshStore) ClaimSend(context.Context, string, string, string) (string, error) {

@@ -231,18 +231,21 @@ func TestPromoteHubDBTxRealPG(t *testing.T) {
 	// Both pending and previously-recovered unknown client_ops must have recovered_at cleared
 	// so neither FinishClientOp nor ForgetClientOp from a pre-DR slot can mutate or delete them.
 	for _, id := range []string{"11111111-1111-1111-1111-111111111111", "33333333-3333-3333-3333-333333333333"} {
-		op, err := d.ClientOp(ctx, id)
-		if err != nil || op == nil || op.State != "unknown" || op.RecoveredAt != nil {
-			t.Fatalf("client_op %s = %+v, err=%v", id, op, err)
+		var state string
+		var recoveredAt *time.Time
+		if err := d.pool.QueryRow(ctx, `SELECT state, recovered_at FROM client_ops WHERE id = $1`, id).Scan(&state, &recoveredAt); err != nil || state != "unknown" || recoveredAt != nil {
+			t.Fatalf("client_op %s = (state=%q, recovered_at=%v), err=%v", id, state, recoveredAt, err)
 		}
-		if err := d.FinishClientOp(ctx, id, "done", json.RawMessage(`{"ok":true}`)); err != nil {
-			t.Fatal(err)
+		if tag, err := d.pool.Exec(ctx, `UPDATE client_ops SET state = 'done', result = '{"ok":true}'::jsonb, recovered_at = NULL, updated_at = now()
+			WHERE id = $1 AND (state = 'pending' OR (state = 'unknown' AND recovered_at IS NOT NULL AND result IS NULL))`, id); err != nil || tag.RowsAffected() != 0 {
+			t.Fatalf("late finish on %s = (rows=%d, err=%v), want 0", id, tag.RowsAffected(), err)
 		}
-		if err := d.ForgetClientOp(ctx, id); err != nil {
-			t.Fatal(err)
+		if tag, err := d.pool.Exec(ctx, `DELETE FROM client_ops
+			WHERE id = $1 AND (state = 'pending' OR (state = 'unknown' AND recovered_at IS NOT NULL AND result IS NULL))`, id); err != nil || tag.RowsAffected() != 0 {
+			t.Fatalf("late forget on %s = (rows=%d, err=%v), want 0", id, tag.RowsAffected(), err)
 		}
-		if opAfter, err := d.ClientOp(ctx, id); err != nil || opAfter == nil || opAfter.State != "unknown" {
-			t.Fatalf("client_op %s after late finish/forget = %+v, err=%v", id, opAfter, err)
+		if err := d.pool.QueryRow(ctx, `SELECT state FROM client_ops WHERE id = $1`, id).Scan(&state); err != nil || state != "unknown" {
+			t.Fatalf("client_op %s after late finish/forget = %q, err=%v", id, state, err)
 		}
 	}
 	var pushPendingOutcome, pushAcceptedOutcome string

@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/hub/clientop/clientoptest"
 )
 
@@ -31,7 +31,7 @@ func TestBodyIDReceiptDerivesTheOperation(t *testing.T) {
 
 func TestReclaim(t *testing.T) {
 	const again, once = "runs_again", "runs_once"
-	clientoptest.CheckReclaim(t, again, once, func(store *clientoptest.ReclaimStore, op *db.ClientOp) bool {
+	clientoptest.CheckReclaim(t, again, once, func(store *clientoptest.ReclaimStore, op *clientopstore.ClientOp) bool {
 		if store == nil {
 			return clientop.Reclaim(nil, op, op.Kind == again)
 		}

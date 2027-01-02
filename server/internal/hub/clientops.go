@@ -11,14 +11,25 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
+
+type clientOpStore interface {
+	BeginClientOp(ctx context.Context, op clientopstore.ClientOp) (*clientopstore.ClientOp, bool, error)
+	ClientOp(ctx context.Context, id string) (*clientopstore.ClientOp, error)
+	FinishClientOp(ctx context.Context, id, state string, result json.RawMessage) error
+}
+
+func (h *Hub) clientOpStore() clientOpStore {
+	s, _ := clientopstore.Resolve[clientOpStore](h.store)
+	return s
+}
 
 // Body is encoded as bytes so JSONB cannot change whitespace or the original response bytes.
 type clientOpResult struct {
@@ -54,7 +65,8 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 		raw, params := clientop.Prepare(kind, id, raw)
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		r.ContentLength = int64(len(raw))
-		if h.store == nil {
+		opStore := h.clientOpStore()
+		if opStore == nil {
 			writeErr(w, http.StatusServiceUnavailable, errors.New("no database"))
 			return
 		}
@@ -83,7 +95,7 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 		timing, r = hubttft.Admitted(r, h.logger, kind == "message", id, started)
 		caller := principalOf(r.Context()).ID
 		keyedStart := kind == "assistant_start" && r.Context().Value(assistantStartOpIDKey{}) == true
-		op, claimed, err := h.store.BeginClientOp(clientop.DBContext(r.Context(), kind), db.ClientOp{
+		op, claimed, err := opStore.BeginClientOp(clientop.DBContext(r.Context(), kind), clientopstore.ClientOp{
 			ID: id, DeviceID: caller, Kind: kind, Digest: digest,
 			Target: clientop.ClaimTarget(kind, target, keyedStart),
 		})
@@ -106,13 +118,12 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 			writeErrorBody(w, http.StatusConflict, map[string]any{"code": "op_id_reused"})
 			return
 		}
-		var original *db.ClientOp
+		var original *clientopstore.ClientOp
 		var release func()
 		var fence time.Time
-		mayRerun := receipt.MayRerun && !h.moduleChoiceOff(managerOfContext(r), receipt.Feature)
 		if claimed {
 			fence = op.UpdatedAt
-		} else if !clientop.Reclaim(h.store, op, mayRerun) {
+		} else if !clientop.Reclaim(h.store, op, receipt.MayRerun && !h.moduleChoiceOff(managerOfContext(r), receipt.Feature)) {
 			if nextFence, ok := h.reopenMessageOp(op); ok {
 				fence = nextFence
 			} else if nextFence, rel := h.clientOps.active.RecoverOrphan(h.store, op); rel != nil {
@@ -134,11 +145,10 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 	}
 }
 
-// withBodyIDReceipt receipts a call by the UUID its body names (clientop.BodyIDReceipt); without a store it runs as is.
 func (h *Hub) withBodyIDReceipt(kind string, next http.HandlerFunc) http.HandlerFunc {
 	receipted := clientop.BodyIDReceipt(kind, h.withClientOp, func(w http.ResponseWriter, err error) { writeBodyErr(w, err, err) }, next)
 	return func(w http.ResponseWriter, r *http.Request) {
-		if h.store == nil {
+		if h.clientOpStore() == nil {
 			next(w, r)
 			return
 		}
@@ -146,12 +156,9 @@ func (h *Hub) withBodyIDReceipt(kind string, next http.HandlerFunc) http.Handler
 	}
 }
 
-// Check access and bind the receipt to the resolved manager before accepting a group write.
 func (h *Hub) conversationGroupWrite(kind string, by ownerOf) http.HandlerFunc {
 	receipt := h.withClientOp(kind, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Persona-Op-Id") != "" {
-			// The app disconnecting does not cancel the write. Losing the manager's reply after dispatch is a
-			// different failure: keep the unknown outcome, since the manager may already have committed.
 			r = r.WithContext(context.WithoutCancel(r.Context()))
 			h.forwardSend(w, r, managerOfContext(r))
 			return
@@ -159,21 +166,18 @@ func (h *Hub) conversationGroupWrite(kind string, by ownerOf) http.HandlerFunc {
 		h.forwardHTTP(w, r, managerOfContext(r))
 	})
 	return func(w http.ResponseWriter, r *http.Request) {
-		id, ok := h.owner(w, r, by)
-		if !ok {
-			return
+		if id, ok := h.owner(w, r, by); ok {
+			receipt(w, withManager(r, id))
 		}
-		receipt(w, withManager(r, id))
 	}
 }
 
 type clientOpWriter struct {
-	header               http.Header
-	status               int
-	body                 bytes.Buffer
-	lang                 i18n.Lang
-	managerNotDispatched bool // set by the Hub's relay, never by a manager's response body
-	managerAnswered      bool // set by the Hub's relay when the body is the manager's own answer
+	header                                http.Header
+	status                                int
+	body                                  bytes.Buffer
+	lang                                  i18n.Lang
+	managerNotDispatched, managerAnswered bool
 }
 
 func (w *clientOpWriter) Header() http.Header { return w.header }
@@ -188,24 +192,21 @@ func (w *clientOpWriter) Write(b []byte) (int, error) {
 	return w.body.Write(b)
 }
 
-// Forget only safe retries. Keep uncertain starts bound and message refusals available until the next POST.
 func clientOpRetry(kind string, body []byte) bool { return clientop.Retry(kind, body) }
 
 type assistantStartOpIDKey struct{}
 
-// A legacy start cannot be reconciled even after its manager upgrades (clientop.StartInDoubt). The receipt returned is
-// the one taken back, as it was: the repeated request may ask the manager, and only its answer replaces it.
-func (h *Hub) reopenAssistantStart(r *http.Request, op *db.ClientOp) (*db.ClientOp, time.Time) {
-	if r.Context().Value(assistantStartOpIDKey{}) != true || !clientop.StartInDoubt(op, time.Now()) {
-		return nil, time.Time{}
-	}
-	if fence, ok := h.reopenClientOp(op); ok {
-		return op, fence
+// A legacy start cannot be reconciled even after its manager upgrades (clientop.StartInDoubt).
+func (h *Hub) reopenAssistantStart(r *http.Request, op *clientopstore.ClientOp) (*clientopstore.ClientOp, time.Time) {
+	if r.Context().Value(assistantStartOpIDKey{}) == true && clientop.StartInDoubt(op, time.Now()) {
+		if fence, ok := h.reopenClientOp(op); ok {
+			return op, fence
+		}
 	}
 	return nil, time.Time{}
 }
 
-func (h *Hub) reopenMessageOp(op *db.ClientOp) (time.Time, bool) {
+func (h *Hub) reopenMessageOp(op *clientopstore.ClientOp) (time.Time, bool) {
 	if op.Kind != "message" || (op.State != "failed" && op.State != "unknown") || len(op.Result) == 0 {
 		return time.Time{}, false
 	}
@@ -216,8 +217,7 @@ func (h *Hub) reopenMessageOp(op *db.ClientOp) (time.Time, bool) {
 	return h.reopenClientOp(op)
 }
 
-// Only the retry that atomically took the receipt back can contact the manager.
-func (h *Hub) reopenClientOp(op *db.ClientOp) (time.Time, bool) {
+func (h *Hub) reopenClientOp(op *clientopstore.ClientOp) (time.Time, bool) {
 	ctx, cancel := context.WithTimeout(clientop.DBContext(context.Background(), op.Kind), 5*time.Second)
 	defer cancel()
 	return clientop.Reopen(ctx, h.store, op.ID, op.State)
@@ -230,11 +230,9 @@ func clientOpRetryFor(kind string, capture *clientOpWriter) bool {
 	return kind == "assistant_start" && capture.managerNotDispatched || clientOpRetry(kind, capture.body.Bytes())
 }
 
-// clientOpStoredKey carries a *bool that executeClientOp sets once it has stored the operation's receipt (or let it
-// go, for the same op id to run again): a wrapper outside withClientOp says a final state only then (todo_receipts.go).
 type clientOpStoredKey struct{}
 
-func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id string, next http.HandlerFunc, original *db.ClientOp, release func(), fence time.Time) {
+func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id string, next http.HandlerFunc, original *clientopstore.ClientOp, release func(), fence time.Time) {
 	if release == nil {
 		release = h.clientOps.active.Acquire(id)
 	}
@@ -261,17 +259,17 @@ func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id s
 	capture.WriteHeader(http.StatusOK)
 	state = clientop.State(kind, capture.status, capture.body.Bytes())
 	saved := clientOpResult{Status: capture.status, Body: capture.body.Bytes(), ContentType: capture.header.Get("Content-Type")}
-	if kind == todoAnswerOp || kind == todoRouteOp { // read as its final todo_send_state is (todo_receipts.go)
+	if kind == todoAnswerOp || kind == todoRouteOp {
 		state = todoReceiptState(capture.status, capture.body.Bytes())
 		saved.Settle = todoSettleOf(r, capture.status, capture.body.Bytes())
 	}
 	forget := clientOpRetryFor(kind, capture)
 	if kind == "assistant_start" && state == "unknown" && errorCodeOf(saved.Body) == assistantwire.CodeAssistantInDoubt {
-		saved.ReconcileStart, _ = r.Context().Value(assistantStartOpIDKey{}).(bool) // read by a hub older than the claim's mark
+		saved.ReconcileStart, _ = r.Context().Value(assistantStartOpIDKey{}).(bool)
 	}
 	result, _ = json.Marshal(saved)
 	kept := original != nil && !clientop.StartSettled(capture.managerAnswered, capture.status, capture.body.Bytes())
-	if kept { // a refusal of the repeated request says nothing about the original start: its receipt stays as it was
+	if kept {
 		forget, state, result = false, "unknown", original.Result
 	}
 	var err error
@@ -279,10 +277,9 @@ func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id s
 		ctx, cancel := context.WithTimeout(clientop.DBContext(context.Background(), kind), 5*time.Second)
 		attempted, fallback, ferr := clientop.Forget(ctx, h.store, id, fence)
 		cancel()
-		if !attempted || fallback { // kept, then: the stored answer comes back
+		err = ferr
+		if !attempted || fallback {
 			err = persist()
-		} else {
-			err = ferr
 		}
 	} else {
 		err = persist()
@@ -313,13 +310,7 @@ func writeClientOpResultForKind(w http.ResponseWriter, kind string, result clien
 	if result.ContentType != "" {
 		w.Header().Set("Content-Type", result.ContentType)
 	}
-	localized := result.Body
-	if !clientop.IsGroup(kind) {
-		localized = i18n.InboxJSON(i18n.OfWriter(w), result.Body)
-	}
-	if (kind == "modes" || kind == "message") && result.Status >= 400 {
-		localized = apierr.LocalizeErrorJSON(i18n.OfWriter(w), localized)
-	}
+	localized := clientop.LocalizeReplayBody(kind, result.Status, result.Body, i18n.OfWriter(w))
 	if !bytes.Equal(localized, result.Body) {
 		w.Header().Del("Content-Length")
 	}
@@ -327,7 +318,7 @@ func writeClientOpResultForKind(w http.ResponseWriter, kind string, result clien
 	_, _ = w.Write(localized)
 }
 
-func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *db.ClientOp) {
+func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *clientopstore.ClientOp) {
 	ctx, cancel := context.WithTimeout(clientop.DBContext(r.Context(), op.Kind), 10*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(100 * time.Millisecond)
@@ -345,12 +336,10 @@ func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *db.Client
 			return
 		case "unknown":
 			if clientop.MayStillFinish(op, time.Now()) {
-				break // the slot switched away from may still write its outcome: wait for it like a pending one
+				break
 			}
-			// Replay recorded outcomes, including refusals. A recovered pending operation has no result.
 			featureReceipt, _ := assistantwire.BodyIDReceiptByKind(assistantwire.OperationKind(op.Kind))
-			if op.Kind == "start" || op.Kind == "assistant_start" || op.Kind == "worktree_create" || op.Kind == "lark_send" || op.Kind == "inbox_reply" || op.Kind == "inbox_handoff" || op.Kind == "lark_thread_reply" ||
-				featureReceipt.ReplayUnknown || op.Kind == todoAnswerOp || op.Kind == todoRouteOp || op.Kind == todoCreateOp || clientop.IsGroup(op.Kind) {
+			if clientop.ReplayUnknownKind(op.Kind, featureReceipt.ReplayUnknown) {
 				var result clientOpResult
 				if json.Unmarshal(op.Result, &result) == nil && result.Status >= 200 && result.Status <= 599 {
 					writeClientOpResultForKind(w, op.Kind, result)
@@ -365,7 +354,12 @@ func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *db.Client
 			writeErrorBody(w, http.StatusAccepted, map[string]any{"state": "pending"})
 			return
 		case <-ticker.C:
-			fresh, err := h.store.ClientOp(ctx, op.ID)
+			opStore := h.clientOpStore()
+			if opStore == nil {
+				writeErr(w, http.StatusServiceUnavailable, errors.New("operation receipt unavailable"))
+				return
+			}
+			fresh, err := opStore.ClientOp(ctx, op.ID)
 			if ctx.Err() != nil {
 				writeErrorBody(w, http.StatusAccepted, map[string]any{"state": "pending"})
 				return
@@ -389,11 +383,12 @@ func (h *Hub) getClientOp(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("operation id must be a UUID"))
 		return
 	}
-	if h.store == nil {
+	opStore := h.clientOpStore()
+	if opStore == nil {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("no database"))
 		return
 	}
-	op, err := h.store.ClientOp(db.Send(r.Context()), strings.ToLower(id))
+	op, err := opStore.ClientOp(db.Send(r.Context()), strings.ToLower(id))
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
@@ -402,11 +397,9 @@ func (h *Hub) getClientOp(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, errors.New("no such operation"))
 		return
 	}
-	// The reconciliation marker belongs only to the stored receipt.
 	writeJSON(w, clientop.ReadView(db.Send(r.Context()), h.store, op, h.requestLang(r), time.Now()))
 }
 
-// clientOpsCleanupEvery bounds the periodic client_ops cleanup (var for tests).
 var clientOpsCleanupEvery = 24 * time.Hour
 
 type clientOpsWake struct {
@@ -426,7 +419,10 @@ func (c *clientOpsWake) channel() chan struct{} {
 }
 
 func (h *Hub) cleanupClientOps(ctx context.Context) {
-	if h.store == nil {
+	cleaner, ok := clientopstore.Resolve[interface {
+		CleanupClientOps(context.Context, time.Time) error
+	}](h.store)
+	if !ok {
 		return
 	}
 	if !h.quiesce.beginOrDefer(func() {
@@ -438,7 +434,7 @@ func (h *Hub) cleanupClientOps(ctx context.Context) {
 	}
 	defer h.quiesce.end()
 	cleanCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	err := h.store.CleanupClientOps(cleanCtx, time.Now().UTC().AddDate(0, 0, -30))
+	err := cleaner.CleanupClientOps(cleanCtx, time.Now().UTC().AddDate(0, 0, -30))
 	cancel()
 	if err != nil && ctx.Err() == nil {
 		h.logf("clean client operations: %v", err)
@@ -447,9 +443,8 @@ func (h *Hub) cleanupClientOps(ctx context.Context) {
 
 func (h *Hub) wakeClientOps() {
 	h.clientOps.mu.Lock()
-	deferred := h.clientOps.deferred
+	deferred, ch := h.clientOps.deferred, h.clientOps.wake
 	h.clientOps.deferred = false
-	ch := h.clientOps.wake
 	h.clientOps.mu.Unlock()
 	if !deferred || ch == nil {
 		return
@@ -461,8 +456,10 @@ func (h *Hub) wakeClientOps() {
 }
 
 func (h *Hub) startClientOps(ctx context.Context) error {
-	if err := h.store.RecoverClientOps(ctx); err != nil {
-		return err
+	if rec, ok := clientopstore.Resolve[interface{ RecoverClientOps(context.Context) error }](h.store); ok {
+		if err := rec.RecoverClientOps(ctx); err != nil {
+			return err
+		}
 	}
 	wake := h.clientOps.channel()
 	go func() {

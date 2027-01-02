@@ -245,12 +245,6 @@ type Store interface {
 	StopDeviceSessions(ctx context.Context, at time.Time) error
 	PruneDeviceSessions(ctx context.Context, before time.Time) error
 	DeviceSessions(ctx context.Context, deviceID string, since, until time.Time) (db.DeviceSessionHistory, error)
-	BeginClientOp(ctx context.Context, op db.ClientOp) (*db.ClientOp, bool, error)
-	ClientOp(ctx context.Context, id string) (*db.ClientOp, error)
-	FinishClientOp(ctx context.Context, id, state string, result json.RawMessage) error
-	SettleClientOps(ctx context.Context, kinds []string, manager, ref, state string) ([]db.SettledOp, error)
-	RecoverClientOps(ctx context.Context) error
-	CleanupClientOps(ctx context.Context, before time.Time) error
 	ReplacePhoneTools(ctx context.Context, registration db.PhoneToolRegistration) error
 	PhoneTools(ctx context.Context) ([]db.PhoneToolRegistration, error)
 	ClaimSend(ctx context.Context, id, machine, session string) (string, error)

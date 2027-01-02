@@ -10,6 +10,35 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+func TestHasHubSet(t *testing.T) {
+	if HasHubSet(nil) {
+		t.Error("HasHubSet(nil) = true, want false")
+	}
+	var nilHandle *SQLHandle
+	if HasHubSet(nilHandle) {
+		t.Error("HasHubSet((*SQLHandle)(nil)) = true, want false")
+	}
+	if HasHubSet(SQLHandle{}) {
+		t.Error("HasHubSet(SQLHandle{}) = true, want false")
+	}
+	if HasHubSet(NewExecutor(nil)) {
+		t.Error("HasHubSet(NewExecutor(nil)) = true, want false")
+	}
+	if HasHubSet(NewExecutor(&DB{sets: ManagerSet})) {
+		t.Error("HasHubSet(ManagerSet) = true, want false")
+	}
+	if !HasHubSet(NewExecutor(&DB{sets: HubSet})) {
+		t.Error("HasHubSet(HubSet) = false, want true")
+	}
+	if !HasHubSet(NewExecutor(&DB{sets: AllSets})) {
+		t.Error("HasHubSet(AllSets) = false, want true")
+	}
+	hubHandle := NewExecutor(&DB{sets: HubSet})
+	if !HasHubSet(&hubHandle) {
+		t.Error("HasHubSet(&hubHandle) = false, want true")
+	}
+}
+
 func TestSQLHandleZeroAndNilFailClosed(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {

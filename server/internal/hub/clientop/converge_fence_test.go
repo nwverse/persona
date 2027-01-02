@@ -8,15 +8,15 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 )
 
 // fenceConvergeStore mirrors the two production write statements in
-// server/internal/db/client_ops.go: FinishClientOp guards only the state, while
+// server/internal/hub/clientop/clientopstore/store.go: FinishClientOp guards only the state, while
 // FinishClientOpFenced additionally requires the pending row's updated_at token
 // to still match the snapshot the convergence read.
 type fenceConvergeStore struct {
-	op db.ClientOp
+	op clientopstore.ClientOp
 
 	finishCalls int
 	fenceCalls  int
@@ -30,7 +30,7 @@ type fenceConvergeStore struct {
 	beforeWrite func()
 }
 
-func (s *fenceConvergeStore) ClientOp(_ context.Context, id string) (*db.ClientOp, error) {
+func (s *fenceConvergeStore) ClientOp(_ context.Context, id string) (*clientopstore.ClientOp, error) {
 	s.readCalls++
 	if s.failRead != nil {
 		return nil, s.failRead
@@ -90,9 +90,9 @@ func (s *fenceConvergeStore) FinishClientOpFenced(
 	}
 }
 
-func stalePendingOp(id string, now time.Time, age time.Duration) db.ClientOp {
+func stalePendingOp(id string, now time.Time, age time.Duration) clientopstore.ClientOp {
 	at := now.Add(-age)
-	return db.ClientOp{
+	return clientopstore.ClientOp{
 		ID:        id,
 		Kind:      "message",
 		State:     "pending",
@@ -163,7 +163,7 @@ func TestConvergeFencedWriteAppliesToRecoveredUnknownRegardlessOfToken(t *testin
 	const id = "11111111-1111-4111-8111-111111111203"
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	recoveredAt := now.Add(-LateFinish - time.Second)
-	op := db.ClientOp{
+	op := clientopstore.ClientOp{
 		ID:          id,
 		Kind:        "message",
 		State:       "unknown",
@@ -288,7 +288,7 @@ func TestRapidConvergeFenceOwnership(t *testing.T) {
 
 			case rapidFenceRecovered:
 				recoveredAt := base.Add(-graceAge)
-				op := db.ClientOp{
+				op := clientopstore.ClientOp{
 					ID: id, Kind: "message", State: "unknown",
 					CreatedAt: base.Add(-staleAge), UpdatedAt: base.Add(-staleAge),
 					RecoveredAt: &recoveredAt,

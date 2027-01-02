@@ -37,7 +37,7 @@ type heldStartTestManager struct {
 func heldStartHub(t *testing.T, connected bool) (*Hub, *Machine, *heldStartTestManager, *guardManager) {
 	t.Helper()
 	h := newTestHub(t)
-	h.store = &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	h.store = newReceiptStore()
 	m := newMachine(h, MachineConfig{
 		ID:        "box",
 		Name:      "Studio Mac",

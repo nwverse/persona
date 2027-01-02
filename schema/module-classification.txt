@@ -932,6 +932,7 @@ go server/internal/hub/artifacts/app core
 go server/internal/hub/artifacts/rules core
 go server/internal/hub/artifacts/statestore core
 go server/internal/hub/clientop core
+go server/internal/hub/clientop/clientopstore core
 go server/internal/hub/clientop/clientoptest core
 go server/internal/hub/clientop/integration core
 go server/internal/hub/device/relay core

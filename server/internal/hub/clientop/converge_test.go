@@ -8,20 +8,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 type convergeStore struct {
-	ops          map[string]db.ClientOp
+	ops          map[string]clientopstore.ClientOp
 	finishCalls  int
 	failFinish   error
 	beforeFinish func()
 	modelInput   devicewire.ModelInputState
 }
 
-func (s *convergeStore) ClientOp(_ context.Context, id string) (*db.ClientOp, error) {
+func (s *convergeStore) ClientOp(_ context.Context, id string) (*clientopstore.ClientOp, error) {
 	op, ok := s.ops[id]
 	if !ok {
 		return nil, nil
@@ -62,7 +62,7 @@ func TestConvergeStalePendingOpPersistsTerminalUnknownWithoutEnablingDuplicateRe
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	staleAt := now.Add(-PendingStaleAfter - time.Minute)
 	store := &convergeStore{
-		ops: map[string]db.ClientOp{
+		ops: map[string]clientopstore.ClientOp{
 			id: {
 				ID:        id,
 				Kind:      "message",
@@ -128,11 +128,11 @@ func TestConvergeProtectsActiveReopenedAndZeroTimestampPendingOps(t *testing.T) 
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	cases := []struct {
 		name string
-		op   db.ClientOp
+		op   clientopstore.ClientOp
 	}{
 		{
 			name: "fresh in-flight pending",
-			op: db.ClientOp{
+			op: clientopstore.ClientOp{
 				ID:        "11111111-1111-4111-8111-111111111102",
 				Kind:      "message",
 				State:     "pending",
@@ -142,7 +142,7 @@ func TestConvergeProtectsActiveReopenedAndZeroTimestampPendingOps(t *testing.T) 
 		},
 		{
 			name: "reopened pending uses UpdatedAt rather than old CreatedAt",
-			op: db.ClientOp{
+			op: clientopstore.ClientOp{
 				ID:        "11111111-1111-4111-8111-111111111103",
 				Kind:      "message",
 				State:     "pending",
@@ -152,7 +152,7 @@ func TestConvergeProtectsActiveReopenedAndZeroTimestampPendingOps(t *testing.T) 
 		},
 		{
 			name: "zero timestamps never expire",
-			op: db.ClientOp{
+			op: clientopstore.ClientOp{
 				ID:    "11111111-1111-4111-8111-111111111104",
 				Kind:  "message",
 				State: "pending",
@@ -162,7 +162,7 @@ func TestConvergeProtectsActiveReopenedAndZeroTimestampPendingOps(t *testing.T) 
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			store := &convergeStore{ops: map[string]db.ClientOp{tc.op.ID: tc.op}}
+			store := &convergeStore{ops: map[string]clientopstore.ClientOp{tc.op.ID: tc.op}}
 			op := tc.op
 			raw, err := json.Marshal(ReadView(context.Background(), store, &op, i18n.Default, now))
 			if err != nil {
@@ -191,7 +191,7 @@ func TestConvergePreservesConcurrentRealCompletion(t *testing.T) {
 	staleAt := now.Add(-PendingStaleAfter - time.Minute)
 	doneResult := json.RawMessage(`{"status":200,"body":"eyJvayI6dHJ1ZX0="}`)
 	store := &convergeStore{
-		ops: map[string]db.ClientOp{
+		ops: map[string]clientopstore.ClientOp{
 			id: {
 				ID:        id,
 				Kind:      "message",
@@ -224,7 +224,7 @@ func TestIsTerminalAndStaleRecoveredAndTodoSettle(t *testing.T) {
 	freshAt := now.Add(-2 * time.Minute)
 
 	t.Run("recently recovered unknown stays non-terminal", func(t *testing.T) {
-		op := &db.ClientOp{State: "unknown", RecoveredAt: &recentRec, CreatedAt: recentRec, UpdatedAt: recentRec}
+		op := &clientopstore.ClientOp{State: "unknown", RecoveredAt: &recentRec, CreatedAt: recentRec, UpdatedAt: recentRec}
 		if IsTerminal(op, now) {
 			t.Fatal("want non-terminal during LateFinish grace")
 		}
@@ -232,8 +232,8 @@ func TestIsTerminalAndStaleRecoveredAndTodoSettle(t *testing.T) {
 
 	t.Run("expired recovered unknown past PendingStaleAfter seals durably", func(t *testing.T) {
 		const id = "11111111-1111-4111-8111-111111111106"
-		op := db.ClientOp{ID: id, Kind: "message", State: "unknown", RecoveredAt: &oldRec, CreatedAt: staleAt, UpdatedAt: staleAt}
-		store := &convergeStore{ops: map[string]db.ClientOp{id: op}}
+		op := clientopstore.ClientOp{ID: id, Kind: "message", State: "unknown", RecoveredAt: &oldRec, CreatedAt: staleAt, UpdatedAt: staleAt}
+		store := &convergeStore{ops: map[string]clientopstore.ClientOp{id: op}}
 		got := Converge(context.Background(), store, &op, now)
 		if store.finishCalls != 1 || got.State != "unknown" || got.RecoveredAt != nil || len(got.Result) == 0 || !IsTerminal(got, now) {
 			t.Fatalf("got %+v (finishCalls=%d), want sealed terminal unknown", got, store.finishCalls)
@@ -241,7 +241,7 @@ func TestIsTerminalAndStaleRecoveredAndTodoSettle(t *testing.T) {
 	})
 
 	t.Run("active todo settle stays non-terminal until PendingStaleAfter", func(t *testing.T) {
-		freshSettle := &db.ClientOp{
+		freshSettle := &clientopstore.ClientOp{
 			State:     "unknown",
 			Result:    json.RawMessage(`{"status":200,"body":"e30=","settle":{"manager":"m","ref":"r"}}`),
 			CreatedAt: freshAt,
@@ -260,7 +260,7 @@ func TestIsTerminalAndStaleRecoveredAndTodoSettle(t *testing.T) {
 
 	t.Run("recorded unknown without settle is terminal without mutating store", func(t *testing.T) {
 		const id = "11111111-1111-4111-8111-111111111107"
-		op := db.ClientOp{
+		op := clientopstore.ClientOp{
 			ID:        id,
 			Kind:      "message",
 			State:     "unknown",
@@ -268,7 +268,7 @@ func TestIsTerminalAndStaleRecoveredAndTodoSettle(t *testing.T) {
 			CreatedAt: freshAt,
 			UpdatedAt: freshAt,
 		}
-		store := &convergeStore{ops: map[string]db.ClientOp{id: op}}
+		store := &convergeStore{ops: map[string]clientopstore.ClientOp{id: op}}
 		raw, err := json.Marshal(ReadView(context.Background(), store, &op, i18n.Default, now))
 		if err != nil {
 			t.Fatal(err)
@@ -293,7 +293,7 @@ func TestReadViewStripsReconcileStartAndFallsBackOnStoreError(t *testing.T) {
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 
 	t.Run("strips reconcile_start while keeping other result fields", func(t *testing.T) {
-		op := &db.ClientOp{
+		op := &clientopstore.ClientOp{
 			ID:     "11111111-1111-4111-8111-111111111108",
 			Kind:   "assistant_start",
 			State:  "unknown",
@@ -324,8 +324,8 @@ func TestReadViewStripsReconcileStartAndFallsBackOnStoreError(t *testing.T) {
 	t.Run("finish error still returns converged view", func(t *testing.T) {
 		const id = "11111111-1111-4111-8111-111111111109"
 		staleAt := now.Add(-PendingStaleAfter - time.Minute)
-		op := db.ClientOp{ID: id, Kind: "message", State: "pending", CreatedAt: staleAt, UpdatedAt: staleAt}
-		store := &convergeStore{ops: map[string]db.ClientOp{id: op}, failFinish: errors.New("db unavailable")}
+		op := clientopstore.ClientOp{ID: id, Kind: "message", State: "pending", CreatedAt: staleAt, UpdatedAt: staleAt}
+		store := &convergeStore{ops: map[string]clientopstore.ClientOp{id: op}, failFinish: errors.New("db unavailable")}
 		got := Converge(context.Background(), store, &op, now)
 		if got.State != "unknown" || !IsTerminal(got, now) {
 			t.Fatalf("got %+v, want fallback converged unknown", got)

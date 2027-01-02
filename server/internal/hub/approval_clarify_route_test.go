@@ -64,7 +64,7 @@ func TestClarifyRetryReusesGeneratedClientMessageID(t *testing.T) {
 	h := newTestHub(t)
 	const ownerToken = "clarify-retry-owner-token"
 	h.store = &clarifyRetryStore{
-		receiptStore:   &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}},
+		receiptStore:   newReceiptStore(),
 		ownerTokenHash: hashToken(ownerToken),
 	}
 	manager, _ := connectInboxManager(t, h)

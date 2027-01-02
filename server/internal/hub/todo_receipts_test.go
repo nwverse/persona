@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
@@ -46,7 +45,7 @@ func postTodo(t *testing.T, ctx context.Context, h *Hub, mux http.Handler, path,
 // segment still encoded, and a caller that left before the reply still has the answer recorded.
 func TestTodoAnswerReceipt(t *testing.T) {
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := newReceiptStore()
 	h.store = store
 	manager, _ := connectInboxManager(t, h)
 	var calls atomic.Int32
@@ -113,7 +112,7 @@ func TestTodoAnswerReceipt(t *testing.T) {
 // op id answers once one is back.
 func TestTodoAnswerReceiptReplaysRefusalsAndForgetsOffline(t *testing.T) {
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := newReceiptStore()
 	h.store = store
 	mux := h.routes()
 	const op = "00000000-0000-4000-8000-000000010466"
@@ -149,7 +148,7 @@ func TestTodoAnswerReceiptReplaysRefusalsAndForgetsOffline(t *testing.T) {
 // receipt is forgotten and whose retry would answer the round again.
 func TestTodoAnswerCutOffStaysUnknown(t *testing.T) {
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := newReceiptStore()
 	h.store = store
 	manager, link := connectInboxManager(t, h)
 	got := make(chan struct{}, 1)

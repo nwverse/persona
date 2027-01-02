@@ -15,8 +15,8 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 )
 
 // StartRequest builds the first POST or a repeat under the same operation ID.
@@ -42,8 +42,8 @@ type StartAgainHub struct {
 	// Disconnect leaves no manager connected, and returns once the hub knows.
 	Disconnect func()
 	// Receipt reads the stored receipt, Put overwrites it: what a hub restart, the timeout or an older hub leaves.
-	Receipt func(op string) *db.ClientOp
-	Put     func(db.ClientOp)
+	Receipt func(op string) *clientopstore.ClientOp
+	Put     func(clientopstore.ClientOp)
 	// HoldTakeBack runs hold just before each receipt is taken back for a repeated start; nil stops that.
 	HoldTakeBack func(hold func())
 	Close        func()

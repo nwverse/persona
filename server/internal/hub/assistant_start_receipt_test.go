@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/hub/clientop/clientoptest"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 )
@@ -51,7 +51,7 @@ func receiptStates(s *receiptStore) map[string]string {
 // that went away before the answer still has its start finished and recorded.
 func TestAssistantStartReceipt(t *testing.T) {
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 	h.store = store
 	store.ops.read = make(chan struct{}, 1)
 	manager, link := connectInboxManager(t, h)
@@ -130,7 +130,7 @@ func TestAssistantStartReceipt(t *testing.T) {
 // Offline nothing reached the assistant: no receipt, and the same op id starts it once the assistant is back.
 func TestAssistantStartOfflineKeepsNoReceipt(t *testing.T) {
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 	h.store = store
 	mux := h.routes()
 	const op = "00000000-0000-4000-8000-000000001350"
@@ -192,9 +192,12 @@ func TestAssistantStartAskedAgain(t *testing.T) {
 					return nil, ctx.Err()
 				})
 			},
-			Disconnect:   leave,
-			Receipt:      func(op string) *db.ClientOp { got, _ := store.ClientOp(context.Background(), op); return got },
-			Put:          func(op db.ClientOp) { store.ops.mu.Lock(); store.ops.ops[op.ID] = op; store.ops.mu.Unlock() },
+			Disconnect: leave,
+			Receipt: func(op string) *clientopstore.ClientOp {
+				got, _ := store.ClientOp(context.Background(), op)
+				return got
+			},
+			Put:          func(op clientopstore.ClientOp) { store.ops.mu.Lock(); store.ops.ops[op.ID] = op; store.ops.mu.Unlock() },
 			HoldTakeBack: func(hold func()) { store.beforeReopen = hold },
 			Close:        leave,
 		}
@@ -204,7 +207,7 @@ func TestAssistantStartAskedAgain(t *testing.T) {
 // #13360: retry when the node received nothing, but keep non-retryable refusals.
 func TestAssistantStartNodeUnreachableKeepsNoReceipt(t *testing.T) {
 	h := newTestHub(t)
-	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	store := &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 	h.store = store
 	manager, _ := connectInboxManager(t, h)
 	var starts atomic.Int32
@@ -363,7 +366,7 @@ func TestAssistantStartCutOffReconcilesWhenManagerSupportsOpID(t *testing.T) {
 			} {
 				requestID = fmt.Sprintf("00000000-0000-4000-8000-%012d", res.Status)
 				result, _ := json.Marshal(res)
-				store.ops.ops[requestID] = db.ClientOp{ID: requestID, Kind: "assistant_start", DeviceID: caller.ID,
+				store.ops.ops[requestID] = clientopstore.ClientOp{ID: requestID, Kind: "assistant_start", DeviceID: caller.ID,
 					Target: target, Digest: digest, State: state, Result: result}
 				post(caller, owner, body, res.Status)
 				post(caller, "", body, res.Status)

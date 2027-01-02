@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -757,7 +758,7 @@ func TestDisplayMirrorOperationReceiptUsesAuthoritativeTarget(t *testing.T) {
 	} {
 		t.Run(tc.action, func(t *testing.T) {
 			h := newTestHub(t)
-			h.store = &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+			h.store = &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 			got := mirrorManagerRequests(t, h)
 			origin, mirror := mirrorPairForTest("ix_receipt")
 			announcePending(t, h, origin)
@@ -820,7 +821,7 @@ func TestDisplayMirrorOperationReceiptSurvivesWithdrawal(t *testing.T) {
 			t.Run(tc.action+"/"+sequence.name, func(t *testing.T) {
 				opNumber++
 				h := newTestHub(t)
-				h.store = &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+				h.store = &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 				got := mirrorManagerRequests(t, h)
 				origin, mirror := mirrorPairForTest("ix_withdrawal_receipt")
 				origin.Manager, mirror.Manager = assistantwire.AssistantID, assistantwire.AssistantID
@@ -871,13 +872,13 @@ func TestDisplayMirrorOperationReceiptSurvivesWithdrawal(t *testing.T) {
 }
 
 func TestDisplayMirrorRecordedReceiptRestoresEscapedOpaquePath(t *testing.T) {
-	ops := &clientOpsStore{ops: map[string]db.ClientOp{}}
+	ops := &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}
 	h := newTestHub(t)
 	h.store = &receiptStore{memStore: newMemStore(), ops: ops}
 	origin, mirror := mirrorPairForTest("tenant/approval")
 	const opID = "00000000-0000-4000-8000-000000000098"
 	target, _ := json.Marshal(map[string]string{"path": "/api/v1/interactions/tenant/approval/resolve", "query": ""})
-	ops.ops[opID] = db.ClientOp{ID: opID, Target: target}
+	ops.ops[opID] = clientopstore.ClientOp{ID: opID, Target: target}
 	r := httptest.NewRequest(http.MethodPost, "/api/v1/interactions/"+mirror.ID+"/resolve", strings.NewReader(`{"allow":true}`))
 	r.Header.Set("X-Persona-Op-Id", opID)
 	r.SetPathValue("id", mirror.ID)
@@ -926,7 +927,7 @@ func TestDisplayMirrorActionsEscapeOpaqueAuthoritativeID(t *testing.T) {
 
 func TestDisplayMirrorRecordedReceiptRejectsArbitraryAlias(t *testing.T) {
 	h := newTestHub(t)
-	h.store = &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]db.ClientOp{}}}
+	h.store = &receiptStore{memStore: newMemStore(), ops: &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}}
 	got := mirrorManagerRequests(t, h)
 	origin, mirror := mirrorPairForTest("ix_recorded_alias")
 	origin.Manager, mirror.Manager = assistantwire.AssistantID, assistantwire.AssistantID

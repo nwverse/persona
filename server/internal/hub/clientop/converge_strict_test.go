@@ -8,7 +8,7 @@ import (
 
 	"pgregory.net/rapid"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -16,7 +16,7 @@ import (
 // db.DB.ConvergeClientOpFenced) and the older executor fence (mirroring
 // db.DB.FinishClientOpFenced) so the test can prove which one Converge selects.
 type strictConvergeStore struct {
-	op db.ClientOp
+	op clientopstore.ClientOp
 
 	strictCalls int
 	fenceCalls  int
@@ -30,7 +30,7 @@ type strictConvergeStore struct {
 	beforeStrict func(expectedState string, expectedUpdatedAt time.Time, expectedRecoveredAt *time.Time)
 }
 
-func (s *strictConvergeStore) ClientOp(_ context.Context, id string) (*db.ClientOp, error) {
+func (s *strictConvergeStore) ClientOp(_ context.Context, id string) (*clientopstore.ClientOp, error) {
 	s.readCalls++
 	if s.readErr != nil {
 		return nil, s.readErr
@@ -97,8 +97,8 @@ func (s *strictConvergeStore) apply(state string, result json.RawMessage) {
 	s.op.RecoveredAt = nil
 }
 
-func recoveredOp(id string, now time.Time, recoveredAt time.Time) db.ClientOp {
-	return db.ClientOp{
+func recoveredOp(id string, now time.Time, recoveredAt time.Time) clientopstore.ClientOp {
+	return clientopstore.ClientOp{
 		ID:          id,
 		Kind:        "message",
 		State:       "unknown",
@@ -175,7 +175,7 @@ func TestConvergeFenceMissWithoutFreshRowStaysNonTerminal(t *testing.T) {
 
 	cases := []struct {
 		name string
-		op   db.ClientOp
+		op   clientopstore.ClientOp
 	}{
 		{name: "pending", op: stalePendingOp(pendingID, now, PendingStaleAfter+time.Minute)},
 		{name: "recovered", op: recoveredOp(recoveredID, now, now.Add(-LateFinish-time.Second))},
