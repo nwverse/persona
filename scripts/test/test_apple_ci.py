@@ -2093,7 +2093,7 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
                             self.assertEqual(command[5], "--scratch-path")
                             self.assertTrue(command[6].endswith(f"/spm-cache/{package}"))
                             flags = ["-Xswiftc", "-warnings-as-errors"]
-                            if package == "PersonaDesign":
+                            if package in ("PersonaChat", "PersonaDesign"):
                                 flags += ["-Xswiftc", "-strict-concurrency=complete"]
                             self.assertEqual(command[7:], flags)
                     self.assertIn("PersonaKit unit tests", labels)

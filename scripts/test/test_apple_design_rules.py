@@ -191,6 +191,13 @@ class AppleDesignRuleTests(unittest.TestCase):
         self.assertEqual(findings(source, "switch AppStyle.current {"),
                          [("app-style-branch", 1), ("app-style-read", 1)])
 
+    def test_chat_ui_still_gets_the_page_rules(self):
+        source = "apple/Packages/PersonaChat/Sources/PersonaChatUI/LoopDraftNote.swift"
+        self.assertIn(source, swift_files())
+        self.assertEqual(findings(source, "content.glassEffect(.clear)"), [("direct-glass", 1)])
+        self.assertEqual(findings(source, "switch AppStyle.current {"),
+                         [("app-style-branch", 1), ("app-style-read", 1)])
+
     def test_glass(self):
         page = "apple/Persona/Views/X.swift"
         self.assertEqual(findings(page, "content.glassEffect(.clear, in: shape)"), [("direct-glass", 1)])

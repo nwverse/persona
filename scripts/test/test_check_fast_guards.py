@@ -299,6 +299,31 @@ class CheckFastGuardSuitesTests(ScriptsRepoTestCase):
         for path, lines in self.plans(sources).items():
             self.assertIn("queued: scripts/test/test_apple_design_rules.py", lines, path)
 
+    def test_chat_ui_only_edits_keep_the_host_guards(self):
+        boundary = ['scripts/test/test_apple_module_refs.py', 'scripts/test/test_apple_shared_loose.py']
+        visual = ['scripts/test/test_apple_design_rules.py', 'scripts/assets/test_gen_tokens.py',
+                  'scripts/test/test_apple_reading_content.py', 'scripts/test/test_apple_ax_branches.py',
+                  'scripts/test/test_apple_disclosure.py']
+        for suite in boundary + visual:
+            self.commit_on_top(suite, PASSING, 'base')
+        ui = 'apple/Packages/PersonaChat/Sources/PersonaChatUI/LoopDraftNote.swift'
+        logic = 'apple/Packages/PersonaChat/Sources/PersonaChat/ComposerBannerCoordinator.swift'
+        host = 'apple/Persona/Views/Chat/ComposerSupportingViews.swift'
+        plans = self.plans([ui, logic, host])
+        for suite in boundary:
+            for path in plans:
+                self.assertIn('queued: ' + suite, plans[path], path)
+        for suite in visual:
+            self.assertIn('queued: ' + suite, plans[ui])
+            self.assertNotIn('queued: ' + suite, plans[logic])
+
+    def test_editing_a_hosted_design_scan_rechecks_the_package_roots(self):
+        suite = 'scripts/assets/test_gen_tokens.py'
+        self.commit_on_top(suite, PASSING, 'base')
+        scans = ['TokenRatchet', 'TypeScale', 'IconVocabulary', 'ContinuousMotion']
+        for path, lines in self.plans([f'apple/PersonaTests/{scan}Tests.swift' for scan in scans]).items():
+            self.assertIn('queued: ' + suite, lines, path)
+
     def test_token_inputs_run_the_token_suite(self):
         self.commit_on_top("scripts/assets/test_gen_tokens.py", FAILING, "base")
         for path in ("spec/tokens/dimension.json", "apple/Shared/Design/Theme.swift",

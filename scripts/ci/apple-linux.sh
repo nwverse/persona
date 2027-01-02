@@ -118,6 +118,8 @@ target_dirs = [
     "Persona", "Shared", "Modules", "PersonaWatch", "PersonaWidgets",
     "PersonaWatchWidgets", "LiveActivity", "Vision", "PersonaShare",
     "PersonaNotify", "PersonaCallIntents", "PersonaTests", "PersonaUITests",
+    # SwiftPM runs the presentation tests here; also parse the SwiftUI code behind canImport.
+    "Packages/PersonaChat/Sources/PersonaChatUI", "Packages/PersonaChat/Tests/PersonaChatUITests",
 ]
 files = []
 for name in target_dirs:
@@ -166,7 +168,7 @@ run_packages() {
   run_swift_package PersonaWire 600
   run_swift_package PersonaAppCore 300
   run_swift_package PersonaSettings 300
-  run_swift_package PersonaChat 300
+  run_swift_package PersonaChat 300 -Xswiftc -strict-concurrency=complete
   run_swift_package PersonaAssistant 300
   run_swift_package PersonaDesign 300 -Xswiftc -strict-concurrency=complete
   run_swift_package PersonaAgentSwitch 300

@@ -37,6 +37,12 @@ MOVED = {
         [],
         ["ComposerBannerCoordinator", "ComposerAdvisoryBanner"],
     ),
+    ("PersonaChat", "PersonaChatUI"): (
+        "Persona/Views/Chat",
+        ["LoopDraftNote.swift"],
+        [],
+        ["LoopDraftNote", "LoopDraftPresentation"],
+    ),
     ("PersonaClientInfo", "PersonaClientInfo"): (
         "Shared",
         ["AppVersion.swift", "RequestClientMetadata.swift"],
@@ -134,6 +140,31 @@ class MovedCodeStaysMoved(unittest.TestCase):
         host = blank((APPLE / 'Persona/Views/Chat/ChatComposerHost.swift').read_text())
         self.assertRegex(host, r'(?m)^\s*import\s+PersonaChat\s*$')
         self.assertIn('ComposerBannerCoordinator.advisory', host)
+
+    def test_loop_hint_keeps_draft_observation_and_theme_in_the_host(self):
+        chat = APPLE / 'Persona/Views/Chat'
+        host = blank((chat / 'ChatComposerHost.swift').read_text())
+        self.assertRegex(host, r'if canLoop, draftState.isLoopDraft \{\s+ComposerLoopDraftHint\(draft: draftState\)')
+        self.assertIn('if allowAdvisory(.suggestion), let activeSuggestion', host)
+        adapter = blank((chat / 'ComposerSupportingViews.swift').read_text())
+        for marker in ('LoopCommand.hint(draft.text)', 'LoopDraftNote(hint: presentation',
+                       'ThemedIcon(Theme.Icon.inProgress).font(Theme.Font.labelStrong)', 'tint: Theme.loop',
+                       'font: Theme.Font.secondary', 'spacing: Theme.Space.s', 'horizontalPadding: Theme.Space.m',
+                       '.transition(.opacity)'):
+            self.assertIn(marker, adapter)
+        row = (APPLE / 'Packages/PersonaChat/Sources/PersonaChatUI/LoopDraftNote.swift').read_text()
+        code = blank(row)
+        for marker in ('public nonisolated struct LoopDraftPresentation: Equatable, Sendable',
+                       '#if canImport(SwiftUI)', 'public struct LoopDraftNote<Icon: View>: View',
+                       'HStack(alignment: .firstTextBaseline, spacing: spacing)', 'Spacer(minLength: 0)',
+                       'Text(hint.text).font(font)', '.lineLimit(2)', '.padding(.horizontal, horizontalPadding)',
+                       '.accessibilityElement(children: .combine)'):
+            self.assertIn(marker, code)
+        self.assertEqual(code.count('hint.isMuted ? AnyShapeStyle(.tertiary)'), 2)
+        self.assertIn('AnyShapeStyle(tint)', code)
+        self.assertIn('AnyShapeStyle(.secondary)', code)
+        self.assertIn('.accessibilityIdentifier("chat.loopHint")', row)
+        self.assertNotRegex(code, r'@(?:State|Environment|Binding|AppStorage)\b|\b(?:Button|LoopCommand|LoopHint|ComposerDraftState)\b')
 
     def test_assistant_decisions_need_only_foundation(self):
         package = APPLE / 'Packages/PersonaAssistant'

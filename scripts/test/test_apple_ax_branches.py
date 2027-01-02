@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 APPLE = Path(__file__).resolve().parents[2] / "apple"
-SCAN = ["Persona", "Shared", "PersonaWatch", "Vision"]
+SCAN = ["Persona", "Shared", "PersonaWatch", "Vision", "Packages/PersonaChat/Sources/PersonaChatUI"]
 
 ALLOWED = {
     "Persona/Recording/MeetingThreadView.swift": "stacks a transcript row's stamp and words at the reading size",

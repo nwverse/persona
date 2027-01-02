@@ -9,7 +9,8 @@ struct ContinuousMotionTests {
     private static let apple = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
     /// The app targets and their shared design sources. BeautifulUI has its own rules.
     private static let dirs = ["Persona", "Modules", "PersonaWatch", "PersonaWidgets", "PersonaWatchWidgets", "LiveActivity",
-                               "Shared", "Vision", "PersonaVisionWidgets", "PersonaLink", "Packages/PersonaDesign/Sources"]
+                               "Shared", "Vision", "PersonaVisionWidgets", "PersonaLink", "Packages/PersonaDesign/Sources",
+                               "Packages/PersonaChat/Sources/PersonaChatUI"]
     private static let loop = try! NSRegularExpression(
         pattern: #"repeatForever|TimelineView\(\.animation|phaseAnimator|repeatCount = \.infinity|startAnimating\(\)"#)
 

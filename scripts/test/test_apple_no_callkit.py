@@ -303,6 +303,7 @@ class AppleNoCallKitTests(unittest.TestCase):
         tops = {p.relative_to(APPLE).parts[0] for p in sources()}
         self.assertTrue({"Persona", "Shared", "PersonaWatch", "PersonaWidgets", "PersonaNotify", "PersonaShare",
                          "PersonaTests", "Packages"} <= tops, tops)
+        self.assertIn(APPLE / "Packages/PersonaChat/Sources/PersonaChatUI/LoopDraftNote.swift", sources())
         files = {p.relative_to(APPLE).as_posix() for p in configs()}
         self.assertTrue({"project.yml", "meta-wearables.yml", "IslandPeer/project.yml", "PersonaLink/Package.swift",
                          "Packages/PersonaAppCore/Package.swift", "Packages/PersonaChat/Package.swift",

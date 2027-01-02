@@ -250,12 +250,25 @@ TABLE = (
     # test_gen_tokens.py checks the token sources against the iOS values and the committed Android Tokens.kt (#4209).
     (
         (("spec/tokens/*", "apple/Shared/Design/*", "apple/Packages/PersonaDesign/*",
+          "apple/Packages/PersonaChat/Sources/PersonaChatUI/*",
+          "apple/PersonaTests/TokenRatchetTests.swift", "apple/PersonaTests/TypeScaleTests.swift",
+          "apple/PersonaTests/IconVocabularyTests.swift", "apple/PersonaTests/ContinuousMotionTests.swift",
           "android/core/designsystem/src/main/kotlin/persona/core/designsystem/Tokens.kt"),
          ("scripts/assets/test_gen_tokens.py",)),
     ),
-    # A change confined to the design package still needs the app's style rules (#50991).
+    # Extracted views still use the app's design rules, interface size cap and host boundaries.
     (
         (("apple/Shared/Design/*", "apple/Packages/PersonaDesign/*"), ("scripts/test/test_apple_design_rules.py",)),
+        (("apple/Packages/PersonaChat/Sources/PersonaChatUI/*",),
+         ("scripts/test/test_apple_design_rules.py", "scripts/test/test_apple_reading_content.py",
+          "scripts/test/test_apple_ax_branches.py", "scripts/test/test_apple_disclosure.py")),
+    ),
+    (
+        (("apple/Packages/PersonaChat/*", "apple/Persona/Views/Chat/ComposerSupportingViews.swift",
+          "apple/Persona/Views/Chat/ChatComposerHost.swift", "apple/Persona/Views/Chat/SlashMenuViews.swift",
+          "apple/PersonaTests/ComposerLoopDraftHintTests.swift"),
+         ("scripts/test/test_apple_module_refs.py", "scripts/test/test_apple_shared_loose.py")),
+        (("apple/project.yml", "scripts/ci/apple_offline_project.py"), ("scripts/test/test_apple_offline_project.py",)),
     ),
     # test_gen_icon_meanings.py checks spec/icons against Theme.Icon and the Phosphor glyphs, and PersonaIcons.kt.
     (

@@ -80,6 +80,7 @@ def external_check(command, pr, worktree, name):
 APPLE_NON_UI_PATHS = ("apple/",)
 APPLE_VISUAL_PATHS = (
     "apple/Packages/BeautifulUI/",
+    "apple/Packages/PersonaChat/Sources/PersonaChatUI/",
     "apple/Packages/PersonaDesign/",
     "apple/Shared/Design/",
     "apple/Shared/Localization/",

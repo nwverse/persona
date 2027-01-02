@@ -1,3 +1,4 @@
+import PersonaChatUI
 import PersonaKit
 import PersonaWire
 import SwiftUI
@@ -135,9 +136,16 @@ struct ComposerShellHost<Attach: View, Modes: View & Equatable, Top: View>: View
 struct ComposerLoopDraftHint: View {
     let draft: ComposerDraftState
 
+    var presentation: LoopDraftPresentation? {
+        guard let hint = LoopCommand.hint(draft.text) else { return nil }
+        return LoopDraftPresentation(text: hint.text, missingTask: hint.missing)
+    }
+
     var body: some View {
-        if let hint = LoopCommand.hint(draft.text) {
-            LoopDraftNote(hint: hint)
+        if let presentation {
+            LoopDraftNote(hint: presentation, icon: ThemedIcon(Theme.Icon.inProgress).font(Theme.Font.labelStrong),
+                          tint: Theme.loop, font: Theme.Font.secondary,
+                          spacing: Theme.Space.s, horizontalPadding: Theme.Space.m)
                 .transition(.opacity)
         }
     }

@@ -77,7 +77,10 @@ headless apple/Packages/PersonaWire
 headless apple/Packages/PersonaAgentSwitch
 headless apple/Packages/PersonaAppCore
 headless apple/Packages/PersonaAssistant
-headless apple/Packages/PersonaChat
+# The coordinator stays headless. Its sibling PersonaChatUI draws the draft hint in the panel.
+headless apple/Packages/PersonaChat/Package.swift
+headless apple/Packages/PersonaChat/Sources/PersonaChat
+core apple/Packages/PersonaChat/Tests/PersonaChatTests
 headless apple/Packages/PersonaClientInfo
 headless apple/Packages/PersonaCore
 headless apple/Packages/PersonaDesign

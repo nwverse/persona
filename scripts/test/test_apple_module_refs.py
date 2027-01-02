@@ -342,18 +342,31 @@ class AppleModuleRefsTests(unittest.TestCase):
 
     def test_chat_composer_is_a_leaf(self):
         package = ROOT / 'apple/Packages/PersonaChat'
-        manifest = (package / 'Package.swift').read_text()
-        self.assertNotRegex(blank(manifest), r'\.\s*(?:package|binaryTarget|systemLibrary|plugin)\s*\(')
-        self.assertNotRegex(blank(manifest), r'\.\s*target\s*\([^)]*\bdependencies\s*:')
+        manifest = apple_comments.strip((package / 'Package.swift').read_text())
+        dependencies = re.findall(r'\.\s*package\s*\(([^)]*)\)', manifest)
+        self.assertEqual([re.sub(r'\s+', '', dep) for dep in dependencies], ['path:"../PersonaDesign"'])
+        self.assertNotRegex(blank(manifest), r'\b(?:binaryTarget|systemLibrary|plugin|resources|defaultIsolation)\b')
+        products = re.findall(r'\.library\(name: "(\w+)", targets: \["(\w+)"\]\)', manifest)
+        self.assertCountEqual(products, [('PersonaChat', 'PersonaChat'), ('PersonaChatUI', 'PersonaChatUI')])
         targets = parse_manifest(str(package), 'Package.swift', manifest)
-        self.assertEqual({t.name: t.deps for t in targets}, {'PersonaChat': [], 'PersonaChatTests': ['PersonaChat']})
+        self.assertIn('.target(name: "PersonaChat")', manifest)
+        self.assertEqual({t.name: t.deps for t in targets}, {
+            'PersonaChat': [], 'PersonaChatTests': ['PersonaChat'],
+            'PersonaChatUI': ['PersonaChat', 'PersonaDesign'], 'PersonaChatUITests': ['PersonaChatUI'],
+        })
+        self.assertNotIn('PersonaChat', apple_comments.strip((package.parent / 'PersonaDesign/Package.swift').read_text()))
         scanned = set(swift_files())
         for source in (package / 'Sources').rglob('*.swift'):
             self.assertIn(source.relative_to(ROOT), scanned)
             code = blank(source.read_text())
             imports = set(re.findall(r'\bimport\s+`?(\w+)', code))
-            self.assertFalse(imports - {'Swift', 'Foundation'}, f'{source}: unexpected imports {imports}')
-            self.assertNotRegex(code, r'\b(?:SwiftUI|UIKit|AppKit|AppModel|ChatView)\b|@_exported\b', source)
+            self.assertNotRegex(code, r'\b(?:UIKit|AppKit|AppModel|ChatView|Theme|AppStyle|StyleSpec|Haptics|Bundle)\b'
+                                      r'|@_exported\b|\.\s*(?:shared|current|standard|defaultManager)\b', source)
+            if source.is_relative_to(package / 'Sources/PersonaChatUI'):
+                self.assertFalse(imports - {'SwiftUI', 'PersonaChat', 'PersonaDesign'}, source)
+            else:
+                self.assertFalse(imports - {'Swift', 'Foundation'}, f'{source}: unexpected imports {imports}')
+                self.assertNotRegex(code, r'\b(?:SwiftUI|PersonaChatUI|PersonaDesign)\b', source)
 
     def test_chat_composer_consumers_import_it_directly(self):
         uses = re.compile(r'\b(?:ComposerBannerCoordinator|ComposerAdvisoryBanner|PersonaChat)\b')
@@ -365,6 +378,29 @@ class AppleModuleRefsTests(unittest.TestCase):
             self.assertNotRegex(code, r'@_exported\s+import\s+`?PersonaChat\b', path)
             if 'Packages' not in path.parts and uses.search(code):
                 self.assertRegex(code, r'(?m)^import PersonaChat\s*$', path)
+
+    def test_chat_ui_is_consumed_only_by_the_draft_reader_and_its_tests(self):
+        uses = re.compile(r'\b(?:LoopDraftNote|LoopDraftPresentation|PersonaChatUI)\b')
+        consumers = set()
+        for filename in apple_comments.sources():
+            path = Path(filename).relative_to(ROOT)
+            if path.suffix != '.swift' or path.name == 'Package.swift':
+                continue
+            text = (ROOT / path).read_text()
+            if not uses.search(text):
+                continue
+            code = blank(text)
+            if not uses.search(code):
+                continue
+            self.assertNotRegex(code, r'@_exported\b', path)
+            if 'PersonaChatUI' not in path.parts:
+                self.assertIn('import PersonaChatUI', code.splitlines(), path)
+                consumers.add(path.as_posix())
+        self.assertEqual(consumers, {
+            'apple/Persona/Views/Chat/ComposerSupportingViews.swift',
+            'apple/PersonaTests/ComposerLoopDraftHintTests.swift',
+            'apple/Packages/PersonaChat/Tests/PersonaChatUITests/LoopDraftPresentationTests.swift',
+        })
 
     def test_design_metrics_are_a_standard_library_leaf(self):
         package = ROOT / 'apple/Packages/PersonaDesign'
@@ -380,7 +416,7 @@ class AppleModuleRefsTests(unittest.TestCase):
             self.assertNotRegex(code, r'\bimport\s+(?!Swift\b)|@_exported\b', source)
             self.assertNotRegex(code, r'\b(?:AppModel|Theme|AppStyle|StyleSpec)\b|\.(?:shared|current)\b', source)
 
-    def test_only_the_sidebar_adapter_imports_design(self):
+    def test_only_the_sidebar_adapter_and_chat_ui_import_design(self):
         uses = re.compile(r'\b(?:SidebarMetrics|PersonaDesign)\b')
         consumers = set()
         for path in swift_files():
@@ -394,7 +430,10 @@ class AppleModuleRefsTests(unittest.TestCase):
                 self.assertIn('import PersonaDesign', code.splitlines(), path)
                 self.assertNotRegex(code, r'@_exported\b', path)
                 consumers.add(path.as_posix())
-        self.assertEqual(consumers, {'apple/Shared/Design/SidebarMetrics.swift'})
+        self.assertEqual(consumers, {
+            'apple/Shared/Design/SidebarMetrics.swift',
+            'apple/Packages/PersonaChat/Sources/PersonaChatUI/LoopDraftNote.swift',
+        })
 
     def test_every_module_directory_exists_and_declares_types(self):
         syms = symbols(list(swift_files()))

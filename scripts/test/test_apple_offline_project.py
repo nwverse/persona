@@ -97,6 +97,12 @@ class AppleOfflineProjectTests(unittest.TestCase):
             sources = [Path(path).name for path in compiled_sources(objects, name)]
             count = int(name in expected)
             self.assertEqual(products.count('PersonaDesign'), count, name)
+            composer = name in ('Persona', 'PersonaVision')
+            self.assertEqual(sources.count('ComposerSupportingViews.swift'), int(composer), name)
+            self.assertEqual(products.count('PersonaChat'), int(composer), name)
+            self.assertEqual(products.count('PersonaChatUI'), int(composer or name == 'PersonaTests'), name)
+            self.assertEqual(sources.count('ComposerLoopDraftHintTests.swift'), int(name == 'PersonaTests'), name)
+            self.assertNotIn('LoopDraftNote.swift', sources, name)
             for source in ('Theme.swift', 'SidebarMetrics.swift'):
                 self.assertEqual(sources.count(source), count, (name, source))
 
@@ -158,11 +164,14 @@ class AppleOfflineProjectTests(unittest.TestCase):
                               project['targets'][host]['dependencies'], host)
 
     def test_only_composer_hosts_link_persona_chat(self):
-        for project, expected in ((self.base, {'Persona', 'PersonaVision'}), (self.result, {'Persona'})):
+        for project, hosts in ((self.base, {'Persona', 'PersonaVision'}), (self.result, {'Persona'})):
             self.assertEqual(project['packages']['PersonaChat'], {'path': 'Packages/PersonaChat'})
-            consumers = {name for name, target in project['targets'].items()
-                         if any(d.get('package') == 'PersonaChat' for d in target.get('dependencies', []))}
-            self.assertEqual(consumers, expected)
+            for name, target in project['targets'].items():
+                deps = [dep for dep in target.get('dependencies', []) if dep.get('package') == 'PersonaChat']
+                expected = [{'package': 'PersonaChat'}] if name in hosts else []
+                if name in hosts or name == 'PersonaTests':
+                    expected.append({'package': 'PersonaChat', 'product': 'PersonaChatUI'})
+                self.assertCountEqual(deps, expected, name)
 
     def test_assistant_logic_is_linked_only_by_its_hosts_and_tests(self):
         for project, expected in ((self.base, {'Persona', 'PersonaVision', 'PersonaTests'}),
@@ -220,6 +229,10 @@ class AppleOfflineProjectTests(unittest.TestCase):
                 'TypeScale*'),
             'chat host dependency': lambda project: project['targets']['Persona']['dependencies'].remove(
                 {'package': 'PersonaChat'}),
+            'chat row in host': lambda project: project['targets']['Persona']['dependencies'].remove(
+                {'package': 'PersonaChat', 'product': 'PersonaChatUI'}),
+            'chat row in hosted tests': lambda project: project['targets']['PersonaTests']['dependencies'].remove(
+                {'package': 'PersonaChat', 'product': 'PersonaChatUI'}),
             'design host dependency': lambda project: project['targets']['Persona']['dependencies'].remove(
                 {'package': 'PersonaDesign'}),
             'host package dependency': lambda project: project['targets']['Persona']['dependencies'].remove(

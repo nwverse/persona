@@ -36,26 +36,6 @@ struct SlashCommand: Identifiable {
     }
 }
 
-/// Over the composer while the draft is a /loop command: what it will repeat and how often, or what it still lacks
-/// (the web's line under its box, #1586).
-struct LoopDraftNote: View {
-    var hint: LoopHint
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-            ThemedIcon(Theme.Icon.inProgress).font(Theme.Font.labelStrong)
-                .foregroundStyle(hint.missing ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Theme.loop))
-            Text(hint.text).font(Theme.Font.secondary)
-                .foregroundStyle(hint.missing ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
-                .lineLimit(2)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, Theme.Space.m)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("chat.loopHint")
-    }
-}
-
 /// A row of the list typing "/" opens over the composer, as the web's (`AGENT_COMMANDS` in web/src/views/shell/chat/Composer.tsx):
 /// the word, what it does and, for a quick message, the words it puts in the box. The BeautifulUI prompt bar has its own.
 struct SlashMenuRow: Identifiable, Equatable {

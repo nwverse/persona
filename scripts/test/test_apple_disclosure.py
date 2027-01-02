@@ -4,7 +4,7 @@ apple/Persona/DesignSystem/Disclosure.swift. `DisclosureButton` / `DisclosureLab
 kinds' words (Show Full Text, Show All N, Details, Original), and `DisclosureSection` is a header that names its
 section, in place of the system `DisclosureGroup`.
 
-This reports, in apple/Persona, the two shapes a hand-written fold takes:
+This reports the two shapes a hand-written fold takes in the app and its extracted chat views:
 
 - the system `DisclosureGroup`;
 - a control's visible words switching between an open and a closed word with its state
@@ -104,7 +104,8 @@ def offenders_in(text: str, name: str) -> list[str]:
 
 def offenders() -> list[str]:
     found = []
-    for path in sorted(APP.rglob("*.swift")):
+    chat_ui = ROOT / "apple/Packages/PersonaChat/Sources/PersonaChatUI"
+    for path in sorted([*APP.rglob("*.swift"), *chat_ui.rglob("*.swift")]):
         if path == SHARED:
             continue
         found += offenders_in(path.read_text(encoding="utf-8"), path.relative_to(ROOT).as_posix())

@@ -66,6 +66,12 @@ class ReadingContentTest(unittest.TestCase):
         self.assertEqual(extra, [], "`.readingContent()` outside the reading-content list: add the file to "
                                     "READING_FILES with its reason, or keep the view capped at the interface's size")
 
+    def test_composer_advisories_stay_at_the_interface_size(self):
+        sources = APP.parent / "Packages/PersonaChat/Sources/PersonaChatUI"
+        self.assertTrue((sources / "LoopDraftNote.swift").is_file())
+        for path in sources.rglob("*.swift"):
+            self.assertNotRegex(path.read_text(encoding="utf-8"), USE, path)
+
     def test_listed_files_exist(self):
         missing = [f for f in READING_FILES if not (APP / f).exists()]
         self.assertEqual(missing, [])

@@ -24,7 +24,7 @@ SWITCH = 'PERSONA_LEAN_DEV_BUILD'
 # What the iPhone app depends on in every build, in project.yml's order, and what only the whole build adds. A package
 # that gives the app more than one product is listed once per product, as package/product.
 ALWAYS = ['LiveCommunicationKit.framework', 'PersonaWire', 'PersonaWire/PersonaExtensionWire', 'PersonaClientInfo',
-          'PersonaAppCore', 'PersonaSettings', 'PersonaChat', 'PersonaAssistant', 'PersonaDesign',
+          'PersonaAppCore', 'PersonaSettings', 'PersonaChat', 'PersonaChat/PersonaChatUI', 'PersonaAssistant', 'PersonaDesign',
           'PersonaWidgets', 'PersonaNotify', 'MarkdownUI',
           'BeautifulUI', 'PersonaSSH', 'PersonaKit', 'PersonaCore', 'PersonaTerminalVT', 'MarqueeGlow', 'SentrySDK/Sentry',
           'PersonaScreenKit', 'PersonaInputKit', 'PersonaModuleAPI', 'PersonaNavigationSchedules', 'PersonaIntegrations',
@@ -122,6 +122,9 @@ class LeanDevBuildTests(unittest.TestCase):
                     linked = {name for name, target in project['targets'].items()
                               if {'package': package} in target.get('dependencies', [])}
                     self.assertEqual(linked, expected, package)
+                for name in project['targets']:
+                    count = int(name in ('Persona', 'PersonaVision', 'PersonaTests'))
+                    self.assertEqual(dependencies(project, name).count('PersonaChat/PersonaChatUI'), count, name)
                 # Identity never comes through a re-export of the extension product.
                 for name in consumers['PersonaWire']:
                     self.assertEqual(dependencies(project, name).count('PersonaWire'), 1, name)
@@ -435,6 +438,12 @@ class LeanBuildNoteTests(unittest.TestCase):
     def test_chat_package_changes_are_covered_by_the_lean_build(self):
         self.write('apple/Packages/PersonaChat/Sources/PersonaChat/ComposerBannerCoordinator.swift', 'new\n')
         self.commit('composer priority')
+        self.assertEqual(self.note(), '')
+
+    def test_chat_ui_is_not_a_watch_or_share_dependency(self):
+        self.write('apple/Packages/PersonaChat/Sources/PersonaChatUI/LoopDraftNote.swift', 'new\n')
+        self.assertEqual(self.note(), '')
+        self.commit('loop hint')
         self.assertEqual(self.note(), '')
 
     def test_assistant_logic_is_not_skipped_by_the_lean_build(self):

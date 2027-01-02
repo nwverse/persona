@@ -19,7 +19,9 @@
 /apple/Packages/PersonaAgentSwitch/ @chyroc @szupzj18
 /apple/Packages/PersonaAppCore/ @chyroc @szupzj18
 /apple/Packages/PersonaAssistant/ @chyroc @szupzj18
-/apple/Packages/PersonaChat/ @chyroc @szupzj18
+/apple/Packages/PersonaChat/Package.swift @chyroc @szupzj18
+/apple/Packages/PersonaChat/Sources/PersonaChat/ @chyroc @szupzj18
+/apple/Packages/PersonaChat/Tests/PersonaChatTests/ @chyroc @szupzj18
 /apple/Packages/PersonaClientInfo/ @chyroc @szupzj18
 /apple/Packages/PersonaCore/ @chyroc @szupzj18
 /apple/Packages/PersonaDesign/ @chyroc @szupzj18

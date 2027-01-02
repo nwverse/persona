@@ -347,6 +347,15 @@ class SourceKeysTest(unittest.TestCase):
         source = ROOT / 'apple/Packages/PersonaDesign/Sources/PersonaDesign/SidebarMetrics.swift'
         self.assertIn(str(source), apple_l10n.source_files())
 
+    def test_loop_hint_draws_the_already_localized_text(self):
+        row = ROOT / 'apple/Packages/PersonaChat/Sources/PersonaChatUI/LoopDraftNote.swift'
+        self.assertIn(str(row), apple_l10n.source_files())
+        self.assertIn('Text(hint.text)', row.read_text())
+        self.assertNotIn('String(localized:', row.read_text())
+        host = (ROOT / 'apple/Persona/Views/Chat/ComposerSupportingViews.swift').read_text()
+        self.assertIn('LoopCommand.hint(draft.text)', host)
+        self.assertIn('LoopDraftPresentation(text: hint.text, missingTask: hint.missing)', host)
+
     def test_chinese_catalog_membership_never_excuses_a_source_literal(self):
         problems = self.check_source('Text("打开")', ("打开",))
         self.assertEqual(len(problems), 1)

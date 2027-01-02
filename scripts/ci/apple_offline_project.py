@@ -104,6 +104,7 @@ DEPENDENCIES = {
         # The host renders charts; the geometry suite runs in SwiftPM, not in PersonaTests.
         {"package": "PersonaSettings"},
         {"package": "PersonaChat"},
+        {"package": "PersonaChat", "product": "PersonaChatUI"},
         {"package": "PersonaAssistant"},
         {"package": "PersonaDesign"},
         {"target": "PersonaWidgets"},
@@ -124,6 +125,7 @@ DEPENDENCIES = {
         *WIRE_PRODUCTS,
         {"package": "PersonaClientInfo"},
         {"package": "PersonaAppCore"},
+        {"package": "PersonaChat", "product": "PersonaChatUI"},
         {"package": "PersonaAssistant"},
         {"package": "PersonaModuleAPI"},
         {"package": "PersonaNavigationSchedules"},
