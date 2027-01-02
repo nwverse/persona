@@ -133,7 +133,7 @@ func (s *Service) assistantMachines(ctx context.Context, cfg Settings) []string 
 type leaderEvents struct{ s *Service }
 
 func (e leaderEvents) LeaderChanged(ev assistantwire.LeaderChangedEvent) {
-	e.s.todoQueue(todoNotice{assistantwire.EventLeaderChanged, ev})
+	e.s.tevents.Queue(assistantwire.EventLeaderChanged, ev)
 }
 
 // directionsSync compares the leaders with their records and tells the extensions what changed (Owner.Sync).

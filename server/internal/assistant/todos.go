@@ -128,12 +128,12 @@ func (s *Service) todosReadable(ctx context.Context, w http.ResponseWriter) bool
 
 // loadTodoInventory reads durable state without publishing session lists.
 func (s *Service) loadTodoInventory(ctx context.Context) (bool, error) {
-	deps := todobook.NewInventoryDeps(s.inventoryReader(), todobook.WithInventoryDepsAttachObservations(s.attachObservations), todobook.WithInventoryDepsStages(s.stages().All), todobook.WithInventoryDepsLoadBriefs(func(ctx context.Context) error { return s.tbriefs.Load(ctx, s) }), todobook.WithInventoryDepsMarksBaseline(s.todoMarksBaseline), todobook.WithInventoryDepsReturnStages(s.stages().Return), todobook.WithInventoryDepsBriefs(&s.tbriefs))
+	deps := todobook.NewInventoryDeps(s.inventoryReader(), todobook.WithInventoryDepsAttachObservations(s.attachObservations), todobook.WithInventoryDepsStages(s.stages().All), todobook.WithInventoryDepsLoadBriefs(func(ctx context.Context) error { return s.tbriefs.Load(ctx, s) }), todobook.WithInventoryDepsMarksBaseline(s.tevents.MarksBaseline), todobook.WithInventoryDepsReturnStages(s.stages().Return), todobook.WithInventoryDepsBriefs(&s.tbriefs))
 
 	ok, err := s.book().LoadInventory(ctx, deps)
 	if ok {
 		s.reconcileDeploymentPolicy(ctx)
-		s.armRecoveredTodoChanged()
+		s.tevents.ArmRecoveredChanged()
 		s.rearmRolePipelineTimeouts(ctx)
 		go projecttodo.Recover(context.WithoutCancel(ctx), s.book(), projectTodoHost{s}) // after the load, never under the book's lock
 	}
@@ -205,7 +205,7 @@ func (s *Service) todosChanged(ctx context.Context) {
 	}
 	s.tasks.overlaps.TodoChanged()
 	s.todoRevisionChanged() // seen/restored/Someday come through here too, without moving updated_at
-	s.todoChangedSoon()
+	s.tevents.ChangedSoon()
 	s.fleet.told.Changed(toldHost{s})
 	s.remindSoon()        // a reminder set, moved or done (todo_plan.go)
 	s.boardChanged()      // a to-do closed, reopened or gone leaves "Please verify"
@@ -310,7 +310,7 @@ func (s *Service) removeTodoIn(ctx context.Context, personal db.PersonalTodoStor
 
 func afterDeletedTodo(ctx context.Context, s *Service, goneSnap *todobook.Todo, id string, recordReplenishDelete bool) {
 	if goneSnap != nil {
-		s.todoGonePersist(goneSnap)
+		s.tevents.GonePersist(goneSnap)
 		s.forgetLocalTodoCategory(id)
 		if recordReplenishDelete {
 			s.recordAutopullReplenishTodoDeleted(ctx, *goneSnap, s.autopullNow())
@@ -1764,7 +1764,7 @@ func (s *Service) bookConfig(opts ...func(*todobook.Config)) todobook.Config {
 		todobook.WithConfigMarkers(markerOwner(func() wakemarks.Store { return s.store() }, s.logf)),
 		todobook.WithConfigOnSupervisionRefreshed(func(ctx context.Context, _ string) { s.todosChanged(ctx) }),
 		todobook.WithConfigParts(func() any { return s.store() }),
-		todobook.WithConfigDeleted(func(t todobook.Todo) { s.todoGone(&t) }),
+		todobook.WithConfigDeleted(func(t todobook.Todo) { s.tevents.Gone(&t) }),
 		todobook.WithConfigWorkStarted(func(id string) time.Time { return taskWorkAt(s, id) }),
 		todobook.WithConfigCancelRework(func(id string) { s.accept.CancelRework(id) }),
 	}, opts...)...)

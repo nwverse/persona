@@ -15,8 +15,34 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/nwverse/persona/server/internal/larkmeetingwire"
+	"github.com/nwverse/persona/server/internal/mailwire"
+	"github.com/nwverse/persona/server/internal/meetingwire"
 	"github.com/nwverse/persona/server/internal/secretkey"
 )
+
+// TestSealedSettingsLiteralParity locks the literal entries in sealedSettings against the wire contract
+// packages decoupled from non-test internal/db imports (mailwire, larkmeetingwire, meetingwire).
+func TestSealedSettingsLiteralParity(t *testing.T) {
+	for _, tc := range []struct {
+		key    string
+		list   bool
+		fields []string
+	}{
+		{mailwire.MicrosoftClientSetting, false, []string{mailwire.MicrosoftClientSealedField}},
+		{larkmeetingwire.SettingMeetingJoins, true, larkmeetingwire.SealedMeetingJoinFields},
+		{meetingwire.SettingBookings, true, meetingwire.SealedBookingFields},
+	} {
+		i := slices.IndexFunc(SealedSettings(), func(s SealedSetting) bool { return s.Key == tc.key })
+		if i < 0 || SealedSettings()[i].List != tc.list {
+			t.Errorf("%s is not in db.SealedSettings with list=%v", tc.key, tc.list)
+			continue
+		}
+		if !slices.Equal(SealedSettings()[i].Fields, tc.fields) {
+			t.Errorf("%s fields in db.SealedSettings = %v, want %v", tc.key, SealedSettings()[i].Fields, tc.fields)
+		}
+	}
+}
 
 // Every column of the manager set that looks sealed (its name says so) is one the key rotation re-seals: a new sealed
 // column goes into sealedTables, or the rotation would leave it sealed with a key it then deletes.

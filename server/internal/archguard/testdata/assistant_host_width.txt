@@ -16,7 +16,7 @@
 schedule              36   # embeds platform.Base, platform.Routes, platform.SessionLookup, platform.Request
 models                25   # embeds platform.Base, platform.Routes, platform.SessionLookup, platform.Request
 views                 18   # embeds platform.Base, platform.Routes, platform.SessionLookup
-knowledge             12   # embeds platform.Base
+knowledge             6    # embeds platform.Base
 topics                14   # embeds platform.Base, platform.Routes
 webpublishadapt       7    # embeds platform.Base
 memorydream           10   # embeds platform.Base, platform.Routes
@@ -93,6 +93,7 @@ ownerwords/source     4    # embeds platform.Base
 ownerwords/triage     4    # embeds platform.Base
 promisecheck          4    # embeds nothing
 todo/categories       4    # embeds platform.Base, platform.Routes
+todo/events             10   # embeds nothing
 workouts              3    # embeds platform.Base, platform.Routes
 agentprefs            3    # embeds platform.Base, platform.Routes
 appointments          3    # embeds nothing

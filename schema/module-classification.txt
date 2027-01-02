@@ -678,6 +678,8 @@ go server/internal/assistant/todo/closeguard core
 go server/internal/assistant/todo/closeguard/closeguardadapt core
 go server/internal/assistant/todo/conflict core
 go server/internal/assistant/todo/duegroups core
+go server/internal/assistant/todo/events core
+go server/internal/assistant/todo/events/integration core
 go server/internal/assistant/todo/mergetrain core
 go server/internal/assistant/todo/journey core
 go server/internal/assistant/todo/journey/integration core
@@ -794,6 +796,7 @@ go server/internal/compatprobe core
 go server/internal/component core
 go server/internal/configuration core
 go server/internal/connector core
+go server/internal/connector/accountstore core
 go server/internal/connector/conformance core
 go server/internal/connector/conformance/githubtest core
 go server/internal/connector/conformance/imessagetest core

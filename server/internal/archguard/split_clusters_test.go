@@ -532,6 +532,15 @@ var movedClusters = []struct {
 		"CommitLarkSyncRun", "LarkSyncOutboxAfter", "LarkSyncDocsSince", "PruneLarkSyncOutbox",
 		"ReadLarkSync", "HandOverLarkSync", "TakeBackLarkSync",
 	}},
+	// Mail account persistence (global and installation-scoped) (#34788, #53160): extracted out of
+	// internal/db onto db.Executor / db.NewExecutor(d), removing internal/mailwire from internal/db.
+	{"db", "connector/accountstore", []string{"mail_accounts.go", "mail_accounts_scoped.go"}, []string{
+		"MailAccountRow",
+		"MailAccounts", "ReplaceMailAccounts",
+		"MailAccountsScoped", "ReplaceMailAccountsScoped",
+		"MailClientSettingScoped", "PutMailClientSettingScoped",
+		"ForInstallation",
+	}},
 	// Space document persistence (#34788, #53283): extracted out of internal/db onto
 	// db.Executor / db.NewExecutor(d).
 	{"db", "assistant/spacestore/spacedocstore", []string{"space_docs.go"}, []string{

@@ -5,7 +5,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -45,6 +44,11 @@ func newKnowledge(s *Service, o *knowledge.Options) *knowledge.Component {
 		return s.RecordingRuntime().RecordingConnectionIDs(ctx)
 	}
 	opts.BroadcastEvent = s.broadcastEvent
+	opts.Models = func() knowledge.PurposeModeler { return s.models() }
+	opts.InboxChats = func() knowledge.ChatInboxLookup { return s.inboxKBChats() }
+	opts.EveningClockProvider = func() knowledge.EveningClocker { return s.schedule() }
+	opts.TranscriptionReady = func() bool { return s.transcriptionReady.CachedMeeting(s.transcriptionSource()) }
+	opts.ExtensionGrant = func(ctx context.Context, ext string) knowledge.DocGrant { return s.extensionGrantOf(ctx, ext) }
 	return knowledge.New(knowledgeHost{s, s}, opts)
 }
 
@@ -70,26 +74,8 @@ func (h knowledgeHost) RecordingRetention() knowledge.RecordingRetentionView {
 	return knowledge.NewRecordingRetentionView(recordingTextDaysOf(v), recordingAudioDaysOf(v), minutesDaysSetting(v))
 }
 
-func (h knowledgeHost) PurposeModel(id string) *ai.Client { return h.s.models().PurposeModel(id) }
-func (h knowledgeHost) ExtensionGrant(ctx context.Context, ext string) knowledge.DocGrant {
-	return h.s.extensionGrantOf(ctx, ext)
-}
-
 func (h knowledgeHost) OpenTodoProjects(ctx context.Context) ([]string, error) {
 	return h.s.openTodoProjects(ctx)
-}
-func (h knowledgeHost) InboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledge.ChatInboxItem {
-	return h.s.inboxKBChats().OfChat(ctx, c)
-}
-
-func (h knowledgeHost) EveningClock() (int, int) {
-	ctx, cancel := context.WithTimeout(h.s.runCtx(), 5*time.Second)
-	defer cancel()
-	return h.s.schedule().EveningClock(ctx)
-}
-func (h knowledgeHost) FinalPasses(ctx context.Context) { h.s.finalPasses(ctx) }
-func (h knowledgeHost) TranscriptionReadyCached() bool {
-	return h.s.transcriptionReady.CachedMeeting(h.s.transcriptionSource())
 }
 func (h knowledgeHost) TaskLessonSources(ctx context.Context, ids []string) (bool, map[string]string) {
 	enabled := h.s.taskLessons(ctx)
