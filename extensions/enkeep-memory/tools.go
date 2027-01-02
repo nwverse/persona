@@ -301,13 +301,14 @@ func decodeCallerRoles(raw json.RawMessage) (roles []string) {
 
 func (a *app) connector(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	var in struct {
-		Contribution   string          `json:"contribution"`
-		Name           string          `json:"name"`
-		Args           json.RawMessage `json:"args"`
-		RequestID      string          `json:"request_id"`
-		ConversationID string          `json:"conversation_id"`
-		CallerSession  string          `json:"caller_session"`
-		TurnSource     string          `json:"turn_source"`
+		Contribution   string              `json:"contribution"`
+		Name           string              `json:"name"`
+		Args           json.RawMessage     `json:"args"`
+		RequestID      string              `json:"request_id"`
+		ConversationID string              `json:"conversation_id"`
+		CallerSession  string              `json:"caller_session"`
+		TurnSource     string              `json:"turn_source"`
+		ManagedLedger  *managedLedgerGrant `json:"managed_ledger"`
 	}
 	if len(raw) > 0 {
 		dec := json.NewDecoder(bytes.NewReader(raw))
@@ -357,7 +358,7 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 			callerSession = strings.TrimSpace(in.CallerSession)
 		}
 		text, err := a.doOnce(ctx, in.RequestID, func() (string, error) {
-			return a.callToolWithMeta(ctx, in.Name, in.Args, in.RequestID, callerSession, in.TurnSource, decodeCallerRoles(raw)...)
+			return a.callToolWithMeta(ctx, in.Name, in.Args, in.RequestID, callerSession, in.TurnSource, in.ManagedLedger, decodeCallerRoles(raw)...)
 		})
 		if err != nil {
 			return nil, &ext.Error{Code: "invalid", Message: err.Error()}
@@ -540,7 +541,7 @@ func (a *app) describeWithSource(name string, raw json.RawMessage, turnSource st
 		}
 		return "enkeep 记忆：把 " + period + " 的周报重新推送到你的手机（短摘要，全文在插件页「定期总览」）。", nil
 	case "enkeep_correction_decide":
-		in, err := parseDispositionCall(raw, callerRoles, turnSource)
+		in, err := parseDispositionCall(raw, callerRoles, turnSource, nil)
 		if err != nil {
 			return "", err
 		}
@@ -654,10 +655,10 @@ func strictDecode(raw json.RawMessage, out any) error {
 }
 
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
-	return a.callToolWithMeta(ctx, name, raw, "", "", "")
+	return a.callToolWithMeta(ctx, name, raw, "", "", "", nil)
 }
 
-func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMessage, requestID, callerSession, turnSource string, callerRoles ...string) (string, error) {
+func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMessage, requestID, callerSession, turnSource string, grant *managedLedgerGrant, callerRoles ...string) (string, error) {
 	switch name {
 	case "enkeep_rule_list":
 		return a.ruleListTool(ctx, raw)
@@ -676,7 +677,7 @@ func (a *app) callToolWithMeta(ctx context.Context, name string, raw json.RawMes
 	case "enkeep_mark_wrong":
 		return a.markWrongTool(ctx, raw)
 	case "enkeep_correction_decide":
-		return a.dispositionWriteTool(ctx, raw, callerRoles, turnSource)
+		return a.dispositionWriteTool(ctx, raw, callerRoles, turnSource, grant)
 	case "enkeep_people_manage":
 		return a.peopleManageTool(ctx, raw)
 	case "enkeep_seed_import", "enkeep_seed_preview":

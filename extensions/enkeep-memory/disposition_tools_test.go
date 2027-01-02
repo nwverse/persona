@@ -45,7 +45,7 @@ func newDispositionApp(t *testing.T, entries map[string]*entry.Entry, rules ...*
 
 func callDecide(a *app, ds ...dispositionDecision) (map[string]any, error) {
 	raw, _ := json.Marshal(dispositionArgs{LedgerID: dispositionLedgerID, Decisions: ds})
-	text, err := a.callToolWithMeta(context.Background(), "enkeep_correction_decide", raw, "", "", "", "leader")
+	text, err := a.callToolWithMeta(context.Background(), "enkeep_correction_decide", raw, "", "", "", nil, "leader")
 	if err != nil {
 		return nil, err
 	}
@@ -56,7 +56,7 @@ func callDecide(a *app, ds ...dispositionDecision) (map[string]any, error) {
 
 func callUndo(a *app, id string) error {
 	raw, _ := json.Marshal(dispositionArgs{LedgerID: dispositionLedgerID, UndoOpID: id})
-	_, err := a.callToolWithMeta(context.Background(), "enkeep_correction_decide", raw, "", "", "", "leader")
+	_, err := a.callToolWithMeta(context.Background(), "enkeep_correction_decide", raw, "", "", "", nil, "leader")
 	return err
 }
 

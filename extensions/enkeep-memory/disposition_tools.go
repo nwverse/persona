@@ -50,9 +50,9 @@ type dispositionDecision struct {
 	Text              string            `json:"text"`
 	ExpectedRevision  *uint64           `json:"expected_revision"`
 	ExpectedRevisions map[string]uint64 `json:"expected_revisions"`
-	Destination       string            `json:"destination"`
-	Target            string            `json:"target"`
-	Landed            string            `json:"landed"`
+	Destination       string            `json:"destination,omitempty"`
+	Target            string            `json:"target,omitempty"`
+	Landed            string            `json:"landed,omitempty"`
 	Reason            string            `json:"reason"`
 	Repeat            bool              `json:"repeat"`
 	Executors         []string          `json:"executors"`
@@ -65,7 +65,45 @@ type dispositionArgs struct {
 	Decisions []dispositionDecision `json:"decisions"`
 }
 
-func parseDispositionCall(raw json.RawMessage, roles []string, turnSource string) (dispositionArgs, error) {
+type managedLedgerGrant struct {
+	Type       string `json:"type"`
+	Resource   string `json:"resource"`
+	Operation  string `json:"operation"`
+	EntryCount int    `json:"entry_count"`
+}
+
+func checkManagedLedgerGrant(raw json.RawMessage, in dispositionArgs, turnSource string, grant *managedLedgerGrant) error {
+	if grant != nil {
+		op, count := "write", len(in.Decisions)
+		if in.UndoOpID != "" {
+			op, count = "undo", 1
+		}
+		if grant.Type != "local_revocable" || grant.Resource != in.LedgerID || grant.Operation != op || grant.EntryCount != count {
+			return errors.New("managed_ledger grant does not match request")
+		}
+	}
+	if (grant == nil && turnSource != "scheduled") || len(in.Decisions) == 0 {
+		return nil
+	}
+	var body struct {
+		Decisions []map[string]json.RawMessage `json:"decisions"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil || len(body.Decisions) != len(in.Decisions) {
+		return errors.New("invalid decisions payload")
+	}
+	for i, d := range in.Decisions {
+		bad := d.Action == "route" || d.Destination != "" || d.Landed != "" || d.Target != ""
+		for k := range body.Decisions[i] {
+			bad = bad || strings.EqualFold(k, "destination") || strings.EqualFold(k, "landed") || strings.EqualFold(k, "target")
+		}
+		if bad {
+			return errors.New("managed or scheduled enkeep_correction_decide cannot route or set destination, landed, or target")
+		}
+	}
+	return nil
+}
+
+func parseDispositionCall(raw json.RawMessage, roles []string, turnSource string, grant *managedLedgerGrant) (dispositionArgs, error) {
 	var in dispositionArgs
 	if err := strictDecode(raw, &in); err != nil {
 		return in, err
@@ -79,12 +117,7 @@ func parseDispositionCall(raw json.RawMessage, roles []string, turnSource string
 	if (in.UndoOpID == "") == (len(in.Decisions) == 0) {
 		return in, errors.New("pass either undo_op_id or decisions")
 	}
-	if turnSource == "scheduled" && slices.ContainsFunc(in.Decisions, func(d dispositionDecision) bool {
-		return d.Destination != "" || d.Landed != "" || d.Target != ""
-	}) {
-		return in, errors.New("scheduled enkeep_correction_decide cannot set destination, landed, or target")
-	}
-	return in, nil
+	return in, checkManagedLedgerGrant(raw, in, turnSource, grant)
 }
 
 func dispositionBatchHash(ds []dispositionDecision) string {
@@ -639,8 +672,8 @@ func (a *app) registerDispositions(opID, at string, ds []dispositionDecision, li
 	return nil
 }
 
-func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage, callerRoles []string, turnSource string) (string, error) {
-	in, err := parseDispositionCall(raw, callerRoles, turnSource)
+func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage, callerRoles []string, turnSource string, grant *managedLedgerGrant) (string, error) {
+	in, err := parseDispositionCall(raw, callerRoles, turnSource, grant)
 	if err != nil {
 		return "", err
 	}
