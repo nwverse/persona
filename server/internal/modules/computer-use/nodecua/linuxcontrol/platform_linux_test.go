@@ -134,8 +134,8 @@ func successATSPIScreenOps() *fakeATSPIScreenOps {
 	ops.names[screenRefKey(app)] = "TextEdit"
 	ops.names[screenRefKey(frame)] = "Untitled"
 	ops.roles[screenRefKey(frame)] = "frame"
-	ops.states[screenRefKey(app)] = []uint32{1 << 1}
-	ops.states[screenRefKey(frame)] = []uint32{1 << 25}
+	ops.states[screenRefKey(app)] = []uint32{1 << atspiStateActive}
+	ops.states[screenRefKey(frame)] = []uint32{1 << atspiStateShowing}
 	ops.extentsMap[screenRefKey(frame)] = [4]int{10, 20, 800, 600}
 	return ops
 }
@@ -158,9 +158,9 @@ func TestATSPITreeWindowGeometryUsesTargetFrame(t *testing.T) {
 		ops.roles[screenRefKey(frame1)] = "frame"
 		ops.roles[screenRefKey(frame2)] = "frame"
 		ops.roles[screenRefKey(button)] = "button"
-		ops.states[screenRefKey(frame1)] = []uint32{1 << 25}
-		ops.states[screenRefKey(frame2)] = []uint32{1 << 1, 1 << 25}
-		ops.states[screenRefKey(button)] = []uint32{1 << 8}
+		ops.states[screenRefKey(frame1)] = []uint32{1 << atspiStateShowing}
+		ops.states[screenRefKey(frame2)] = []uint32{1 << atspiStateActive, 1 << atspiStateShowing}
+		ops.states[screenRefKey(button)] = []uint32{1 << atspiStateEnabled}
 		ops.extentsMap[screenRefKey(app)] = [4]int{0, 0, 1000, 800}
 		ops.extentsMap[screenRefKey(frame1)] = [4]int{10, 20, 300, 200}
 		ops.extentsMap[screenRefKey(frame2)] = [4]int{400, 50, 500, 300}
@@ -205,7 +205,7 @@ func TestATSPITreeWindowGeometryUsesTargetFrame(t *testing.T) {
 
 	t.Run("empty window id falls back to first frame when none active", func(t *testing.T) {
 		ops := buildOps()
-		ops.states[screenRefKey(frame2)] = []uint32{1 << 25}
+		ops.states[screenRefKey(frame2)] = []uint32{1 << atspiStateShowing}
 		snapshot, err := readATSPITree(ctx, ops, target{App: "MultiWindow"})
 		if err != nil {
 			t.Fatalf("readATSPITree: %v", err)
@@ -233,7 +233,7 @@ func TestATSPITreeWindowGeometryUsesTargetFrame(t *testing.T) {
 		ops.names[screenRefKey(app)] = "Single"
 		ops.names[screenRefKey(button)] = "Save"
 		ops.roles[screenRefKey(button)] = "button"
-		ops.states[screenRefKey(button)] = []uint32{1 << 8}
+		ops.states[screenRefKey(button)] = []uint32{1 << atspiStateEnabled}
 		ops.extentsMap[screenRefKey(app)] = [4]int{5, 6, 700, 500}
 		ops.extentsMap[screenRefKey(button)] = [4]int{20, 30, 80, 24}
 		snapshot, err := readATSPITree(ctx, ops, target{App: "Single"})
@@ -256,6 +256,55 @@ func TestATSPITreeWindowGeometryUsesTargetFrame(t *testing.T) {
 			t.Fatalf("window = %+v, want nil rather than app bounding box", snapshot.Window)
 		}
 	})
+}
+
+func TestATSPIStateActiveBitIsOneNotZero(t *testing.T) {
+	if atspiStateInvalid != 0 || atspiStateActive != 1 || atspiStateArmed != 2 {
+		t.Fatalf("state enum constants invalid: invalid=%d active=%d armed=%d", atspiStateInvalid, atspiStateActive, atspiStateArmed)
+	}
+	if atspiStateBit([]uint32{1 << atspiStateInvalid}, atspiStateActive) {
+		t.Fatal("INVALID bit 0 must not mark ACTIVE")
+	}
+	if !atspiStateBit([]uint32{1 << atspiStateActive}, atspiStateActive) {
+		t.Fatal("ACTIVE bit 1 must mark ACTIVE")
+	}
+
+	root := dbusAccessibleRef{Service: atspiRegistryDest, Path: dbus.ObjectPath(atspiRootPath)}
+	app := screenRef("app")
+	frameInvalid := screenRef("frame-invalid")
+	frameActive := screenRef("frame-active")
+	ops := newFakeATSPIScreenOps()
+	ops.childrenMap[screenRefKey(root)] = []dbusAccessibleRef{app}
+	ops.childrenMap[screenRefKey(app)] = []dbusAccessibleRef{frameInvalid, frameActive}
+	ops.names[screenRefKey(app)] = "StateCheck"
+	ops.roles[screenRefKey(frameInvalid)] = "frame"
+	ops.roles[screenRefKey(frameActive)] = "frame"
+	ops.states[screenRefKey(app)] = []uint32{1 << atspiStateInvalid}
+	ops.states[screenRefKey(frameInvalid)] = []uint32{1 << atspiStateInvalid, 1 << atspiStateShowing}
+	ops.states[screenRefKey(frameActive)] = []uint32{1 << atspiStateActive, 1 << atspiStateShowing}
+	ops.extentsMap[screenRefKey(frameInvalid)] = [4]int{1, 1, 100, 100}
+	ops.extentsMap[screenRefKey(frameActive)] = [4]int{200, 200, 300, 200}
+
+	window := resolveATSPIWindow(context.Background(), ops, app, []dbusAccessibleRef{frameInvalid, frameActive}, 0)
+	if window == nil || *window != (proto.PersonaControlWindow{X: 200, Y: 200, Width: 300, Height: 200, Scale: 1}) {
+		t.Fatalf("active frame selection = %+v, want bit-1 active frame", window)
+	}
+	snapshot, err := readATSPIScreen(context.Background(), ops)
+	if err != nil {
+		t.Fatalf("readATSPIScreen: %v", err)
+	}
+	if len(snapshot.Apps) != 1 || !snapshot.Apps[0].Active {
+		t.Fatalf("active app detection = %+v, want active from frame bit 1", snapshot.Apps)
+	}
+	ops.states[screenRefKey(frameActive)] = []uint32{1 << atspiStateShowing}
+	ops.states[screenRefKey(app)] = []uint32{1 << atspiStateInvalid}
+	snapshot, err = readATSPIScreen(context.Background(), ops)
+	if err != nil {
+		t.Fatalf("readATSPIScreen 2: %v", err)
+	}
+	if len(snapshot.Apps) != 1 || snapshot.Apps[0].Active {
+		t.Fatalf("INVALID bit 0 marked app active: %+v", snapshot.Apps)
+	}
 }
 
 func TestATSPIScreenEnumerationSuccess(t *testing.T) {

@@ -654,6 +654,19 @@ func atspiState(ctx context.Context, conn *dbus.Conn, ref dbusAccessibleRef) ([]
 	return state, nil
 }
 
+// AtspiStateType values from at-spi2-core atspi/atspi-constants.h. The enum starts at INVALID=0, so ACTIVE is bit 1
+// and ARMED is bit 2.
+const (
+	atspiStateInvalid  = 0
+	atspiStateActive   = 1
+	atspiStateArmed    = 2
+	atspiStateEnabled  = 8
+	atspiStateFocused  = 12
+	atspiStateSelected = 23
+	atspiStateShowing  = 25
+	atspiStateVisible  = 30
+)
+
 func atspiStateBit(state []uint32, bit int) bool {
 	if bit < 0 || bit/32 >= len(state) {
 		return false
@@ -824,8 +837,8 @@ func resolveATSPIWindow(ctx context.Context, ops atspiTreeOps, appRef dbusAccess
 		state, _ := ops.state(ctx, child)
 		frames = append(frames, atspiFrameCandidate{
 			window:  window,
-			active:  atspiStateBit(state, 1) || atspiStateBit(state, 12) || atspiStateBit(state, 23),
-			showing: atspiStateBit(state, 25) || atspiStateBit(state, 30),
+			active:  atspiStateBit(state, atspiStateActive) || atspiStateBit(state, atspiStateFocused) || atspiStateBit(state, atspiStateSelected),
+			showing: atspiStateBit(state, atspiStateShowing) || atspiStateBit(state, atspiStateVisible),
 		})
 	}
 	if len(frames) == 0 {
@@ -971,13 +984,13 @@ func readATSPINode(ctx context.Context, ops atspiTreeOps, ref dbusAccessibleRef,
 	if role == "" || !atspiRoleInteractive(role) {
 		return children, nil
 	}
-	enabled := len(state) == 0 || atspiStateBit(state, 8)
+	enabled := len(state) == 0 || atspiStateBit(state, atspiStateEnabled)
 	node := rawNode{
 		Role:        roleRaw,
 		Name:        name,
 		Description: description,
 		Enabled:     enabled,
-		Focused:     atspiStateBit(state, 12),
+		Focused:     atspiStateBit(state, atspiStateFocused),
 		Secure:      secure,
 		X:           x,
 		Y:           y,
@@ -1015,7 +1028,7 @@ func readATSPIScreen(ctx context.Context, ops atspiScreenOps) (screenSnapshot, e
 		if err != nil {
 			return screenSnapshot{}, fmt.Errorf("accessibility application state failed: %w", err)
 		}
-		active := atspiStateBit(appState, 1) || atspiStateBit(appState, 12)
+		active := atspiStateBit(appState, atspiStateActive) || atspiStateBit(appState, atspiStateFocused)
 		appIndex := len(snapshot.Apps)
 		snapshot.Apps = append(snapshot.Apps, proto.PersonaControlScreenApp{
 			Name:    appName,
@@ -1059,7 +1072,7 @@ func readATSPIScreen(ctx context.Context, ops atspiScreenOps) (screenSnapshot, e
 			if err != nil {
 				return screenSnapshot{}, fmt.Errorf("accessibility window extents failed: %w", err)
 			}
-			onScreen := len(frameState) == 0 || atspiStateBit(frameState, 25) || atspiStateBit(frameState, 30)
+			onScreen := len(frameState) == 0 || atspiStateBit(frameState, atspiStateShowing) || atspiStateBit(frameState, atspiStateVisible)
 			windowID++
 			zIndex := z
 			z++
@@ -1081,7 +1094,7 @@ func readATSPIScreen(ctx context.Context, ops atspiScreenOps) (screenSnapshot, e
 				Layer:    0,
 				ZIndex:   &zIndex,
 			})
-			if atspiStateBit(frameState, 1) || atspiStateBit(frameState, 12) {
+			if atspiStateBit(frameState, atspiStateActive) || atspiStateBit(frameState, atspiStateFocused) {
 				snapshot.Apps[appIndex].Active = true
 			}
 		}
