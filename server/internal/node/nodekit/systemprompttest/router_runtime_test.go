@@ -63,6 +63,10 @@ func (f *fakeRuntime) calls(method string) []json.RawMessage {
 	return slices.Clone(f.params[method])
 }
 
+func newRouterNode() (*node.Node, error) {
+	return node.New("test", node.WithCodexScanForTest(func() bool { return true }))
+}
+
 func startNodeHarness(t *testing.T, extraBinSetup func(home, binDir, logDir string)) (*rpc.Peer, node.LocalConfig, string, string) {
 	return startNodeHarnessWithHub(t, extraBinSetup, nil)
 }
@@ -123,7 +127,7 @@ func startNodeHarnessWithHub(
 	doneAttach := make(chan struct{})
 	go func() {
 		defer close(doneAttach)
-		_ = node.AttachWithTransport(ctx, func() (*node.Node, error) { return node.New("test") }, extra, rh, transport)
+		_ = node.AttachWithTransport(ctx, newRouterNode, extra, rh, transport)
 	}()
 
 	hub := rpc.New("hub", c2)
@@ -1475,7 +1479,7 @@ func TestNodeExternalRuntimeNoOpIDRouterSurvivesRestartAndAttestsMCP(t *testing.
 		doneAttach := make(chan struct{})
 		go func() {
 			defer close(doneAttach)
-			_ = node.AttachWithTransport(ctx, func() (*node.Node, error) { return node.New("test") }, extra, rh, transport)
+			_ = node.AttachWithTransport(ctx, newRouterNode, extra, rh, transport)
 		}()
 
 		hub := rpc.New("hub-"+tag, c2)

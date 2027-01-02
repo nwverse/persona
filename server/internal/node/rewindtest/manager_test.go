@@ -74,7 +74,7 @@ func (c *computer) startManaged() {
 			c.t.Fatal(err)
 		}
 	}
-	n, err := node.New("test")
+	n, err := node.New("test", node.WithCodexScanForTest(func() bool { return true }))
 	if err != nil {
 		c.t.Fatal(err)
 	}

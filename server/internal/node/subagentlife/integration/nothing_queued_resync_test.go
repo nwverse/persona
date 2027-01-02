@@ -51,7 +51,7 @@ func newRuntimeQueueHarness(t *testing.T) *runtimeQueueHarness {
 	hookSock := filepath.Join(dataDir, "hook.sock")
 	attachSock := filepath.Join(dataDir, "attach.sock")
 
-	n, err := node.New("0.15.0-test")
+	n, err := node.New("0.15.0-test", node.WithCodexScanForTest(func() bool { return true }))
 	if err != nil {
 		t.Fatalf("node.New: %v", err)
 	}
