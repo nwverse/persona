@@ -232,7 +232,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		if r.Plan != "" && r.Level == assistantwire.LevelP0 {
 			r.Level = assistantwire.LevelP1 // a plan waiting for Start is P1, as its own push (tasks_plan.go)
 		}
-		s.todoQueue(todoNotice{assistantwire.EventLeaderReport, r})
+		s.tevents.Queue(assistantwire.EventLeaderReport, r)
 	}
 	if len(stuckSigs) > 0 {
 		names := s.leaderNames(ctx, leads) // outside the book's lock: it reads the titles and the knowledge base

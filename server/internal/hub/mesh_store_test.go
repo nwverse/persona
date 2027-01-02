@@ -201,9 +201,6 @@ func (s *meshStore) NodeSessions(_ context.Context, machine string) (map[string]
 	return out, nil
 }
 
-func (s *meshStore) MailAccounts(context.Context) ([]db.MailAccountRow, error)      { return nil, nil }
-func (s *meshStore) ReplaceMailAccounts(context.Context, []db.MailAccountRow) error { return nil }
-
 func (s *meshStore) MarkSeen(_ context.Context, machine, session string, at time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
