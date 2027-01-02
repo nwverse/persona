@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,10 +40,7 @@ func TestSessionItemsForwardsOnlyTheGivenPaging(t *testing.T) {
 			}
 			return map[string]any{"items": []any{}, "has_more": false}
 		})
-		req := httptest.NewRequest("GET", "/api/v1/sessions/m1/s1/items?"+c.query, nil)
-		req.SetPathValue("sid", "s1")
-		w := httptest.NewRecorder()
-		(&Hub{}).sessionItems(w, req, m)
+		w := readItems(t, nil, m, c.query)
 		if w.Code != 200 {
 			t.Fatalf("?%s: %d %s", c.query, w.Code, w.Body)
 		}
@@ -71,10 +69,7 @@ Please check the invoice.`
 	m := wireNode(t, func(json.RawMessage) any {
 		return map[string]any{"items": history, "has_more": false}
 	})
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/m1/s1/items?before_seq=5", nil)
-	req.SetPathValue("sid", "s1")
-	w := httptest.NewRecorder()
-	(&Hub{}).sessionItems(w, req, m)
+	w := readItems(t, nil, m, "before_seq=5")
 	var page struct{ Items []proto.Item }
 	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != http.StatusOK || len(page.Items) != len(history) {
 		t.Fatalf("history response %d: %s (%v)", w.Code, w.Body, err)
@@ -109,14 +104,11 @@ func TestSessionItemsNotifiesManagerOfInlineViewPage(t *testing.T) {
 		name, query string
 		wantNotice  bool
 	}{
-		{name: "strict export", query: "?strict=1"},
-		{name: "history page", query: "?before_seq=20", wantNotice: true},
+		{name: "strict export", query: "strict=1"},
+		{name: "history page", query: "before_seq=20", wantNotice: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/m1/s1/items"+tt.query, nil)
-			req.SetPathValue("sid", "s1")
-			w := httptest.NewRecorder()
-			h.sessionItems(w, req, m)
+			w := readItems(t, h, m, tt.query)
 			if w.Code != http.StatusOK {
 				t.Fatalf("items status %d: %s", w.Code, w.Body)
 			}
@@ -180,10 +172,7 @@ func TestSessionItemsUserInputsWireShape(t *testing.T) {
 				}
 				return c.response
 			})
-			req := httptest.NewRequest("GET", "/api/v1/sessions/m1/s1/items?user_inputs=1&before_seq=1", nil)
-			req.SetPathValue("sid", "s1")
-			w := httptest.NewRecorder()
-			(&Hub{}).sessionItems(w, req, m)
+			w := readItems(t, nil, m, "user_inputs=1&before_seq=1")
 			if w.Code != c.status {
 				t.Fatalf("got %d %s, want %d", w.Code, w.Body, c.status)
 			}
@@ -289,10 +278,7 @@ func TestSessionItemsPreservesCommittedToSeqWhenPresent(t *testing.T) {
 				return out, nil
 			})
 			h := &Hub{}
-			req := httptest.NewRequest("GET", "/api/v1/sessions/m1/s1/items?turns=1&lazy_images=1", nil)
-			req.SetPathValue("sid", "s1")
-			w := httptest.NewRecorder()
-			h.sessionItems(w, req, m)
+			w := readItems(t, h, m, "turns=1&lazy_images=1")
 			if w.Code != http.StatusOK {
 				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 			}
@@ -399,10 +385,7 @@ func TestSessionItemsInlineViewPageCarriesSettledContextAndNavigationWindow(t *t
 		h := newTestHub(t)
 		var notices bytes.Buffer
 		h.bus.current = map[string]*busConn{assistantwire.AssistantID: {peer: rpc.New("manager", &notices)}}
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/m1/s1/items?turns=2", nil)
-		req.SetPathValue("sid", "s1")
-		w := httptest.NewRecorder()
-		h.sessionItems(w, req, m)
+		w := readItems(t, h, m, "turns=2")
 		if w.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body)
 		}
@@ -427,10 +410,7 @@ func TestSessionItemsInlineViewPageCarriesSettledContextAndNavigationWindow(t *t
 		h := newTestHub(t)
 		var notices bytes.Buffer
 		h.bus.current = map[string]*busConn{assistantwire.AssistantID: {peer: rpc.New("manager", &notices)}}
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/m1/s1/items?turns=1", nil)
-		req.SetPathValue("sid", "s1")
-		w := httptest.NewRecorder()
-		h.sessionItems(w, req, m)
+		w := readItems(t, h, m, "turns=1")
 		if w.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body)
 		}
@@ -453,10 +433,7 @@ func TestSessionItemsInlineViewPageCarriesSettledContextAndNavigationWindow(t *t
 		h := newTestHub(t)
 		var notices bytes.Buffer
 		h.bus.current = map[string]*busConn{assistantwire.AssistantID: {peer: rpc.New("manager", &notices)}}
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/m1/s1/items?before_seq=20", nil)
-		req.SetPathValue("sid", "s1")
-		w := httptest.NewRecorder()
-		h.sessionItems(w, req, m)
+		w := readItems(t, h, m, "before_seq=20")
 		if w.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", w.Code, w.Body)
 		}
@@ -496,15 +473,13 @@ func TestSessionItemsInlineViewPageCarriesSettledContextAndNavigationWindow(t *t
 
 		c := &client{out: make(chan []byte, 8), subs: map[[2]string]bool{}}
 		h.sendBacklog(context.Background(), c, m, "s1", 0)
+		_ = h.sessionCache.Hints().Wait(t.Context()) // the inline page hint leaves the catch-up asynchronously
 		p := decodeNotice(t, &notices)
 		if p.History != "h1" || p.SettledCount != 1 || p.HasNewer || len(p.Items) != 1 || p.Items[0].ID != "a1#0" {
 			t.Fatalf("unexpected sendBacklog inline notice: %+v", p)
 		}
 
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/m1/s1/items?around_seq=12&radius=5", nil)
-		req.SetPathValue("sid", "s1")
-		w := httptest.NewRecorder()
-		h.sessionItems(w, req, m)
+		w := readItems(t, h, m, "around_seq=12&radius=5")
 		if w.Code != http.StatusOK {
 			t.Fatalf("window status=%d body=%s", w.Code, w.Body)
 		}
@@ -530,10 +505,7 @@ func TestSessionItemsHotCacheLifecycle(t *testing.T) {
 	})
 	m.hub, m.sessions = &Hub{clients: map[*client]struct{}{}}, []proto.Session{{SessionID: "s1", Rev: 7}}
 	get := func(query string) (int, map[string]any) {
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/m1/s1/items"+query, nil)
-		req.SetPathValue("sid", "s1")
-		w := httptest.NewRecorder()
-		m.hub.sessionItems(w, req, m)
+		w := readItems(t, m.hub, m, strings.TrimPrefix(query, "?"))
 		var body map[string]any
 		_ = json.Unmarshal(w.Body.Bytes(), &body)
 		return w.Code, body
@@ -553,5 +525,33 @@ func TestSessionItemsHotCacheLifecycle(t *testing.T) {
 	m.onEvent("session.items", json.RawMessage(`{"session_id":"s1","history":"h1","from_seq":2,"to_seq":3,"items":[{"id":"a1b#0","seq":3,"role":"assistant","kind":"text","text":"pushed"}]}`))
 	if _, body := get("?turns=2"); calls != 3 || len(body["items"].([]any)) != 3 {
 		t.Fatalf("push write-through: calls=%d body=%v", calls, body)
+	}
+}
+
+// #53209: an after_seq read whose node call took 2ms answered after 11-15s, held by a deadline-free bus notify of the
+// page's cards to a backed-up manager bus. The read must answer at once and leave the hint to sessioncache.Hints.
+func TestSessionItemsDoesNotWaitForABackedUpManagerBus(t *testing.T) {
+	const card = "```persona-view\n{\"fallback\":\"Choose\",\"sections\":[]}\n```"
+	m := wireNode(t, func(json.RawMessage) any {
+		return map[string]any{"history": "h1", "items": []proto.Item{{ID: "a1#0", Seq: 5, Role: "assistant", Kind: proto.KindText, Text: card}}}
+	})
+	h := newTestHub(t)
+	_, stuck := io.Pipe() // nobody reads: every write to the manager blocks, as on a backed-up bus
+	t.Cleanup(func() { stuck.Close() })
+	h.bus.current = map[string]*busConn{assistantwire.AssistantID: {peer: rpc.New("manager", stuck)}}
+	for i := range 3 { // the second and later find the first hint still being written
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/m1/s1/items?after_seq=4", nil)
+		req.SetPathValue("sid", "s1")
+		rec := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() { defer close(done); h.sessionItems(rec, req, m) }()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("read %d waited on the manager's bus", i+1)
+		}
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"a1#0"`) {
+			t.Fatalf("read %d: status %d body %s", i+1, rec.Code, rec.Body)
+		}
 	}
 }

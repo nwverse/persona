@@ -430,6 +430,7 @@ type Cache struct {
 	total      int
 	clock      int64
 	reads      readFlights
+	hints      Hints // an items read's events to its manager, sent off the request (hints.go)
 	images     imageCache
 	imageReads imageFlights
 	now        func() time.Time
