@@ -32,6 +32,7 @@ func TestOwnerConfigTrustToolWriteConditions(t *testing.T) {
 	c := newTestServiceSK(t, f)
 	h := &toolTrustHost{hostST: c.host.(*hostST)}
 	c.host = h
+	c.selfSpaceFn = h.SelfSpace
 	const machine, session = "server", "owner-chat"
 	clean := true
 	h.clean = func(context.Context, string, string) bool { return clean }

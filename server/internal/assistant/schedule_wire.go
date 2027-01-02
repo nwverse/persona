@@ -72,6 +72,18 @@ func (s *Service) schedule() *schedule.Component {
 		schedule.WithRuntimeCallbacks(s.muted, s.publishSessions, s.snapshotOld, s.loadWork, s.workEntry,
 			func(ctx context.Context) bool { return s.triageSwitches(ctx).transientOn() },
 			s.retargetFormerMainTask),
+		schedule.WithSpacePrivacy(s.crossSpaceDenied, s.selfSpace, s.exitRedacts, s.redactedNotice, s.confirmOutboundOrErr),
+		schedule.WithSpaceWorkspace(s.prepareSpace, s.spaceCwd, s.checkSpaceTaskCwd),
+		schedule.WithSettingsQueries(
+			s.settingsMachineID,
+			s.knownMain,
+			func(ctx context.Context) string { return s.settings(ctx).Permissions.DefaultMode() },
+			s.missingAssistantMachine,
+			s.scheduleFailureTarget,
+		),
+		schedule.WithQuietArchive(func(ctx context.Context, machine, sid string, rev int64, updated time.Time) (bool, error) {
+			return s.archive().CheckQuiet(ctx, s.store(), s.supervisors(ctx), s.Session, machine, sid, rev, updated)
+		}),
 		askround.ScheduleChecks(s, &s.askTodos, &s.live.asked, s.routineChecks, s.privateSeats, s.outwardReader, s.toolVisibilityRefusal))
 	c.SetParkWake(s.listParkWakeOns, s.applyParkWakeOn)
 	c.SetScriptNodeCapable(func(m string) bool { return routinecheck.ScheduledScriptCapable(m, s.devs) })
@@ -92,23 +104,11 @@ var _ schedule.Host = scheduleHost{}
 var _ schedule.ConclusionRelayHost = scheduleHost{}
 var _ schedule.LauncherFallbackHost = scheduleHost{}
 
-func (h scheduleHost) ArchiveQuietScheduledConversation(ctx context.Context, machine, sid string, rev int64, updated time.Time) (bool, error) {
-	return h.s.archive().CheckQuiet(ctx, h.s.store(), h.s.supervisors(ctx), h.s.Session, machine, sid, rev, updated)
-}
 func (h scheduleHost) Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	if r, ok := h.s.tryAutonomousRoutineCheck(ctx, ix); ok {
 		return r, nil
 	}
 	return h.s.Ask(ctx, ix)
-}
-func (h scheduleHost) ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error {
-	return h.s.confirmOutboundOrErr(ctx, machine, self, targetMachine, targetSession, tool, text, summary, args, nothing)
-}
-func (h scheduleHost) CrossSpaceDenied(ctx context.Context, callerSpace string, targetSpace string) bool {
-	return h.s.crossSpaceDenied(ctx, callerSpace, targetSpace)
-}
-func (h scheduleHost) DefaultPermissionMode(ctx context.Context) string {
-	return h.s.settings(ctx).Permissions.DefaultMode()
 }
 func (h scheduleHost) DeviceWithErr(ctx context.Context, id string) (assistantwire.Device, bool, error) {
 	return h.s.deviceWithErr(ctx, id)
@@ -132,15 +132,10 @@ func (h scheduleHost) IsDirectionLeader(ctx context.Context, sessionID string) b
 func (h scheduleHost) UnassignedDirectionTodos(ctx context.Context, lead string) string {
 	return h.s.directionUnassignedTodos(ctx, lead)
 }
-func (h scheduleHost) ExitRedact(ctx context.Context, text string, sid string, space string) bool {
-	return h.s.exitPolicy(ctx, text, sid, space).Redacts()
-}
 
 func (h scheduleHost) OwnerTurnClean(ctx context.Context, machine, session string) bool {
 	return h.s.schedule().OwnerTurnClean(ctx, machine, session)
 }
-
-func (h scheduleHost) KnownMain(ctx context.Context) (string, bool) { return h.s.knownMain(ctx) }
 
 func (h scheduleHost) SchedulesPaused(ctx context.Context) bool {
 	v, _ := h.s.settingsLastGood(ctx)
@@ -172,23 +167,11 @@ func (h scheduleHost) MachineOfflineSince(machine string) (time.Time, bool) {
 	return h.s.nodeOfflineSince(machine)
 }
 
-func (h scheduleHost) MissingAssistantMachine(ctx context.Context) error {
-	return h.s.missingAssistantMachine(ctx)
-}
-
 func (h scheduleHost) NodeCall(ctx context.Context, machine string, method string, params any, out any) error {
 	if h.s.nodeLayer() {
 		return h.s.nodeCall(ctx, machine, method, params, out)
 	}
 	return h.s.call(ctx, machine, method, params, out)
-}
-
-func (h scheduleHost) PrepareSpace(ctx context.Context, machine string, space string) (string, error) {
-	return h.s.prepareSpace(ctx, machine, space)
-}
-
-func (h scheduleHost) RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string) {
-	return h.s.redactedNotice(ctx, l, space)
 }
 
 func (h scheduleHost) SpaceDisabled(space string) bool {
@@ -231,28 +214,8 @@ func (h scheduleHost) EscalateScheduleFailure(ctx context.Context, machine, sess
 	}
 }
 
-func (h scheduleHost) ScheduleFailureTarget(ctx context.Context, t schedule.Task) (string, bool) {
-	return h.s.scheduleFailureTarget(ctx, t)
-}
-
-func (h scheduleHost) SelfSpace(ctx context.Context, self string) (string, bool) {
-	return h.s.selfSpace(ctx, self)
-}
-
 func (h scheduleHost) SendModel(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error {
 	return h.s.sendModel(ctx, machine, sid, p, lang)
-}
-
-func (h scheduleHost) SettingsMachineID(ctx context.Context) string {
-	return h.s.settingsMachineID(ctx)
-}
-
-func (h scheduleHost) SpaceCwd(ctx context.Context, d Device, space string) string {
-	return h.s.spaceCwd(ctx, d, space)
-}
-
-func (h scheduleHost) CheckSpaceTaskCwd(ctx context.Context, machine, space, cwd string) error {
-	return h.s.checkSpaceTaskCwd(ctx, machine, space, cwd)
 }
 
 func (h scheduleHost) StartTaskConversation(ctx context.Context, t schedule.Task, text string, ex schedule.TaskExecution, newSessionID string) (proto.Session, error) {

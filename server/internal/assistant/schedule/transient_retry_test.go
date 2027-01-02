@@ -188,6 +188,9 @@ func (h *transientTestHost) wiredOptions() Option {
 		WithTaskKnowledge(h.TaskKnowledge)(c)
 		WithWorkoutCollaborators(nil, h.PrepareWorkoutRun)(c)
 		WithRuntimeCallbacks(h.Muted, h.PublishSessions, h.SnapshotOld, h.LoadWork, h.WorkEntry, h.TransientTriageOn, h.RetargetFormerMainTask)(c)
+		WithSpacePrivacy(nil, nil, h.ExitRedact, nil, nil)(c)
+		WithSpaceWorkspace(h.PrepareSpace, nil, nil)(c)
+		WithSettingsQueries(h.SettingsMachineID, h.KnownMain, h.DefaultPermissionMode, nil, h.ScheduleFailureTarget)(c)
 	}
 }
 

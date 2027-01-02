@@ -185,6 +185,7 @@ func scheduledDefaultsDispatchFixture(t *testing.T) (*Component, *hubST, *schedu
 	base.host.(*hostST).serviceHostStub = serviceHostStub{Host: h}
 	base.prepareWorkoutRunFn = h.PrepareWorkoutRun
 	base.retargetFormerMainTaskFn = h.RetargetFormerMainTask
+	WithSpaceWorkspace(h.PrepareSpace, h.SpaceCwd, h.CheckSpaceTaskCwd)(base)
 	return base, f, h
 }
 

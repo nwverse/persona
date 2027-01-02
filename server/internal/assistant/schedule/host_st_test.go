@@ -167,6 +167,8 @@ func newServiceOnST(t testing.TB, f *hubST, st platform.Store) *Component {
 	l4.models.AllowAllDiscovered(true)
 	hst := &hostST{tagsTestHost: &tagsTestHost{l4}, f: f}
 	c.host = hst
+	WithSpacePrivacy(hst.CrossSpaceDenied, hst.SelfSpace, hst.ExitRedact, nil, nil)(c)
+	WithSettingsQueries(hst.SettingsMachineID, hst.KnownMain, hst.DefaultPermissionMode, nil, hst.ScheduleFailureTarget)(c)
 	c.inventory = hst.skillInventory
 	c.ScheduleRoutes()
 	return c

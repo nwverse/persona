@@ -94,6 +94,8 @@ func newBusyScheduleHarness(t *testing.T, taskID string, sessions ...proto.Sessi
 		WithTaskKnowledge(h.TaskKnowledge),
 		WithWorkoutCollaborators(nil, h.PrepareWorkoutRun),
 		WithRuntimeCallbacks(h.Muted, h.PublishSessions, h.SnapshotOld, h.LoadWork, h.WorkEntry, h.TransientTriageOn, h.RetargetFormerMainTask),
+		WithSpacePrivacy(nil, nil, h.ExitRedact, nil, nil),
+		WithSettingsQueries(h.SettingsMachineID, h.KnownMain, h.DefaultPermissionMode, nil, h.ScheduleFailureTarget),
 	)
 	c.lastTurnFn = h.LastTurnItems
 	c.sched.Loaded = true
@@ -578,6 +580,8 @@ func TestOneOffSourceFollowupTOCTOUBusyDefersDurablyAcrossRestart(t *testing.T) 
 			WithTaskKnowledge(h2.TaskKnowledge),
 			WithWorkoutCollaborators(nil, h2.PrepareWorkoutRun),
 			WithRuntimeCallbacks(h2.Muted, h2.PublishSessions, h2.SnapshotOld, h2.LoadWork, h2.WorkEntry, h2.TransientTriageOn, h2.RetargetFormerMainTask),
+			WithSpacePrivacy(nil, nil, h2.ExitRedact, nil, nil),
+			WithSettingsQueries(h2.SettingsMachineID, h2.KnownMain, h2.DefaultPermissionMode, nil, h2.ScheduleFailureTarget),
 		)
 		c2.busyRetryDelay = func(int) time.Duration { return 15 * time.Millisecond }
 		c2.busyBudget = func(string, int) time.Duration { return 30 * time.Minute }

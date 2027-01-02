@@ -601,6 +601,20 @@ var movedClusters = []struct {
 		"FindQueuedPhoneWrite", "EnqueuePhoneWrite", "PhoneWrites", "QueuedPhoneWrites",
 		"ClaimPhoneWrite", "FinishPhoneWrite", "CancelPhoneWrite", "RecoverPhoneWrites",
 	}},
+	// Stop-loss directive persistence (#34788, #53485): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d), db.CheckProjectionWriterTx, and db.BeginTxWithOptions.
+	{"db", "stoploss/stoplossstore", []string{"stoploss_directives.go"}, []string{
+		"ActivateStopLossDirective", "ClearStopLossDirective", "ExpireStopLossDirectives",
+		"ActiveStopLossSnapshot", "ListStopLossDirectives",
+	}},
+	// Project review delivery persistence (#34788, #53491): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d).
+	{"db", "assistant/projectreview/projectreviewstore", []string{"project_review.go"}, []string{
+		"ProjectReviewDelivery",
+		"RecordProjectReview", "NextProjectReview", "RetryProjectReview", "SettleProjectReview",
+		"ReserveProjectReviewHistory", "DowngradeProjectReview",
+		"BeginProjectReviewSend", "ConfirmProjectReviewSend", "AdvanceProjectReviewHistory",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

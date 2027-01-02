@@ -143,6 +143,9 @@ func newFallbackHarness(t *testing.T, on bool, runCtx context.Context) (*Compone
 		WithTaskKnowledge(h.TaskKnowledge),
 		WithWorkoutCollaborators(nil, h.PrepareWorkoutRun),
 		WithRuntimeCallbacks(h.Muted, h.PublishSessions, h.SnapshotOld, h.LoadWork, h.WorkEntry, h.TransientTriageOn, h.RetargetFormerMainTask),
+		WithSpacePrivacy(nil, nil, h.ExitRedact, nil, nil),
+		WithSpaceWorkspace(h.PrepareSpace, nil, nil),
+		WithSettingsQueries(h.SettingsMachineID, h.KnownMain, h.DefaultPermissionMode, h.MissingAssistantMachine, h.ScheduleFailureTarget),
 	)
 	c.stopping = &h.stopping
 	c.lastTurnFn = h.LastTurnItems

@@ -424,7 +424,7 @@ func TestUnconfirmedRunFollowsTheHubsContinue(t *testing.T) {
 				host.pending.Store(tc.pending)
 				c := NewWithFeatures(host, nil, nil, h.PushRoutine,
 					fakeWaits{}.wired(),
-					WithModels(host.Models),
+					h.wiredOptions(),
 					WithRuntimeCallbacks(host.Muted, host.PublishSessions, host.SnapshotOld, host.LoadWork, host.WorkEntry, host.TransientTriageOn, host.RetargetFormerMainTask),
 				)
 				c.sched.Loaded = true
