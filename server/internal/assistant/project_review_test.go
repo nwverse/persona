@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-
+	"github.com/nwverse/persona/server/internal/assistant/projectreview/projectreviewstore"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -40,7 +40,7 @@ func reviewConfig() projectReviewConfig {
 func reviewTestService(t *testing.T, store *db.DB) (*Service, *fakeHub) {
 	t.Helper()
 	s, f := newTaskServiceOn(t, store)
-	s.projectReview = &projectReview{projectReviewConfig: reviewConfig(), db: store, wake: make(chan struct{}, 1)}
+	s.projectReview = &projectReview{projectReviewConfig: reviewConfig(), db: projectreviewstore.NewFromDB(store), wake: make(chan struct{}, 1)}
 	return s, f
 }
 
@@ -114,7 +114,7 @@ func TestProjectReviewManagerRestart(t *testing.T) {
 	}
 	want := []string{"owner_input", "execution_completed", "waiting_for_owner", "stalled"}
 	for i, kind := range want {
-		e, ok, err := store.NextProjectReview(ctx, string(target))
+		e, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 		if err != nil || !ok || !strings.Contains(string(e.Event), `"kind": "`+kind+`"`) {
 			t.Fatalf("#%d: want %s, got %+v %v", i, kind, e, err)
 		}
@@ -122,7 +122,7 @@ func TestProjectReviewManagerRestart(t *testing.T) {
 		if i == 0 {
 			f.sessions["box"][0].Model = "wrong-model"
 			advance(now)
-			retry, _, _ := store.NextProjectReview(ctx, string(target))
+			retry, _, _ := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 			if retry.ID != e.ID || retry.Attempts != 1 || len(f.sentOnce) != 0 {
 				t.Fatalf("model mismatch advanced queue: %+v, sends=%d", retry, len(f.sentOnce))
 			}
@@ -130,7 +130,7 @@ func TestProjectReviewManagerRestart(t *testing.T) {
 			now = retry.RetryAt.Add(time.Second)
 			f.failSendOnce = map[string]error{"box/review": errors.New("node disconnected")}
 			advance(now)
-			retry, _, _ = store.NextProjectReview(ctx, string(target))
+			retry, _, _ = projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 			if retry.ID != e.ID || retry.Attempts != 2 || len(f.sentOnce) != 0 {
 				t.Fatalf("failed delivery advanced queue: %+v", retry)
 			}
@@ -156,9 +156,9 @@ func TestProjectReviewManagerRestart(t *testing.T) {
 			proto.Item{Seq: seq + 1, Role: "assistant", Kind: proto.KindText, Text: "wrong receipt", Model: reviewTestModel},
 			proto.Item{Seq: seq + 2, Kind: "turn_duration", ID: "review-finished"})
 		f.itemsPage = 2
-		retry, _, _ := store.NextProjectReview(ctx, string(target))
+		retry, _, _ := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 		advance(retry.RetryAt.Add(time.Second))
-		head, ok, _ := store.NextProjectReview(ctx, string(target))
+		head, ok, _ := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 		if !ok || head.ID != e.ID {
 			t.Fatal("transport success or arbitrary output settled delivery")
 		}
@@ -175,13 +175,13 @@ func TestProjectReviewManagerRestart(t *testing.T) {
 			proto.Item{Seq: seq + 4, Role: "assistant", Kind: proto.KindText, Text: "another turn", Model: "other-model"})
 		// The sender and receipt reader are different Service instances sharing only the durable database and node.
 		s = newServiceOn(t, f, store)
-		s.projectReview = &projectReview{projectReviewConfig: reviewConfig(), db: store, wake: make(chan struct{}, 1)}
+		s.projectReview = &projectReview{projectReviewConfig: reviewConfig(), db: projectreviewstore.NewFromDB(store), wake: make(chan struct{}, 1)}
 		f.sessions["box"][0].Model, f.sessions["box"][0].Status = "other-model", proto.StatusWorking
-		retry, _, _ = store.NextProjectReview(ctx, string(target))
+		retry, _, _ = projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 		advance(retry.RetryAt.Add(time.Second))
 		f.sessions["box"][0] = ready
 	}
-	if _, ok, err := store.NextProjectReview(ctx, string(target)); err != nil || ok {
+	if _, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target)); err != nil || ok {
 		t.Fatalf("late delivery after replay: %v %v", ok, err)
 	}
 	if tsk, ok := s.book().Now(todo.ID); !ok || tsk.DoneAt != nil {
@@ -236,7 +236,7 @@ func TestProjectReviewDynamicScope(t *testing.T) {
 	// The author withdraws alpha after it was queued. No previously authorized refs may leave the manager.
 	s.projectReview.Projects = nil
 	for i := 0; i < 5; i++ {
-		next, ok, err := store.NextProjectReview(ctx, string(target))
+		next, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 		if err != nil || !ok {
 			t.Fatalf("review-only event #%d: %v %v", i, ok, err)
 		}
@@ -252,7 +252,7 @@ func TestProjectReviewDynamicScope(t *testing.T) {
 			!strings.Contains(msg, next.ID+" triage_only") {
 			t.Fatalf("unauthorized facts in review-only prompt: %s", msg)
 		}
-		if err := store.SettleProjectReview(ctx, next.ID, "send_unconfirmed"); err != nil {
+		if err := projectreviewstore.NewFromDB(store).SettleProjectReview(ctx, next.ID, "send_unconfirmed"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -269,11 +269,11 @@ func TestProjectReviewDynamicScope(t *testing.T) {
 	s.projectReviewTurn(ctx, alpha, row, turns.TurnClose{Key: "released-agent", At: reviewTestTime}, turns.Done)
 	row.SessionID = replacement.SessionID
 	s.projectReviewTurn(ctx, alpha, row, turns.TurnClose{Key: "replacement-done", At: reviewTestTime}, turns.Done)
-	next, ok, err := store.NextProjectReview(ctx, string(target))
+	next, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 	if err != nil || !ok || !strings.Contains(string(next.Event), "replacement-done") || !strings.Contains(string(next.Event), alpha.ID) {
 		t.Fatalf("replacement's event did not retain project attribution: %+v %v", next, err)
 	}
-	if err := store.SettleProjectReview(ctx, next.ID, "send_unconfirmed"); err != nil {
+	if err := projectreviewstore.NewFromDB(store).SettleProjectReview(ctx, next.ID, "send_unconfirmed"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.projectReviewOwnerInput(ctx, assistantwire.ProjectReviewOwnerInput{
@@ -281,14 +281,14 @@ func TestProjectReviewDynamicScope(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	next, ok, err = store.NextProjectReview(ctx, string(target))
+	next, ok, err = projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 	if err != nil || !ok || !strings.Contains(string(next.Event), "continued-task") || !strings.Contains(string(next.Event), alpha.ID) {
 		t.Fatalf("continuation on replacement did not follow the task ledger: %+v %v", next, err)
 	}
-	if err := store.SettleProjectReview(ctx, next.ID, "send_unconfirmed"); err != nil {
+	if err := projectreviewstore.NewFromDB(store).SettleProjectReview(ctx, next.ID, "send_unconfirmed"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.NextProjectReview(ctx, string(target)); err != nil || ok {
+	if _, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target)); err != nil || ok {
 		t.Fatalf("unexpected extra event: %v %v", ok, err)
 	}
 	looseAgent := SessionRef{MachineID: "box", SessionID: "unassigned"}
@@ -296,12 +296,12 @@ func TestProjectReviewDynamicScope(t *testing.T) {
 	looseRow := proto.Session{MachineID: looseAgent.MachineID, SessionID: looseAgent.SessionID}
 	end := turns.TurnClose{Key: "unassigned-done", At: reviewTestTime}
 	s.projectReviewTurn(ctx, loose, looseRow, end, turns.Done)
-	if _, ok, err := store.NextProjectReview(ctx, string(target)); err != nil || ok {
+	if _, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target)); err != nil || ok {
 		t.Fatalf("unassigned task reported without opt-in: %v %v", ok, err)
 	}
 	s.projectReview.ReviewUnassigned = true
 	s.projectReviewTurn(ctx, loose, looseRow, end, turns.Done)
-	next, ok, err = store.NextProjectReview(ctx, string(target))
+	next, ok, err = projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 	if err != nil || !ok || !strings.Contains(string(next.Event), "unassigned-done") {
 		t.Fatalf("opted-in unassigned task did not produce triage: %s %v %v", next.Event, ok, err)
 	}
@@ -312,7 +312,7 @@ func TestProjectReviewDynamicScope(t *testing.T) {
 	if strings.Contains(msg, loose.ID) || strings.Contains(msg, end.Key) || !strings.Contains(msg, next.ID+" triage_only") {
 		t.Fatalf("unassigned task leaked to triage: %s", msg)
 	}
-	if err := store.SettleProjectReview(ctx, next.ID, "send_unconfirmed"); err != nil {
+	if err := projectreviewstore.NewFromDB(store).SettleProjectReview(ctx, next.ID, "send_unconfirmed"); err != nil {
 		t.Fatal(err)
 	}
 	t.Log("main, unrelated project, revoked binding and opted-in unassigned task arrived as opaque triage; continuation and replacement inherited their authorized task")
@@ -350,15 +350,15 @@ func TestProjectReviewPairedFeishuOwnerInput(t *testing.T) {
 		}
 	}
 	target, _ := json.Marshal(reviewTarget)
-	event, ok, err := store.NextProjectReview(ctx, string(target))
+	event, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 	if err != nil || !ok || !strings.Contains(string(event.Event), `"reference": "feishu:om_owner"`) ||
 		!strings.Contains(string(event.Event), `"project": ""`) || strings.Contains(string(event.Event), "private original") {
 		t.Fatalf("want an opaque owner event: %s %v %v", event.Event, ok, err)
 	}
-	if err := store.SettleProjectReview(ctx, event.ID, "review_receipt_no_change"); err != nil {
+	if err := projectreviewstore.NewFromDB(store).SettleProjectReview(ctx, event.ID, "review_receipt_no_change"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := store.NextProjectReview(ctx, string(target)); err != nil || ok {
+	if _, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target)); err != nil || ok {
 		t.Fatalf("non-owner, unbound, self, or duplicate Feishu input reached the queue: %v %v", ok, err)
 	}
 	t.Log("paired owner handover arrived once; other sender, bot, unbound chat, elsewhere, and review target excluded")
@@ -398,7 +398,7 @@ func TestProjectReviewOwnerInputAssignmentEpoch(t *testing.T) {
 		if err := s.projectReviewOwnerInput(ctx, assistantwire.ProjectReviewOwnerInput{SessionRef: reviewSource, MessageID: assistantwire.ProjectReviewMessageID(c.id), At: c.at}); err != nil {
 			t.Fatal(err)
 		}
-		next, ok, err := store.NextProjectReview(ctx, string(target))
+		next, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 		ref := projectReviewOwnerRef(c.id)
 		if err != nil || !ok || !strings.Contains(string(next.Event), `"reference": "`+ref+`"`) {
 			t.Fatalf("%s: not queued: %s %v %v", c.id, next.Event, ok, err)
@@ -409,7 +409,7 @@ func TestProjectReviewOwnerInputAssignmentEpoch(t *testing.T) {
 		if got := strings.Contains(string(next.Event), alpha.ID); got != c.scoped {
 			t.Errorf("%s: scoped=%v, want %v: %s", c.id, got, c.scoped, next.Event)
 		}
-		if err := store.SettleProjectReview(ctx, next.ID, "send_unconfirmed"); err != nil {
+		if err := projectreviewstore.NewFromDB(store).SettleProjectReview(ctx, next.ID, "send_unconfirmed"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -430,7 +430,7 @@ func TestProjectReviewDowngradeAfterReservation(t *testing.T) {
 		t.Fatal("fixture: not a positional item id")
 	}
 	s.projectReviewTurn(ctx, alpha, row, turns.TurnClose{Key: "line12#0", At: reviewTestTime}, turns.Interrupted)
-	e, ok, err := store.NextProjectReview(ctx, string(target))
+	e, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 	if err != nil || !ok || !strings.Contains(string(e.Event), `"reference": "line12#0"`) || !strings.Contains(string(e.Event), "execution_interrupted") {
 		t.Fatalf("interrupted Codex turn not queued: %s %v %v", e.Event, ok, err)
 	}
@@ -438,7 +438,7 @@ func TestProjectReviewDowngradeAfterReservation(t *testing.T) {
 	if _, err := s.projectReviewStep(ctx, e.RetryAt.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	e, _, _ = store.NextProjectReview(ctx, string(target))
+	e, _, _ = projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 	if e.HistoryAfter == nil || e.ReviewOnly || e.Downgraded || len(f.sentOnce) != 0 {
 		t.Fatalf("fixture: want a reserved scoped attempt, got %+v sends=%d", e, len(f.sentOnce))
 	}
@@ -453,7 +453,7 @@ func TestProjectReviewDowngradeAfterReservation(t *testing.T) {
 	if msg := f.sentOnce[0]["text"].(string); strings.Contains(msg, alpha.ID) || !strings.Contains(msg, e.ID+" triage_only") {
 		t.Fatalf("retry after revocation was not the triage prompt: %s", msg)
 	}
-	e, _, _ = store.NextProjectReview(ctx, string(target))
+	e, _, _ = projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 	if !e.ReviewOnly || !e.Downgraded {
 		t.Fatalf("downgrade not saved before the send: %+v", e)
 	}
@@ -463,7 +463,7 @@ func TestProjectReviewDowngradeAfterReservation(t *testing.T) {
 	if _, err := s.projectReviewStep(ctx, e.RetryAt.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if head, ok, err := store.NextProjectReview(ctx, string(target)); err != nil || ok {
+	if head, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target)); err != nil || ok {
 		t.Fatalf("triage receipt did not settle the downgraded delivery: %+v %v %v", head, ok, err)
 	}
 }
@@ -489,11 +489,11 @@ func TestProjectReviewNodeTimesBeforeTheLink(t *testing.T) {
 	stall := supervisequeue.Signal{Todo: still.ID, Kind: supervisequeue.SigStalled, Key: "stalled-since-early", Machine: quiet.MachineID, Session: quiet.SessionID}
 	s.projectReviewStall(ctx, stall, []proto.Session{idle})
 	for _, want := range [][2]string{{alpha.ID, "fast-first-turn"}, {alpha.ID, "waiting_for_owner"}, {still.ID, "stalled-since-early"}} {
-		next, ok, err := store.NextProjectReview(ctx, string(target))
+		next, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 		if err != nil || !ok || !strings.Contains(string(next.Event), `"`+want[0]+`"`) || !strings.Contains(string(next.Event), want[1]) {
 			t.Fatalf("%s: not queued for %s: %s %v %v", want[1], want[0], next.Event, ok, err)
 		}
-		if err := store.SettleProjectReview(ctx, next.ID, "send_unconfirmed"); err != nil {
+		if err := projectreviewstore.NewFromDB(store).SettleProjectReview(ctx, next.ID, "send_unconfirmed"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -502,7 +502,7 @@ func TestProjectReviewNodeTimesBeforeTheLink(t *testing.T) {
 	}
 	alpha, _ = s.book().Now(alpha.ID)
 	s.projectReviewTurn(ctx, alpha, row, turns.TurnClose{Key: "after-release", At: reviewTestTime}, turns.Done)
-	if next, ok, err := store.NextProjectReview(ctx, string(target)); err != nil || ok {
+	if next, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target)); err != nil || ok {
 		t.Fatalf("a released agent's turn was queued: %s %v %v", next.Event, ok, err)
 	}
 }
@@ -517,7 +517,7 @@ func TestProjectReviewSettleFailureBacksOff(t *testing.T) {
 	if err := s.projectReview.record(ctx, projectReviewBinding{SessionRef: reviewTarget}, "owner_input", "own-words", "", time.Time{}); err != nil {
 		t.Fatal(err)
 	}
-	next, ok, err := store.NextProjectReview(ctx, string(target))
+	next, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target))
 	if err != nil || !ok {
 		t.Fatalf("fixture: nothing queued: %v %v", ok, err)
 	}
@@ -530,7 +530,7 @@ func TestProjectReviewSettleFailureBacksOff(t *testing.T) {
 	if wait, err := s.projectReviewStep(ctx, next.RetryAt.Add(time.Second)); err != nil || wait != 0 {
 		t.Fatalf("settled self-source: wait=%v err=%v", wait, err)
 	}
-	if _, ok, err := store.NextProjectReview(ctx, string(target)); err != nil || ok {
+	if _, ok, err := projectreviewstore.NewFromDB(store).NextProjectReview(ctx, string(target)); err != nil || ok {
 		t.Fatalf("self-source event not settled: %v %v", ok, err)
 	}
 }
@@ -578,7 +578,7 @@ func reviewGuarded(t *testing.T) (*Service, *fakeHub, *db.DB, *reviewOnceGuard) 
 }
 
 // reviewQueue records an unscoped event and returns the target's head (the oldest unsettled event).
-func reviewQueue(t *testing.T, s *Service, store *db.DB, key string) db.ProjectReviewDelivery {
+func reviewQueue(t *testing.T, s *Service, store *db.DB, key string) projectreviewstore.ProjectReviewDelivery {
 	t.Helper()
 	ctx := context.Background()
 	if err := s.projectReview.record(ctx, projectReviewBinding{SessionRef: reviewSource}, "owner_input", key, "", time.Time{}); err != nil {
@@ -587,10 +587,10 @@ func reviewQueue(t *testing.T, s *Service, store *db.DB, key string) db.ProjectR
 	return reviewHead(t, store)
 }
 
-func reviewHead(t *testing.T, store *db.DB) db.ProjectReviewDelivery {
+func reviewHead(t *testing.T, store *db.DB) projectreviewstore.ProjectReviewDelivery {
 	t.Helper()
 	target, _ := json.Marshal(reviewTarget)
-	e, _, err := store.NextProjectReview(context.Background(), string(target))
+	e, _, err := projectreviewstore.NewFromDB(store).NextProjectReview(context.Background(), string(target))
 	if err != nil {
 		t.Fatal(err)
 	}

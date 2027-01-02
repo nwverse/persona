@@ -38,8 +38,12 @@ import (
 )
 
 var (
-	errModelsUnavailable  = errors.New("schedule: models collaborator unavailable")
-	errWorkoutUnavailable = errors.New("schedule: workout collaborator unavailable")
+	errModelsUnavailable         = errors.New("schedule: models collaborator unavailable")
+	errWorkoutUnavailable        = errors.New("schedule: workout collaborator unavailable")
+	errSpacePrivacyUnavailable   = errors.New("schedule: space privacy collaborator unavailable")
+	errSpaceWorkspaceUnavailable = errors.New("schedule: space workspace collaborator unavailable")
+	errQuietArchiveUnavailable   = errors.New("schedule: quiet archive collaborator unavailable")
+	errAssistantMachineMissing   = errors.New("assistant machine is not configured")
 )
 
 // Host is what the schedule takes from the rest of the assistant: the platform's base, and what it asks of the other
@@ -51,43 +55,14 @@ type Host interface {
 	platform.SessionLookup
 	platform.Request
 
-	// ArchiveQuietScheduledConversation archives a verified fresh-run conversation.
-	// The root implementation owns all safety fences and the activity-aware commit.
-	ArchiveQuietScheduledConversation(ctx context.Context, machine, session string, expectedRev int64, expectedUpdatedAt time.Time) (bool, error)
 	// Ask is Service.ask (1 uses).
 	Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error)
-	// ConfirmOutboundOrErr is Service.confirmOutboundOrErr (2 uses).
-	ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error
-	// CrossSpaceDenied is Service.crossSpaceDenied (6 uses).
-	CrossSpaceDenied(ctx context.Context, callerSpace string, targetSpace string) bool
-	// ExitRedact is Service.exitRedact (4 uses).
-	ExitRedact(ctx context.Context, text string, sid string, space string) bool
-	// MissingAssistantMachine is Service.missingAssistantMachine (1 uses).
-	MissingAssistantMachine(ctx context.Context) error
 	// NodeCall calls machine's node directly when a device layer is present, else falls back to Call.
 	NodeCall(ctx context.Context, machine string, method string, params any, out any) error
-	// PrepareSpace is Service.prepareSpace (3 uses).
-	PrepareSpace(ctx context.Context, machine string, space string) (string, error)
-	// RedactedNotice is Service.redactedNotice (4 uses).
-	RedactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string)
-	// ScheduleFailureTarget is Service.scheduleFailureTarget (2 uses).
-	ScheduleFailureTarget(ctx context.Context, t Task) (string, bool)
-	// SelfSpace is Service.selfSpace (2 uses).
-	SelfSpace(ctx context.Context, self string) (string, bool)
 	// SendModel is Service.sendModel (1 uses).
 	SendModel(ctx context.Context, machine string, sid string, p map[string]any, lang i18n.Lang) error
-	// SpaceCwd is Service.spaceCwd (4 uses).
-	SpaceCwd(ctx context.Context, d assistantwire.Device, space string) string
-	// CheckSpaceTaskCwd validates a Space task's optional target directory on machine (1 uses).
-	CheckSpaceTaskCwd(ctx context.Context, machine string, space string, cwd string) error
 	// StartTaskConversation is Service.startTaskConversation (1 uses).
 	StartTaskConversation(ctx context.Context, t Task, text string, ex TaskExecution, newSessionID string) (proto.Session, error)
-	// SettingsMachineID is Service.settingsMachineID (6 uses).
-	SettingsMachineID(ctx context.Context) string
-	// KnownMain is Service.knownMain (4 uses).
-	KnownMain(ctx context.Context) (string, bool)
-	// DefaultPermissionMode is Service.defaultPermissionMode (2 uses).
-	DefaultPermissionMode(ctx context.Context) string
 }
 
 // ConversationWaits are the facts and operations of the conversation/relay/dispatch owners that decide whether a
@@ -222,6 +197,21 @@ type Component struct {
 	workEntryFn                func(k [2]string) (db.SessionWork, bool)
 	transientTriageOnFn        func(ctx context.Context) bool
 	retargetFormerMainTaskFn   func(ctx context.Context, t *Task, run *ScheduleRun)
+	// Space privacy, workspace, settings, and quiet-archive callbacks wired via construction options.
+	crossSpaceDeniedFn      func(ctx context.Context, callerSpace, targetSpace string) bool
+	selfSpaceFn             func(ctx context.Context, self string) (string, bool)
+	exitRedactFn            func(ctx context.Context, text, sid, space string) bool
+	redactedNoticeFn        func(ctx context.Context, l i18n.Lang, space string) (string, string)
+	confirmOutboundOrErrFn  func(ctx context.Context, machine, self, targetMachine, targetSession, tool, text, summary string, args json.RawMessage, nothing string) error
+	prepareSpaceFn          func(ctx context.Context, machine, space string) (string, error)
+	spaceCwdFn              func(ctx context.Context, d assistantwire.Device, space string) string
+	checkSpaceTaskCwdFn     func(ctx context.Context, machine, space, cwd string) error
+	settingsMachineIDFn     func(ctx context.Context) string
+	knownMainFn             func(ctx context.Context) (string, bool)
+	defaultPermissionModeFn func(ctx context.Context) string
+	missingAssistantMachFn  func(ctx context.Context) error
+	scheduleFailureTargetFn func(ctx context.Context, t Task) (string, bool)
+	archiveQuietScheduledFn func(ctx context.Context, machine, session string, expectedRev int64, expectedUpdatedAt time.Time) (bool, error)
 	// Test-only overrides (nil / zero in production).
 	nextFanoutSlot           func(actual map[string]time.Time, waits []DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time
 	lastTurnFn               func(ctx context.Context, machine, sid string) ([]proto.Item, bool)
@@ -471,6 +461,69 @@ func WithRuntimeCallbacks(
 	}
 }
 
+// WithSpacePrivacy wires the space-isolation, exit-redaction, and outbound-confirmation privacy gates onto Component.
+// When omitted or nil, every gate fails closed: cross-space access is denied, exit redaction is active, outbound
+// confirmation errors, selfSpace reports ("", false) for non-empty sessions, and redactedNotice returns generic copy.
+func WithSpacePrivacy(
+	crossSpaceDenied func(ctx context.Context, callerSpace, targetSpace string) bool,
+	selfSpace func(ctx context.Context, self string) (string, bool),
+	exitRedact func(ctx context.Context, text, sid, space string) bool,
+	redactedNotice func(ctx context.Context, l i18n.Lang, space string) (string, string),
+	confirmOutboundOrErr func(ctx context.Context, machine, self, targetMachine, targetSession, tool, text, summary string, args json.RawMessage, nothing string) error,
+) Option {
+	return func(c *Component) {
+		c.crossSpaceDeniedFn = crossSpaceDenied
+		c.selfSpaceFn = selfSpace
+		c.exitRedactFn = exitRedact
+		c.redactedNoticeFn = redactedNotice
+		c.confirmOutboundOrErrFn = confirmOutboundOrErr
+	}
+}
+
+// WithSpaceWorkspace wires the space directory projection, preparation, and target-workdir validation onto Component.
+// When omitted or nil, prepareSpace and checkSpaceTaskCwd fail closed with errSpaceWorkspaceUnavailable and spaceCwd
+// returns "".
+func WithSpaceWorkspace(
+	prepareSpace func(ctx context.Context, machine, space string) (string, error),
+	spaceCwd func(ctx context.Context, d assistantwire.Device, space string) string,
+	checkSpaceTaskCwd func(ctx context.Context, machine, space, cwd string) error,
+) Option {
+	return func(c *Component) {
+		c.prepareSpaceFn = prepareSpace
+		c.spaceCwdFn = spaceCwd
+		c.checkSpaceTaskCwdFn = checkSpaceTaskCwd
+	}
+}
+
+// WithSettingsQueries wires read-only settings, main-conversation, missing-machine, and failure-routing lookups onto
+// Component. When omitted or nil, knownMain fails closed ("", false), missingAssistantMachine returns an error, and
+// defaultPermissionMode / settingsMachineID / scheduleFailureTarget return safe conservative values.
+func WithSettingsQueries(
+	settingsMachineID func(ctx context.Context) string,
+	knownMain func(ctx context.Context) (string, bool),
+	defaultPermissionMode func(ctx context.Context) string,
+	missingAssistantMachine func(ctx context.Context) error,
+	scheduleFailureTarget func(ctx context.Context, t Task) (string, bool),
+) Option {
+	return func(c *Component) {
+		c.settingsMachineIDFn = settingsMachineID
+		c.knownMainFn = knownMain
+		c.defaultPermissionModeFn = defaultPermissionMode
+		c.missingAssistantMachFn = missingAssistantMachine
+		c.scheduleFailureTargetFn = scheduleFailureTarget
+	}
+}
+
+// WithQuietArchive wires the verified fresh-run conversation archival callback onto Component.
+// When omitted or nil, archiveQuietScheduledConversation fails closed with errQuietArchiveUnavailable.
+func WithQuietArchive(
+	archiveQuiet func(ctx context.Context, machine, session string, expectedRev int64, expectedUpdatedAt time.Time) (bool, error),
+) Option {
+	return func(c *Component) {
+		c.archiveQuietScheduledFn = archiveQuiet
+	}
+}
+
 func (c *Component) modelsComp() *models.Component {
 	if c == nil || c.modelsOf == nil {
 		return nil
@@ -596,6 +649,110 @@ func (c *Component) retargetFormerMainTask(ctx context.Context, t *Task, run *Sc
 	if c != nil && c.retargetFormerMainTaskFn != nil {
 		c.retargetFormerMainTaskFn(ctx, t, run)
 	}
+}
+
+func (c *Component) crossSpaceDenied(ctx context.Context, callerSpace, targetSpace string) bool {
+	if c == nil || c.crossSpaceDeniedFn == nil {
+		// Fail closed: deny any cross-space access when the privacy gate is unwired; only identical space (including
+		// main-to-main "") is permitted.
+		return callerSpace != targetSpace
+	}
+	return c.crossSpaceDeniedFn(ctx, callerSpace, targetSpace)
+}
+
+func (c *Component) selfSpace(ctx context.Context, self string) (string, bool) {
+	if c == nil || c.selfSpaceFn == nil {
+		if self == "" {
+			return "", true
+		}
+		return "", false // fail closed: space membership of a non-empty conversation is unknown
+	}
+	return c.selfSpaceFn(ctx, self)
+}
+
+func (c *Component) exitRedact(ctx context.Context, text, sid, space string) bool {
+	if c == nil || c.exitRedactFn == nil {
+		return true // fail closed: redact outbound notification text when the privacy gate is unwired
+	}
+	return c.exitRedactFn(ctx, text, sid, space)
+}
+
+func (c *Component) redactedNotice(ctx context.Context, l i18n.Lang, space string) (string, string) {
+	if c == nil || c.redactedNoticeFn == nil {
+		// Fail closed: generic localized sensitive-notice copy that never leaks task or space details.
+		return i18n.T(l, "assistant-health.sensitive_notice_title"), i18n.T(l, "assistant-health.sensitive_notice_body")
+	}
+	return c.redactedNoticeFn(ctx, l, space)
+}
+
+func (c *Component) confirmOutboundOrErr(ctx context.Context, machine, self, targetMachine, targetSession, tool, text, summary string, args json.RawMessage, nothing string) error {
+	if c == nil || c.confirmOutboundOrErrFn == nil {
+		return errSpacePrivacyUnavailable // fail closed: never allow unconfirmed cross-space mutation
+	}
+	return c.confirmOutboundOrErrFn(ctx, machine, self, targetMachine, targetSession, tool, text, summary, args, nothing)
+}
+
+func (c *Component) prepareSpace(ctx context.Context, machine, space string) (string, error) {
+	if c == nil || c.prepareSpaceFn == nil {
+		return "", errSpaceWorkspaceUnavailable // fail closed: cannot prepare a space directory without workspace collaborator
+	}
+	return c.prepareSpaceFn(ctx, machine, space)
+}
+
+func (c *Component) spaceCwd(ctx context.Context, d assistantwire.Device, space string) string {
+	if c == nil || c.spaceCwdFn == nil {
+		return "" // fail closed: unknown directory, never falls back to another space's cwd
+	}
+	return c.spaceCwdFn(ctx, d, space)
+}
+
+func (c *Component) checkSpaceTaskCwd(ctx context.Context, machine, space, cwd string) error {
+	if c == nil || c.checkSpaceTaskCwdFn == nil {
+		return errSpaceWorkspaceUnavailable // fail closed: reject unvalidated space or target directory
+	}
+	return c.checkSpaceTaskCwdFn(ctx, machine, space, cwd)
+}
+
+func (c *Component) settingsMachineID(ctx context.Context) string {
+	if c == nil || c.settingsMachineIDFn == nil {
+		return ""
+	}
+	return c.settingsMachineIDFn(ctx)
+}
+
+func (c *Component) knownMain(ctx context.Context) (string, bool) {
+	if c == nil || c.knownMainFn == nil {
+		return "", false // fail closed: main conversation unknown
+	}
+	return c.knownMainFn(ctx)
+}
+
+func (c *Component) defaultPermissionMode(ctx context.Context) string {
+	if c == nil || c.defaultPermissionModeFn == nil {
+		return "default" // fail closed: never escalate to bypassPermissions when unwired
+	}
+	return c.defaultPermissionModeFn(ctx)
+}
+
+func (c *Component) missingAssistantMachine(ctx context.Context) error {
+	if c == nil || c.missingAssistantMachFn == nil {
+		return errAssistantMachineMissing // fail closed: always report an error when no assistant machine is configured
+	}
+	return c.missingAssistantMachFn(ctx)
+}
+
+func (c *Component) scheduleFailureTarget(ctx context.Context, t Task) (string, bool) {
+	if c == nil || c.scheduleFailureTargetFn == nil {
+		return "", false
+	}
+	return c.scheduleFailureTargetFn(ctx, t)
+}
+
+func (c *Component) archiveQuietScheduledConversation(ctx context.Context, machine, session string, expectedRev int64, expectedUpdatedAt time.Time) (bool, error) {
+	if c == nil || c.archiveQuietScheduledFn == nil {
+		return false, errQuietArchiveUnavailable // fail closed: cannot archive without root safety fences
+	}
+	return c.archiveQuietScheduledFn(ctx, machine, session, expectedRev, expectedUpdatedAt)
 }
 
 func (c *Component) isStopping() bool             { return c.stopping != nil && c.stopping.Load() }

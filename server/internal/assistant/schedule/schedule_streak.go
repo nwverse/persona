@@ -166,7 +166,7 @@ func (c *Component) PushStreak(t Task, count int, last ScheduleRun) bool {
 	title := i18n.T(l, "assistant-schedule.streak", i18n.Args{"name": name, "count": count})
 	body := i18n.T(l, "assistant-schedule.streak_body", i18n.Args{"reason": why, "count": count})
 	if !t.Facts && !t.Report {
-		if to, ok := c.host.ScheduleFailureTarget(ctx, t); ok {
+		if to, ok := c.scheduleFailureTarget(ctx, t); ok {
 			text := fmt.Sprintf("%s (task=%s run=%s)\n%s", title, t.ID, last.ID, body)
 			if _, kept := c.keepNoticeLater(to, cardScheduleStreak, title, text); kept {
 				c.host.Publish(ctx)
@@ -175,8 +175,8 @@ func (c *Component) PushStreak(t Task, count int, last ScheduleRun) bool {
 		}
 	}
 	// the lock screen does not name a task whose push says something sensitive (sceneuse, scene 4)
-	if c.host.ExitRedact(ctx, policyText, last.SessionID, t.Space) {
-		name, _ = c.host.RedactedNotice(ctx, l, t.Space)
+	if c.exitRedact(ctx, policyText, last.SessionID, t.Space) {
+		name, _ = c.redactedNotice(ctx, l, t.Space)
 	}
 	n := assistantwire.Notification{SessionID: last.SessionID, DeviceID: last.MachineID,
 		Title: i18n.T(l, "assistant-schedule.streak", i18n.Args{"name": name, "count": count}),

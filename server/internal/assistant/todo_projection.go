@@ -724,14 +724,14 @@ func (s *Service) markOutsideCloseBlocker(ctx context.Context, f *projection.Fac
 	if listed.Historical != nil && listed.ClosedForGood() {
 		return
 	}
-	live, ok := s.book().Now(listed.ID)
+	closed, ok := s.book().ClosedForGoodNow(listed.ID) // no copy of every row; the live row decides, as Now's did
 	if !ok {
-		live = listed
+		closed = listed.ClosedForGood()
 	}
-	if live.ClosedForGood() {
+	if closed {
 		return
 	}
-	if !lifecycleapi.HasOwnerOutsideWithdraw(ctx) && s.accept.OutsideWaits(live.ID) {
+	if !lifecycleapi.HasOwnerOutsideWithdraw(ctx) && s.accept.OutsideWaits(listed.ID) {
 		f.OutsideDecisionPending = true
 	}
 }

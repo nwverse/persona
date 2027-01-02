@@ -89,7 +89,10 @@ func TestMissedRoutineBackoffSkipThroughRunDueAndRadar(t *testing.T) {
 func TestMissedRoutineMainCanAcknowledgeOwnConversation(t *testing.T) {
 	ctx := t.Context()
 	host := radarHost{}
-	c := schedule.New(host)
+	c := schedule.New(host,
+		schedule.WithSpacePrivacy(host.CrossSpaceDenied, host.SelfSpace, nil, nil, nil),
+		schedule.WithSettingsQueries(nil, nil, nil, nil, host.ScheduleFailureTarget),
+	)
 	task := missedTestTask()
 	due := time.Date(2025, 1, 10, 9, 0, 0, 0, time.UTC)
 	task.ArmedAt = due.Add(-time.Hour)
