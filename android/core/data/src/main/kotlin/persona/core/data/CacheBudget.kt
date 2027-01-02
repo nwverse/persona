@@ -28,8 +28,17 @@ internal fun <T> evictionCandidates(entries: List<BudgetEntry<T>>, limit: Long, 
     }
 }
 
-internal fun cacheDigest(value: String): String = MessageDigest.getInstance("SHA-256")
-    .digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+internal fun cacheDigest(value: String): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+    val digits = "0123456789abcdef"
+    val name = CharArray(digest.size * 2)
+    for (i in digest.indices) {
+        val byte = digest[i].toInt() and 0xff
+        name[i * 2] = digits[byte ushr 4]
+        name[i * 2 + 1] = digits[byte and 0x0f]
+    }
+    return String(name)
+}
 
 /** Serializes readers, writers and descriptor leases across owners of the same directory. */
 internal object CacheFiles {

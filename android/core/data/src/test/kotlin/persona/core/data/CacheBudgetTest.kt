@@ -10,6 +10,17 @@ import java.io.File
 class CacheBudgetTest {
     @get:Rule val temporary = TemporaryFolder()
 
+    @Test fun cacheAndSnapshotNamesKeepTheOriginalUtf8Encoding() {
+        for ((key, name) in listOf(
+            "" to "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "todos" to "c8f7ce276036333f986c99e6c5f020e3bc645a5136934b488e4e36d172ff8a94",
+            "é\u0000β" to "e2391b9f15af53beb2753de6cabd5922e26b2237aca6eeb5d922f7ba42cf5821",
+        )) {
+            assertEquals(name, cacheDigest(key))
+            assertEquals(name, snapshotHash(key))
+        }
+    }
+
     @Test fun fileCacheEvictsLeastRecentlyReadAndPreservesOpenFilesAcrossOwners() {
         val directory = temporary.newFolder()
         val cache = BudgetFileCache(directory, 8)

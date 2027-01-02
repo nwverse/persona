@@ -8,7 +8,6 @@ import java.io.IOException
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.security.MessageDigest
 import persona.core.contracts.JsonCodec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -143,8 +142,7 @@ class ListSnapshotStore(private val directory: File) {
     } }
 }
 
-internal fun snapshotHash(value: String): String = MessageDigest.getInstance("SHA-256")
-    .digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+internal fun snapshotHash(value: String): String = cacheDigest(value)
 
 /** A file over [maxBytes] is skipped before it is read, and left as it is. */
 internal suspend inline fun <reified T> ListSnapshotStore?.restore(key: String, maxBytes: Long = Long.MAX_VALUE): T? {
