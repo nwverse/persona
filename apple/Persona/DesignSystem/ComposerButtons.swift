@@ -105,6 +105,175 @@ struct ComposerMicFace: View {
     }
 }
 
+/// Delivery mode chosen for a follow-up message while an Assistant or Agent turn is running (#53107).
+nonisolated enum ComposerRunningSendMode: String, Equatable, Sendable {
+    case steer
+    case queue
+
+    var steerChoice: Bool { self == .steer }
+
+    var symbol: String {
+        switch self {
+        case .steer: Theme.Icon.followOn
+        case .queue: Theme.Icon.listView
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .steer: String(localized: "Steer")
+        case .queue: String(localized: "Queue")
+        }
+    }
+}
+
+/// Pure primary-action state resolved for `ShellComposerBar`'s trailing round button (#53107).
+nonisolated enum ComposerPrimaryAction: Equatable, Sendable {
+    case idleSend(enabled: Bool)
+    case stopRunning
+    case runningSend(mode: ComposerRunningSendMode, canChooseMode: Bool, canStop: Bool)
+
+    /// Exact maintenance commands that omit `steer` on the wire (`ComposerDeliveryCoordinator.followUpSteer`).
+    /// When any quote, comment, file, video, or image rides along (`hasAttachments == true`), the send carries extra
+    /// payload and follows the active Steer/Queue delivery mode instead of omitting `steer`.
+    static func omitsFollowUpSteer(for text: String, hasAttachments: Bool = false) -> Bool {
+        guard !hasAttachments else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == "/clear" || trimmed == "/compact"
+    }
+
+    static func resolve(
+        isRunning: Bool,
+        canSend: Bool,
+        canInterrupt: Bool,
+        canChooseMode: Bool,
+        forcesExplicitQueue: Bool = false,
+        activeMode: ComposerRunningSendMode,
+        draftText: String = "",
+        hasAttachments: Bool = false
+    ) -> ComposerPrimaryAction {
+        if !isRunning {
+            return .idleSend(enabled: canSend)
+        }
+        if canSend {
+            if omitsFollowUpSteer(for: draftText, hasAttachments: hasAttachments) {
+                return .idleSend(enabled: true)
+            }
+            if canChooseMode {
+                return .runningSend(mode: activeMode, canChooseMode: true, canStop: canInterrupt)
+            }
+            if forcesExplicitQueue {
+                return .runningSend(mode: .queue, canChooseMode: false, canStop: canInterrupt)
+            }
+            return .idleSend(enabled: true)
+        }
+        return canInterrupt ? .stopRunning : .idleSend(enabled: false)
+    }
+}
+
+/// Shared circular visual face for composer primary action buttons (`ComposerRoundButton` and `ComposerRunningSendMenu`).
+struct ComposerRoundFace: View {
+    var symbol: String
+    var prominent = false
+    var phoneSend = false
+    var muted = false
+    var busy = false
+    @Environment(\.buiTheme) private var theme
+
+    private var symbolInk: Color {
+        if prominent { return .white }
+        return ComposerInk.sendInk(theme, muted: muted)
+    }
+
+    private var fill: Color {
+        if phoneSend && ThemeColor.current == .style && StyleSpec.current.usesGlass { return Palette.systemBlue }
+        if prominent { return Theme.accent }
+        return ComposerInk.sendFill(theme, muted: muted)
+    }
+
+    var body: some View {
+        ZStack {
+            if busy {
+                ProgressView().tint(symbolInk)
+            } else {
+                ThemedIcon(symbol).font(Theme.Font.bodyHeavy)
+            }
+        }
+        .foregroundStyle(symbolInk)
+        .scaledFrame(width: phoneSend ? Theme.Size.wellM : Theme.Size.wellL,
+                     height: phoneSend ? Theme.Size.wellM : Theme.Size.wellL)
+        .background(fill, in: .circle)
+        .tapTargetFrame()
+        .contentShape(.circle)
+    }
+}
+
+/// Running-state primary send control: tapping sends immediately in the active mode (Steer or Queue); long-pressing
+/// opens an in-place glass menu to switch mode (preserving the choice and draft across keyboard collapse) or stop (#53107).
+struct ComposerRunningSendMenu: View {
+    var mode: ComposerRunningSendMode
+    var canChooseMode: Bool
+    var id = "shell-composer-send"
+    var prominent = false
+    var phoneSend = false
+    var send: () -> Void
+    var selectMode: (ComposerRunningSendMode) -> Void
+    var stop: (() -> Void)? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Group {
+            if canChooseMode {
+                Menu {
+                    Section {
+                        MenuChoice(id: ComposerRunningSendMode.steer.rawValue, selected: mode.rawValue) { _ in
+                            Haptics.tap()
+                            selectMode(.steer)
+                        } label: {
+                            Label(ComposerRunningSendMode.steer.label, systemImage: ComposerRunningSendMode.steer.symbol)
+                        }
+                        MenuChoice(id: ComposerRunningSendMode.queue.rawValue, selected: mode.rawValue) { _ in
+                            Haptics.tap()
+                            selectMode(.queue)
+                        } label: {
+                            Label(ComposerRunningSendMode.queue.label, systemImage: ComposerRunningSendMode.queue.symbol)
+                        }
+                    }
+                    if let stop {
+                        Section {
+                            Button(role: .destructive, action: stop) {
+                                Label(String(localized: "Stop"), systemImage: Theme.Icon.interrupt)
+                            }
+                        }
+                    }
+                } label: {
+                    ComposerRoundFace(symbol: mode.symbol, prominent: prominent, phoneSend: phoneSend)
+                } primaryAction: {
+                    send()
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .accessibilityLabel(mode.label)
+                .accessibilityValue(mode.label)
+                .accessibilityIdentifier(id)
+                .shellScaled()
+                .transition(reduceMotion ? .opacity.animation(Theme.Motion.composerSwapFade) : .scale.combined(with: .opacity))
+            } else {
+                ComposerRoundButton(
+                    symbol: mode.symbol,
+                    label: mode.label,
+                    id: id,
+                    pressScales: true,
+                    prominent: prominent,
+                    phoneSend: phoneSend,
+                    action: send
+                )
+                .accessibilityValue(mode.label)
+            }
+        }
+    }
+}
+
 /// The composer's round button. The prominent action uses the theme's accent.
 struct ComposerRoundButton: View {
     var symbol: String
@@ -119,35 +288,11 @@ struct ComposerRoundButton: View {
     /// Working on it: a spinner in the symbol's place.
     var busy = false
     var action: () -> Void
-    @Environment(\.buiTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private var symbolInk: Color {
-        if prominent { return .white }
-        return ComposerInk.sendInk(theme, muted: muted)
-    }
-
-    private var fill: Color {
-        if phoneSend && ThemeColor.current == .style && StyleSpec.current.usesGlass { return Palette.systemBlue }
-        if prominent { return Theme.accent }
-        return ComposerInk.sendFill(theme, muted: muted)
-    }
 
     var body: some View {
         Button(action: action) {
-            ZStack {
-                if busy {
-                    ProgressView().tint(symbolInk)
-                } else {
-                    ThemedIcon(symbol).font(Theme.Font.bodyHeavy)
-                }
-            }
-                .foregroundStyle(symbolInk)
-                .scaledFrame(width: phoneSend ? Theme.Size.wellM : Theme.Size.wellL,
-                             height: phoneSend ? Theme.Size.wellM : Theme.Size.wellL)
-                .background(fill, in: .circle)
-                .tapTargetFrame()
-                .contentShape(.circle)
+            ComposerRoundFace(symbol: symbol, prominent: prominent, phoneSend: phoneSend, muted: muted, busy: busy)
         }
         .modifier(ComposerPress(scales: pressScales && !reduceMotion))
         .accessibilityLabel(label)

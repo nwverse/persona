@@ -46,6 +46,8 @@ final class ComposerDeliveryCoordinator {
     var assistantLaunchers: [SessionKey: String] = [:]
     /// The model picked for the next message here, with assistantLaunchers (nil: the launcher's default).
     var assistantModels: [SessionKey: String] = [:]
+    /// Per-session Steer/Queue override for running turns (#53107), kept in memory without mutating Hub global config.
+    var runningSendModes: [SessionKey: ComposerRunningSendMode] = [:]
     /// Bumped whenever local seen marks change so paged Unread counts update immediately (#13524).
     var seenRevision: UInt64 = 0
     /// The open agent that was Unread or Just finished: the Agents list keeps it in that section until
@@ -604,23 +606,62 @@ final class ComposerDeliveryCoordinator {
         return settings?.interjectBackground
     }
 
-    /// Check live guards before the first dispatch. The hub binds even an omitted steer to the operation ID.
-    func followUpSteer(_ key: SessionKey, text: String, choice: Bool? = nil, in model: AppModel) -> Bool? {
-        guard let row = model.latest(key), row.canSend, text != "/clear", text != "/compact",
-              let preference = followUpPreference(for: row, in: model) else { return nil }
-        if row.state == .needsYou || row.status == .blocked || row.pendingInteractions > 0 ||
+    func runningSendModeOverride(for key: SessionKey) -> ComposerRunningSendMode? {
+        runningSendModes[key]
+    }
+
+    func runningSendMode(for key: SessionKey, session: Session?, in model: AppModel) -> ComposerRunningSendMode {
+        if let override = runningSendModes[key] { return override }
+        if let session, followUpPreference(for: session, in: model) == true { return .steer }
+        return .queue
+    }
+
+    func setRunningSendMode(_ mode: ComposerRunningSendMode, for key: SessionKey) {
+        runningSendModes[key] = mode
+    }
+
+    private func isFollowUpSteerBlocked(_ row: Session, key: SessionKey, in model: AppModel) -> Bool {
+        row.state == .needsYou || row.status == .blocked || row.pendingInteractions > 0 ||
             row.pendingSwitch != nil || row.switching == true || row.bypassPending ||
             row.compaction?.state == .running || model.compactionRequests[key] != nil || model.sessionRegistry.hasLiveCompaction(key) ||
             row.undelivered?.contains(where: \.isBackgroundBlocked) == true ||
-            !(model.interactionStore.interactionsBySession[key]?.isEmpty ?? true) {
+            !(model.interactionStore.interactionsBySession[key]?.isEmpty ?? true)
+    }
+
+    /// Whether a running session currently supports choosing between Steer and Queue from the composer (#53107).
+    /// Shares the exact live eligibility rules with `followUpSteer` so the displayed mode and wire `steer` value
+    /// can never diverge (including when `queue_send_now` / `steersQueue` is false or a task route is active).
+    func canChooseRunningSendMode(for key: SessionKey, session: Session?, isTaskRouted: Bool = false, in model: AppModel) -> Bool {
+        guard !isTaskRouted, let row = session, row.canSend,
+              followUpPreference(for: row, in: model) != nil else { return false }
+        if isFollowUpSteerBlocked(row, key: key, in: model) { return false }
+        guard row.state == .working, !row.backgroundWaiting, !row.backgroundWorking, row.ownQueuedCount == 0 else { return false }
+        if row.assistant {
+            if row.guest == true || row.origin == "inbox" { return false }
+            if let launcher = assistantLaunchers[key], launcher != row.launcher { return false }
+            if let modelPick = assistantModels[key], modelPick != row.model && modelPick != row.requestedModel { return false }
+        }
+        return true
+    }
+
+    /// Whether a running session forces explicit `steer: false` queued delivery on the wire (#53107).
+    /// Matches the exact blocked-guard branch in `followUpSteer` so the composer only labels a downgraded
+    /// button "Queue" when the wire actually sends `"steer": false` (never when `steer` is omitted or task-routed).
+    func forcesExplicitQueue(for key: SessionKey, session: Session?, isTaskRouted: Bool = false, in model: AppModel) -> Bool {
+        guard !isTaskRouted, let row = session, row.canSend,
+              followUpPreference(for: row, in: model) != nil else { return false }
+        return isFollowUpSteerBlocked(row, key: key, in: model)
+    }
+
+    /// Check live guards before the first dispatch. The hub binds even an omitted steer to the operation ID.
+    func followUpSteer(_ key: SessionKey, text: String, choice: Bool? = nil, hasAttachments: Bool = false, in model: AppModel) -> Bool? {
+        guard let row = model.latest(key), row.canSend,
+              !ComposerPrimaryAction.omitsFollowUpSteer(for: text, hasAttachments: hasAttachments),
+              let preference = followUpPreference(for: row, in: model) else { return nil }
+        if isFollowUpSteerBlocked(row, key: key, in: model) {
             return false
         }
-        guard row.state == .working, !row.backgroundWaiting, !row.backgroundWorking, row.ownQueuedCount == 0 else { return nil }
-        if row.assistant {
-            if row.guest == true || row.origin == "inbox" { return nil }
-            if let launcher = assistantLaunchers[key], launcher != row.launcher { return nil }
-            if let modelPick = assistantModels[key], modelPick != row.model && modelPick != row.requestedModel { return nil }
-        }
+        guard canChooseRunningSendMode(for: key, session: row, in: model) else { return nil }
         return choice ?? preference
     }
 
@@ -644,7 +685,7 @@ final class ComposerDeliveryCoordinator {
 
     @discardableResult
     func sendNow(_ key: SessionKey, text: String, images: [ImagePayload] = [], via: APIClient.MessageVia? = nil,
-                 isOwnerComposer: Bool = false, in model: AppModel) -> Bool {
+                 isOwnerComposer: Bool = false, steerChoice: Bool? = nil, in model: AppModel) -> Bool {
         guard allowSend(key, forMessage: true, in: model) else { return false }
         let limits = model.imageLimits(key)
         guard images.count <= limits.perMessage else {
@@ -654,7 +695,7 @@ final class ComposerDeliveryCoordinator {
         var msg = PendingMessage(text: text, images: images)
         msg.dispatched = false
         msg.via = via
-        if via == nil { msg.steer = followUpSteer(key, text: text, in: model) }
+        if via == nil { msg.steer = followUpSteer(key, text: text, choice: steerChoice, hasAttachments: !images.isEmpty, in: model) }
         if msg.steer == false || (msg.steer == nil && model.session(key)?.status.isActive == true) { msg.queuedMode = true }
         let store = model.chat(key)
         msg.requiredEffort = model.effortRequests[key] ?? model.latest(key)?.pendingEffort

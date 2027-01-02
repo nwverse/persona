@@ -226,10 +226,9 @@ private struct ChatDuoStatusBarView: View {
         // On Assistant chats, the Steer/Queue toggle is merged directly into `AssistantActionBar`'s single horizontal
         // row so status controls never stack into two rows above the composer.
         if style == .dev {
-            let steerPref: Bool? = session.flatMap { s in
-                guard s.steersQueue else { return nil }
-                return model.followUpPreference(for: s) ?? false
-            }
+            let isTaskRouted = model.hasActiveTaskRoute(for: key)
+            let canChoose = model.canChooseRunningSendMode(for: key, session: session, isTaskRouted: isTaskRouted)
+            let steerPref: Bool? = canChoose ? (model.runningSendMode(for: key, session: session) == .steer) : nil
             ChatAgentStatusBar(
                 sessionKey: key,
                 isWorking: status.isActive,
@@ -238,7 +237,7 @@ private struct ChatDuoStatusBarView: View {
                 onToggleSteer: steerPref == nil ? nil : {
                     guard let current = steerPref else { return }
                     Haptics.tap()
-                    Task { await model.setInterjectBackground(!current) }
+                    model.setRunningSendMode(current ? .queue : .steer, for: key)
                 }
             )
         }
@@ -908,7 +907,14 @@ private struct ChatAssistantTaskFooterView: View {
             if !NativeTemplateStore.shared.plainMainChat || layout.reading {
                 // It steps aside with the cards while the @ list is open: above the keyboard they do not fit together.
                 if !mentionOpen {
-                    let assistantSteer: Bool? = if status.isActive, let s = session, s.steersQueue {
+                    let isTaskRouted = model.hasActiveTaskRoute(for: key)
+                    let assistantSteer: Bool? = if isTaskRouted {
+                        nil
+                    } else if usesShellComposer {
+                        model.canChooseRunningSendMode(for: key, session: session)
+                            ? (model.runningSendMode(for: key, session: session) == .steer)
+                            : nil
+                    } else if status.isActive, let s = session, s.steersQueue {
                         model.followUpPreference(for: s) ?? false
                     } else {
                         nil
@@ -924,7 +930,11 @@ private struct ChatAssistantTaskFooterView: View {
                         onToggleSteer: assistantSteer == nil ? nil : {
                             guard let current = assistantSteer else { return }
                             Haptics.tap()
-                            Task { await model.setInterjectBackground(!current) }
+                            if usesShellComposer {
+                                model.setRunningSendMode(current ? .queue : .steer, for: key)
+                            } else {
+                                Task { await model.setInterjectBackground(!current) }
+                            }
                         },
                         composerTyping: composerTyping
                     )

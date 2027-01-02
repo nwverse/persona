@@ -127,8 +127,32 @@ extension AppModel {
         composerDelivery.followUpPreference(for: row, in: self)
     }
 
-    func followUpSteer(_ key: SessionKey, text: String, choice: Bool? = nil) -> Bool? {
-        composerDelivery.followUpSteer(key, text: text, choice: choice, in: self)
+    func runningSendModeOverride(for key: SessionKey) -> ComposerRunningSendMode? {
+        composerDelivery.runningSendModeOverride(for: key)
+    }
+
+    func runningSendMode(for key: SessionKey, session: Session?) -> ComposerRunningSendMode {
+        composerDelivery.runningSendMode(for: key, session: session, in: self)
+    }
+
+    func setRunningSendMode(_ mode: ComposerRunningSendMode, for key: SessionKey) {
+        composerDelivery.setRunningSendMode(mode, for: key)
+    }
+
+    func hasActiveTaskRoute(for key: SessionKey) -> Bool {
+        key.group == (hub?.group ?? "") && TasksStore.shared.routes[key.sessionID] != nil
+    }
+
+    func canChooseRunningSendMode(for key: SessionKey, session: Session?, isTaskRouted: Bool = false) -> Bool {
+        composerDelivery.canChooseRunningSendMode(for: key, session: session, isTaskRouted: isTaskRouted, in: self)
+    }
+
+    func forcesExplicitQueue(for key: SessionKey, session: Session?, isTaskRouted: Bool = false) -> Bool {
+        composerDelivery.forcesExplicitQueue(for: key, session: session, isTaskRouted: isTaskRouted, in: self)
+    }
+
+    func followUpSteer(_ key: SessionKey, text: String, choice: Bool? = nil, hasAttachments: Bool = false) -> Bool? {
+        composerDelivery.followUpSteer(key, text: text, choice: choice, hasAttachments: hasAttachments, in: self)
     }
 
     func allowSend(_ key: SessionKey, forMessage: Bool = false) -> Bool {
@@ -137,8 +161,9 @@ extension AppModel {
 
     @discardableResult
     func sendNow(_ key: SessionKey, text: String, images: [ImagePayload] = [], via: APIClient.MessageVia? = nil,
-                 isOwnerComposer: Bool = false) -> Bool {
-        composerDelivery.sendNow(key, text: text, images: images, via: via, isOwnerComposer: isOwnerComposer, in: self)
+                 isOwnerComposer: Bool = false, steerChoice: Bool? = nil) -> Bool {
+        composerDelivery.sendNow(key, text: text, images: images, via: via, isOwnerComposer: isOwnerComposer,
+                                 steerChoice: steerChoice, in: self)
     }
 
     func clearContext(_ key: SessionKey) async -> SessionKey? {
