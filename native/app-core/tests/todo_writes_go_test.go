@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/clientop/clientopstore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -101,9 +102,9 @@ func TestNativeTodoWriteReader(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			store := &clientOpsStore{ops: map[string]db.ClientOp{}}
+			store := &clientOpsStore{ops: map[string]clientopstore.ClientOp{}}
 			if result.Retention == "keep" {
-				store.ops[result.ID] = db.ClientOp{ID: result.ID, Kind: kind, State: result.Receipt, Result: saved}
+				store.ops[result.ID] = clientopstore.ClientOp{ID: result.ID, Kind: kind, State: result.Receipt, Result: saved}
 			}
 			app := &client{out: make(chan []byte, 4), role: roleFull, urlFeatures: map[string]bool{proto.FeatureTodoSendState: true}}
 			h := &Hub{store: store, clients: map[*client]struct{}{app: {}}}
