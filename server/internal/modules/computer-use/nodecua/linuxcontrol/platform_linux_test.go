@@ -318,6 +318,53 @@ func hangListener(t *testing.T, listener net.Listener) <-chan net.Conn {
 	return accepted
 }
 
+func TestDetectLinuxBackendXDGRuntimeBusFallback(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WAYLAND_DISPLAY", "wayland-0")
+	t.Setenv("XDG_SESSION_TYPE", "wayland")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	busPath := filepath.Join(dir, "bus")
+	if err := os.WriteFile(busPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backend, errMsg := detectLinuxBackend(os.Getenv)
+	if backend != "wayland-portal" || errMsg != "" {
+		t.Fatalf("detectLinuxBackend = %q %q, want wayland-portal", backend, errMsg)
+	}
+	caps := newDefaultPlatform().capabilities(context.Background())
+	if !caps.Available || caps.DisplayBackend != "wayland-portal" || caps.Consent != "required" {
+		t.Fatalf("capabilities = %+v", caps)
+	}
+
+	if err := os.Remove(busPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(busPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	backend, errMsg = detectLinuxBackend(os.Getenv)
+	if backend != "unavailable" || errMsg == "" {
+		t.Fatalf("directory bus path = %q %q, want unavailable", backend, errMsg)
+	}
+}
+
+func TestDetectLinuxBackendXDGFallbackMissingBusFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WAYLAND_DISPLAY", "wayland-0")
+	t.Setenv("XDG_SESSION_TYPE", "wayland")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	t.Setenv("XDG_RUNTIME_DIR", dir)
+	backend, errMsg := detectLinuxBackend(os.Getenv)
+	if backend != "unavailable" || errMsg == "" {
+		t.Fatalf("detectLinuxBackend = %q %q, want unavailable", backend, errMsg)
+	}
+	caps := newDefaultPlatform().capabilities(context.Background())
+	if caps.Available || caps.DisplayBackend != "unavailable" || caps.Consent != "unavailable" {
+		t.Fatalf("capabilities = %+v", caps)
+	}
+}
+
 func TestDBusBusAddressParsing(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -544,6 +591,7 @@ func TestDialSessionBusPersistentHangingBusTimesOut(t *testing.T) {
 
 func TestPortalConsentTimeoutAndTransientState(t *testing.T) {
 	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	t.Setenv("XDG_RUNTIME_DIR", "")
 	if portalConsentTimeout < 30*time.Second {
 		t.Fatalf("portal consent timeout = %s, want at least 30s", portalConsentTimeout)
 	}

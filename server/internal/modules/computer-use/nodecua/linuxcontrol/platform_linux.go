@@ -63,13 +63,26 @@ func newDefaultPlatform() platform {
 	return &linuxPlatform{backend: backend, backendErr: errMsg, consent: consent}
 }
 
+var statSessionBusPath = os.Stat
+
+func hasSessionBus(getenv func(string) string) bool {
+	if strings.TrimSpace(getenv("DBUS_SESSION_BUS_ADDRESS")) != "" {
+		return true
+	}
+	runtimeDir := strings.TrimSpace(getenv("XDG_RUNTIME_DIR"))
+	if runtimeDir == "" {
+		return false
+	}
+	info, err := statSessionBusPath(filepath.Join(runtimeDir, "bus"))
+	return err == nil && !info.IsDir()
+}
+
 func detectLinuxBackend(getenv func(string) string) (string, string) {
 	wayland := strings.TrimSpace(getenv("WAYLAND_DISPLAY")) != "" ||
 		strings.EqualFold(strings.TrimSpace(getenv("XDG_SESSION_TYPE")), "wayland")
 	display := strings.TrimSpace(getenv("DISPLAY"))
-	dbusAddr := strings.TrimSpace(getenv("DBUS_SESSION_BUS_ADDRESS"))
 	if wayland {
-		if dbusAddr == "" {
+		if !hasSessionBus(getenv) {
 			return "unavailable", "wayland session has no D-Bus session bus for the desktop portal"
 		}
 		return "wayland-portal", ""
@@ -137,7 +150,16 @@ func (p *linuxPlatform) capabilities(ctx context.Context) capabilities {
 func dialSessionBus(ctx context.Context) (*dbus.Conn, error) {
 	addr := strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS"))
 	if addr == "" {
-		return nil, errUnavailable
+		runtimeDir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR"))
+		if runtimeDir == "" {
+			return nil, errUnavailable
+		}
+		busPath := filepath.Join(runtimeDir, "bus")
+		info, err := statSessionBusPath(busPath)
+		if err != nil || info.IsDir() {
+			return nil, errUnavailable
+		}
+		addr = "unix:path=" + dbus.EscapeBusAddressValue(busPath)
 	}
 	conn, err := dbus.Dial(addr, dbus.WithContext(ctx))
 	if err != nil {
@@ -318,7 +340,7 @@ func dialSessionBusPersistent() (*dbus.Conn, error) {
 }
 
 func probeATSPIAccessibility(ctx context.Context) string {
-	if strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS")) == "" {
+	if !hasSessionBus(os.Getenv) {
 		return "missing"
 	}
 	probeCtx, cancel := context.WithTimeout(nonNilContext(ctx), 700*time.Millisecond)
@@ -339,7 +361,7 @@ func probeATSPIAccessibility(ctx context.Context) string {
 }
 
 func (p *linuxPlatform) Lock(ctx context.Context) (lockState, error) {
-	if strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS")) == "" {
+	if !hasSessionBus(os.Getenv) {
 		return lockState{}, nil
 	}
 	conn, err := dialSessionBus(ctx)
