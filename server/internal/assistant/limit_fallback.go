@@ -170,11 +170,8 @@ func (s *Service) limitFallbackStartLauncher(ctx context.Context, machine, purpo
 		return
 	}
 	h, found := s.models().LauncherHealth(ctx, machine, name)
-	if !found || h.AgyQuota() {
-		return
-	}
 	model, _ := params["model"].(string)
-	if _, bad := s.models().LauncherUnusableFor(ctx, machine, name, model); !bad {
+	if _, bad := s.models().LauncherUnusableFor(ctx, machine, name, model); !found || h.AgyQuota() || !bad {
 		return
 	}
 	v := s.settings(ctx)
