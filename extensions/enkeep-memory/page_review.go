@@ -242,7 +242,7 @@ func proposalDirection(t tr, p *store.Proposal) string {
 	case "project_pause":
 		return t.s("暂停项目", "Pause project")
 	case "not_a_person":
-		return t.s("移出焦点名单", "Remove from key people")
+		return t.s("移出重点人物", "Remove from key people")
 	case "owner_as_person":
 		return t.s("标记为本人", "Mark as owner")
 	case "mail_downgrade":

@@ -441,7 +441,7 @@ func missingFor(t tr, st *store.State, f entry.Facet) string {
 	s3 := have(st, entry.SrcAgent)
 	var parts []string
 	if !s1 {
-		parts = append(parts, t.s("还没读到 助手对话（每个方面的起点）", "no Assistant chats read yet (where every facet starts)"))
+		parts = append(parts, t.s("还没读到助手对话（每个方面的起点）", "no Assistant chats read yet (where every facet starts)"))
 	}
 	switch f {
 	case entry.Interaction, entry.Tools:
@@ -462,7 +462,7 @@ func missingFor(t tr, st *store.State, f entry.Facet) string {
 		}
 	case entry.People:
 		if !s8 {
-			parts = append(parts, t.s("没接消息来源：只有你在助手对话里提到的人，卡上没有推断侧写；接一个消息来源后交集名单和画像卡才能攒起来", "no message source: only people you named to the assistant, with no organized impressions; a message source fills the list and the cards"))
+			parts = append(parts, t.s("没接消息来源：只有你在助手对话里提到的人，卡上没有整理出的印象；接一个消息来源后交集名单和画像卡才能攒起来", "no message source: only people you named to the assistant, with no organized impressions; a message source fills the list and the cards"))
 		}
 	case entry.Persona:
 		if !s7 {

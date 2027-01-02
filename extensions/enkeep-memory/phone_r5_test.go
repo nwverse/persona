@@ -57,6 +57,10 @@ func TestR5InvalidFilterDetailRestoreAndEditOnDemand(t *testing.T) {
 		ID: "e-replacement-r5", Facet: entry.World, Status: entry.Stable,
 		Text: "Synthetic replacement memory", First: "2026-12-20", Last: "2026-12-21", Count: 1,
 	}
+	a.c.St.S.Entries["e-wrong-r5"] = &entry.Entry{
+		ID: "e-wrong-r5", Facet: entry.World, Status: entry.Retired,
+		Text: "Synthetic wrong memory", Verdicts: []entry.Verdict{{Mark: "wrong", By: "user", At: "2026-12-21T00:00:00Z"}},
+	}
 	a.c.Publish()
 	a.c.St.Unlock()
 
@@ -66,8 +70,8 @@ func TestR5InvalidFilterDetailRestoreAndEditOnDemand(t *testing.T) {
 	if !strings.Contains(r5JSON(t, v), "Synthetic invalid memory") {
 		t.Fatalf("invalid filter did not show the invalid entry")
 	}
-	if strings.Contains(r5JSON(t, v), "Synthetic replacement memory") {
-		t.Fatalf("invalid filter also listed a live replacement entry")
+	if strings.Contains(r5JSON(t, v), "Synthetic replacement memory") || strings.Contains(r5JSON(t, v), "Synthetic wrong memory") {
+		t.Fatalf("invalid filter listed a live replacement or a wrong-marked entry")
 	}
 	s, v = r3Do(t, a, s, v, "entry:search", map[string]string{"q": "e-invalid-r5"})
 	if s.Query != "e-invalid-r5" || !strings.Contains(r5JSON(t, v), "Synthetic invalid memory") {
@@ -103,6 +107,10 @@ func TestR5InvalidFilterDetailRestoreAndEditOnDemand(t *testing.T) {
 	e.Flags = nil
 	a.c.Publish()
 	a.c.St.Unlock()
+	v, _ = render(t, a, page{Tab: tabFacets, Facet: string(entry.World), Open: "e:e-wrong-r5"}, "zh-Hans")
+	if raw := r5JSON(t, v); strings.Contains(raw, "这条已停用") || strings.Contains(raw, "这条已失效") {
+		t.Fatalf("wrong-marked entry was mislabelled as invalid: %s", raw)
+	}
 	v, _ = render(t, a, page{Tab: tabFacets, Facet: string(entry.World), Open: "e:e-invalid-r5"}, "zh-Hans")
 	if raw := r5JSON(t, v); !strings.Contains(raw, "没有记录失效日期") || strings.Contains(raw, "重新使用") {
 		t.Fatalf("retired entry without a date lacks the plain invalid explanation: %s", raw)

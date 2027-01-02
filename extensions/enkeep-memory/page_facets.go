@@ -33,6 +33,9 @@ func entrySub(t tr, e *entry.Entry, exits []string) string {
 		parts = append(parts, t.s("已失效", "no longer valid"))
 	}
 	parts = append(parts, t.f("%d 次", "%d×", e.Count))
+	if typ := t.fieldLabel(e.Type); typ != "" {
+		parts = append(parts, typ)
+	}
 	if len(e.Counters) > 0 {
 		parts = append(parts, t.f("反例 %d", "%d against", len(e.Counters)))
 	}
@@ -207,13 +210,17 @@ func browsableHotEntry(e *entry.Entry) bool {
 	return e != nil && !e.Deleted && e.MergedInto == ""
 }
 
+func entryInvalid(e *entry.Entry) bool {
+	return e != nil && !e.Deleted && e.MergedInto == "" && !markedWrong(lastMark(e.Verdicts)) &&
+		(e.ValidTo != "" || supersededByID(e) != "" || e.Status == entry.Retired)
+}
+
 func entryMatchesState(e *entry.Entry, state string) bool {
-	wrong := markedWrong(lastMark(e.Verdicts))
 	switch state {
 	case "wrong":
-		return wrong
+		return markedWrong(lastMark(e.Verdicts))
 	case "invalid":
-		return !wrong && (e.ValidTo != "" || e.Status == entry.Retired)
+		return entryInvalid(e)
 	default:
 		return true
 	}
@@ -374,7 +381,7 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 	exits := exitIndex(a.exitsDir())[e.ID]
 	ev := entryEvidence(st, e)
 	superseded := supersededByID(e)
-	invalid := e.ValidTo != "" || superseded != "" || e.Status == entry.Retired
+	invalid := entryInvalid(e)
 	info := []wire.Component{}
 	for _, part := range chunks(e.Shown(), 1900) {
 		info = append(info, text(part))
@@ -980,7 +987,7 @@ func (a *app) peopleTab(t tr, st *store.State, s page) ([]wire.Section, *wire.Se
 		head = append(head, toned(t.s("画像卡整块已关：只留在这里，不写进知识库和收件箱。", "People cards are off: kept here only, not written to the knowledge base or the inbox."), wire.ToneCaution))
 	}
 	if !entry.On(st.Switches, entry.K15Inferred) {
-		head = append(head, toned(t.s("推断侧写已关：卡上只留事实、你说过的评价和承诺。", "Inferred profiles are off: cards keep facts, what you said and commitments only."), wire.ToneCaution))
+		head = append(head, toned(t.s("整理出的印象已关：卡上只留事实、你说过的评价和承诺。", "Inferred profiles are off: cards keep facts, what you said and commitments only."), wire.ToneCaution))
 	}
 	out = append(out, wire.Section{Items: head})
 
@@ -1490,7 +1497,7 @@ func (a *app) cardPage(t tr, st *store.State, s page, who string) *wire.View {
 		{Value: entry.PartCommitment, Title: t.s("承诺", "Commitments")}, {Value: "reported", Title: t.s("转述", "Reported")},
 	}}
 	if !entry.On(st.Switches, entry.K15Inferred) {
-		v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{secondary(t.s("推断侧写已关；已有条目仍可在这里找到。", "Inferred profiles are off; existing entries remain findable here."))}})
+		v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{secondary(t.s("整理出的印象已关；已有条目仍可在这里找到。", "Inferred profiles are off; existing entries remain findable here."))}})
 	}
 
 	return v

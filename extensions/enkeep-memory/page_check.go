@@ -334,7 +334,7 @@ func (a *app) checkSpeakers(t tr, st *store.State, s page) []wire.Section {
 			rows = append(rows, row(t.sourceLabel(entry.SrcChat, n), sub, nil, ext.Open("open:u8:"+hashKey(n), "", page{Tab: tabCheck, Check: "u8", Sub: n}, n)))
 		}
 		return []wire.Section{{Title: t.s("说话人归属：每个来源 30 句", "who said it: 30 lines a source"),
-			Footer: t.s("≥95% 算过；不过的来源先不从闲聊里学人物和关系（K16），有一句别人的话被算成你说的也不过。", "Passes at 95%; a source that fails stops teaching people and relations from chit-chat (K16), and so does one where someone else's line was put on you."), Items: rows}}
+			Footer: t.s("≥95% 算过；不过的来源先不从闲聊里学人物和关系，有一句别人的话被算成你说的也不过。", "Passes at 95%; a source that fails stops teaching people and relations from chit-chat, and so does one where someone else's line was put on you."), Items: rows}}
 	}
 	var items []wire.Component
 	var marks []string

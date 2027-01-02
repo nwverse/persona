@@ -587,8 +587,3 @@ func TestFourBidirectionalWritebackPathsAndCacheInvalidation(t *testing.T) {
 		t.Fatalf("managed rulebook event unexpectedly retired local rule: %+v", a.ledgerSnapshot().Rules["lr-path-d-rb"])
 	}
 }
-
-// TestHealthPageTombstoneCollateralObservability verifies tombstone collateral observability on the health page:
-//   - 0 collateral hits -> positive badge "正常 (连坐 0)" and no [ALERT] line.
-//   - >0 collateral hits (shared EvidenceID hitting a non-origin rule & claim) -> danger badge
-//     "告警 · 连坐 N" and [ALERT] warning naming the collateral IDs, passing wire.CheckView.

@@ -409,7 +409,7 @@ func (t tr) exitReasonLabel(r string) string {
 	case entry.ExitReasonPendingUserConfirm:
 		return t.s("待你确认", "pending user confirmation")
 	case entry.ExitReasonUntrustedAgentOnly:
-		return t.s("仅来自未授信 编程与任务会话", "untrusted agent session only")
+		return t.s("仅来自未授信编程与任务会话", "untrusted agent session only")
 	case entry.ExitReasonEphemeralExpired:
 		return t.s("短期动态已过期", "ephemeral expired")
 	case entry.ExitReasonApplicabilityNoSend:

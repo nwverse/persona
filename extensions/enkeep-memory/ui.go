@@ -409,9 +409,9 @@ func (a *app) proposalPage(t tr, s page) *wire.View {
 	case p.Shadow && curate.ProposalKinds[p.Kind].KB:
 		acts = append(acts, button("对", "right", ""), button("不对", "wrong", ""))
 	case p.Kind == "not_a_person":
-		acts = append(acts, button(t.s("移出焦点名单", "Remove from key people"), "accept", t.s(
-			"停止为这个联系人计分并移出焦点名单？可以撤销。",
-			"Exclude this contact from scoring and the Focus Roster? You can undo this.",
+		acts = append(acts, button(t.s("移出重点人物", "Remove from key people"), "accept", t.s(
+			"停止为这个联系人计分并移出重点人物？可以撤销。",
+			"Stop scoring this contact and remove them from key people? You can undo this.",
 		)), button("不改", "reject", ""), button("稍后", "later", ""))
 	default:
 		acts = append(acts, button("接受", "accept", "按这条改知识库？能撤销。"))
@@ -915,7 +915,7 @@ func (a *app) health(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 			sub = t.f("最近一次规则归类（%s）有 %d 批被模型拒答、未能处理，将在下次每周整理时重试。", "The latest rule classification (%s) had %d refused batches; they will be retried in the next weekly run.", ls.MappedAt, ls.MappedRefused)
 		}
 		v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{{
-			Type: wire.ComponentRow, Title: t.s("规则归类拒答", "Ledger mapping refused"), Subtitle: sub,
+			Type: wire.ComponentRow, Title: t.s("规则归类拒答", "Rule classification refused"), Subtitle: sub,
 			Badge: &wire.Badge{Text: t.f("拒答 %d 批", "%d batches refused", ls.MappedRefused), Tone: wire.ToneCaution},
 		}}})
 	}
@@ -1057,15 +1057,6 @@ func unreadableSection(period string, items []store.Refusal) wire.Section {
 	}
 	return wire.Section{Title: "回复截断或不可解析 " + period, Footer: footer, Items: []wire.Component{{Type: wire.ComponentTable,
 		Columns: []wire.TableColumn{{Title: "来源"}, {Title: "步骤"}, {Title: "行"}, {Title: "原因"}, {Title: "结果"}}, Rows: rows}}}
-}
-
-// cleanLabels name the categories of what the one-off clean removed.
-var cleanLabels = map[string]string{
-	"agent":     "Agent 以你的名义写的、Persona 替你打进去的",
-	"assistant": "助手的话（含转述「你说过…」）",
-	"decision":  "你只回了「好」，其实是助手的决定",
-	"bot":       "机器人、推送",
-	"others":    "别人说的、没点名你",
 }
 
 func (a *app) judgementRows(st *store.State, v *wire.View) []wire.Component {
