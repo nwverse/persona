@@ -84,6 +84,226 @@ class AssistantConversationTest {
         assertTrue(projection.background.isNotEmpty())
     }
 
+    @Test fun injectedSystemRefusedStaysVisibleOnceWhileOtherSystemHintsStayHidden() {
+        val refusedText = "Persona stopped an action. Nothing ran."
+        val items = listOf(
+            user(1, "Run the cleanup script"),
+            user(2, refusedText, injected = Injected("system", "refused", line = refusedText), queued = true),
+            reply(3, "Understood, I stopped and did not run it."),
+            user(4, "Internal restart notification", injected = Injected("system", "lost_tasks", line = "Background tasks stopped")),
+            user(5, "Inbox update", injected = Injected("system", "inbox", line = "Inbox updated")),
+            user(6, "Restart continued", injected = Injected("system", "restart_continued", line = "Continued after restart")),
+            Item("mr7", 7, role = "system", kind = "notice", text = "Model refused request",
+                modelRefusal = ModelRefusal("model_refusal_fallback", "primary", "fallback", text = "Model refused request")),
+            user(8, "Quiet supervision check", MessageSource("supervision"),
+                injected = Injected("system", "supervise", line = "Supervision", level = "triage")),
+            narration(9, "Checking background tasks quietly."),
+        )
+        val lines = chatLines(items.map(::LineItem)).lines
+
+        val defaultProjection = AssistantConversation.project(lines, items)
+        assertEquals("refused injected system message must appear exactly once in foreground",
+            1, defaultProjection.foreground.count { it.id == "u2" })
+        assertTrue("refused injected system message must not move to background",
+            defaultProjection.background.none { it.id == "u2" })
+        assertTrue("lost_tasks and other non-supervise system hints stay hidden",
+            defaultProjection.foreground.none { it.id in setOf("u4", "u5", "u6") })
+        assertTrue("model refusal notice remains visible",
+            defaultProjection.foreground.any { it.id == "mr7" })
+        assertTrue("later quiet supervision round stays hidden (owner exchange stayed intact)",
+            defaultProjection.foreground.none { it.id == "u8" || it.id == "a9" })
+        assertTrue(defaultProjection.background.any { it.id == "a9" })
+
+        val foldedProjection = AssistantConversation.project(
+            lines,
+            items,
+            folding = BackgroundFolding(rounds = true, unified = true),
+            inline = true,
+            supervisingConversation = true,
+        )
+        assertEquals("refused injected system message stays visible once when background rounds fold",
+            1, foldedProjection.foreground.count { it.id == "u2" })
+        assertTrue(foldedProjection.background.none { it.id == "u2" })
+        assertTrue(foldedProjection.foreground.none { it.id in setOf("u4", "u5", "u6") })
+        assertTrue(foldedProjection.foreground.any { it.id == "mr7" })
+        assertTrue("later quiet supervision round still folds",
+            foldedProjection.foreground.any { (it as? ChatLine.Extra)?.payload is BackgroundRound })
+        assertTrue(foldedProjection.foreground.none { it.id == "a9" })
+    }
+
+    @Test fun injectedSystemRefusedInsideQuietOrFoldedSupervisionRoundStaysVisibleOnce() {
+        val refusedText = "Persona stopped an action. Nothing ran."
+        val items = listOf(
+            user(1, "Quiet supervision check", MessageSource("supervision"),
+                injected = Injected("system", "supervise", line = "Supervision", level = "triage")),
+            narration(2, "Inspecting delegated work."),
+            user(3, refusedText, injected = Injected("system", "refused", line = refusedText), queued = true),
+            reply(4, "Stopped as instructed."),
+        )
+        val lines = chatLines(items.map(::LineItem)).lines
+
+        // Default (non-folded) mode promotes a supervision round that ends with a plain final reply without silent finish.
+        val defaultProjection = AssistantConversation.project(lines, items)
+        assertEquals(1, defaultProjection.foreground.count { it.id == "u3" })
+        assertTrue(defaultProjection.background.none { it.id == "u3" })
+        assertTrue(defaultProjection.foreground.any { it.id == "a4" })
+
+        // Unified folding folds a triage supervision round's background reply inside the single round while keeping the refusal visible once.
+        val foldedProjection = AssistantConversation.project(
+            lines,
+            items,
+            folding = BackgroundFolding(rounds = true, unified = true),
+            inline = true,
+            supervisingConversation = true,
+        )
+        assertEquals(1, foldedProjection.foreground.count { it.id == "u3" })
+        assertTrue(foldedProjection.background.none { it.id == "u3" })
+        assertFalse("post-refusal background reply must stay folded in its round",
+            foldedProjection.foreground.any { it.id == "a4" })
+        val foldedRound = foldedProjection.foreground
+            .mapNotNull { (it as? ChatLine.Extra)?.payload as? BackgroundRound }
+            .single()
+        assertEquals("bg-u1", foldedRound.id)
+        assertTrue(foldedRound.lines.any { it.id == "a4" })
+        assertTrue(foldedRound.lines.none { it.id == "u3" })
+    }
+
+    @Test fun injectedSystemRefusedMidRoundKeepsSubsequentBackgroundWorkInExistingRound() {
+        val refusedText = "Persona stopped an action. Nothing ran."
+        val items = listOf(
+            user(1, "Quiet supervision check", MessageSource("supervision"),
+                injected = Injected("system", "supervise", line = "Supervision", level = "triage")),
+            narration(2, "Checking task status."),
+            user(3, refusedText, injected = Injected("system", "refused", line = refusedText), queued = true),
+            Item("use4", 4, role = "assistant", kind = "tool_use", toolUseId = "call4", toolName = "Read"),
+            Item("res5", 5, role = "user", kind = "tool_result", toolUseId = "call4", text = "ok"),
+            Item("use6", 6, role = "assistant", kind = "tool_use", toolUseId = "call6",
+                toolName = "mcp__persona__supervision_finish",
+                toolInput = buildJsonObject { put("visibility", "silent"); put("summary", "Handled after refusal") }),
+            Item("res7", 7, role = "user", kind = "tool_result", toolUseId = "call6", text = """{"visibility":"silent"}"""),
+            reply(8, "Internal quiet wrap-up."),
+            user(9, "Daily check", MessageSource("patrol", title = "Daily check"),
+                injected = Injected("followup", "daily", title = "Daily check", line = "Daily check")),
+            narration(10, "Routine check complete."),
+        )
+        val lines = chatLines(items.map(::LineItem)).lines
+
+        // 1. Default quiet mode: post-refusal tools and silent wrap-up stay in background; only refusal stays in foreground once.
+        val quiet = AssistantConversation.project(lines, items)
+        assertEquals(1, quiet.foreground.count { it.id == "u3" })
+        assertTrue(quiet.background.none { it.id == "u3" })
+        assertFalse("post-refusal work must not leak to foreground in quiet mode",
+            quiet.foreground.any { it.id == "w-u3" || it.id == "a8" || it.id == "u1" || it.id == "w-u1" })
+        assertTrue("post-refusal work stays recorded in background",
+            quiet.background.any { it.id == "w-u3" } && quiet.background.any { it.id == "a8" })
+
+        // 2. Unified folding collapsed: both rounds coalesce into ONE group without splitting; refusal visible once outside.
+        val unifiedCollapsed = AssistantConversation.project(
+            lines,
+            items,
+            folding = BackgroundFolding(rounds = true, unified = true),
+            inline = true,
+            supervisingConversation = true,
+        )
+        assertEquals(1, unifiedCollapsed.foreground.count { it.id == "u3" })
+        assertFalse("post-refusal work/reply must not leak out of collapsed unified fold",
+            unifiedCollapsed.foreground.any { it.id == "w-u3" || it.id == "a8" || it.id == "u1" || it.id == "w-u1" })
+        val group = unifiedCollapsed.foreground
+            .mapNotNull { (it as? ChatLine.Extra)?.payload as? UnifiedBackgroundGroup }
+            .single()
+        assertEquals("mid-round refusal must not split the coalesced unified group", 2, group.count)
+        val firstRound = (group.members.first() as UnifiedFoldMember.Round).round
+        assertEquals("bg-u1", firstRound.id)
+        assertTrue("round record retains both pre- and post-refusal work",
+            firstRound.lines.any { it.id == "u1" } &&
+                firstRound.lines.any { it.id == "a2" } &&
+                firstRound.lines.any { it.id == "w-u3" } &&
+                firstRound.lines.any { it.id == "a8" })
+        assertTrue("refusal notice is excluded from folded round record",
+            firstRound.lines.none { it.id == "u3" })
+
+        // 3. Unified folding opened (group + round expanded): refusal still renders exactly once in chronological order.
+        val unifiedOpened = AssistantConversation.project(
+            lines,
+            items,
+            folding = BackgroundFolding(rounds = true, unified = true, open = setOf(group.id, "bg-u1")),
+            inline = true,
+            supervisingConversation = true,
+        )
+        assertEquals("expanded round must still render refusal exactly once", 1, unifiedOpened.foreground.count { it.id == "u3" })
+        assertTrue(unifiedOpened.foreground.any { it.id == "w-u3" })
+        assertTrue(unifiedOpened.foreground.any { it.id == "a8" })
+
+        // 4. Legacy non-unified folding: single BackgroundRound bg-u1 contains post-refusal work; refusal visible once.
+        val legacyFolded = AssistantConversation.project(
+            lines,
+            items,
+            folding = BackgroundFolding(rounds = true, unified = false),
+            inline = true,
+            supervisingConversation = true,
+        )
+        assertEquals(1, legacyFolded.foreground.count { it.id == "u3" })
+        assertFalse(legacyFolded.foreground.any { it.id == "w-u3" || it.id == "a8" })
+        val legacyRound = legacyFolded.foreground
+            .mapNotNull { (it as? ChatLine.Extra)?.payload as? BackgroundRound }
+            .single { it.id == "bg-u1" }
+        assertTrue(legacyRound.lines.any { it.id == "w-u3" } && legacyRound.lines.any { it.id == "a8" })
+        assertTrue(legacyRound.lines.none { it.id == "u3" })
+    }
+
+    @Test fun injectedSystemRefusedFollowedByLiveTailAndAbsorbedOwnerReplyStayConsistent() {
+        val refusedText = "Persona stopped an action. Nothing ran."
+        // Live tail directly after a mid-round refusal inside a background round must stay attached to that round.
+        val liveItems = listOf(
+            user(1, "Quiet supervision check", MessageSource("supervision"),
+                injected = Injected("system", "supervise", line = "Supervision", level = "triage")),
+            narration(2, "Checking delegated work."),
+            user(3, refusedText, injected = Injected("system", "refused", line = refusedText), queued = true),
+        )
+        val liveLines = chatLines(liveItems.map(::LineItem), LineOptions(live = true)).lines
+        val liveQuiet = AssistantConversation.project(liveLines, liveItems)
+        assertEquals(1, liveQuiet.foreground.count { it.id == "u3" })
+        assertTrue("live empty work row after mid-round refusal stays in quiet background",
+            liveQuiet.foreground.none { it is ChatLine.Work })
+        val liveFolded = AssistantConversation.project(
+            liveLines,
+            liveItems,
+            folding = BackgroundFolding(rounds = true, unified = true),
+            inline = true,
+            supervisingConversation = true,
+        )
+        assertEquals(1, liveFolded.foreground.count { it.id == "u3" })
+        assertTrue("live empty work row after mid-round refusal stays folded in bg-u1",
+            liveFolded.foreground.none { it is ChatLine.Work })
+        val liveRound = liveFolded.foreground
+            .mapNotNull { (it as? ChatLine.Extra)?.payload as? BackgroundRound }
+            .single()
+        assertEquals("bg-u1", liveRound.id)
+        assertTrue("bg-u1 remains live across mid-round refusal", liveRound.live)
+
+        // Refusal inside an absorbed supervision round must not break owner exchange answer attribution.
+        val absorbedItems = listOf(
+            user(1, "Please summarize status"),
+            user(2, "Supervision check", MessageSource("supervision"),
+                injected = Injected("system", "supervise", line = "Supervision", level = "triage"), queued = true),
+            user(3, refusedText, injected = Injected("system", "refused", line = refusedText), queued = true),
+            reply(4, "Here is the status summary."),
+        )
+        val absorbedLines = chatLines(absorbedItems.map(::LineItem)).lines
+        val absorbedFolded = AssistantConversation.project(
+            absorbedLines,
+            absorbedItems,
+            folding = BackgroundFolding(rounds = true, unified = true),
+            inline = true,
+            supervisingConversation = true,
+        )
+        assertEquals(1, absorbedFolded.foreground.count { it.id == "u3" })
+        assertTrue("owner reply after absorbed supervision + refusal stays visible",
+            absorbedFolded.foreground.any { it.id == "a4" })
+        assertTrue("EmptyResponse for answered owner exchange is suppressed",
+            absorbedFolded.foreground.none { it is ChatLine.EmptyResponse })
+    }
+
     @Test fun stableTaskIdentityMergesPlanExecutionReceiptAndLiveReopen() {
         val plan = TaskPlan("p", "main", listOf(PlanTask("First", todoId = "t"), PlanTask("Second", todoId = "s")),
             "started", "2026-11-10T10:00:00Z")

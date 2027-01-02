@@ -441,6 +441,9 @@
     <plurals name="chat_today_more_meetings">
         <item quantity="other">ほかに会議が%1$d件</item>
     </plurals>
+    <plurals name="chat_today_failed_many">
+        <item quantity="other">未達 %1$d 件</item>
+    </plurals>
     <string name="chat_tasks_message_replied">あなたとして返信しました</string>
     <string name="chat_tasks_message_drafted">タスクの進捗をもとにした返信の下書き</string>
     <string name="chat_tasks_message_blank">下書きに未入力の「%1$s」があります。修正するか削除してから送信してください</string>
