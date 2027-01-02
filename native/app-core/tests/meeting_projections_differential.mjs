@@ -118,19 +118,25 @@ function materialDocument(i) {
   return m;
 }
 
-// The mock has no speaker timeline. Exercise the Web position reader and the Go writer
-// separately, with the first position in each language/layout group as a who-only control.
+// The mock has no speaker timeline. Compare the Web view of the original rows with the
+// writer's separately decoded claims, including IDs and supporter lines only the client keeps.
 function attributedDocuments() {
   const docs = [];
   const card = { groups: [{ title: '', topics: [{ title: 'T', bullets: [{ text: 'Plan', at: 1 }] }] }] };
-  const holders = [{}, { speaker: 's1' }, { speaker: 's2', speaker_unsure: true }, { speaker: 's01', speaker_unsure: true }];
+  const holders = [{}, { speaker: 's1' }, { speaker: 's2', speaker_unsure: true }, { speaker: 's01', speaker_unsure: true },
+    { speaker: 's1234567890' }, { speaker: 's123456789', speaker_unsure: true }];
   const supporters = [undefined, [null, { at: -1 }, { at: 0 }], [{ at: 2, speaker: 's3', speaker_unsure: true }],
-    [{ at: 4, speaker: 's4' }, { at: 5, speaker: 's4', speaker_unsure: false }]];
+    [{ at: 4, speaker: 's4' }, { at: 5, speaker: 's4', speaker_unsure: false }],
+    [{ speaker: 's4' }], [{ speaker: 's4', speaker_unsure: true }],
+    [{ at: 1 }, { at: 2, speaker: 's01' }, { at: 3, speaker: 's4' }],
+    [{ speaker: 's1' }, { at: 2, speaker: 's1234567890' }, { at: 0, speaker: 's3' }]];
   for (const language of languages) for (const overview of [undefined, card]) {
-    for (const holder of holders) for (const also of supporters) {
-      docs.push({ title: 'Review', language, when: 'Now', start: '2026-01-01T00:00:00Z', overview,
-        debates: [{ question: 'Q', at: 1, positions: [
-          { stance: 'A', at: 1, who: 'Fallback', ...holder, also }, { stance: 'B', at: 2 },
+    for (const starred of [false, true]) for (const holder of holders) for (const also of supporters) {
+      const suffix = starred ? '*' : '';
+      docs.push({ title: `Review${suffix}`, language, when: 'Now', start: '2026-01-01T00:00:00Z', overview,
+        points: [{ text: `P${suffix}`, who: `Team${suffix}`, at: 0 }],
+        debates: [{ question: `Q${suffix}`, status: starred ? 'settled' : 'open', at: 1, positions: [
+          { stance: `A${suffix}`, at: 1, who: `Fallback${suffix}`, ...holder, also }, { stance: `B${suffix}`, at: 2 },
         ] }] });
     }
   }
@@ -302,27 +308,25 @@ test('seeded live meeting differential', async t => {
     const minutes = { overview: { conclusions: [line], groups: [{ topics: [{ title: 'T', bullets: [line] }] }] } };
     await checkCitations(minutes, `boundary ${i}`);
   }
-  const controls = new Map();
+  const combinationsWithSpeakers = new Set();
   let withheld = 0;
   for (const [i, minutes] of attributed.entries()) {
     const card = await host.projection('minutes_overview', { minutes });
     const view = await host.projection('minutes_debates', { minutes });
     const [debate] = minutesDebates(minutes.debates);
     assert.deepEqual(view.debates[0].positions, debate.positions.map(p => ({ who: null, ...p })), `Web attribution ${i}`);
-    const layout = minutes.overview ? 'overview' : 'legacy';
-    assert.equal(card.layout, layout);
-    const key = `${minutes.language}/${layout}`;
-    const written = rendered[docs.length + materials.length + i];
-    if (!controls.has(key)) controls.set(key, written);
-    // Only speaker metadata varies within a group. A changed suffix even with no names
-    // proves that a who-only string cannot reproduce the writer's result.
-    const expected = written === controls.get(key) ? written : null;
-    if (expected === null) withheld++;
+    assert.equal(card.layout, minutes.overview ? 'overview' : 'legacy');
+    const index = docs.length + materials.length + i;
+    const claims = wire[index].debates[0].positions.flatMap(p => [p, ...(p.also ?? [])]);
+    const needsRoster = claims.some(p => p.speaker && !p.speaker_unsure);
+    combinationsWithSpeakers.add(`${minutes.language}/${card.layout}/${needsRoster}`);
+    if (needsRoster) withheld++;
+    const expected = needsRoster ? null : rendered[index];
     assert.equal(view.markdown, expected, `Go attribution ${i}`);
     assert.equal(card.markdown, expected, `shared attribution ${i}`);
   }
-  assert.equal(controls.size, 6);
-  assert.equal(withheld, 42);
+  assert.equal(combinationsWithSpeakers.size, 12);
+  assert.equal(withheld, 216);
   t.diagnostic(`${attributed.length} Web position and Go speaker-label checks (${withheld} exports withheld in both layouts)`);
   await host.end();
   t.diagnostic(`${docs.length} trilingual documents (Go wire, Go renderer and mock Markdown); ${invalid.length} malformed documents; ${mock.length * 2} Web + mock minutes views`);

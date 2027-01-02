@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -30,26 +31,35 @@ func TestNativeMeetingMarkdown(t *testing.T) {
 		clock := func(at float64) string {
 			return m.Start.Add(time.Duration(at * float64(time.Second))).Format("[15:04:05] ")
 		}
-		escape := func(s string) string { return s }
-		if m.Overview != nil {
-			escape = minutesalgo.EscapeStars
-		}
 		words := minuteLabelTable[langCode(m.Language)]
-		opts := minutesRenderOptions(m.Language, clock, escape, func(p minutesalgo.StoredPosition) string {
-			// An empty roster still resolves sure claims to localized numbers.
-			// The who-only corpus uses the original layout's escaping.
-			if p.Speaker != "" || len(p.Also) != 0 {
-				return positionWho(p, &docwriter.Speakers{}, words)
-			}
-			if p.Who == "" {
-				return ""
-			}
-			return words.whoF(escape(p.Who))
+		// Inspect only what the actual wire decoder kept. The speaker rewrite selects
+		// escape and status formatting for the whole document, not just one position.
+		attributed := slices.ContainsFunc(m.Debates, func(d minutesalgo.StoredDebate) bool {
+			return slices.ContainsFunc(d.Positions, func(p minutesalgo.StoredPosition) bool {
+				return p.Speaker != "" || len(p.Also) > 0
+			})
 		})
-		// The separate speaker-rewrite path uses full-width parentheses even in English.
-		// RenderOptions takes already-localized suffixes; the fixture uses the locale's parentheses.
-		opts.Debate.Labels.StatusOpen = words.whoF(words.debateOpen)
-		opts.Debate.Labels.StatusSettled = words.whoF(words.debateSettled)
+		var opts minutesalgo.RenderOptions
+		if attributed {
+			// As in setSpeakers, but don't realign speakers on this already attributed document.
+			opts = minutesRenderOptions(m.Language, clock, minutesalgo.EscapeStars, func(p minutesalgo.StoredPosition) string {
+				return positionWho(p, &docwriter.Speakers{}, words)
+			})
+		} else {
+			escape := func(s string) string { return s }
+			if m.Overview != nil {
+				escape = minutesalgo.EscapeStars
+			}
+			opts = minutesRenderOptions(m.Language, clock, escape, func(p minutesalgo.StoredPosition) string {
+				if p.Who == "" {
+					return ""
+				}
+				return words.whoF(escape(p.Who))
+			})
+			// The earlier shared contract uses the locale's parentheses, including in English.
+			opts.Debate.Labels.StatusOpen = words.whoF(words.debateOpen)
+			opts.Debate.Labels.StatusSettled = words.whoF(words.debateSettled)
+		}
 		if m.Overview == nil {
 			results[i] = minutesalgo.RenderMinutes(m, opts)
 		} else {

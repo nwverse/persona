@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 use super::words::{Words, for_language};
 use super::{Card, Disagreement, MAX_FRAME, array, citation, time};
-use crate::minutes_debates::Resolution;
+use crate::minutes_debates::{Resolution, WriterLabels, writer_labels};
 use crate::minutes_overview::CitedLine;
 use crate::state::utc_timestamp;
 use serde_json::{Number, Value};
@@ -50,6 +50,7 @@ struct Writer<'a> {
     words: &'static Words,
     start: i64,
     escape: bool,
+    speaker_rewrite: bool,
     titles: BTreeMap<u64, &'a str>,
 }
 
@@ -240,21 +241,23 @@ impl Writer<'_> {
         for debate in debates {
             self.out.push_str("\n### ");
             self.literal(debate.question);
-            self.parens(debate.status.map(|status| match status {
-                Resolution::Open => self.words.unresolved,
-                Resolution::Settled => self.words.settled,
-            }));
+            if let Some(status) = debate.status {
+                let word = match status {
+                    Resolution::Open => self.words.unresolved,
+                    Resolution::Settled => self.words.settled,
+                };
+                if self.speaker_rewrite {
+                    // The speaker writer uses full-width status suffixes even in English.
+                    write!(self.out, "（{word}）").ok()?;
+                } else {
+                    self.parens(Some(word));
+                }
+            }
             self.out.push('\n');
             for p in &debate.positions {
-                // The hub replaces who for a sure speaker and appends sure supporters.
-                // This request has no roster, so the final labels cannot be reconstructed.
-                if p.needs_roster() {
-                    return None;
-                }
                 self.begin(p.at)?;
                 self.literal(p.stance);
-                // The speaker-aware callback also escapes the fallback name in legacy minutes.
-                self.label(p.who, self.escape || p.has_attribution());
+                self.parens(p.who);
                 self.out.push('\n');
             }
             if let Some(outcome) = &debate.outcome {
@@ -275,7 +278,8 @@ impl Writer<'_> {
             self.begin(time(&row["at"]))?;
             self.literal(row["text"].as_str()?);
             if with_speaker {
-                self.parens(row["who"].as_str());
+                // RenderMinutes passes a point's who straight to the label formatter.
+                self.label(row["who"].as_str(), false);
             }
             self.end(citation(&row["photo"]), citation(&row["artifact"]))?;
         }
@@ -306,6 +310,13 @@ impl Writer<'_> {
 }
 
 pub(super) fn render(doc: &Value, card: Option<&Card<'_>>, debates: &[Disagreement<'_>]) -> Option<String> {
+    // The hub renders the whole document with the speaker writer's options. A sure
+    // main or supporting speaker requires the separate roster, absent from {minutes}.
+    let speaker_rewrite = match writer_labels(debates) {
+        WriterLabels::Plain => false,
+        WriterLabels::Fallback => true,
+        WriterLabels::NeedsRoster => return None,
+    };
     let words = for_language(doc["language"].as_str().unwrap_or_default());
     let refs = match &doc["references"] {
         Value::Null => Vec::new(),
@@ -324,7 +335,8 @@ pub(super) fn render(doc: &Value, card: Option<&Card<'_>>, debates: &[Disagreeme
         words,
         titles,
         start: wall_nanos(doc["start"].as_str()?)?,
-        escape: card.is_some(),
+        escape: card.is_some() || speaker_rewrite,
+        speaker_rewrite,
     };
     w.header(doc)?;
     if let Some(card) = card {

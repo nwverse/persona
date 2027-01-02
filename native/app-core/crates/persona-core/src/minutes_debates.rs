@@ -60,17 +60,42 @@ pub(super) struct Position<'a> {
     also: Vec<Supporter<'a>>,
 }
 
-impl Position<'_> {
-    pub(super) fn has_attribution(&self) -> bool {
-        self.attribution.is_some() || !self.also.is_empty()
+impl CitedSpeaker<'_> {
+    fn stored(&self) -> bool {
+        self.speaker.0.len() <= 10
     }
+}
 
-    pub(super) fn needs_roster(&self) -> bool {
-        self.attribution
-            .iter()
-            .chain(self.also.iter().filter_map(|line| line.attribution.as_ref()))
-            .any(|claim| !claim.speaker_unsure)
+pub(super) enum WriterLabels {
+    Plain,
+    Fallback,
+    NeedsRoster,
+}
+
+// The Web reader also keeps speaker-only citations and IDs of any length. The Go wire
+// decoder keeps IDs with up to nine digits and the first two timed supporting lines.
+// A timed line without a valid speaker still occupies one of those two places.
+pub(super) fn writer_labels(debates: &[Disagreement<'_>]) -> WriterLabels {
+    let mut labels = WriterLabels::Plain;
+    for position in debates.iter().flat_map(|d| &d.positions) {
+        if let Some(main) = position.attribution.as_ref().filter(|c| c.stored()) {
+            if !main.speaker_unsure {
+                return WriterLabels::NeedsRoster;
+            }
+            labels = WriterLabels::Fallback;
+        }
+        for line in position.also.iter().filter(|s| s.at.is_some()).take(2) {
+            if line
+                .attribution
+                .as_ref()
+                .is_some_and(|c| c.stored() && !c.speaker_unsure)
+            {
+                return WriterLabels::NeedsRoster;
+            }
+            labels = WriterLabels::Fallback;
+        }
     }
+    labels
 }
 
 #[derive(Serialize)]

@@ -325,10 +325,18 @@ fn only_sure_speakers_in_kept_positions_need_a_roster_for_markdown() {
             assert!(baseline["markdown"].as_str().unwrap().contains("Fallback"));
             for (extra, needs_roster) in [
                 (json!({"speaker":"s3"}), true),
+                (json!({"speaker":"s123456789"}), true),
+                (json!({"speaker":"s1234567890"}), false),
+                (json!({"also":[{"speaker":"s4"}]}), false),
+                (json!({"also":[{"at":1},{"at":2},{"at":3,"speaker":"s4"}]}), false),
+                (
+                    json!({"also":[{"speaker":"s4"},{"at":0},{"at":2,"speaker":"s3"}]}),
+                    true,
+                ),
                 (json!({"speaker":"s3","speaker_unsure":"true"}), true),
                 (json!({"also":[{"at":5,"speaker":"s4"}]}), true),
                 (
-                    json!({"speaker":"s3","speaker_unsure":true,"also":[{"speaker":"s4"}]}),
+                    json!({"speaker":"s3","speaker_unsure":true,"also":[{"at":0,"speaker":"s4"}]}),
                     true,
                 ),
                 (
@@ -373,6 +381,8 @@ fn attributed_fallback_escapes_stars_once_even_in_legacy_minutes() {
         "debates":[{"question":"Q","positions":[{"stance":"A","at":1,"who":"Team*"},{"stance":"B","at":2}]}]}});
     for (extra, expected) in [
         (json!({}), " (Team*)"),
+        (json!({"speaker":"s1234567890","speaker_unsure":true}), " (Team*)"),
+        (json!({"also":[{"speaker":"s2","speaker_unsure":true}]}), " (Team*)"),
         (json!({"speaker":"s2","speaker_unsure":true}), r" (Team\*)"),
         (json!({"also":[{"at":0}]}), r" (Team\*)"),
         (
@@ -394,6 +404,31 @@ fn attributed_fallback_escapes_stars_once_even_in_legacy_minutes() {
     input["minutes"]["debates"][0]["positions"][0]["also"] = json!([{"at":0}]);
     let card = project(minutes_overview::project_json, &input);
     assert!(card["markdown"].as_str().unwrap().contains(r" (Team\*)"));
+}
+
+#[test]
+fn writer_uses_the_whole_document_mode_but_preserves_legacy_point_labels() {
+    let request = json!({"minutes":{"title":"Review*","when":"Now","start":"2026-01-01T00:00:00Z","language":"en",
+    "points":[{"text":"Point*","who":"Team*","at":0}],
+    "debates":[{"question":"Q*","status":"open","positions":[
+        {"stance":"A*","at":1,"who":"First*","also":[{"speaker":"s8"}]},
+        {"stance":"B*","at":2,"who":"Second*","also":[{"at":0},{"at":1},{"at":2,"speaker":"s9"}]}
+    ]}]}});
+    let view = project(minutes_debates::project_json, &request);
+    let positions = &view["debates"][0]["positions"];
+    assert_eq!(positions[0]["also"], json!([{"speaker":"s8"}]));
+    assert_eq!(positions[1]["also"][2]["speaker"], "s9");
+    assert_eq!(
+        view["markdown"],
+        project(minutes_overview::project_json, &request)["markdown"]
+    );
+    assert_eq!(
+        view["markdown"],
+        concat!(
+            "# Review\\*\n\n- When: Now\n\n## Key points\n\n- [00:00:00] Point\\* (Team*)\n",
+            "\n## Disagreements\n\n### Q\\*（still disagreed）\n- [00:00:01] A\\* (First\\*)\n- [00:00:02] B\\* (Second\\*)"
+        )
+    );
 }
 
 #[test]

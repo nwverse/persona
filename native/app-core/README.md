@@ -1392,9 +1392,11 @@ write an edit or change the production readers. Android Release omits the featur
   makes the writer's Markdown unavailable (`null`). The 25 comparable documents include the exact last byte;
   five more cases pin `null`. A newer debate status has no status word or outcome. Positions keep valid `speaker`,
   `speaker_unsure` and ordered `also` citations for the display reader. A supporting line needs a valid speaker or
-  a nonnegative time. A sure speaker on a kept position or supporting line needs the separate roster for its
-  Markdown label. Neither view guesses that label: both return `markdown: null`. With only unsure speakers the
-  writer still falls back to `who` and escapes literal stars in the attribution label in both layouts.
+  a nonnegative time. The writer, unlike the display reader, keeps speaker IDs with at most nine digits and
+  only the first two timed supporting lines. If a kept position or one of those lines has a sure speaker,
+  both views return `markdown: null` rather than guess a name without the separate roster. Otherwise the
+  speaker rewrite uses `who`, escapes literal stars across both layouts and uses full-width status parentheses.
+  With no retained attribution the original document formatting stays unchanged.
   Photos and shared materials use positive whole numbers; a decision index starts at zero.
   A missing or invalid `artifact` is omitted from the
   line. Adjacent bold matches form one display run, but each retains its Markdown delimiters.
@@ -1409,11 +1411,11 @@ throws, returns nothing or fails the caller's decoder. No device or Swift import
 
 Run the [seeded live comparison](tests/meeting_projections_differential.mjs) from the repository root with Go,
 Python, Node.js 24 and the locked Web dependencies. Go test overlays call the actual roster adapter, wire decoder
-and Markdown algorithms. The renderer takes localized suffixes from its host. Use the fixture's locale-specific
-parentheses, not the separate speaker-rewrite adapter's full-width English suffix. The mock writer independently
-checks those bytes. Malformed documents compare the Web and mock client views, not a fabricated writer result.
-For the separate materials corpus, compare the cleaned lines with Web and HarmonyOS and the complete Markdown
-with the Go writer in both layouts and all three languages. The mock does not implement shared materials.
+and Markdown algorithms. Without retained attribution use the fixture's locale-specific parentheses. The
+speaker-aware cases use the writer's own options and `positionWho` callback after Go wire decoding. The mock
+checks the original corpus without speaker timelines or shared materials. Malformed documents compare the Web
+and mock client views, not a fabricated writer result. For material citations compare the cleaned lines with
+Web and HarmonyOS and the complete Markdown with the Go writer in both layouts and all three languages.
 
 ```sh
 cargo build --locked --manifest-path native/app-core/Cargo.toml -p persona-core-ohos --example host_replay
