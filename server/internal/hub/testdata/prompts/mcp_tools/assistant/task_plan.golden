@@ -378,9 +378,6 @@
                 "teamwork"
               ]
             },
-            "multi_issue_report": {
-              "type": "boolean"
-            },
             "readonly": {
               "type": "boolean"
             },

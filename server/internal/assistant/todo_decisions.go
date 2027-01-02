@@ -73,8 +73,8 @@ func (s *Service) todoDecisionRoutes() {
 	})
 
 	// POST /api/v1/todos/{id}/decisions: write one {question, choice, reason?, supersedes_id?, source?, ref?,
-	// owner_cancel_intent?, expected_version?}. A device writes manual (default), outcome, reported (concerns.go),
-	// or a full-device owner_cancel_intent decision; an extension (todos.write) writes outcomes only with optional ref.
+	// expected_version?}. A device writes manual (default), outcome or reported (concerns.go) decisions;
+	// an extension (todos.write) writes outcomes only with optional ref.
 	s.handleTodoAndTask("POST /api/v1/todos/{id}/decisions", assistantwire.RouteTaskRecordDecision, lifecycleapi.ServeTodoDecisionCreate(
 		todoWriter,
 		func(ctx context.Context, w http.ResponseWriter) (any, bool) {
@@ -96,11 +96,6 @@ func (s *Service) todoDecisionRoutes() {
 		decisionText,
 		func(ctx context.Context, store any, row db.TodoDecisionRow) (bool, error) {
 			return s.saveTodoDecision(ctx, store.(todoStore), row)
-		},
-		func(ctx context.Context, row db.TodoDecisionRow) {
-			s.dbridge.Decision(ctx, decisionbridge.Created, row)
-			s.tevents.Decision(row)
-			s.decisionsChanged(ctx, row.TodoID, row.CreatedAt)
 		},
 		decisionErr,
 	))
@@ -204,10 +199,6 @@ func decisionErr(w http.ResponseWriter, err error) {
 
 // decisionRefMax bounds an extension's ref.
 const decisionRefMax = lifecycleapi.DecisionRefMax
-
-// ownerFindingDropRequest reports whether r is a validated non-extension owner-app
-// request allowed to mint owner-finding-drop provenance.
-func ownerFindingDropRequest(r *http.Request) bool { return lifecycleapi.OwnPersonFullDevice(r) }
 
 // decisionNow is now as Postgres keeps it (microseconds), so the order checks compare what was stored.
 func decisionNow() time.Time { return time.Now().UTC().Truncate(time.Microsecond) }

@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -559,7 +558,7 @@ func (a *Ask) DeadlineDue(now time.Time) bool {
 // only the owner's press can grant is never taken.
 func (a *Ask) takesDefault(now time.Time) bool {
 	return a.IsDecision() && a.Reversible && !a.Deadline.IsZero() && a.DueAt.IsZero() && !now.Before(a.Deadline) &&
-		!a.IsFindingDrop() && !permconfirm.GrantsByPress(a.Options, a.Recommend)
+		!permconfirm.GrantsByPress(a.Options, a.Recommend)
 }
 
 // earlierCards are the cards of a and of the rounds before it, dead once another round takes a's place.
@@ -598,7 +597,7 @@ func NeverDefault(why string) bool {
 // NeverTaken: a has no deadline, and nothing but the owner's answer ends it. Waits: the owner keeps decisions like it
 // waiting (assistant.direction_decisions_wait). Sends: its recommendation sends a follow-up message.
 func (a *Ask) NeverTaken(waits, sends bool) bool {
-	return a.Deadline.IsZero() && (waits || sends || a.IsFindingDrop() || permconfirm.GrantsByPress(a.Options, a.Recommend) ||
+	return a.Deadline.IsZero() && (waits || sends || permconfirm.GrantsByPress(a.Options, a.Recommend) ||
 		NeverDefault(a.WhyOwner) || !a.RaisedAt.IsZero() || a.OutsideID != "" && !a.DefaultAllowed)
 }
 
@@ -610,18 +609,8 @@ func (a *Ask) DeadlineText(l i18n.Lang, loc *time.Location, now time.Time, manua
 	if direction {
 		handled = a.DueAt
 	}
-	return askround.DecisionDeadlineText(l, loc, a.Deadline, handled, now, manual, a.Reversible && !a.IsFindingDrop(),
+	return askround.DecisionDeadlineText(l, loc, a.Deadline, handled, now, manual, a.Reversible,
 		permconfirm.GrantsByPress(a.Options, a.Recommend), waits)
-}
-
-// IsFindingDrop says that a asks whether to drop investigation findings.
-func (a *Ask) IsFindingDrop() bool { return IsFindingDrop(a.Reason, a.Options) }
-
-// IsFindingDrop says that question with options asks to drop investigation findings. Every answer to it, Keep
-// included, is the owner's alone.
-func IsFindingDrop(question string, options []assistantwire.TodoDecisionOption) bool {
-	_, legacy := taskapp.FindingDropIDs(question)
-	return legacy || slices.ContainsFunc(options, func(o assistantwire.TodoDecisionOption) bool { return len(o.DropsFindings) > 0 })
 }
 
 // How an answer in the owner's words went (Ask.TextDelivery): to the Agent, or recorded for the supervisor to follow up.

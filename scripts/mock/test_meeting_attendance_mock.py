@@ -1,50 +1,110 @@
 """The mock hub attends a recorded meeting as the contract says (#2981, docs/assistant/meeting-minutes.md "Attending a
 meeting"): the feature and the default role, the upload's attendance fields, the live log and tap-to-ask, in the
 contract's order of checks; and a hub without it (MOCK_NO_MEETING_ATTENDANCE=1) behaves as before."""
+import io
 import json
 import os
 from pathlib import Path
-import socket
+import re
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import uuid
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
-import mock_process
+from urllib.request import ProxyHandler, Request, build_opener
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import mock_process  # noqa: E402
+
+# Loopback only, never through a proxy the shell names (docs/lessons/testing.md).
+OPENER = build_opener(ProxyHandler({}))
+# Contended CI runners can starve the mock hub process well past 10 s (#52641, #53323).
+STARTUP_TIMEOUT_SECONDS = 30
+REQUEST_TIMEOUT_SECONDS = 30
+HEALTH_PROBE_TIMEOUT_SECONDS = 5
+STOP_TIMEOUT_SECONDS = 15
+_LISTEN_RE = re.compile(r"^mock hub on 127\.0\.0\.1:(\d+)$", re.M)
+
+
+def _read_log(log_path, tail=None):
+    try:
+        text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return text[-tail:] if tail is not None else text
+
+
+def _parse_listen_port(output):
+    found = _LISTEN_RE.search(output)
+    return int(found.group(1)) if found else None
+
+
+def _wait_for_ready(process, log_path, headers, *, timeout=STARTUP_TIMEOUT_SECONDS, opener=OPENER,
+                    monotonic=time.monotonic, sleep=time.sleep):
+    deadline = monotonic() + timeout
+    port = None
+    while True:
+        rc = process.poll()
+        if rc is not None:
+            raise RuntimeError(f"mock hub exited before startup (code {rc}): {_read_log(log_path, tail=2000)}")
+        if port is None:
+            port = _parse_listen_port(_read_log(log_path))
+        if port is not None:
+            base = f"http://127.0.0.1:{port}"
+            probe_timeout = min(HEALTH_PROBE_TIMEOUT_SECONDS, max(0.1, deadline - monotonic()))
+            request = Request(base + "/api/v1/health", headers=headers)
+            try:
+                with opener.open(request, timeout=probe_timeout):
+                    return base
+            except HTTPError as err:
+                err.close()
+            except (URLError, TimeoutError, OSError):
+                pass
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            rc = process.poll()
+            if rc is not None:
+                raise RuntimeError(f"mock hub exited before startup (code {rc}): {_read_log(log_path, tail=2000)}")
+            raise RuntimeError(f"mock hub startup timed out after {timeout} s: {_read_log(log_path, tail=2000)}")
+        sleep(min(0.1, remaining))
 
 
 def start(env):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    log = tempfile.TemporaryFile()
-    process = subprocess.Popen(["python3", "-I", str(Path(__file__).with_name("mock_hub.py"))],
-                               env=dict(os.environ, PORT=str(port), **env), stdout=log, stderr=log)
-    base = f"http://127.0.0.1:{port}"
-    for _ in range(200):
-        if process.poll() is not None:
-            log.close()
-            raise RuntimeError("mock hub exited before startup")
-        try:
-            request = Request(base + "/api/v1/health", headers={"Authorization": "Bearer " + env.get("MOCK_DEVICE_TOKEN", "")})
-            with urlopen(request, timeout=1):
-                break
-        except (URLError, TimeoutError):
-            time.sleep(0.1)
-    else:
-        process.kill()
-        try:
-            process.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            pass
-        log.close()
-        raise RuntimeError("mock hub startup timed out")
+    # PORT=0: let mock_hub.py bind a free loopback port itself instead of pre-binding here and racing other shard
+    # suites. delete=False lets _wait_for_ready read the log by path while the child writes it cross-platform (#32412).
+    log = tempfile.NamedTemporaryFile(prefix="meeting-attendance-mock-", suffix=".log", delete=False)
+    log_path = log.name
+    process = None
 
     def stop():
-        mock_process.stop(process)
-        log.close()
+        try:
+            if process is not None:
+                mock_process.stop(process, timeout=STOP_TIMEOUT_SECONDS)
+        finally:
+            log.close()
+            mock_process.remove_log(log_path)
+
+    child_env = dict(os.environ)
+    child_env.update(env)
+    child_env["PORT"] = "0"
+    try:
+        # -u: -I implies -E (ignoring PYTHONUNBUFFERED), so unbuffered stdio ensures the listen line flushes promptly.
+        process = subprocess.Popen(
+            [sys.executable, "-I", "-u", str(HERE / "mock_hub.py")],
+            env=child_env,
+            stdout=log,
+            stderr=log,
+        )
+        headers = {"Authorization": "Bearer " + env.get("MOCK_DEVICE_TOKEN", "")}
+        base = _wait_for_ready(process, log_path, headers)
+    except BaseException:
+        stop()
+        raise
     return base, stop
 
 
@@ -53,14 +113,15 @@ TITLED = {"name": "Design review", "name_source": "title"}
 
 
 class Hub:
-    def call(self, method, path, body=None, headers=None):
+    def call(self, method, path, body=None, headers=None, timeout=REQUEST_TIMEOUT_SECONDS):
         data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
         request = Request(self.base + path, data=data, method=method, headers={"Content-Type": "application/json", **(headers or {})})
         try:
-            with urlopen(request, timeout=10) as response:
+            with OPENER.open(request, timeout=timeout) as response:
                 return response.status, json.load(response)
         except HTTPError as e:
-            return e.code, json.load(e)
+            with e:
+                return e.code, json.load(e)
 
     def upload(self, rid, **fields):  # titled "Design review": every answer names it so (TITLED)
         body = {"revision": int(time.time() * 1000), "started_at": "2026-11-10T14:00:00+08:00", "device": "phone", "language": "en",
@@ -310,6 +371,120 @@ class OlderHubMockTests(Hub, unittest.TestCase):
             status, out = self.call(method, f"/api/v1/recordings/{rid}/{path}", {"from": 0} if method == "POST" else None)
             self.assertEqual(status, 404)
             self.assertNotEqual(out.get("code"), "recording_not_found")
+
+
+class StartHarnessTests(unittest.TestCase):
+    def test_parse_listen_port(self):
+        self.assertEqual(_parse_listen_port("booting\nmock hub on 127.0.0.1:43210\nready\n"), 43210)
+        self.assertIsNone(_parse_listen_port("mock hub on 0.0.0.0:43210\n"))
+        self.assertIsNone(_parse_listen_port(""))
+
+    def test_wait_for_ready_reports_log_on_early_exit_and_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "hub.log"
+            log_path.write_text("fatal: bad mock config\n", encoding="utf-8")
+
+            class ExitedProcess:
+                def poll(self):
+                    return 2
+
+            with self.assertRaises(RuntimeError) as err:
+                _wait_for_ready(ExitedProcess(), log_path, {}, timeout=5, sleep=lambda _: None)
+            self.assertIn("code 2", str(err.exception))
+            self.assertIn("fatal: bad mock config", str(err.exception))
+
+            log_path.write_text("still initializing\n", encoding="utf-8")
+            now = [100.0]
+
+            class RunningProcess:
+                def poll(self):
+                    return None
+
+            def fake_sleep(seconds):
+                now[0] += max(seconds, 1.0)
+
+            with self.assertRaises(RuntimeError) as err:
+                _wait_for_ready(RunningProcess(), log_path, {}, timeout=2, monotonic=lambda: now[0], sleep=fake_sleep)
+            self.assertIn("timed out after 2 s", str(err.exception))
+            self.assertIn("still initializing", str(err.exception))
+
+    def test_wait_for_ready_probes_loopback_with_auth_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "hub.log"
+            log_path.write_text("", encoding="utf-8")
+            now = [0.0]
+            seen = []
+
+            class RunningProcess:
+                def poll(self):
+                    return None
+
+            class FakeResponse:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            class FakeOpener:
+                def open(self, request, timeout=None):
+                    seen.append((request.full_url, request.get_header("Authorization"), timeout))
+                    if len(seen) == 1:
+                        raise URLError("not listening yet")
+                    return FakeResponse()
+
+            def fake_sleep(seconds):
+                now[0] += seconds
+                if not log_path.read_text(encoding="utf-8"):
+                    log_path.write_text("mock hub on 127.0.0.1:24680\n", encoding="utf-8")
+
+            base = _wait_for_ready(
+                RunningProcess(),
+                log_path,
+                {"Authorization": "Bearer secret"},
+                timeout=30,
+                opener=FakeOpener(),
+                monotonic=lambda: now[0],
+                sleep=fake_sleep,
+            )
+            self.assertEqual(base, "http://127.0.0.1:24680")
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(seen[0][:2], ("http://127.0.0.1:24680/api/v1/health", "Bearer secret"))
+
+    def test_start_cleans_up_process_and_log_on_startup_failure(self):
+        captured = {}
+        fake_process = object()
+        stopped = []
+
+        def fake_popen(cmd, env=None, stdout=None, stderr=None):
+            captured["cmd"] = cmd
+            captured["port"] = env.get("PORT")
+            captured["log_path"] = stdout.name
+            return fake_process
+
+        with patch.object(subprocess, "Popen", side_effect=fake_popen), \
+             patch.object(sys.modules[__name__], "_wait_for_ready", side_effect=RuntimeError("boom")), \
+             patch.object(mock_process, "stop", side_effect=lambda proc, timeout=5: stopped.append((proc, timeout))):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                start({"MOCK_CUSTOM": "1"})
+
+        self.assertIn("-u", captured["cmd"])
+        self.assertEqual(captured["port"], "0")
+        self.assertEqual(stopped, [(fake_process, STOP_TIMEOUT_SECONDS)])
+        self.assertFalse(Path(captured["log_path"]).exists())
+
+    def test_hub_call_bypasses_proxy_and_closes_http_error(self):
+        # build_opener(ProxyHandler({})) suppresses the default env-reading ProxyHandler and registers none.
+        self.assertFalse(any(isinstance(h, ProxyHandler) for h in OPENER.handlers))
+
+        hub = Hub()
+        hub.base = "http://127.0.0.1:1"
+        body = io.BytesIO(b'{"code": "invalid"}')
+        err = HTTPError(hub.base + "/api/v1/test", 400, "Bad Request", {}, body)
+        with patch.object(OPENER, "open", side_effect=err):
+            status, payload = hub.call("POST", "/api/v1/test", {"a": 1})
+        self.assertEqual((status, payload), (400, {"code": "invalid"}))
+        self.assertTrue(body.closed)
 
 
 if __name__ == "__main__":
