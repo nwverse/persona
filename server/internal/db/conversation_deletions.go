@@ -92,9 +92,6 @@ func (d *DB) PutConversationDeletionPages(ctx context.Context, machine, session 
 		if _, err := revokeConversationSharesTx(ctx, tx, machine, session); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `DELETE FROM assistant_share_receipts WHERE machine_id=$1 AND session_id=$2`, machine, session); err != nil {
-			return err
-		}
 		return dropConversationContentTx(ctx, tx, machine, session)
 	})
 	return removed, err
@@ -102,6 +99,9 @@ func (d *DB) PutConversationDeletionPages(ctx context.Context, machine, session 
 
 // Remove each segment's derived data in the same commit as its deletion marker.
 func dropConversationContentTx(ctx context.Context, tx pgx.Tx, machine, session string) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM assistant_share_receipts WHERE machine_id=$1 AND session_id=$2`, machine, session); err != nil {
+		return err
+	}
 	if err := invalidateReactionsTx(ctx, tx, machine, session, nil, true); err != nil {
 		return err
 	}

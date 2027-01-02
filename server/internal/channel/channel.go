@@ -372,6 +372,24 @@ func FromClientMsgID(id string, known []string) string {
 	return ""
 }
 
+// ExternalClientMsgID reports whether id has the "<connector>-<message id>" shape ClientMsgID mints for an
+// external messaging connector (Feishu, the Lark agent, or an installed channel). Persona's own clients keep
+// other shapes: the apps' UUIDs (an eight-hex-digit head, rejected by ValidID) and the voice/Siri/watch/web
+// operation ids. It is the channel-side provenance check for fallback receipt matching, where a group chat's
+// other senders must never claim an app receipt.
+func ExternalClientMsgID(id string) bool {
+	head, rest, ok := strings.Cut(id, "-")
+	if !ok || head == "" || rest == "" || !ValidID(head) {
+		return false
+	}
+	switch head {
+	case App, string(KindVoice), "siri", "watch", "web", "space":
+		return false
+	default:
+		return true
+	}
+}
+
 // Item is a contribution to the channel extension point (docs/extensions/channels.md "Manifest").
 type Item struct {
 	ID        string `json:"id"`

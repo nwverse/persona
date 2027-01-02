@@ -31,6 +31,9 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 		if json.Unmarshal(raw, &receipt) == nil && strings.HasPrefix(receipt.ClientMsgID, proto.A2ADeliveryPrefix) {
 			return true // The Hub hands this receipt back to the physical node.
 		}
+		// Write the transcript line id onto the owner receipt so later reads verify by item_id after the
+		// hub's 24h echo window expires. Best-effort and off the event worker.
+		s.scheduleReceiptItemBackfill(machine, raw)
 	}
 	s.historyFeed.HistorySignal(machine, event, raw)
 	st, ok := s.host.Store().(LogicalConversationStore)

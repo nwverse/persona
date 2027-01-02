@@ -65,15 +65,31 @@ func (m *messageAPI) messages(w http.ResponseWriter, r *http.Request) {
 	if rh, ok := m.host.(ownerReceiptHost); ok {
 		receipts = rh.TrackOwnerReceipts(r.Context(), c)
 	}
+	batch := receipts.NewReceiptBatch(false)
+	// TrackMessageItems returns only the latest turns window, so older receipts are absent from this batch. Keep
+	// exact item-id/client-id verification only; never persist a digest/window claim from the partial page.
+	batch.SetFallbackEnabled(false)
+	type observed struct {
+		it          proto.Item
+		isFirstUser bool
+		claimIndex  int
+	}
 	seenUserItem := len(items) == 0 || items[0].Seq > 1
-	msgs := []assistantwire.AssistantMessage{}
+	observedItems := make([]observed, 0, len(items))
 	for _, it := range items {
 		isFirstUser := false
 		if it.Kind == proto.KindText && it.Role == "user" && !seenUserItem {
 			isFirstUser = true
 			seenUserItem = true
 		}
-		msg, ok := conversationhistory.MessageWithReceipts(it, receipts, isFirstUser)
+		claimIndex := batch.Observe(it, isFirstUser)
+		observedItems = append(observedItems, observed{it: it, isFirstUser: isFirstUser, claimIndex: claimIndex})
+	}
+	batch.Resolve()
+	msgs := []assistantwire.AssistantMessage{}
+	for _, ob := range observedItems {
+		claim := batch.FallbackDigest(ob.claimIndex)
+		msg, ok := conversationhistory.MessageWithReceiptClaim(ob.it, receipts, ob.isFirstUser, false, claim)
 		if !ok {
 			continue
 		}
