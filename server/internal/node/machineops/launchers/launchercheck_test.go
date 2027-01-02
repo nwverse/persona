@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -125,4 +126,78 @@ func runClaudeCheck(t *testing.T, ctx context.Context, n Config, name, model str
 		return cmd
 	})
 	return CheckResult(ctx, r, name, model, n.LocalLauncher(name))
+}
+
+// Regression for #53454: kiro-cli uses subcommands (`chat --no-interactive`) and rejects top-level `-p`.
+func TestLauncherCheckKiroUsesChatNoInteractiveWithoutDashP(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh test")
+	}
+	home := t.TempDir()
+	bin := filepath.Join(home, "bin")
+	if err := os.MkdirAll(bin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	seenArgs := filepath.Join(home, "args.txt")
+	fakeKiro := filepath.Join(bin, "kiro")
+	script := `#!/bin/sh
+printf '%s\n' "$@" > ` + osproc.ShellQuote(seenArgs) + `
+for arg in "$@"; do
+  if [ "$arg" = "-p" ]; then
+    echo "error: unexpected argument '-p' found" >&2
+    echo "Usage: kiro-cli [OPTIONS] [COMMAND]" >&2
+    exit 2
+  fi
+done
+if [ "$1" != "chat" ] || [ "$2" != "--no-interactive" ]; then
+  echo "error: expected chat --no-interactive, got $*" >&2
+  exit 2
+fi
+if [ "$3" = "--model" ]; then
+  if [ -z "$4" ] || [ -z "$5" ]; then
+    echo "error: expected --model <id> <prompt>" >&2
+    exit 2
+  fi
+  echo "ok:$4"
+  exit 0
+fi
+if [ -z "$3" ]; then
+  echo "error: missing prompt" >&2
+  exit 2
+fi
+echo "ok"
+`
+	if err := os.WriteFile(fakeKiro, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	n := testConfig(home, filepath.Join(home, ".persona"))
+	dir := t.TempDir()
+	run := func(model string) proto.LauncherCheck {
+		r := n.RunCheck(context.Background(), "kiro", "kiro", model, dir, prompts.RenderLauncherCheck(), "", fakeKiro, AssistantCheck{}, func(ctx context.Context, line string) *exec.Cmd {
+			cmd := exec.CommandContext(ctx, "sh", "-c", line)
+			osproc.KillGroupOnCancel(cmd)
+			return cmd
+		})
+		return CheckResult(context.Background(), r, "kiro", model, n.LocalLauncher("kiro"))
+	}
+
+	r := run("")
+	if !r.OK || r.Answer != "ok" {
+		t.Fatalf("kiro check without model failed: %+v", r)
+	}
+	r = run("claude-sonnet-4.5")
+	if !r.OK || r.Answer != "ok:claude-sonnet-4.5" {
+		t.Fatalf("kiro check with model failed: %+v", r)
+	}
+	raw, err := os.ReadFile(seenArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) < 5 || lines[0] != "chat" || lines[1] != "--no-interactive" || lines[2] != "--model" || lines[3] != "claude-sonnet-4.5" {
+		t.Fatalf("unexpected kiro argv: %q", lines)
+	}
 }

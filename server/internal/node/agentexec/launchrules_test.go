@@ -25,6 +25,7 @@ func TestCheckArgsPerFamily(t *testing.T) {
 		{FamilyOmp, ` -p 'say hi'`, "", ""},
 		{FamilyAgy, ` -p 'say hi'`, "", ""},
 		{FamilyCursor, ` -p 'say hi' --trust`, "", ""},
+		{Family("kiro"), ` chat --no-interactive`, "", ` 'say hi'`},
 		{Family("some-other-cli"), ` -p 'say hi'`, "", ""},
 	}
 	for _, c := range cases {

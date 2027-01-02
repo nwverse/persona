@@ -52,7 +52,11 @@ func (n Config) RunCheck(ctx context.Context, name, agent, requested, dir, promp
 		model = n.ClaudeModelArg(name, model) // what a start of it passes (#10365)
 	}
 	if model != "" {
-		after += " --model " + hostproc.LocalShellQuote(model)
+		if agent == "kiro" {
+			before += " --model " + hostproc.LocalShellQuote(model)
+		} else {
+			after += " --model " + hostproc.LocalShellQuote(model)
+		}
 	}
 	// A shell alias can override --model. Only the model reported by the CLI can settle its quota.
 	if agent == "agy" && model != "" {
