@@ -54,7 +54,7 @@
   "front_lane_shadow_activation": "From your next message to the main chat. It makes one short model call for each message you send while the main chat is working, and none when it is idle.",
   "front_lane_shadow_rollback": "Turn this off to stop measuring. What was counted is deleted after 30 days.",
   "front_lane_title": "Answer while Persona is busy",
-  "front_lane_hint": "When you write to the main chat while it is working, Persona answers right away if your to-dos, your schedule or your notes have the answer. A message that clearly belongs to one direction goes straight to its lead, and the result comes back to the main chat. Everything else waits for the main chat as before.",
+  "front_lane_hint": "When you write to the main chat while it is working, Persona answers right away if your to-dos, your schedule or your notes have the answer. A message that clearly belongs to one direction goes straight to its lead, and the result comes back to the main chat. A correction to what it is doing goes in right away. Everything else waits for the main chat as before.",
   "front_lane_activation": "From your next message to the main chat. While the main chat is working, each message takes one or two short model calls, three at most, and can wait a few seconds for them. There are none when it is idle. A lead works on what it gets as it does on any request of yours. This works on the Web for now. Messages from the phone and Mac apps go to the main chat.",
   "front_lane_rollback": "Turn this off and every message goes to the main chat again. Answers already given stay in the chat, and a lead finishes what it has.",
   "main_tray_exclude_directions_title": "Hide direction tasks in main chat tray",

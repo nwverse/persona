@@ -7,6 +7,7 @@ const (
 	FrontLaneMain  = "main"  // the main conversation's queue
 	FrontLaneFront = "front" // answered beside it
 	FrontLaneLead  = "lead"  // handed to the direction lead in Lead
+	FrontLaneSteer = "steer" // the main conversation's, in the turn that runs
 )
 
 // FrontLaneClaim is who took one of the owner's messages to a conversation (#52083). Said is kept of a message that the
