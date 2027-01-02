@@ -324,3 +324,125 @@ func TestDynamicCollaboratorGettersSeeLiveUpdates(t *testing.T) {
 		t.Fatalf("taskViews after clear = %v, want nil", views)
 	}
 }
+
+type outerOverrideSpyHost struct {
+	*serviceHost
+	indexCalls   int
+	adapterCalls int
+	updateCalls  int
+	phys         DeviceLayer
+	devs         DeviceLayer
+	tasks        []assistantwire.TaskView
+	profileCalls int
+	writeCalls   int
+}
+
+func (h *outerOverrideSpyHost) LogicalIndex(bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+	h.indexCalls++
+	conv := db.LogicalConversation{MachineID: "server", SessionID: "session-spy"}
+	return []db.LogicalConversation{conv}, map[[2]string]*db.LogicalConversation{{"server", "session-spy"}: &conv}, nil
+}
+
+func (h *outerOverrideSpyHost) LogicalAdapterPick(context.Context, string, proto.Session, string) error {
+	h.adapterCalls++
+	return nil
+}
+
+func (h *outerOverrideSpyHost) LogicalUpdatePick(context.Context, string, func(ModelPick, bool) (*ModelPick, bool)) (bool, error) {
+	h.updateCalls++
+	return true, nil
+}
+
+func (h *outerOverrideSpyHost) PhysicalDeviceLayer() DeviceLayer { return h.phys }
+func (h *outerOverrideSpyHost) DeviceLayer() DeviceLayer         { return h.devs }
+func (h *outerOverrideSpyHost) TaskViews(context.Context) []assistantwire.TaskView {
+	return h.tasks
+}
+func (h *outerOverrideSpyHost) ProfileChanged(context.Context) { h.profileCalls++ }
+func (h *outerOverrideSpyHost) StartEventWrite(fn func()) {
+	h.writeCalls++
+	if fn != nil {
+		fn()
+	}
+}
+
+// TestServiceHostReplacementDispatchesToOuterOverrides verifies that replacing c.host on a
+// component created via newServiceOn (the pattern used by overrideTestHost, pinTestHost,
+// sourceTestHost, botMainTestHost, resetHost, etc.) dispatches all lazy collaborators to the
+// outer test host overrides instead of remaining stuck on the initial *serviceHost or falling
+// back to an embedded ReadLogicalIndex receiver.
+func TestServiceHostReplacementDispatchesToOuterOverrides(t *testing.T) {
+	ctx := t.Context()
+	c, f, _ := modelService(t)
+
+	// Verify real overrideTestHost -> pinTestHost -> sourceTestHost replacement chain.
+	oh := &overrideTestHost{
+		inheritanceTestHost: &inheritanceTestHost{serviceHost: f, manager: "fixture-manager"},
+		formerID:            "former-server",
+	}
+	c.host = oh
+
+	if phys := c.physicalDeviceLayer(); phys == nil || phys.Canonical("former-server") != "server" {
+		t.Fatalf("overrideTestHost PhysicalDeviceLayer not reached: got %v", phys)
+	}
+	rows, idx, err := c.logicalIndex(false)
+	if err != nil || len(rows) != 1 || idx[[2]string{"server", "session-pinned"}] == nil {
+		t.Fatalf("overrideTestHost LogicalIndex not reached: rows=%+v idx=%+v err=%v", rows, idx, err)
+	}
+	if handled, err := c.logicalUpdatePick(ctx, "session-pinned", nil); handled || err != nil {
+		t.Fatalf("overrideTestHost LogicalUpdatePick = (%v, %v), want (false, nil)", handled, err)
+	}
+
+	// pinTestHost and sourceTestHost wrap *overrideTestHost and preserve its LogicalIndex & PhysicalDeviceLayer.
+	c.host = pinTestHost{oh}
+	if phys := c.physicalDeviceLayer(); phys == nil || phys.Canonical("former-server") != "server" {
+		t.Fatalf("pinTestHost PhysicalDeviceLayer not reached: got %v", phys)
+	}
+	if rows, _, err := c.logicalIndex(false); err != nil || len(rows) != 1 || rows[0].SessionID != "session-pinned" {
+		t.Fatalf("pinTestHost LogicalIndex not reached: rows=%+v err=%v", rows, err)
+	}
+
+	c.host = sourceTestHost{pinTestHost{oh}}
+	if err := c.logicalAdapterPick(ctx, "server", proto.Session{SessionID: "s-app"}, "claude"); err != nil {
+		t.Fatalf("sourceTestHost LogicalAdapterPick err = %v", err)
+	}
+	if phys := c.physicalDeviceLayer(); phys == nil || phys.Canonical("former-server") != "server" {
+		t.Fatalf("sourceTestHost PhysicalDeviceLayer not reached: got %v", phys)
+	}
+
+	// Verify spy outer overrides are invoked instead of embedded *serviceHost methods.
+	spyPhys := &stubDeviceLayer{canonical: map[string]string{"old": "new"}}
+	spyDevs := &stubDeviceLayer{canonical: map[string]string{"dev-old": "dev-new"}}
+	spy := &outerOverrideSpyHost{
+		serviceHost: f,
+		phys:        spyPhys,
+		devs:        spyDevs,
+		tasks:       []assistantwire.TaskView{{ID: "spy-task"}},
+	}
+	c.host = spy
+
+	if rows, _, err := c.logicalIndex(true); err != nil || len(rows) != 1 || rows[0].SessionID != "session-spy" || spy.indexCalls != 1 {
+		t.Fatalf("spy LogicalIndex = (%+v, %v) calls=%d", rows, err, spy.indexCalls)
+	}
+	if err := c.logicalAdapterPick(ctx, "server", proto.Session{SessionID: "s1"}, "claude"); err != nil || spy.adapterCalls != 1 {
+		t.Fatalf("spy LogicalAdapterPick err=%v calls=%d", err, spy.adapterCalls)
+	}
+	if handled, err := c.logicalUpdatePick(ctx, "s1", nil); !handled || err != nil || spy.updateCalls != 1 {
+		t.Fatalf("spy LogicalUpdatePick = (%v, %v) calls=%d", handled, err, spy.updateCalls)
+	}
+	if got := c.physicalDeviceLayer(); got != spyPhys {
+		t.Fatalf("spy PhysicalDeviceLayer = %v, want %v", got, spyPhys)
+	}
+	if got := c.deviceLayer(); got != spyDevs {
+		t.Fatalf("spy DeviceLayer = %v, want %v", got, spyDevs)
+	}
+	if views := c.taskViews(ctx); len(views) != 1 || views[0].ID != "spy-task" {
+		t.Fatalf("spy TaskViews = %+v", views)
+	}
+	c.profileChanged(ctx)
+	ran := false
+	c.startEventWrite(func() { ran = true })
+	if spy.profileCalls != 1 || spy.writeCalls != 1 || !ran {
+		t.Fatalf("spy callbacks: profile=%d write=%d ran=%v", spy.profileCalls, spy.writeCalls, ran)
+	}
+}
