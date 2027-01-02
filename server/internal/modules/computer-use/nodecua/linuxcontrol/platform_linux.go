@@ -8,6 +8,7 @@ package linuxcontrol
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -407,6 +408,67 @@ func (p *linuxPlatform) Input(ctx context.Context) (inputBackend, error) {
 			backendErr = errUnavailable.Error()
 		}
 		return nil, fmt.Errorf("%w: %s", errUnavailable, backendErr)
+	}
+}
+
+// WatchHumanInput observes physical keyboard and pointer events from readable evdev devices and calls onHuman for
+// each press or motion. Portal and xdotool injected input does not appear on evdev, so the agent's own events never
+// preempt its lease. Without a readable physical input device the watcher fails closed so a lease cannot bypass the
+// human-preemption invariant.
+func (p *linuxPlatform) WatchHumanInput(ctx context.Context, onHuman func()) error {
+	devices, err := filepath.Glob("/dev/input/event*")
+	if err != nil || len(devices) == 0 {
+		return fmt.Errorf("%w: no physical input devices for human preemption", errUnavailable)
+	}
+	var files []*os.File
+	for _, path := range devices {
+		file, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		files = append(files, file)
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("%w: no readable physical input devices for human preemption", errUnavailable)
+	}
+	go func() {
+		<-ctx.Done()
+		for _, file := range files {
+			_ = file.Close()
+		}
+	}()
+	for _, file := range files {
+		go readEvdevHumanInput(file, onHuman)
+	}
+	return nil
+}
+
+func readEvdevHumanInput(file *os.File, onHuman func()) {
+	defer file.Close()
+	eventSize := 2*strconv.IntSize/8 + 8
+	buffer := make([]byte, eventSize)
+	for {
+		if _, err := io.ReadFull(file, buffer); err != nil {
+			return
+		}
+		if evdevHumanEvent(buffer) {
+			onHuman()
+		}
+	}
+}
+
+func evdevHumanEvent(data []byte) bool {
+	offset := 2 * strconv.IntSize / 8
+	if len(data) < offset+8 {
+		return false
+	}
+	eventType := binary.NativeEndian.Uint16(data[offset : offset+2])
+	value := int32(binary.NativeEndian.Uint32(data[offset+4 : offset+8]))
+	switch eventType {
+	case 1, 2, 3: // EV_KEY, EV_REL, EV_ABS
+		return value != 0
+	default:
+		return false
 	}
 }
 

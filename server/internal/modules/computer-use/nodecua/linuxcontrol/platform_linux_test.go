@@ -4,11 +4,13 @@ package linuxcontrol
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -775,6 +777,36 @@ func TestPortalKeysymValues(t *testing.T) {
 	}
 	if _, ok := keyToKeysym("not-a-key"); ok {
 		t.Error("unknown key reported valid")
+	}
+}
+
+func TestEvdevHumanEventClassification(t *testing.T) {
+	offset := 2 * strconv.IntSize / 8
+	event := func(eventType uint16, value int32) []byte {
+		data := make([]byte, offset+8)
+		binary.NativeEndian.PutUint16(data[offset:offset+2], eventType)
+		binary.NativeEndian.PutUint32(data[offset+4:offset+8], uint32(value))
+		return data
+	}
+	cases := []struct {
+		name string
+		data []byte
+		want bool
+	}{
+		{"key press", event(1, 1), true},
+		{"key release", event(1, 0), false},
+		{"key autorepeat", event(1, 2), true},
+		{"relative motion", event(2, -1), true},
+		{"absolute motion", event(3, 1), true},
+		{"sync", event(0, 1), false},
+		{"short buffer", []byte{1, 2, 3}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := evdevHumanEvent(tc.data); got != tc.want {
+				t.Fatalf("evdevHumanEvent(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
 	}
 }
 

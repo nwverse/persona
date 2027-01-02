@@ -79,6 +79,7 @@ type platform interface {
 	Screen(ctx context.Context) (screenSnapshot, error)
 	Lock(ctx context.Context) (lockState, error)
 	Input(ctx context.Context) (inputBackend, error)
+	WatchHumanInput(ctx context.Context, onHuman func()) error
 }
 
 // unavailablePlatform is the non-Linux and nil-platform fallback: every operation fails closed with a typed error.
@@ -108,6 +109,10 @@ func (unavailablePlatform) Lock(context.Context) (lockState, error) {
 
 func (unavailablePlatform) Input(context.Context) (inputBackend, error) {
 	return nil, errUnavailable
+}
+
+func (unavailablePlatform) WatchHumanInput(context.Context, func()) error {
+	return errUnavailable
 }
 
 // Host is the Linux persona_native control host. It implements the node's DialControl and ControlAvailable seams and

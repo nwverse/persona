@@ -28,11 +28,14 @@ type fakePlatform struct {
 	input     inputBackend
 	inputErr  error
 
-	capsCalls   int
-	treeCalls   int
-	screenCalls int
-	lockCalls   int
-	inputCalls  int
+	capsCalls     int
+	treeCalls     int
+	screenCalls   int
+	lockCalls     int
+	inputCalls    int
+	watchCalls    int
+	watchErr      error
+	humanCallback func()
 }
 
 func newFakePlatform() *fakePlatform {
@@ -90,6 +93,32 @@ func (f *fakePlatform) Input(context.Context) (inputBackend, error) {
 		return nil, f.inputErr
 	}
 	return f.input, nil
+}
+
+func (f *fakePlatform) WatchHumanInput(_ context.Context, onHuman func()) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.watchCalls++
+	if f.watchErr != nil {
+		return f.watchErr
+	}
+	f.humanCallback = onHuman
+	return nil
+}
+
+func (f *fakePlatform) emitHumanInput() {
+	f.mu.Lock()
+	callback := f.humanCallback
+	f.mu.Unlock()
+	if callback != nil {
+		callback()
+	}
+}
+
+func (f *fakePlatform) setWatchErr(err error) {
+	f.mu.Lock()
+	f.watchErr = err
+	f.mu.Unlock()
 }
 
 func (f *fakePlatform) setCaps(caps capabilities) {
@@ -980,4 +1009,90 @@ func TestServerActStopsOnMidActionFailureOrProtectedScreen(t *testing.T) {
 			t.Fatalf("protected abort executed later action: %s", events)
 		}
 	})
+}
+func TestServerHumanInputPreemptsLease(t *testing.T) {
+	p := newFakePlatform()
+	srv := newServer(p)
+	ctx := context.Background()
+	lease := srv.handle(ctx, proto.PersonaControlRequest{Op: "open_lease", Session: "s1", App: "TextEdit", ApprovalRevision: 1})
+	if !lease.OK {
+		t.Fatalf("open_lease = %+v", lease)
+	}
+	if down := srv.handle(ctx, proto.PersonaControlRequest{
+		Op: "act", Session: "s1", App: "TextEdit", LeaseEpoch: lease.LeaseEpoch, ApprovalRevision: 1,
+		Action: &proto.PersonaControlAction{Op: "key_down", Key: "ctrl", Modifiers: []string{"ctrl"}},
+	}); !down.OK {
+		t.Fatalf("key_down = %+v", down)
+	}
+	if keys, _ := p.inputDown(); strings.Join(keys, ",") != "ctrl" {
+		t.Fatalf("held keys before human input = %v", keys)
+	}
+	p.emitHumanInput()
+	if keys, buttons := p.inputDown(); len(keys) != 0 || len(buttons) != 0 {
+		t.Fatalf("human preemption left held input: keys=%v buttons=%v", keys, buttons)
+	}
+	status := srv.handle(ctx, proto.PersonaControlRequest{Op: "status"})
+	if !status.OK || status.Status == nil || status.Status.Arbiter != "human" || status.Status.HumanEpoch != 1 || status.Status.LeaseEpoch != 0 {
+		t.Fatalf("status after human input = %+v", status)
+	}
+	stale := srv.handle(ctx, proto.PersonaControlRequest{
+		Op: "act", Session: "s1", App: "TextEdit", LeaseEpoch: lease.LeaseEpoch, ApprovalRevision: 1,
+		Action: &proto.PersonaControlAction{Op: "click", X: 5, Y: 5},
+	})
+	if stale.OK || stale.Code != codeHumanPreempted {
+		t.Fatalf("act after human preemption = %+v", stale)
+	}
+	if len(p.inputEvents()) != 2 { // only the key_down from before preemption
+		t.Fatalf("preempted act emitted input: %v", p.inputEvents())
+	}
+	next := srv.handle(ctx, proto.PersonaControlRequest{Op: "open_lease", Session: "s1", App: "TextEdit", ApprovalRevision: 2})
+	if !next.OK || next.LeaseEpoch <= lease.LeaseEpoch {
+		t.Fatalf("lease after human preemption = %+v", next)
+	}
+	if p.watchCalls != 1 {
+		t.Fatalf("human watch calls = %d, want 1", p.watchCalls)
+	}
+}
+
+func TestServerHumanWatchUnavailableFailsClosed(t *testing.T) {
+	p := newFakePlatform()
+	p.setWatchErr(errUnavailable)
+	srv := newServer(p)
+	res := srv.handle(context.Background(), proto.PersonaControlRequest{Op: "open_lease", Session: "s1", App: "TextEdit", ApprovalRevision: 1})
+	if res.OK || res.Code != codeUnavailable {
+		t.Fatalf("open_lease without human watch = %+v", res)
+	}
+	if _, _, _, _, input := p.counts(); input != 0 {
+		t.Fatalf("human watch failure acquired input %d times", input)
+	}
+}
+
+func TestServerTreeReadByOtherSessionDoesNotAdvanceLeaseRevision(t *testing.T) {
+	p := newFakePlatform()
+	srv := newServer(p)
+	ctx := context.Background()
+	lease := srv.handle(ctx, proto.PersonaControlRequest{Op: "open_lease", Session: "s1", App: "TextEdit", ApprovalRevision: 1})
+	if !lease.OK {
+		t.Fatalf("open_lease = %+v", lease)
+	}
+	own := srv.handle(ctx, proto.PersonaControlRequest{Op: "tree", Session: "s1", App: "TextEdit"})
+	if !own.OK || own.Tree == nil {
+		t.Fatalf("own tree = %+v", own)
+	}
+	foreign := srv.handle(ctx, proto.PersonaControlRequest{Op: "tree", Session: "s2", App: "TextEdit"})
+	if !foreign.OK || foreign.Tree == nil || foreign.Tree.Revision <= own.Tree.Revision {
+		t.Fatalf("foreign tree = %+v", foreign)
+	}
+	otherTarget := srv.handle(ctx, proto.PersonaControlRequest{Op: "tree", Session: "s1", App: "Other"})
+	if !otherTarget.OK || otherTarget.Tree == nil || otherTarget.Tree.Revision <= foreign.Tree.Revision {
+		t.Fatalf("other target tree = %+v", otherTarget)
+	}
+	act := srv.handle(ctx, proto.PersonaControlRequest{
+		Op: "act", Session: "s1", App: "TextEdit", LeaseEpoch: lease.LeaseEpoch, ApprovalRevision: 1,
+		TreeRevision: own.Tree.Revision,
+		Action:       &proto.PersonaControlAction{Op: "click", Ref: own.Tree.Elements[0].Ref},
+	})
+	if !act.OK {
+		t.Fatalf("owner act after foreign tree reads = %+v", act)
+	}
 }

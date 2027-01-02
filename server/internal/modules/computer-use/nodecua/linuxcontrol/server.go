@@ -75,6 +75,9 @@ type server struct {
 	input      inputBackend
 	controller *inputController
 	lastErr    string
+
+	humanWatchCancel    context.CancelFunc
+	humanPreemptedEpoch int64
 }
 
 func newServer(platform platform) *server {
@@ -99,6 +102,7 @@ func (s *server) serveConn(conn net.Conn) {
 		// A replacement connection fences the old session fail-closed: release held input and close its backend
 		// before serving the new connection, so a reconnect race cannot leave sticky keys.
 		ctx := context.Background()
+		s.stopHumanWatchLocked()
 		s.closeInputLocked(ctx)
 		if s.lease != nil {
 			s.closedEpoch = s.lease.epoch
@@ -160,6 +164,7 @@ func (s *server) disconnect(conn net.Conn) {
 	}
 	s.conn = nil
 	ctx := context.Background()
+	s.stopHumanWatchLocked()
 	s.closeInputLocked(ctx)
 	if s.lease != nil {
 		s.closedEpoch = s.lease.epoch
@@ -201,8 +206,11 @@ func (s *server) handle(ctx context.Context, req proto.PersonaControlRequest) pr
 func (s *server) statusLocked(ctx context.Context) proto.PersonaControlStatus {
 	caps := s.platform.capabilities(ctx)
 	arbiter := "idle"
-	if s.lease != nil {
+	switch {
+	case s.lease != nil:
 		arbiter = "leased"
+	case s.humanEpoch > 0:
+		arbiter = "human"
 	}
 	lastErr := caps.LastError
 	if lastErr == "" {
@@ -336,6 +344,46 @@ func (s *server) closeInputLocked(ctx context.Context) {
 	}
 }
 
+func (s *server) ensureHumanWatchLocked() error {
+	if s.humanWatchCancel != nil {
+		return nil
+	}
+	watchCtx, cancel := context.WithCancel(context.Background())
+	if err := s.platform.WatchHumanInput(watchCtx, s.onHumanInput); err != nil {
+		cancel()
+		return err
+	}
+	s.humanWatchCancel = cancel
+	return nil
+}
+
+func (s *server) stopHumanWatchLocked() {
+	if s.humanWatchCancel != nil {
+		s.humanWatchCancel()
+		s.humanWatchCancel = nil
+	}
+}
+
+func (s *server) onHumanInput() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ctx := context.Background()
+	if s.lease == nil {
+		if s.controller != nil {
+			s.controller.safeRelease(ctx)
+		}
+		return
+	}
+	if s.controller != nil {
+		s.controller.safeRelease(ctx)
+	}
+	s.closedEpoch = s.lease.epoch
+	s.humanPreemptedEpoch = s.lease.epoch
+	s.deleteSessionTreesLocked(s.lease.owner)
+	s.lease = nil
+	s.humanEpoch++
+}
+
 func (s *server) touchTreeLocked(key string) {
 	for i, existing := range s.treeOrder {
 		if existing == key {
@@ -384,6 +432,9 @@ func (s *server) handleOpenLeaseLocked(ctx context.Context, req proto.PersonaCon
 	if code, reason := s.checkLiveSafetyLocked(ctx); code != "" {
 		return s.refuseLocked(req.Op, code, reason)
 	}
+	if err := s.ensureHumanWatchLocked(); err != nil {
+		return s.refusalFromErrorLocked(req.Op, err)
+	}
 	if err := s.ensureInputLocked(ctx); err != nil {
 		return s.refusalFromErrorLocked(req.Op, err)
 	}
@@ -430,6 +481,7 @@ func (s *server) handleOpenLeaseLocked(ctx context.Context, req proto.PersonaCon
 		epoch = 1
 	}
 	s.nextEpoch = epoch
+	s.humanPreemptedEpoch = 0
 	s.lease = &serverLease{epoch: epoch, owner: req.Session, target: target, approval: req.ApprovalRevision}
 	return proto.PersonaControlResult{
 		OK:                true,
@@ -494,7 +546,7 @@ func (s *server) handleTreeLocked(ctx context.Context, req proto.PersonaControlR
 		Window:   sanitizeWindow(snapshot.Window),
 	}
 	s.storeTreeLocked(key, &treeState{tree: tree, elements: elements})
-	if s.lease != nil && revision > s.lease.treeRev {
+	if s.lease != nil && req.Session == s.lease.owner && target == s.lease.target && revision > s.lease.treeRev {
 		s.lease.treeRev = revision
 	}
 	return proto.PersonaControlResult{
@@ -552,6 +604,9 @@ func leaseTargetMatches(lease *serverLease, req proto.PersonaControlRequest) boo
 
 func (s *server) handleActLocked(ctx context.Context, req proto.PersonaControlRequest) proto.PersonaControlResult {
 	if s.lease == nil || req.LeaseEpoch != s.lease.epoch {
+		if s.lease == nil && s.humanPreemptedEpoch != 0 && req.LeaseEpoch == s.humanPreemptedEpoch {
+			return s.refuseLocked(req.Op, codeHumanPreempted, "human input preempted the lease")
+		}
 		return s.refuseLocked(req.Op, codeStaleEpoch, "lease epoch is stale")
 	}
 	if targetProtected(s.lease.target) || targetProtected(target{App: req.App, PID: req.PID, WindowID: req.WindowID}) {
@@ -562,6 +617,9 @@ func (s *server) handleActLocked(ctx context.Context, req proto.PersonaControlRe
 	}
 	if code, reason := s.checkLiveSafetyLocked(ctx); code != "" {
 		return s.refuseLocked(req.Op, code, reason)
+	}
+	if err := s.ensureHumanWatchLocked(); err != nil {
+		return s.refusalFromErrorLocked(req.Op, err)
 	}
 	if err := s.ensureInputLocked(ctx); err != nil {
 		return s.refusalFromErrorLocked(req.Op, err)
@@ -706,6 +764,7 @@ func (s *server) handleReleaseLocked(ctx context.Context, req proto.PersonaContr
 		}
 	}
 	if closeSession {
+		s.stopHumanWatchLocked()
 		s.closeInputLocked(ctx)
 	}
 	return proto.PersonaControlResult{
