@@ -808,6 +808,64 @@ export_replay!(
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectTodoWrites, todo_writes);
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectComments, comments);
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectMapTiles, map_tiles);
+// Only the host test source set declares these methods. The replay macro excludes Android Release.
+#[cfg(feature = "meeting-echo")]
+export_replay!(
+    Java_persona_core_rustcore_NativeMeetingReplay_projectMeetingEcho,
+    meeting_echo
+);
+#[cfg(feature = "status-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeMeetingReplay_projectMeetingTranscriptionProblems,
+    meeting_transcription_problems
+);
+#[cfg(feature = "status-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeMeetingReplay_projectCapabilityMatrix,
+    capability_matrix
+);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectSpeakersAlign,
+    speakers_align
+);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectAgentHighlights,
+    agent_highlights
+);
+#[cfg(feature = "snapshot-replay")]
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectTodoPush, todo_push);
+#[cfg(feature = "lookup-background-presets")]
+export_replay!(
+    Java_persona_core_rustcore_NativeLookupReplay_projectPeopleLookupBounds,
+    people_lookup_bounds
+);
+#[cfg(feature = "lookup-background-presets")]
+export_replay!(
+    Java_persona_core_rustcore_NativeLookupReplay_projectMainChatBackground,
+    main_chat_background
+);
+#[cfg(feature = "lookup-background-presets")]
+export_replay!(
+    Java_persona_core_rustcore_NativeLookupReplay_projectOnboardPresets,
+    onboard_presets
+);
+#[cfg(feature = "handoff-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectPreviewHandoff,
+    preview_handoff
+);
+#[cfg(feature = "handoff-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectPlanContinuation,
+    plan_continuation
+);
+#[cfg(feature = "handoff-replay")]
+export_replay!(
+    Java_persona_core_rustcore_NativeBridge_projectPersonaCards,
+    persona_cards
+);
 
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]

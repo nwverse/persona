@@ -183,12 +183,31 @@ func definiteRefusal(err error) bool {
 	return ok && !slices.Contains([]string{"", "internal", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed, devicewire.CodeNodeReconnecting, devicewire.CodeDeadline, "node_restarting"}, re.Code)
 }
 
+type relayedSendKey struct{}
+
+// WithRelayedSend marks ctx as the send of a message whose launcher Relay or ApplyRelay chose. The switch queue keeps the
+// mark with the message, which looks there like one its owner typed (RelayedAsTyped).
+func WithRelayedSend(ctx context.Context) context.Context {
+	return context.WithValue(ctx, relayedSendKey{}, true)
+}
+
+// RelayedSend reports whether ctx is marked by WithRelayedSend.
+func RelayedSend(ctx context.Context) bool { return ctx.Value(relayedSendKey{}) == true }
+
+// RelayedAsTyped reports whether a message relayed to a switched conversation whose segment runs launcher goes where one
+// its owner types would, its direction pin included: the launcher was deleted. Otherwise it stays on the segment. Both a
+// direct relay and one that leaves the switch queue ask it.
+func (c *Component) RelayedAsTyped(ctx context.Context, launcher string) bool {
+	_, removed := c.launcherRemoved(ctx, launcher)
+	return removed
+}
+
 // Relay is ApplyRelay for a message relayed to a conversation, except where the launcher the conversation was switched to
 // was deleted: there it runs on what a typed message would.
 func (c *Component) Relay(ctx context.Context, machine, sid, purpose string, supervision, followsDefault bool, params map[string]any, typed TypedSend) error {
 	pick, kept, err := c.ReadModelPick(ctx, machine, sid)
 	if err == nil && kept && pick.Source == assistantwire.ModelPickSourceSwitch {
-		if _, removed := c.launcherRemoved(ctx, pick.Launcher); removed {
+		if c.RelayedAsTyped(ctx, pick.Launcher) {
 			next := maps.Clone(params)
 			follows := purpose == PurposeMain || purpose == PurposeSupervise || followsDefault || c.FollowsDefaults(ctx, machine, sid)
 			look := &relaying{}

@@ -15,7 +15,7 @@
   "err_invalid_id": "ID 只能包含小写字母、数字和 - _ .，且需以字母或数字开头。",
   "err_invalid_ssh_host": "SSH 主机别名无效",
   "err_invalid_name": "名称最多 40 个字符，且不能换行",
-  "err_invalid_proxy": "代理格式应为 socks5://主机:端口",
+  "err_invalid_proxy": "代理格式应为 http://主机:端口 或 socks5://主机:端口",
   "err_invalid_kind": "当前版本的 Persona 服务器不支持此连接方式，请先升级 Persona 服务器。",
   "err_ssh_unsupported": "此处无法添加 Tailcat 电脑。若要使用 Persona Link，请选择「电脑主动连接」或「服务器主动连接」。",
   "err_not_service": "这台电脑不是通过「服务器主动连接」接入的",

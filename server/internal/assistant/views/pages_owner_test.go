@@ -137,7 +137,7 @@ func TestDashboardOwnerAlert(t *testing.T) {
 func TestDashboardOwnerTapRouting(t *testing.T) {
 	node := newNodeHubL5()
 	node.setSessions("server", proto.Session{SessionID: "conv-1", Assistant: true})
-	s := New(&pagesHostL5{pagesHost: &pagesHost{fakeHub: node.fakeHub}})
+	s := New(&pagesHostL5{pagesHost: &pagesHost{fakeHub: node.fakeHub}}, WithMainChat(func(context.Context) (string, string) { return "server", "main-1" }))
 	for _, tc := range []struct {
 		name, kind, machine, ref, target string
 		redirect                         bool

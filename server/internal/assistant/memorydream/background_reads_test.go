@@ -16,14 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-type exitReadHost struct {
-	*fakeHost
-}
-
-func (h *exitReadHost) InboxConfig(context.Context, bool) (assistantwire.InboxConfig, error) {
-	return assistantwire.InboxConfig{}, nil
-}
-
 func serveDreamRead(t *testing.T, base *platformtest.FakeBase, pattern, role string) (int, string) {
 	t.Helper()
 	handler := base.Route(pattern)
@@ -93,14 +85,18 @@ func TestDisabledBackgroundRestartKeepsReadsPermissionsAndProvenanceRollback(t *
 
 	newComponent := func(b *platformtest.FakeBase) *Component {
 		b.SetStore(store)
-		h := &exitReadHost{fakeHost: &fakeHost{
+		h := &fakeHost{
 			FakeBase: b,
 			store:    store,
 			binding:  NewBinding("server", "main", false, nil).WithManagerID("manager"),
-		}}
+		}
 		c := New(h, WithCollaborators(
 			func() *knowledge.Component { return new(knowledge.Component) },
 			nil, nil, nil, nil, nil, nil,
+		), WithOriginCollaborators(
+			nil, nil, nil, nil, nil, nil, nil, nil,
+			func(context.Context) (assistantwire.InboxConfig, error) { return assistantwire.InboxConfig{}, nil },
+			func(context.Context) (assistantwire.InboxConfig, error) { return assistantwire.InboxConfig{}, nil },
 		))
 		c.Routes()
 		return c

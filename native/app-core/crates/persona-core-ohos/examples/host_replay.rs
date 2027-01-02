@@ -509,6 +509,37 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
         "todo_writes" => return persona_core::todo_writes::project_json(frame.input.get()).map_err(str::to_owned),
         "comments" => return persona_core::comments::project_json(frame.input.get()).map_err(str::to_owned),
         "map_tiles" => return persona_core::map_tiles::project_json(frame.input.get()).map_err(str::to_owned),
+        "meeting_echo" => return persona_core::meeting_echo::project_json(frame.input.get()).map_err(str::to_owned),
+        "meeting_transcription_problems" => {
+            return persona_core::meeting_transcription_problems::project_json(frame.input.get())
+                .map_err(str::to_owned);
+        }
+        "capability_matrix" => {
+            return persona_core::capability_matrix::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "speakers_align" => {
+            return persona_core::speakers_align::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "agent_highlights" => {
+            return persona_core::agent_highlights::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "todo_push" => return persona_core::todo_push::project_json(frame.input.get()).map_err(str::to_owned),
+        "people_lookup_bounds" => {
+            return persona_core::people_lookup_bounds::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "main_chat_background" => {
+            return persona_core::main_chat_background::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "onboard_presets" => {
+            return persona_core::onboard_presets::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "preview_handoff" => {
+            return persona_core::preview_handoff::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "plan_continuation" => {
+            return persona_core::plan_continuation::project_json(frame.input.get()).map_err(str::to_owned);
+        }
+        "persona_cards" => return persona_core::persona_cards::project_json(frame.input.get()).map_err(str::to_owned),
         "reply_language" => {
             return persona_core::reply_language::project_json(frame.input.get()).map_err(str::to_owned);
         }

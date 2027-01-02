@@ -24,7 +24,11 @@ func (c *Component) taskGuardrailBlock(ctx context.Context, t Task, model taskRu
 		workload = quotaroute.WorkloadInteractiveMain
 	}
 	ctx = models.WithGuardrailWorkload(ctx, workload)
-	return c.host.Models().TaskGuardrailBlock(ctx, c.TaskMachine(ctx, t), launcher, binding.Model)
+	m := c.modelsComp()
+	if m == nil {
+		return nil
+	}
+	return m.TaskGuardrailBlock(ctx, c.TaskMachine(ctx, t), launcher, binding.Model)
 }
 
 // guardrailSkippedRun marks an intentional condition skip. ConditionSkipped keeps it out of failure streaks and

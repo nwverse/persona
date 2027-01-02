@@ -1459,7 +1459,9 @@ internal class AgentsViewModel(
         if (hubGroups.groups.value.stateFor(latest.machineId, connection.state.value) != ConnectionState.Online) {
             _notice.value = AgentText(R.string.agents_notice_answer_offline); _haptics.tryEmit(Haptic.Attention); return
         }
-        val result = AnswerBuilder.build(latest, action, draft, AnswerContext(fullPlanRead = fullPlanRead))
+        val context = AnswerContext(fullPlanRead = fullPlanRead)
+        val result = AnswerBuilder.build(latest, action, draft, context)
+        if (ProjectionAdapters.enabled && latest.kind == "question") ProjectionAdapters.answerStep(latest, action, draft, context, result)
         val resolution = result.resolution ?: return
         submitResolution(latest, resolution)
     }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/resident/update"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
@@ -17,9 +18,8 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// ResidentReload drains admitted RPCs while Attach is still serving. Only the final exec closes existing
-// connections; conversations that are not runner-hosted (and therefore cannot be handed over) are reaped before
-// that transport gap begins. Runner-hosted sessions are handed over by the exit handover state machine instead.
+// ResidentReload drains admitted RPCs and active model relay requests while Attach is still serving. Only the final
+// exec closes existing connections; non-runner-hosted conversations are reaped before that transport gap begins.
 type ResidentReload struct {
 	mu                    sync.Mutex
 	active                int
@@ -30,6 +30,7 @@ type ResidentReload struct {
 	grace                 time.Duration
 	graceSet              bool
 	idle                  chan struct{}
+	relay                 update.RelayDrain
 	peers                 map[*rpc.Peer]residentReloadPeer
 	servingPeer           *rpc.Peer // peer that has served node.configure or sessions.list
 	servingGen            uint64    // increases once per such peer, not on later calls
@@ -270,6 +271,13 @@ func (n *Node) SetResidentReload(r *ResidentReload) {
 	n.updater.SetGraceSetter(r)
 }
 
+// SetModelRelay attaches the resident's process-long ModelRelayProxy so Prepare drains active relay requests.
+func (r *ResidentReload) SetModelRelay(proxy *netdiag.ModelRelayProxy) {
+	if r != nil {
+		r.relay.Set(proxy)
+	}
+}
+
 // SetBundlePark lets the resident be parked for an external .app bundle swap. Set it before serving.
 func (r *ResidentReload) SetBundlePark(park *nodeupdate.BundlePark) { r.bundle = park }
 
@@ -281,12 +289,14 @@ func (r *ResidentReload) bundleUpdate() nodeupdate.BundleUpdate {
 	return nodeupdate.NewBundleUpdate(r.bundle, r, MarkRestart)
 }
 
-// Freeze pauses admission for a bundle swap's exit. With onlyIdle it refuses while an RPC, a reload or an assistant
-// turn is under way.
+// Freeze pauses admission for a bundle swap's exit. With onlyIdle it refuses while work is under way.
 func (r *ResidentReload) Freeze(onlyIdle bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if onlyIdle && (r.preparing || r.active > 0 || AssistantsBusy()) {
+		return false
+	}
+	if !r.relay.TryFreeze(onlyIdle) {
 		return false
 	}
 	r.paused = true
@@ -299,15 +309,12 @@ func (r *ResidentReload) Resume() {
 	r.paused = false
 	r.prepareHeadlessPaused = false
 	r.mu.Unlock()
+	r.relay.Resume()
 }
 
 // Prepare is the pre-execution step of a resident reload or update. It waits, bounded by the handoff grace, for
-// admitted RPCs to finish so the replacement does not switch the process image mid-RPC, then pauses admission so new
-// work gets node_restarting during the exec gap. It never waits for an answering turn or a background task: every
-// session runs in a detached session host and the exit handover (ArmRunnerHandover plus residentShare.end)
-// hands busy conversations to the replacement mid-turn. Conversations this process still owns directly (no runner
-// or not handover-capable) are stopped here as before; runner-hosted, registered sessions are left for the exit
-// handover. A pre-transfer headless pause (SetHeadlessPaused) stays in force until the manager clears it.
+// admitted RPCs and active model relay requests to finish, then freezes admission so new work gets node_restarting or
+// 503 during the exec gap. Runner-hosted sessions are handed over mid-turn at exit; direct sessions are reaped here.
 func (r *ResidentReload) Prepare(ctx context.Context) error {
 	r.mu.Lock()
 	grace, graceSet := r.grace, r.graceSet
@@ -321,9 +328,6 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 	if !graceSet {
 		grace = time.Duration(proto.DefaultNodeUpdateHandoffGraceSeconds) * time.Second
 	}
-	// grace == 0 is the documented "wait indefinitely for admitted work to drain" contract: the legacy deployment
-	// path passes HandoffGraceSeconds: 0 and relies on Prepare not switching while an RPC is in flight. Only a
-	// positive grace bounds the drain; a zero grace waits until active reaches zero or the context ends.
 	var deadline time.Time
 	if grace > 0 {
 		deadline = time.Now().Add(grace)
@@ -334,14 +338,12 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 			return err
 		}
 		r.mu.Lock()
-		ready := r.active == 0
 		expired := !deadline.IsZero() && !time.Now().Before(deadline)
-		if ready || expired {
-			// Freeze admission atomically with the drain check: an RPC entering between observing active==0 and
-			// pausing would be counted and then cut by the exec. enter/enterHeadless take the same lock and see
-			// paused/prepareHeadlessPaused before incrementing active.
-			r.paused = true
-			r.prepareHeadlessPaused = true
+		if expired {
+			r.relay.Pause()
+		}
+		if expired || (r.active == 0 && r.relay.TryFreeze(true)) {
+			r.paused, r.prepareHeadlessPaused = true, true
 			var revokes []func()
 			for _, peer := range r.peers {
 				if peer.revokeOutput != nil {
@@ -354,22 +356,14 @@ func (r *ResidentReload) Prepare(ctx context.Context) error {
 			}
 			break
 		}
-		idle := r.idle
-		r.mu.Unlock()
-		var timer *time.Timer
-		if !deadline.IsZero() {
-			timer = time.NewTimer(min(time.Until(deadline), 200*time.Millisecond))
-		} else {
-			timer = time.NewTimer(200 * time.Millisecond) // grace 0: poll until the admitted RPCs drain
+		var rpcIdle chan struct{}
+		if r.active > 0 {
+			rpcIdle = r.idle
 		}
-		select {
-		case <-idle:
-			timer.Stop()
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
+		r.mu.Unlock()
+		if err := r.relay.WaitStep(ctx, deadline, rpcIdle); err != nil {
 			r.Resume()
-			return ctx.Err()
+			return err
 		}
 	}
 	var procs []*nodeassistant.Process

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/projectreview/projectreviewstore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
@@ -109,9 +110,7 @@ func TestProjectReviewAuthenticatedAppIngress(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Simulate the hub replaying after a lost receipt. The manager already committed this ID.
-	if err := store.SettleProjectReviewOwner(ctx, db.ProjectReviewOwnerRelay{
-		MessageID: "owner-message", Manager: assistantwire.AssistantID, Machine: "box", Session: "s1", SendOutcome: sendDelivered,
-	}); err != nil {
+	if err := store.SettleProjectReviewOwner(ctx, db.ProjectReviewOwnerRelay{MessageID: "owner-message", Manager: assistantwire.AssistantID, Machine: "box", Session: "s1", SendOutcome: sendDelivered}); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.deliverProjectReviewOwners(ctx); err != nil {
@@ -123,7 +122,7 @@ func TestProjectReviewAuthenticatedAppIngress(t *testing.T) {
 	}
 
 	const target = `{"machine_id":"box","session_id":"review"}`
-	next, ok, err := manager.NextProjectReview(ctx, target)
+	next, ok, err := projectreviewstore.NewFromDB(manager).NextProjectReview(ctx, target)
 	if err != nil || !ok {
 		t.Fatalf("missing durable manager event: %+v %v", next, err)
 	}
@@ -133,25 +132,25 @@ func TestProjectReviewAuthenticatedAppIngress(t *testing.T) {
 		strings.Contains(string(next.Event), "private words") {
 		t.Fatalf("wrong event: %s %v", next.Event, err)
 	}
-	if err := manager.SettleProjectReview(ctx, next.ID, projectReviewNoChange); err != nil {
+	if err := projectreviewstore.NewFromDB(manager).SettleProjectReview(ctx, next.ID, projectReviewNoChange); err != nil {
 		t.Fatal(err)
 	}
-	unbound, ok, err := manager.NextProjectReview(ctx, target)
+	unbound, ok, err := projectreviewstore.NewFromDB(manager).NextProjectReview(ctx, target)
 	if err != nil || !ok || !strings.Contains(string(unbound.Event), "unbound") ||
 		!strings.Contains(string(unbound.Event), `"project": ""`) {
 		t.Fatalf("unbound input inferred a project: %s %v %v", unbound.Event, ok, err)
 	}
-	if err := manager.SettleProjectReview(ctx, unbound.ID, projectReviewNoChange); err != nil {
+	if err := projectreviewstore.NewFromDB(manager).SettleProjectReview(ctx, unbound.ID, projectReviewNoChange); err != nil {
 		t.Fatal(err)
 	}
-	offline, ok, err := manager.NextProjectReview(ctx, target)
+	offline, ok, err := projectreviewstore.NewFromDB(manager).NextProjectReview(ctx, target)
 	if err != nil || !ok || !strings.Contains(string(offline.Event), "owner-while-manager-offline") {
 		t.Fatalf("missing offline input %s: %v %v", offline.Event, ok, err)
 	}
-	if err := manager.SettleProjectReview(ctx, offline.ID, projectReviewNoChange); err != nil {
+	if err := projectreviewstore.NewFromDB(manager).SettleProjectReview(ctx, offline.ID, projectReviewNoChange); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := manager.NextProjectReview(ctx, target); err != nil || ok {
+	if _, ok, err := projectreviewstore.NewFromDB(manager).NextProjectReview(ctx, target); err != nil || ok {
 		t.Fatalf("unauthorized or duplicate input made it to the queue: %v %v", ok, err)
 	}
 	b.stop()
@@ -332,18 +331,18 @@ func TestProjectReviewMainAndFirstAppInput(t *testing.T) {
 	want := map[string]bool{"first-assistant:" + main: true, "first-assistant:" + separate.Session.SessionID: true,
 		nextOp: true, "first-agent:app-started-agent": true, "first-agent:app-started-agent-2": true}
 	for len(want) > 0 {
-		event, ok, err := manager.NextProjectReview(ctx, target)
+		event, ok, err := projectreviewstore.NewFromDB(manager).NextProjectReview(ctx, target)
 		var captured struct{ Reference, Project string }
 		if err != nil || !ok || json.Unmarshal(event.Event, &captured) != nil || !want[captured.Reference] ||
 			captured.Project != "" || strings.Contains(string(event.Event), "private") {
 			t.Fatalf("want one of %v: got %s (%v, %v)", want, event.Event, ok, err)
 		}
 		delete(want, captured.Reference)
-		if err := manager.SettleProjectReview(ctx, event.ID, projectReviewNoChange); err != nil {
+		if err := projectreviewstore.NewFromDB(manager).SettleProjectReview(ctx, event.ID, projectReviewNoChange); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if event, ok, err := manager.NextProjectReview(ctx, target); err != nil || ok {
+	if event, ok, err := projectreviewstore.NewFromDB(manager).NextProjectReview(ctx, target); err != nil || ok {
 		t.Fatalf("automation, forward, retry, or management source loop: %s %v %v", event.Event, ok, err)
 	}
 	t.Log("authenticated new main and separate Assistant chats, main continuation and first Agent input once each; retries, app shares (a message and a start), internal start and review session excluded")
@@ -386,10 +385,10 @@ func TestProjectReviewReceiptThroughBus(t *testing.T) {
 		t.Fatal(err)
 	}
 	const target = `{"machine_id":"server","session_id":"review"}`
-	var delivery db.ProjectReviewDelivery
+	var delivery projectreviewstore.ProjectReviewDelivery
 	eventually(t, 8*time.Second, "real bus send did not leave a persistent pending receipt", func() bool {
 		var ok bool
-		delivery, ok, err = manager.NextProjectReview(ctx, target)
+		delivery, ok, err = projectreviewstore.NewFromDB(manager).NextProjectReview(ctx, target)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -409,7 +408,7 @@ func TestProjectReviewReceiptThroughBus(t *testing.T) {
 	node.mu.Unlock()
 	start()
 	eventually(t, 8*time.Second, "manager restart did not consume the original receipt", func() bool {
-		_, ok, err := manager.NextProjectReview(ctx, target)
+		_, ok, err := projectreviewstore.NewFromDB(manager).NextProjectReview(ctx, target)
 		if err != nil {
 			t.Fatal(err)
 		}

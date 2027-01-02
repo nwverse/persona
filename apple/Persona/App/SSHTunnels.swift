@@ -98,6 +98,20 @@ final class SSHTunnels {
     /// Tests supply a throwaway identity; production keeps the existing device-only keychain identity.
     init(identity: @escaping @MainActor () throws -> SSHIdentity = SSHKeys.identity) { self.identity = identity }
 
+    /// A WebSocket redial alone reuses the listener and the SSH connection behind it.
+    /// Scope a failed path probe to the pairing and transport that carried the socket.
+    func pathRecovery(for config: ServerConfig) -> (@MainActor () -> Void)? {
+        guard let id = config.routeID, let entry = tunnels[id], entry.hub == config.url,
+              let local = entry.tunnel.localURL, HubTransport.via(entry.hub, pairing: id) == local,
+              let drop = entry.tunnel.silentSessionRecovery() else { return nil }
+        let hub = entry.hub
+        return { [weak self, weak tunnel = entry.tunnel] in
+            guard let tunnel, self?.tunnels[id]?.tunnel === tunnel,
+                  HubTransport.via(hub, pairing: id) == local else { return }
+            drop()
+        }
+    }
+
     /// The tunnel for a hub, up: the one that is there when it goes to the same place, else a new one. Routes the
     /// hub's requests through it. `carrier`: the in-app route whose core dials the server, for a route set to go
     /// through the in-app tunnel (`SSHRoute.viaInAppTunnel`).

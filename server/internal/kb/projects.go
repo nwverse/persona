@@ -1,6 +1,7 @@
 package kb
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"time"
@@ -383,7 +384,7 @@ func addProjectAliases(p *Project, aliases []string, taken map[string]bool) {
 // repeat, one too generic, and those past the first maxProjectAliases. The names of projects merged into it, directly
 // or through another merged project, stay and do not count: their mentions should find it. An alias two live projects
 // share stays on both (whose it is cannot be told), and so do aliases set by hand (locked). Returns how many went.
-func (e *Engine) PruneProjectAliases() int {
+func (e *Engine) PruneProjectAliases(callCtx ...context.Context) int {
 	projects := e.Store.Projects()
 	bySlug := map[string]*Project{}
 	for _, p := range projects {
@@ -439,7 +440,7 @@ func (e *Engine) PruneProjectAliases() int {
 		n := len(p.Aliases) - len(kept)
 		p.Aliases = kept
 		// Not PutProject: tidying its aliases is not news, so Updated (recency in lists and in FindProject) stays.
-		if err := e.Store.putEntity(KindProject, p.Slug, p, &p.Tagging, false); err != nil {
+		if err := e.Store.putEntityContext(callbackOrigin(callCtx), KindProject, p.Slug, p, &p.Tagging, false); err != nil {
 			e.logf("prune aliases of %s: %v", p.Slug, err)
 			continue
 		}

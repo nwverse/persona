@@ -401,18 +401,23 @@ func retain(st *State, loc *time.Location) {
 	st.Days = out
 }
 
+// HourStart keeps the bucket in its UTC offset interval, even if a clock
+// change repeats a local hour or starts one partway through.
+func (b Bucket) HourStart(loc *time.Location) time.Time {
+	at := time.Unix(b.Minute, 0).In(loc)
+	start := at.Add(-time.Duration(at.Minute()*60+at.Second()) * time.Second)
+	if zoneStart, _ := at.ZoneBounds(); !zoneStart.IsZero() && start.Before(zoneStart) {
+		return zoneStart
+	}
+	return start
+}
+
 // rollUp sums one machine's buckets for a day, keeping the first-seen order of the hour, model and launcher keys.
 func rollUp(buckets []Bucket, loc *time.Location) []Bucket {
 	var out []Bucket
 	index := map[key]int{}
 	for _, b := range buckets {
-		at := time.Unix(b.Minute, 0).In(loc)
-		start := at.Add(-time.Duration(at.Minute()*60+at.Second()) * time.Second)
-		// An offset change can cut a clock hour short. Keep its start in the same offset interval as the input.
-		if zoneStart, _ := at.ZoneBounds(); !zoneStart.IsZero() && start.Before(zoneStart) {
-			start = zoneStart
-		}
-		b.Minute = start.Unix()
+		b.Minute = b.HourStart(loc).Unix()
 		k := keyOf(b)
 		if i, ok := index[k]; ok {
 			sum := &out[i]

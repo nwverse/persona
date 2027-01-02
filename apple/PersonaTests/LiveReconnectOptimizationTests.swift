@@ -67,18 +67,64 @@ struct LiveReconnectOptimizationTests {
         try await waitUntil { live.state == .connected }
 
         let initialGen = live.generation
+        var retirements: [Int] = []
         // Responsive server replies with pong: fast probe keeps the connection intact.
         server.answerPings = true
-        live.probe(replaceAfter: .milliseconds(250))
+        live.probe(replaceAfter: .milliseconds(250)) {
+            retirements.append(live.generation)
+            return true
+        }
         try await Task.sleep(for: .milliseconds(350))
+        #expect(retirements.isEmpty)
         #expect(live.generation == initialGen)
         #expect(live.state == .connected)
 
         // Blackholed server drops pings without closing TCP: fast probe replaces the socket promptly.
         server.answerPings = false
-        live.probe(replaceAfter: .milliseconds(200))
+        live.probe(replaceAfter: .milliseconds(200)) {
+            retirements.append(live.generation)
+            return true
+        }
         try await waitUntil { live.generation > initialGen && live.state == .connected }
+        #expect(retirements == [initialGen])
         #expect(live.generation == initialGen + 1)
+    }
+
+    @Test func onlyTheCurrentPathCanReplaceASilentSocket() async throws {
+        let server = try LoopbackWebSocketServer()
+        defer { server.stop() }
+        server.answerPings = false
+        let live = LiveConnection()
+        defer { live.disconnect() }
+        live.connect(ServerConfig(url: URL(string: "http://127.0.0.1:\(server.port)")!, token: "t"))
+        try await waitUntil { live.state == .connected }
+
+        // Earlier foreground and path timers fire before the latest path deadline.
+        for count in 1...3 {
+            let start = live.generation
+            var retired: [Int] = []
+            live.probe(replaceAfter: .milliseconds(50))
+            for path in 1...count {
+                live.probe(replaceAfter: .milliseconds(100 * path)) {
+                    retired.append(path)
+                    return true
+                }
+            }
+            try await waitUntil { live.generation > start && live.state == .connected }
+            #expect(retired == [count])
+            #expect(live.generation == start + 1)
+        }
+        let current = live.generation
+        live.probe(replaceAfter: .milliseconds(100)) { false }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(live.generation == current)
+        live.probe(replaceAfter: .milliseconds(100)) {
+            Issue.record("retired a suspended transport")
+            return true
+        }
+        live.suspended = true
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(live.generation == current)
     }
 
     @Test func persistedPreferredRouteLeadsColdStartOrderPerTransport() async throws {

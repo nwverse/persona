@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -73,8 +74,8 @@ func (s *Service) todoDecisionsBatchRoute() {
 			return
 		}
 		ctx := r.Context()
-		if ownerFindingDropRequest(r) {
-			ctx = context.WithValue(withOwnerFindingDrop(ctx), ownerDecisionCardKey{}, true)
+		if lifecycleapi.OwnPersonFullDevice(r) {
+			ctx = context.WithValue(ctx, ownerDecisionCardKey{}, true)
 		}
 		if !s.todosReadable(ctx, w) {
 			return
@@ -189,9 +190,6 @@ func (s *Service) answerBatchDecision(ctx context.Context, item batchDecisionIte
 	ask, err := s.expectedDecisionRound(ctx, id, item.ExpectedAskID, item.ExpectedAskedAt)
 	if err != nil {
 		return err
-	}
-	if hasFindingDropOption(ask.Options) {
-		return errBatchDecisionIneligible
 	}
 	if guard != nil {
 		if err := guard(ctx, t, ask, item); err != nil {

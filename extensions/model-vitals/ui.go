@@ -23,6 +23,7 @@ type uiStrings struct {
 	stepsUnit        string
 	reasonLabel      string
 	visibleLabel     string
+	visibleEstLabel  string
 	activeMeanLabel  string
 	estTPSLabel      string
 	ttftLabel        string
@@ -51,13 +52,14 @@ var uiLocaleStrings = map[string]uiStrings{
 		stepsUnit:        "steps",
 		reasonLabel:      "Reasoning",
 		visibleLabel:     "Visible proxy",
+		visibleEstLabel:  "Visible est.",
 		activeMeanLabel:  "Active mean",
 		estTPSLabel:      "Est. TPS",
 		ttftLabel:        "Turn TTFT",
 		multiToolLabel:   "Multi-tool",
 		perToolStepLabel: "Tools/step",
 		callsLabel:       "Calls",
-		footnote:         "— indicates no available sample. Visible proxy reflects thinking text markers only; multi-tool steps do not imply overlapping execution.",
+		footnote:         "— indicates no available sample. Visible proxy reflects thinking text markers, text-estimated token means, and thinking durations separately from API-counted reasoning tokens; multi-tool steps do not imply overlapping execution.",
 		trendLine:        "Vs yesterday: steps {steps} · TTFT {ttft} · est. TPS {tps}",
 		trendNoBaseline:  "Vs yesterday: no earlier baseline recorded yet.",
 		cardEmpty:        "Select computers in extension settings to compare local model speed, reasoning, and tool behavior.",
@@ -77,13 +79,14 @@ var uiLocaleStrings = map[string]uiStrings{
 		stepsUnit:        "步",
 		reasonLabel:      "思考触发",
 		visibleLabel:     "可见思考",
+		visibleEstLabel:  "可见估算",
 		activeMeanLabel:  "触发均值",
 		estTPSLabel:      "估算 TPS",
 		ttftLabel:        "轮次 TTFT",
 		multiToolLabel:   "多工具步",
 		perToolStepLabel: "每工具步",
 		callsLabel:       "调用",
-		footnote:         "— 表示暂无可用样本。可见思考仅依据日志文本标记；多工具步不代表执行时间真正重叠。",
+		footnote:         "— 表示暂无可用样本。可见思考及其估算 token 与思考耗时仅来自日志可见思考文本与耗时字段，与 API 思考计数严格分层不混算；多工具步不代表执行时间真正重叠。",
 		trendLine:        "对比昨日：步数 {steps} · TTFT {ttft} · 估算 TPS {tps}",
 		trendNoBaseline:  "对比昨日：暂无更早基线数据。",
 		cardEmpty:        "请在扩展设置中选择电脑，以对比本机模型的响应速度、思考和工具行为。",
@@ -103,13 +106,14 @@ var uiLocaleStrings = map[string]uiStrings{
 		stepsUnit:        "ステップ",
 		reasonLabel:      "推論率",
 		visibleLabel:     "可視推論",
+		visibleEstLabel:  "可視推定",
 		activeMeanLabel:  "発動平均",
 		estTPSLabel:      "推定TPS",
 		ttftLabel:        "ターンTTFT",
 		multiToolLabel:   "複数ツール",
 		perToolStepLabel: "ツール/ステップ",
 		callsLabel:       "呼び出し",
-		footnote:         "—はサンプルなしを示します。可視推論はテキスト記号のみに基づき、複数ツールステップは並列実行の重複を意味しません。",
+		footnote:         "—はサンプルなしを示します。可視推論とその推定トークン数・思考時間はAPI計測値と分けて集計し、複数ツールステップは並列実行の重複を意味しません。",
 		trendLine:        "昨日比：ステップ{steps}・TTFT{ttft}・推定TPS{tps}",
 		trendNoBaseline:  "昨日比：比較できる過去データがまだありません。",
 		cardEmpty:        "拡張機能の設定でコンピューターを選択すると、ローカルモデルの速度・推論・ツール挙動を比較できます。",
@@ -272,15 +276,28 @@ func (a *app) renderSummary(ctx context.Context, r *ext.UIRequest) (*wire.View, 
 		c := by[k]
 		triggerLabel := str.reasonLabel
 		triggerValue := ratioText(100*float64(c.Active), float64(c.ReasonN), "%")
+		meanLabel := str.activeMeanLabel
+		meanValue := ratioText(float64(c.Reason), float64(c.Active), tokUnit)
 		if c.ReasonN == 0 && c.VisibleN > 0 {
 			triggerLabel = str.visibleLabel
 			triggerValue = ratioText(100*float64(c.Visible), float64(c.VisibleN), "%")
+		}
+		if c.ReasonN == 0 && (c.ReasonEstN > 0 || c.ThinkMsN > 0) {
+			meanLabel = str.visibleEstLabel
+			var parts []string
+			if c.ReasonEstN > 0 {
+				parts = append(parts, "~"+strconv.FormatInt(int64(math.Round(float64(c.ReasonEst)/float64(c.ReasonEstN))), 10)+tokUnit)
+			}
+			if c.ThinkMsN > 0 {
+				parts = append(parts, fmt.Sprintf("%.1f%s", float64(c.ThinkMs)/float64(c.ThinkMsN)/1000, secUnit))
+			}
+			meanValue = strings.Join(parts, "/")
 		}
 		add(fmt.Sprintf(
 			"%s · %d%s%s\n%s · %s · %s\n%s · %s · %s · %s",
 			k, c.Steps, sep, str.stepsUnit,
 			field(triggerLabel, triggerValue),
-			field(str.activeMeanLabel, ratioText(float64(c.Reason), float64(c.Active), tokUnit)),
+			field(meanLabel, meanValue),
 			field(str.estTPSLabel, ratioText(float64(c.EstimateTokens)*1000, float64(c.EstimateMs), "")),
 			field(str.ttftLabel, ratioText(float64(c.TTFTMs)/1000, float64(c.TTFTN), secUnit)),
 			field(str.multiToolLabel, ratioText(100*float64(c.Multi), float64(c.ToolSteps), "%")),

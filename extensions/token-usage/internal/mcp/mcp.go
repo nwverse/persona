@@ -37,7 +37,7 @@ type Tool struct {
 	Schema      map[string]any
 }
 
-// Summaries and rankings share dimensions. Changes compare groups across periods.
+// Dimensions shared by summaries and rankings. Only single-day summaries add hours.
 func usageDimensions() []string {
 	return []string{"model", "machine", "launcher", "day"}
 }
@@ -67,7 +67,7 @@ func Tools() []Tool {
 	return []Tool{
 		{Name: "usage_summary", Read: true, About: "Summarize recorded token usage, trends and rankings. Use group_by=model for totals and model leaders in one snapshot. Only rolling ranges and today include a previous period.",
 			Schema: usageReportSchema(map[string]any{
-				"group_by":         enumProp("Return just this breakdown", usageDimensions()),
+				"group_by":         enumProp("Return just this breakdown. For today, yesterday or date, hour returns recorded hours with UTC offsets. A compacted row is a saved hourly total. Its exact local timing may be unavailable after a time zone change.", append(usageDimensions(), "hour")),
 				"include_coverage": map[string]any{"type": "boolean", "description": "Include recorded day counts and dates without matching records for each reported period in the reporting time zone (default false)."},
 			}, "range")},
 		{Name: "usage_top", Read: true, About: "Rank models, machines, launchers or days by recorded counts in the selected period. Day rankings include only dates with matching records in the reporting time zone. Use usage_summary for the full trend and usage_changes for differences between periods.",

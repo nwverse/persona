@@ -113,9 +113,6 @@ func (h *contractViewsHost) PageCallerBlock(_ context.Context, _, _ string, list
 	}
 	return PageCallerAllowed
 }
-func (h *contractViewsHost) MainChat(context.Context) (string, string) { return "server", "main-1" }
-func (h *contractViewsHost) SameMachine(a, b string) bool              { return a == b }
-func (h *contractViewsHost) CanonicalMachine(machine string) string    { return machine }
 func (h *contractViewsHost) AgentCallerSpace(context.Context, string, string) string {
 	return ""
 }
@@ -123,6 +120,7 @@ func (h *contractViewsHost) newComponent() *Component {
 	return New(h,
 		WithAssistantID(func() string { return assistantwire.AssistantID }),
 		WithPageRoutines(func() PageRoutines { return h.routines }),
+		WithMainChat(func(context.Context) (string, string) { return "server", "main-1" }),
 	)
 }
 

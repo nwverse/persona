@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	todoevents "github.com/nwverse/persona/server/internal/assistant/todo/events"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -553,19 +554,19 @@ type workerOutcomes struct {
 	after func(d time.Duration, f func()) // tests replace the timer
 }
 
-// holdWorkerOutcome keeps l, whose to-do's verdict could not be told, to be judged again after todoRetryDelay: written
-// once its verdict is told shown, dropped once hidden. Past todoEventLimit the oldest held is dropped.
+// holdWorkerOutcome keeps l, whose to-do's verdict could not be told, to be judged again after todoevents.RetryDelay: written
+// once its verdict is told shown, dropped once hidden. Past todoevents.Limit the oldest held is dropped.
 func (s *Service) holdWorkerOutcome(l heldWorkerOutcome) {
 	h := &s.workerOutcomes
 	h.mu.Lock()
-	if len(h.held) >= todoEventLimit {
+	if len(h.held) >= todoevents.Limit {
 		h.held = h.held[1:]
-		s.logf("task %s: %d worker outcomes wait for their to-do's verdict: the oldest is dropped", l.t.ID, todoEventLimit)
+		s.logf("task %s: %d worker outcomes wait for their to-do's verdict: the oldest is dropped", l.t.ID, todoevents.Limit)
 	}
 	h.held = append(h.held, l)
 	arm := !h.armed
 	h.armed = true
-	delay := todoRetryDelay(h.tries)
+	delay := todoevents.RetryDelay(h.tries)
 	after := h.after
 	h.mu.Unlock()
 	if !arm {
@@ -611,7 +612,7 @@ func (s *Service) retryWorkerOutcomes() {
 	h.held = append(again, h.held...)
 	arm := len(h.held) > 0 && !h.armed
 	h.armed = h.armed || arm
-	delay := todoRetryDelay(h.tries)
+	delay := todoevents.RetryDelay(h.tries)
 	after := h.after
 	h.mu.Unlock()
 	if arm {

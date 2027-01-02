@@ -1,7 +1,7 @@
 //! Deterministic tier decisions on caller-supplied times (seconds). A helper report
 //! has no reply; every other step has one, including an explicit null for no change.
 
-use super::ladder::{Bias, Codec, Display, STEPS, Tier};
+use super::ladder::{Bias, Codec, Display, Ladder, STEPS, Tier};
 use super::signals::TierSignals;
 use super::{number, optional_number};
 use crate::projection_input::{Record, word};
@@ -166,14 +166,10 @@ struct Budget {
 }
 
 impl Budget {
-    fn tiers(self, display: Display, bias: Bias) -> Vec<Tier> {
+    fn tiers(self, display: Display, bias: Bias) -> Ladder {
         let mut tiers = display.make(bias, self.cap_kbps, self.max_fps, Codec::Hevc);
         if let Some(limit) = self.max_scale {
-            let last = tiers[tiers.len() - 1];
-            tiers.retain(|t| t.pixels_per_point <= limit + 1e-9);
-            if tiers.is_empty() {
-                tiers.push(last);
-            }
+            tiers.retain_or_last(|t| t.pixels_per_point <= limit + 1e-9);
         }
         tiers
     }
@@ -232,7 +228,7 @@ struct TierPolicy {
     display: Display,
     bias: Bias,
     budget: Budget,
-    tiers: Vec<Tier>,
+    tiers: Ladder,
     last: Change,
     short_until: f64,
     last_down: Option<(f64, f64)>,
@@ -451,12 +447,13 @@ struct Decisions {
     changes: Vec<Option<Change>>,
 }
 
-fn replay(q: Timeline) -> Decisions {
+fn replay(q: Timeline) -> (Decisions, usize) {
     let mut policy = TierPolicy::new(&q.init);
     let start = policy.last;
-    let mut changes = Vec::new();
+    let mut changes = Vec::with_capacity(q.steps.len());
+    let mut estimate = 224;
     for step in q.steps {
-        changes.push(match step {
+        let change = match step {
             PolicyStep::Helper(h) => {
                 policy.helper = Some(*h);
                 policy.helper_at = None;
@@ -469,9 +466,11 @@ fn replay(q: Timeline) -> Decisions {
                 policy.rebuild(TierReason::Choice, b.now)
             }),
             PolicyStep::SetBudget(b) => policy.set_budget(&b),
-        });
+        };
+        estimate += if change.is_some() { 192 } else { 5 };
+        changes.push(change);
     }
-    Decisions { start, changes }
+    (Decisions { start, changes }, estimate)
 }
 
 /// Replay `{init, steps}` and return `{start, changes}` without any internal policy state.

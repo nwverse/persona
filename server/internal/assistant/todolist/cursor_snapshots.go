@@ -2,6 +2,7 @@ package todolist
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"slices"
@@ -117,8 +118,7 @@ func (s *cursorSnapshotStore[T]) pin(query string, lang i18n.Lang, dedup string,
 	if len(s.entries) >= s.maxEntries || s.totalBytes+sizeBytes >= s.maxBytes {
 		return ""
 	}
-	s.seq++
-	token := fmt.Sprintf("%s%08x", s.prefix, s.seq)
+	token := s.tokenFor(query, lang, dedup)
 	s.entries = append(s.entries, cursorSnapshotEntry[T]{
 		token:     token,
 		query:     query,
@@ -130,6 +130,19 @@ func (s *cursorSnapshotStore[T]) pin(query string, lang i18n.Lang, dedup string,
 	})
 	s.totalBytes += sizeBytes
 	return token
+}
+
+// tokenFor names a pinned snapshot. A snapshot with a dedup key gets the same token whenever the same query and
+// language pin the same content again, after its entry expired or was evicted too: the page that carries the token in
+// next_cursor keeps its bytes and its ETag, so an unchanged list still answers 304. The process salt keeps tokens
+// unguessable across restarts. Without a dedup key every pin is a new snapshot with a token of its own.
+func (s *cursorSnapshotStore[T]) tokenFor(query string, lang i18n.Lang, dedup string) string {
+	if dedup == "" {
+		s.seq++
+		return fmt.Sprintf("%s%08x", s.prefix, s.seq)
+	}
+	sum := sha256.Sum256([]byte(s.prefix + "\x00" + query + "\x00" + string(lang) + "\x00" + dedup))
+	return s.prefix + "d" + hex.EncodeToString(sum[:12])
 }
 
 func (s *cursorSnapshotStore[T]) stats(now time.Time) (count, totalBytes int) {

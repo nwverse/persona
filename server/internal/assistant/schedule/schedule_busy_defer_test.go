@@ -71,12 +71,11 @@ func (h *busyModelsHost) PhysicalDeviceLayer() models.DeviceLayer { return nil }
 func (h *busyModelsHost) Lang(context.Context) i18n.Lang {
 	return i18n.En
 }
-func (h *busyModelsHost) Settings(context.Context) models.SettingsView { return models.SettingsView{} }
+func (h *busyModelsHost) Settings(context.Context) models.SettingsView {
+	return models.NewSettingsView("mac", "", "mac", "claude", "", nil, false)
+}
 func (h *busyModelsHost) TaskViews(context.Context) []assistantwire.TaskView {
 	return []assistantwire.TaskView{{ID: h.taskID, Label: "Busy task", Repeat: "once", Enabled: true, MachineID: "mac"}}
-}
-func (h *busyModelsHost) TaskModelOn(context.Context, string, assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
-	return assistantwire.ModelBinding{Provider: "launcher.claude"}, nil
 }
 
 func newBusyScheduleHarness(t *testing.T, taskID string, sessions ...proto.Session) (*Component, *busyScheduleHost, *platformtest.FakeBase) {
@@ -89,7 +88,15 @@ func newBusyScheduleHarness(t *testing.T, taskID string, sessions ...proto.Sessi
 	mh := &busyModelsHost{store: base.MemStore(), taskID: taskID}
 	mc := models.New(mh)
 	h := &busyScheduleHost{t: t, base: base, models: mc}
-	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts(), WithConversationWaits(h))
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine,
+		fakeWaits{}.wired(), WithTestPorts(), WithConversationWaits(h),
+		WithModels(h.Models),
+		WithTaskKnowledge(h.TaskKnowledge),
+		WithWorkoutCollaborators(nil, h.PrepareWorkoutRun),
+		WithRuntimeCallbacks(h.Muted, h.PublishSessions, h.SnapshotOld, h.LoadWork, h.WorkEntry, h.TransientTriageOn, h.RetargetFormerMainTask),
+		WithSpacePrivacy(nil, nil, h.ExitRedact, nil, nil),
+		WithSettingsQueries(h.SettingsMachineID, h.KnownMain, h.DefaultPermissionMode, nil, h.ScheduleFailureTarget),
+	)
 	c.lastTurnFn = h.LastTurnItems
 	c.sched.Loaded = true
 	// Fast backoff ladder for the in-process retry tests; production uses scheduledrun.BusyRetryDelay.
@@ -567,7 +574,15 @@ func TestOneOffSourceFollowupTOCTOUBusyDefersDurablyAcrossRestart(t *testing.T) 
 		}
 		mh := &busyModelsHost{store: mem, taskID: task.ID}
 		h2 := &busyScheduleHost{t: t, base: baseStore, models: models.New(mh)}
-		c2 := NewWithFeatures(h2, nil, nil, h2.PushRoutine, fakeWaits{}.wired(), WithTestPorts())
+		c2 := NewWithFeatures(h2, nil, nil, h2.PushRoutine,
+			fakeWaits{}.wired(), WithTestPorts(),
+			WithModels(h2.Models),
+			WithTaskKnowledge(h2.TaskKnowledge),
+			WithWorkoutCollaborators(nil, h2.PrepareWorkoutRun),
+			WithRuntimeCallbacks(h2.Muted, h2.PublishSessions, h2.SnapshotOld, h2.LoadWork, h2.WorkEntry, h2.TransientTriageOn, h2.RetargetFormerMainTask),
+			WithSpacePrivacy(nil, nil, h2.ExitRedact, nil, nil),
+			WithSettingsQueries(h2.SettingsMachineID, h2.KnownMain, h2.DefaultPermissionMode, nil, h2.ScheduleFailureTarget),
+		)
 		c2.busyRetryDelay = func(int) time.Duration { return 15 * time.Millisecond }
 		c2.busyBudget = func(string, int) time.Duration { return 30 * time.Minute }
 		if !c2.RestoreDelayedWaits(t.Context()) {
@@ -650,6 +665,56 @@ func TestOneOffSourceFollowupRuntimeRefusalWaitsForIdleEdge(t *testing.T) {
 	}
 	if runs := busyTaskRuns(c, task.ID); len(runs) != 1 || runs[0].Status != RunOK || runs[0].SessionID != task.SessionID {
 		t.Fatalf("expected one successful run in the source conversation, got %+v", runs)
+	}
+}
+
+// A run that was refused because a Stop left the target's own queue at rest waits until that queue moves. The idle row
+// alone would have it sent, and refused, with every list.
+func TestBusyDeferredRetryWaitsForAStoppedQueue(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	task := Task{
+		ID: "fu-stopped-queue", Title: "Stopped queue", Prompt: "follow up", Repeat: RepeatOnce, Enabled: true,
+		At: now.Add(-time.Minute), MachineID: "mac", SessionID: "chat-1", CreatedBy: "assistant",
+	}
+	sendNow := true
+	idle := proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle, State: proto.StateIdle}
+	stopped := idle
+	stopped.Queued, stopped.Capabilities = []string{"older"}, &proto.SessionCapabilities{QueueSendNow: &sendNow}
+	c, h, b := newBusyScheduleHarness(t, task.ID, stopped)
+	c.busyRetryDelay = func(int) time.Duration { return 10 * time.Minute }
+	c.sched.Tasks = []Task{task}
+	var attempts atomic.Int32
+	h.sendFn = func(busyCallRecord) error {
+		if attempts.Add(1) == 1 {
+			return &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: "stopped", Data: json.RawMessage(`{"delivered":"none","reason":"turn"}`)}
+		}
+		return nil
+	}
+	c.RunDue(t.Context(), now)
+	key := [2]string{task.MachineID, task.SessionID}
+	waitForBusyCondition(t, 5*time.Second, "the refused run to wait", func() bool {
+		c.busyMu.Lock()
+		defer c.busyMu.Unlock()
+		return len(c.busyWaiters[key]) == 1
+	})
+	for range 5 {
+		c.SessionsUpdated("mac", []proto.Session{stopped})
+	}
+	settleBusyNoMoreCalls(t, h, 200*time.Millisecond)
+	if got := h.sendCount(); got != 1 {
+		t.Fatalf("sent %d times while the queue was stopped, want 1", got)
+	}
+
+	// The owner sends the next message: the queue goes on, and then nothing waits.
+	working := idle
+	working.Status, working.State = proto.StatusWorking, proto.StateWorking
+	for _, row := range []proto.Session{working, idle} {
+		b.SetSessions("mac", row)
+		c.SessionsUpdated("mac", []proto.Session{row})
+	}
+	waitForBusyCondition(t, 5*time.Second, "the run once the queue is through", func() bool { return len(busyTaskRuns(c, task.ID)) > 0 })
+	if runs := busyTaskRuns(c, task.ID); h.sendCount() != 2 || len(runs) != 1 || runs[0].Status != RunOK {
+		t.Fatalf("sent %d times, runs %+v", h.sendCount(), runs)
 	}
 }
 

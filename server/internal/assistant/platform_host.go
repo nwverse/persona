@@ -373,20 +373,7 @@ func (s *Service) viewsComp() *views.Component {
 		return c
 	}
 	s.viewsComponent.CompareAndSwap(nil, assembly.NewViews(s, s, s, assembly.ViewsPorts{
-		AgentCallerSpace: s.agentCallerSpace, BroadcastFeedItem: s.broadcastFeedItem, CanonicalMachine: s.canonical,
-		ConfirmOutboundOrErr: s.confirmOutboundOrErr, ConversationAvailable: s.conversationAvailable, ConversationEvent: s.conversationEvent,
-		LogicalTimelinePage: func(ctx context.Context, conv *db.LogicalConversation, before *int, limit int) ([]proto.Item, bool, error) {
-			st, ok := s.store().(logicalhistory.LogicalConversationStore)
-			if !ok {
-				return nil, false, nil
-			}
-			page, err := s.logicalHistory().Page(ctx, st, conv, historyParams{SessionID: conv.SessionID, Before: before, Limit: limit, LazyImages: true})
-			if err != nil {
-				return nil, false, err
-			}
-			return page.Items, page.HasMore != nil && *page.HasMore, nil
-		},
-		MainChat: s.mainChat, OpenTaskPlansForSession: s.openTaskPlansForSession,
+		AgentCallerSpace: s.agentCallerSpace, ConversationAvailable: s.conversationAvailable, ConversationEvent: s.conversationEvent,
 		PageCallerBlock: func(ctx context.Context, machine, session string, listing, full bool) views.PageCallerGuard {
 			if _, guest, err := s.guestOf(ctx, machine, session); err != nil || guest {
 				return views.PageCallerGuest
@@ -414,7 +401,6 @@ func (s *Service) viewsComp() *views.Component {
 			sp, known := s.conversationSpace(ctx, ownerRef)
 			return sp != "" && sp != callerSpace && (!known || s.trackPolicy(ctx, sp).DeniesMainRead())
 		},
-		PendingInteractionsForSession: s.pendingInteractionsForSession,
 		PrepareOwnerSend: func(ctx context.Context, machine, conversation string, params map[string]any, lang i18n.Lang, preempt bool) error {
 			if err := s.sendModel(ctx, machine, conversation, params, lang); err != nil {
 				return err
@@ -432,7 +418,7 @@ func (s *Service) viewsComp() *views.Component {
 			}
 			return title, body
 		},
-		SameMachine: s.sameMachine, SendOnce: s.sendOnce, ShowInSidebar: s.showInSidebar,
+		SendOnce: s.sendOnce, ShowInSidebar: s.showInSidebar,
 		ViewSettings: func(ctx context.Context) views.SettingsView {
 			v, ok := ctx.Value(&s.prefs.profile).(*Settings)
 			if !ok {
@@ -456,7 +442,12 @@ func (s *Service) viewsComp() *views.Component {
 			}
 			return false
 		},
-	)))
+	),
+		views.WithLogicalHistory(func() views.LogicalHistory { return s.logicalHistory() }),
+		views.WithOutboundGate(func() views.OutboundConfirmer { return s.outboundGate() }),
+		views.WithTimelineSignals(s.pendingInteractionsForSession, s.openTaskPlansForSession),
+		views.WithMainChat(s.mainChat),
+	))
 	return s.viewsComponent.Load()
 }
 
@@ -471,28 +462,20 @@ func (s *Service) models() *models.Component {
 			v, _ := s.settingsLastGood(ctx)
 			return models.InboxTriageModelAllowed(ctx, inboxTriageEnabledOf(v), purpose)
 		},
-		ConversationMachine:     s.conversationMachine,
-		RootMachine:             func(sid, machine string) string { return s.rootMachine(machine, sid) },
-		SameConversationMachine: s.logicalHistory().SameConversationMachine,
-		DeviceLayer:             func() models.DeviceLayer { return s.devs },
+		ConversationMachine: s.conversationMachine,
+		DeviceLayer:         func() models.DeviceLayer { return s.devs },
 		ExternalScope: func(ctx context.Context, machine, sid string, pick models.ModelPick) (allowed, starting bool) {
 			return s.externalScope(ctx, machine, sid), s.externalStartScope(ctx, machine, sid, pick)
 		},
-		LogicalAdapterPick:      s.logicalHistory().LogicalAdapterPick,
-		LogicalExecutionMachine: s.logicalExecutionMachine,
-		LogicalIndex: func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
-			return s.logicalHistory().LogicalIndex()
+		LogicalAdapterPick: s.logicalHistory().LogicalAdapterPick,
+		LogicalIndex: func(useLastGood bool) ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {
+			return s.logicalHistory().ReadLogicalIndex(useLastGood)
 		},
-		LogicalLiveTarget:       func(machine string) (string, string, bool) { return s.logicalHistory().LogicalLiveTarget(machine) },
-		LogicalPickConversation: s.logicalHistory().LogicalPickConversation,
-		LogicalUpdatePick:       s.logicalHistory().LogicalUpdatePick,
-		MachinePending:          s.machinePending,
-		NameDesktopStart:        func(machine string, started StartedSession) { s.agentNaming().NameDesktopStart(machine, started) },
-		NewLinkedTodo:           s.newLinkedTodo,
-		NodeSessionsWhere:       s.nodeSessionsWhere,
-		PhysicalDeviceLayer:     func() models.DeviceLayer { return s.logicalHistory().PhysicalDevices() },
-		ProfileChanged:          s.ProfileChanged,
-		ModelPickChanged:        func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
+		LogicalUpdatePick:   s.logicalHistory().LogicalUpdatePick,
+		MachinePending:      s.machinePending,
+		PhysicalDeviceLayer: func() models.DeviceLayer { return s.logicalHistory().PhysicalDevices() },
+		ProfileChanged:      s.ProfileChanged,
+		ModelPickChanged:    func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
 		ReportedModelsChanged: func(context.Context, string) {
 			for _, m := range s.listFleetMachines(true) {
 				s.publishSessions(m.ID)
@@ -502,14 +485,8 @@ func (s *Service) models() *models.Component {
 		SpaceDispatchDefaults: func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput {
 			return trackdispatch.LaunchDefaults(s.spaceConversationDispatch(ctx, space))
 		},
-		StartEventWrite:   s.startEventWrite,
-		StartResolvedFrom: s.startResolvedFrom,
-		TaskModelOn: func(ctx context.Context, machine string, inherited ModelBinding) (ModelBinding, error) {
-			return s.schedule().TaskModelOn(ctx, machine, inherited)
-		},
-		TaskTierCandidates: func(ctx context.Context, tier, machine string, candidates []assistantwire.TierCandidate, requireCatalog bool) ([]assistantwire.TierCandidate, error) {
-			return s.schedule().TaskTierCandidates(ctx, tier, machine, candidates, requireCatalog)
-		},
+		StartEventWrite:       s.startEventWrite,
+		StartResolvedFrom:     s.startResolvedFrom,
 		TaskViews:             func(ctx context.Context) []TaskView { return s.schedule().TaskViews(ctx) },
 		IsVisitorConversation: s.isConfirmedVisitor,
 		SwitchAllConversation: func(ctx context.Context, machine, sid string) (string, assistantwire.ModelConversationRole, string) {
@@ -590,6 +567,20 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		logicalhistory.WithSpaceDirectionServices(w),
 		logicalhistory.WithScheduleServices(w),
 		logicalhistory.WithSwitchPlatformServices(w),
+		logicalhistory.WithCollaborators(s.durableHistory, func() ports.Hub { return s.hub }),
+		logicalhistory.WithBranchFeed(s.tasks.memory.History, s.rawFeedAll, func(ctx context.Context, items []assistantwire.FeedItem) {
+			for i, item := range items {
+				items[i] = s.presentFeedItem(ctx, item, nil)
+			}
+			s.settleCards(ctx, items)
+			s.fileCards(ctx, items)
+		}),
+		logicalhistory.WithSupersedeQuotes(s.supersedeQuotes),
+		logicalhistory.WithHiddenFromExtension(s.feedHiddenFromExtension),
+		logicalhistory.WithConversationRoles(func(ctx context.Context, machine, sid string) bool {
+			cfg := s.settings(ctx)
+			return sid == cfg.Main && (machine == "" || machine == cfg.mainRouteMachine())
+		}, s.supervises),
 		logicalhistory.WithPendingInteractions(s.pendingInteractionsForSession),
 		logicalhistory.WithOpenPlanIDs(s.openPlanIDsForSession),
 		logicalhistory.WithReplyMarks(s.mainBackgroundFolded, func(ctx context.Context) bool {

@@ -69,12 +69,6 @@ func testReviewActivityRetry(t *testing.T, worker bool) {
 						}
 						waitFor(t, "the task's Agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 						todo = onlyTodo(s)
-						if verdict == todobook.ReviewAccepted {
-							if _, err := s.recordInvestigationFindings(ctx, todo, SessionRef{MachineID: todo.Agents[0].MachineID, SessionID: todo.Agents[0].SessionID}, []todobook.InvestigationFinding{}, time.Now()); err != nil {
-								t.Fatal(err)
-							}
-							todo = onlyTodo(s)
-						}
 					}
 					agent := todo.Agents[0]
 					if !worker {

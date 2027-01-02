@@ -20,7 +20,7 @@ func (s *Service) taskHandoff(ctx context.Context, machine string, fit models.St
 	if v := s.settings(ctx); !v.Prompt.WorkerSlim() {
 		return prompts.RenderTaskHandoff(entry)
 	}
-	handoff := prompts.RenderSlimTaskHandoff(slimTaskHandoffInput(ctx, s, entry, task, s.tbriefs.EffectiveOfTodo(s, task.TodoID, task.Brief).WorkModeNow, "", true, false, false))
+	handoff := prompts.RenderSlimTaskHandoff(slimTaskHandoffInput(ctx, s, entry, task, s.tbriefs.EffectiveOfTodo(s, task.TodoID, task.Brief).WorkModeNow, "", true, false))
 	return handoff + "\n\n" + taskapp.SlimWorkerTaskFiles(entry.Language, []string{task.Prompt, task.Goal, task.Context}, task.DoneWhen)
 }
 
@@ -89,7 +89,7 @@ func workerPromptCriteria(t *PlanTask) []string {
 	return taskapp.WorkerPromptCriteria(t.Prompt, t.Context, t.DoneWhen)
 }
 
-func slimTaskHandoffInput(ctx context.Context, s *Service, entry prompts.TaskHandoff, t *PlanTask, workMode assistantwire.WorkMode, continues string, hasTodo, investigation, hasPipeline bool) prompts.SlimTaskHandoff {
+func slimTaskHandoffInput(ctx context.Context, s *Service, entry prompts.TaskHandoff, t *PlanTask, workMode assistantwire.WorkMode, continues string, hasTodo, hasPipeline bool) prompts.SlimTaskHandoff {
 	prepared, bound := 0, 0
 	if t.usesPreparedWorkspace() {
 		prepared = len(t.WorkspaceResolved.Repositories)
@@ -99,5 +99,5 @@ func slimTaskHandoffInput(ctx context.Context, s *Service, entry prompts.TaskHan
 			bound = len(set.Repositories)
 		}
 	}
-	return taskapp.BuildSlimTaskHandoff(entry, workMode, continues, hasTodo, t.Parent != "", investigation, t.planFirst, t.Readonly, t.spawnedSubagent || ctx.Value(taskSpawnLaunchKey{}) != nil, hasPipeline || t.RolePipeline != nil && t.RolePipeline.Enabled, prepared, bound, t.BoundaryConstraints, []string{t.Prompt, t.Goal, t.Context}, t.DoneWhen)
+	return taskapp.BuildSlimTaskHandoff(entry, workMode, continues, hasTodo, t.Parent != "", t.planFirst, t.Readonly, t.spawnedSubagent || ctx.Value(taskSpawnLaunchKey{}) != nil, hasPipeline || t.RolePipeline != nil && t.RolePipeline.Enabled, prepared, bound, t.BoundaryConstraints, []string{t.Prompt, t.Goal, t.Context}, t.DoneWhen)
 }

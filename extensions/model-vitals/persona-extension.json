@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "model-vitals",
   "name": "Model Vitals",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "icon": "assets/icon.png",
   "description": "Compare local model speed (TTFT and estimated step TPS), reasoning behavior (reasoning tokens vs visible thinking proxy), and tool usage across Codex, Claude Code, and Antigravity runtimes on your selected computers. Adds read-only assistant tools and a skill for summaries, model rankings, computer collection health, and previous-period trends. Read-only derived numeric telemetry; no prompts or transcripts leave your computer.",
   "publisher": "nwverse",
@@ -80,8 +80,8 @@
           "files": [
             {
               "path": "app.js",
-              "sha256": "8b5ae233fdc5a8377b18a49ba33c4574c472590a6069344e83aa42ed632db753",
-              "bytes": 97388
+              "sha256": "2c371b9a42a05c8a3f7d5edc18935af376f69c84def64403a2672f7cc0939ed0",
+              "bytes": 115467
             },
             {
               "path": "index.html",
@@ -90,8 +90,8 @@
             },
             {
               "path": "styles.css",
-              "sha256": "1466ecba86a4601733b25f48efe650be832050abed727fa1d71f31ba603bd3cc",
-              "bytes": 26910
+              "sha256": "810e9b23f12d400a06739fbddfa090b825c6ec548c382a02d066fb484c2cdd83",
+              "bytes": 27608
             }
           ]
         }

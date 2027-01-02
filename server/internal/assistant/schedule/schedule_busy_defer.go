@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -101,13 +102,14 @@ func (c *Component) busyBudgetFor(repeat string, everyMinutes int) time.Duration
 // SessionsUpdated observes session-list idle edges when a machine's list arrives. It wakes RunDue for source tasks
 // held on a working conversation. It wakes a busy-deferred retry early once its target stops working, after a
 // target-busy refusal or a working list has shown the target was busy. Other retries wait for the backoff timer.
+// An idle target whose own queue a Stop left at rest refuses the retry as well: it counts as busy until the queue moves.
 func (c *Component) SessionsUpdated(machine string, list []proto.Session) {
 	c.busyMu.Lock()
 	if len(c.busyWaiters) == 0 && len(c.busyHeld) == 0 {
 		c.busyMu.Unlock()
 		return
 	}
-	var working map[string]bool
+	var working, parked map[string]bool
 	for i := range list {
 		s := &list[i]
 		if sessionWorking(*s) && s.SessionID != "" {
@@ -116,13 +118,19 @@ func (c *Component) SessionsUpdated(machine string, list []proto.Session) {
 			}
 			working[s.SessionID] = true
 		}
+		if supervisequeue.IdleParkedRuntimeQueue(*s) {
+			if parked == nil {
+				parked = map[string]bool{}
+			}
+			parked[s.SessionID] = true
+		}
 	}
 	woke := false
 	for key, waiters := range c.busyWaiters {
 		if key[0] != machine {
 			continue
 		}
-		isWorking := working[key[1]]
+		isWorking := working[key[1]] || parked[key[1]]
 		for w := range waiters {
 			if isWorking {
 				w.armed = true

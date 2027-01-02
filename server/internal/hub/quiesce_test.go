@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
+	"github.com/nwverse/persona/server/internal/hub/push/lockteststore"
 	"github.com/nwverse/persona/server/internal/webpush"
 )
 
@@ -501,6 +502,8 @@ func (s *bgWriteStore) PutSetting(ctx context.Context, key string, v any) error 
 	return s.meshStore.PutSetting(ctx, key, v)
 }
 
+func (s *bgWriteStore) RecoverLockTests(context.Context, time.Time) error { return nil }
+
 func (s *bgWriteStore) NextLockTestDue(context.Context) (*time.Time, error) {
 	if s.lockTestAttempts.Load() > 0 {
 		return nil, nil
@@ -508,11 +511,11 @@ func (s *bgWriteStore) NextLockTestDue(context.Context) (*time.Time, error) {
 	return s.lockTestDue, nil
 }
 
-func (s *bgWriteStore) DueLockTests(context.Context, time.Time) ([]db.LockTest, error) {
+func (s *bgWriteStore) DueLockTests(context.Context, time.Time) ([]lockteststore.LockTest, error) {
 	if s.lockTestAttempts.Load() > 0 {
 		return nil, nil
 	}
-	return []db.LockTest{{TestID: "lt_1", DeviceID: "dev1", DueAt: *s.lockTestDue}}, nil
+	return []lockteststore.LockTest{{TestID: "lt_1", DeviceID: "dev1", DueAt: *s.lockTestDue}}, nil
 }
 
 func (s *bgWriteStore) AttemptLockTest(context.Context, string, int64, time.Time) (bool, error) {

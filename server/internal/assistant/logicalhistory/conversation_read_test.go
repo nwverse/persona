@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/deeplink"
@@ -55,6 +56,8 @@ func message(seq int, role, text string) logwire.Item {
 }
 
 type aliasServices struct{ DeviceServices }
+
+func (aliasServices) DeviceLayer() ports.Devices { return nil }
 
 func (aliasServices) PhysicalSameMachine(a, b string) bool {
 	return a == b || a == "former-origin" && b == "origin"

@@ -1,13 +1,5 @@
 # The methods of hub.Store. Kept by TestHubStoreStaysSmall (hub/architecture_guard_test.go): business tables are the
 # manager's, see docs/server/architecture.md「The hub is only a communication center」. Edit by hand, one method a line.
-CreateLockTest
-LockTest
-DueLockTests
-NextLockTestDue
-AttemptLockTest
-ReceiveLockTest
-RecoverLockTests
-PruneLockTests
 InsertDeviceSession
 UpdateDeviceSessionHeartbeat
 FinishDeviceSession
@@ -50,13 +42,3 @@ RedeemPairToken
 # Switching an ssh computer to Persona Link: its pairing code and credential only.
 MachineLinkInUse
 RevokeLinkPair
-
-# Durable delivery receipts for confirmed phone writes; phone data stays on the phone.
-EnqueuePhoneWrite
-PhoneWrites
-QueuedPhoneWrites
-ClaimPhoneWrite
-FinishPhoneWrite
-CancelPhoneWrite
-RecoverPhoneWrites
-FindQueuedPhoneWrite

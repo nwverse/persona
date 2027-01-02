@@ -100,22 +100,7 @@ func TestReadonlyClaudeReportChannelAndFollowUpStartFailureProjection(t *testing
 		}}
 		fx.hub.mu.Unlock()
 
-		// Before report_to_supervisor(kind=done, findings=[]), acceptance fails with findings_required.
-		refused := fx.tool("conv1", "task_review", map[string]any{
-			"todo_id": "todo_ro_claude",
-			"verdict": "accepted",
-			"outcome": "done",
-			"note":    "Verified review report",
-		})
-		if !refused.IsError || len(refused.Content) == 0 || !strings.Contains(refused.Content[0].Text, "findings_required") {
-			t.Fatalf("expected findings_required before report, got: %+v", refused)
-		}
-
-		// Once the read-only Claude worker calls report_to_supervisor(kind=done, findings=[]), acceptance closes the task.
-		rep := callAgentTool(t, fx.s, "box", "claude-ro-1", "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"Read-only review complete.","findings":[]}`))
-		if rep.IsError {
-			t.Fatalf("report_to_supervisor failed: %+v", rep)
-		}
+		// The investigation findings gate is gone: acceptance closes the task without any report list.
 		accepted := fx.tool("conv1", "task_review", map[string]any{
 			"todo_id": "todo_ro_claude",
 			"verdict": "accepted",
@@ -123,11 +108,67 @@ func TestReadonlyClaudeReportChannelAndFollowUpStartFailureProjection(t *testing
 			"note":    "Verified review report",
 		})
 		if accepted.IsError {
-			t.Fatalf("task_review after report_to_supervisor failed: %+v", accepted)
+			t.Fatalf("task_review without a findings report failed: %+v", accepted)
 		}
 		row, err := store.GetTodo(ctx, "todo_ro_claude")
 		if err != nil || row.DoneAt == nil {
 			t.Fatalf("expected accepted read-only task to close, got row=%+v err=%v", row, err)
+		}
+	})
+
+	t.Run("legacy_findings_report_is_ignored_and_acceptance_succeeds", func(t *testing.T) {
+		fx, store := newLegacyFindingsFixture(t)
+		ctx, now := t.Context(), time.Now().UTC().Truncate(time.Second)
+
+		if err := store.CreateTodo(ctx, db.TodoRow{
+			ID: "todo_ro_legacy", Title: "Read-only legacy report", Origin: "conv1",
+			ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PutTodoSupervision(ctx, db.TodoSupervisionRow{
+			TodoID: "todo_ro_legacy", Supervisor: "conv1", Reviews: json.RawMessage(`[]`), UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.LinkTodoAgentWithSource(ctx, "todo_ro_legacy", "box", "claude-ro-2", "Claude review", "/repo", "claude", "", "plan", "plan-2", now); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.PutSetting(ctx, db.TodoStagesKey, map[string]any{"todo_ro_legacy": map[string]bool{"readonly": true}}); err != nil {
+			t.Fatal(err)
+		}
+		fx.hub.mu.Lock()
+		fx.hub.sessions["box"] = append(fx.hub.sessions["box"], proto.Session{
+			SessionID:      "claude-ro-2",
+			MachineID:      "box",
+			Title:          "Claude review",
+			State:          proto.StateUnread,
+			Status:         proto.StatusIdle,
+			Agent:          "claude",
+			PermissionMode: proto.ModePlan,
+			StateSince:     now,
+			UpdatedAt:      now,
+			LastText:       "Read-only review complete with zero defects.",
+		})
+		fx.hub.mu.Unlock()
+
+		// Old finding shapes and the retired multi-issue flag are accepted and ignored.
+		rep := callAgentTool(t, fx.s, "box", "claude-ro-2", "report_to_supervisor", json.RawMessage(`{"kind":"done","text":"Two issues described in prose.","findings":[{"id":"one"}],"multi_issue_report":true}`))
+		if rep.IsError {
+			t.Fatalf("legacy report rejected: %+v", rep)
+		}
+		accepted := fx.tool("conv1", "task_review", map[string]any{
+			"todo_id": "todo_ro_legacy",
+			"verdict": "accepted",
+			"outcome": "done",
+			"note":    "Verified review report",
+		})
+		if accepted.IsError {
+			t.Fatalf("acceptance after a legacy findings report failed: %+v", accepted)
+		}
+		row, err := store.GetTodo(ctx, "todo_ro_legacy")
+		if err != nil || row.DoneAt == nil {
+			t.Fatalf("expected accepted legacy task to close, got row=%+v err=%v", row, err)
 		}
 	})
 

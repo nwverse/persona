@@ -13,7 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices/heldstore"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -91,7 +91,7 @@ func unknownThere(d *Devices, machine, folder string, sessions ...string) (unkno
 func TestTheComputerSaysWhoseChatsOldSessionsAre(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		st := newHeldMem()
-		putHeld(t, st, "maybe", "a", db.HeldFailed, db.HeldUnclear, time.Now())
+		putHeld(t, st, "maybe", "a", heldstore.HeldFailed, heldstore.HeldUnclear, time.Now())
 		d, _ := heldDevices(t, st, time.Hour)
 		var mu sync.Mutex
 		var told []string
@@ -187,7 +187,7 @@ func TestTheComputerSaysWhoseChatsOldSessionsAre(t *testing.T) {
 		later(time.Hour)
 		want("the same archive", 6, 3)
 		block(t, m, "")
-		putHeld(t, st, "held-later", "b", db.HeldFailed, db.HeldUnclear, time.Now())
+		putHeld(t, st, "held-later", "b", heldstore.HeldFailed, heldstore.HeldUnclear, time.Now())
 		d.held.mu.Lock()
 		d.held.loaded = false
 		d.held.mu.Unlock()

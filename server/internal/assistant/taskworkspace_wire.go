@@ -8,7 +8,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -17,15 +16,21 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/todo/journey"
 	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The Task Workspace host forwards to-do, plan, ask and repository reads to the root Service without adding state.
+// The Task Workspace host forwards to-do, plan and ask reads to the root Service without adding state.
 
 // taskWorkspaceOf makes the stateless read component for a Service, including a test's literal Service.
 func taskWorkspaceOf(s *Service) *workspace.Component {
-	return workspace.New(taskWorkspaceHost{s, s, s})
+	return workspace.New(
+		taskWorkspaceHost{s, s, s},
+		workspace.WithClock(s.viewBook.Now),
+		workspace.WithUnavailableErr(errTodosUnavailable),
+		workspace.WithQueueReader(s.todoQueueItems),
+		workspace.WithRunSessions(s.todoRunSessions),
+		workspace.WithMergeTrainTasks(s.mergeTrainTasks),
+	)
 }
 func (s *Service) todoCausalTraceRoutes() { taskWorkspaceOf(s).CausalTraceRoutes() }
 func (s *Service) todoJourneyRoutes()     { taskWorkspaceOf(s).JourneyRoutes() }
@@ -46,16 +51,8 @@ func (h taskWorkspaceHost) EnsureTodosLoaded(ctx context.Context) error {
 func (h taskWorkspaceHost) LoadTodoInventory(ctx context.Context) (bool, error) {
 	return h.s.loadTodoInventory(ctx)
 }
-func (h taskWorkspaceHost) TodosUnavailable() error { return errTodosUnavailable }
 func (h taskWorkspaceHost) TodosHidden(ctx context.Context, ids []string, read map[[2]string]proto.Session) map[string]bool {
 	return h.s.todosHidden(ctx, ids, read)
-}
-func (h taskWorkspaceHost) TodoViewNow() time.Time { return h.s.viewBook.Now() }
-func (h taskWorkspaceHost) ListTodoBlockers(ctx context.Context, id string) ([]db.TodoBlockerRow, error) {
-	return h.s.listTodoBlockers(ctx, id)
-}
-func (h taskWorkspaceHost) RunSessions(ctx context.Context, machine string, want map[string]bool) ([]proto.Session, error) {
-	return h.s.todoRunSessions(ctx, machine, want)
 }
 
 // decisionStoryNoticeFor projects a's just-prepared round as the owner's list does (projectTodoAsk), so the card's story and the Web's keep one revision before and after the round's claim is saved.
@@ -98,41 +95,13 @@ func (m mergeTrainTodo) ID() string { return m.t.ID }
 func (m mergeTrainTodo) Entries(excluded map[string]bool) []mergetrain.Entry {
 	return mergeTrainTaskEntries(m.t, excluded)
 }
-func (h taskWorkspaceHost) MergeTrainTasks() []workspace.MergeTrainTask {
-	rows := h.s.book().MergeTrainRows()
+func (s *Service) mergeTrainTasks() []workspace.MergeTrainTask {
+	rows := s.book().MergeTrainRows()
 	todos := make([]workspace.MergeTrainTask, 0, len(rows))
 	for _, row := range rows {
 		todos = append(todos, mergeTrainTodo{t: row})
 	}
 	return todos
-}
-
-func (h taskWorkspaceHost) PRExclusions(ctx context.Context, ids []string) (map[string]map[string]bool, error) {
-	s := h.s
-	out := make(map[string]map[string]bool)
-	if len(ids) == 0 {
-		return out, nil
-	}
-	if batch, ok := s.store().(todoRepositoryBatchStore); ok {
-		bindings, err := batch.ListTodoRepositories(ctx, ids)
-		if err != nil {
-			return nil, err
-		}
-		for id, rows := range bindings {
-			out[id] = repository.ExcludedPRKeys(rows, nil, taskapp.NormalizePRURL)
-		}
-		return out, nil
-	}
-	if _, ok := s.store().(todoRepositoryStore); ok {
-		for _, id := range ids {
-			rows, err := s.todoRepositoryBindings(ctx, id)
-			if err != nil {
-				return nil, err
-			}
-			out[id] = repository.ExcludedPRKeys(rows, nil, taskapp.NormalizePRURL)
-		}
-	}
-	return out, nil
 }
 
 func mergeTrainTaskEntries(todo todobook.Todo, excluded map[string]bool) []mergetrain.Entry {
@@ -207,9 +176,9 @@ func (h taskWorkspaceHost) TaskNow(ctx context.Context, id string, full bool) (w
 	categoryKnown := h.s.decorateTodoCategory(ctx, &todo)
 	return journeyTodo{t: h.s.withBrief(todo), categoryKnown: categoryKnown}, true, nil
 }
-func (h taskWorkspaceHost) QueueOf(ctx context.Context, id string) []journey.QueueItem {
+func (s *Service) todoQueueItems(ctx context.Context, id string) []journey.QueueItem {
 	var out []journey.QueueItem
-	for _, plan := range h.s.queueCandidatePlans(ctx) {
+	for _, plan := range s.queueCandidatePlans(ctx) {
 		if plan == nil {
 			continue
 		}

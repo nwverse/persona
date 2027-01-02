@@ -1,5 +1,28 @@
 # Lessons: Android
 
+## Compare the decision where both inputs still exist (#53433)
+
+A single pick closes Android's Other editor by removing its key. Rust retains that one empty key;
+other empty entries still matter. A server fold request is not a settled round. Look for the original
+opening in the inline presentation, including open and grouped summaries. Check page order and tool
+identity before slicing. For Agents, opt into the published five-phase view: the legacy order cannot
+check rank, and an equal latest time can put two computers in a different order.
+
+## Compare only the section or symbol the reader actually chose (#53314)
+
+All chats is flat and unlimited. Recent spends places differently on active rows, and two updates in
+one millisecond can sort differently. Do not submit an ambiguous snapshot or use the limited section
+as the oracle for both. Chat search reads ordered fields, not the owner index. A page without a title
+can display a local filename. For icons, check the reader and the suffix before comparing the selected
+slot: an attachment and a browser row need not agree. Directories have no native file kind.
+
+## A final delivery frame is not a manager notification (#53184)
+
+Compare the ask reply before applying any early socket settlement. A successful `none` means the supervisor took
+it; a recorded refusal with `none` is a failed delivery. An empty operation ID has no receipt. A `todo_send_state`
+frame contains neither the manager event nor its `handed` bit. Never manufacture either from the status the
+tracker returned. Compare pending registration before any notification and count terminal frames as unsupported.
+
 ## A published bot row is not a node roster (#53045)
 
 Check the words the Agents list actually selected and the order of the filtered rows. The app has no
@@ -1566,6 +1589,14 @@ The card of a bot's chat says `bot.blocked` and names the bot, and the app locke
 when only the folder that chat works in is blocked. Widening a word because it carries a bigger name takes messages off the queue and
 notices off the shade that have nothing to do with it. Hold what the word is about, and ask the one who speaks for the rest.
 
+## A cancelled coroutine runs on through blocking calls (#53157)
+
+`cancel()` ends a coroutine only where it suspends or asks. The startup cleanup made four `commit()` calls in a row, so a start that was
+stopped still wrote all of them, and the 2 s that `ConnectionRuntime.stop()` waits could run out on a slow disk. Ask `ensureActive()` before
+each blocking step, deletes included. Set the mark that says "done" last, and only while still active, so that the next start does an interrupted job again.
+`PersonaAppTeardownTest` was right to fail: what is left when `onTerminate()` returns runs on into Robolectric's reset. Never let that test
+wait for it afterwards.
+
 ## An answer without a row settles nothing (#51926)
 
 The main chat reads the row of a session whose card was passed up, to learn whether it is hidden. No row was taken for "not hidden", so
@@ -1587,3 +1618,10 @@ control that ends something for good must tell the two apart. `performTouchInput
 through the view's `accessibilityNodeProvider`. Do not refuse the click outright, since switch and voice control use it too: ask first
 (`QuestionCancellationTapGuard`). `isSensitiveData` alone does not help: it needs Android 14, and such a service may declare itself an
 accessibility tool.
+
+## Four times a text size is not four characters (#50400)
+
+`(fontSize * 4).toPx()` converts one 60sp size, not four 15sp ones. From Android 14 on, larger sizes grow less with the system's text
+size: at 2x a 15sp character is 28dp wide while 60sp stays near 68dp, so a floor meant for four characters held barely two and a half.
+At 1x both agree, and tests at the default size pass. Convert one character, then multiply: `fontSize.toPx() * 4`. Test such a width at
+1.15x and above, in a window wider than the widest case, since a `width` beyond the window is quietly cut to it.

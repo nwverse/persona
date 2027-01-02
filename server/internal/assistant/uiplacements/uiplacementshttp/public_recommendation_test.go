@@ -164,7 +164,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.conversation-delete=more`},
 		{"core/navigation.mobile-tab-bar", "core/navigation.phone-messages=hidden core/navigation.phone-external-chats=pinned"},
 		{"core/usage.popover", `
-			core/usage.refresh=pinned core/usage.view-toggle=pinned core/usage.scale-toggle=pinned
+			core/usage.refresh=pinned core/usage.hide-accounts=hidden core/usage.view-toggle=pinned core/usage.scale-toggle=pinned
 			core/usage.pinned-bar=pinned core/usage.reset-timeline=pinned core/usage.unconnected=pinned`},
 	} {
 		t.Run(tc.region.String(), func(t *testing.T) {
@@ -221,6 +221,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			// visibility hidden with an android pre_adoption mount, while the binding hosts grow to include android.
 			androidExpanded := map[assistantwire.UIPlacementID][]string{
 				"core/navigation.conversation-row-direction-badge": {"web", "android", "harmony", "ios", "macos"},
+				"core/navigation.conversation-row-origin":          {"web", "android"},
 				"core/conversation.attach-live":                    {"web", "android"},
 				"core/conversation.side-sessions":                  {"web", "android"},
 				"core/conversation.resume-terminal":                {"web", "android"},

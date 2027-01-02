@@ -18,11 +18,13 @@ import { formatTokens } from "../../lib/tokens";
 import { ago } from "../../lib/format";
 import { useStore } from "../../lib/store";
 import { dayTotal, fetchUsageDays, type UsageDay } from "../../lib/usage-history";
+import { useUsageAccountsHidden } from "../../lib/usage-account-mask";
 import { displayUsageAccounts, remainingTone, tightestRemaining, useUsageWindows } from "../../lib/usage-windows";
 import type { Machine } from "../../lib/types";
 import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { lazyDialog } from "../LazyOverlay";
+import { UsageAccountText } from "../UsageAccountText";
 import { clock, loadTone, Quiet, Rule } from "./MorningParts";
 import { KBStatsSummary } from "./KBStatsSummary";
 import { kbCountsPending, kbPendingRetryDelay, type KBStats } from "./kb-stats";
@@ -246,6 +248,7 @@ export function Tokens() {
     };
   }, [owner, manager, scope]);
   const days = state.scope === scope ? state.days : null;
+  const accountsHidden = useUsageAccountsHidden();
   const accounts = displayUsageAccounts(useUsageWindows()).filter((a) => a.windows.length);
   // the same seven buckets feed the headline comparison and the stacked chart (charts/token-week.ts)
   const buckets = useMemo(() => tokenWeekBuckets(days), [days]);
@@ -296,7 +299,9 @@ export function Tokens() {
         const color = tone === "red" ? "text-red" : tone === "orange" ? "text-orange" : "text-ink-2";
         return (
           <div key={a.id} className="mt-2.5 flex items-center gap-2.5 text-tree-row">
-            <span className="w-16 shrink-0 truncate text-ink-2">{a.name}</span>
+            <span className="w-16 shrink-0 truncate text-ink-2">
+              <UsageAccountText text={a.name} hidden={accountsHidden} />
+            </span>
             <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-field">
               <i className={cx("block h-full rounded-full", tone === "red" ? "bg-red" : tone === "orange" ? "bg-orange" : "bg-ink-3")} style={{ width: `${100 - left}%` }} />
             </span>
