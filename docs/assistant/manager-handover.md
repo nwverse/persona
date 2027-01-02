@@ -230,8 +230,9 @@ Preflight → Freeze → Drain → Snapshot → Commit lease → Spawn → Stage
 ### 4.3 Bounded drain
 
 Wait for class-B work already started: `BusHub.answering`, `nodeAnswering`, `conversation_inflight`, `taskStarting`,
-schedule `Sending`/`Inflight`, `relays.inflight`, `sentinelWg`, `notifs.deliveryWG`, the Inbox task-event queue, the
-devices' per-machine event queues, and in-flight extension RPC.
+schedule `Sending`/`Inflight`, `relays.inflight`, the sentinel recovery's deliveries
+(`sentinel.Component.WaitInflight`), `notifs.deliveryWG`, the Inbox task-event queue, the devices' per-machine event
+queues, and in-flight extension RPC.
 
 - **Budget: 5 s** (`defaultShutdownDrainTimeout`).
 - **Requests waiting on a person are not drained.** That covers `interaction.create` and `computer.elicit`
@@ -555,7 +556,7 @@ Freeze. **Snapshot** means the in-memory part goes into the record.
 |---|---|---|---|---|---|
 | schedule | scheduled run dispatch (`ClaimDelayedWait`, `server/internal/assistant/schedule/delayed_waits.go`) | message to a session | `assistant.delayed_waits` claimed before dispatch (fenced); a claim without a run id recovers as `delivery_unknown`, never resent | **Yes** | Drain `Sending`/`Inflight`. Snapshot `held`, `deletedBy`, `Clean`, `rounds`, `WaitTold`, `EndedRounds`. |
 | relays | queued relay (`server/internal/db/assistant_relay_later.go`) | message to a session | fenced; deterministic `once_id` (`server/internal/assistant/relay_once.go`) kept by the node for 10 min | **Yes** (`assistant.relay`) | Drain what is under way (`relay.Ledger.AwaitDelivery`). Snapshot the backoff maps and `ownerTurns` (`ExportMemory`, `server/internal/assistant/conversation/relay/memory.go`). |
-| supervise | digests and signals | message to a session | `assistant.supervision_dedup` reserved before dispatch (fenced); `SupervisePending` in `assistant.relay` | **Yes**, pending signals | Drain `sentinelWg`. Snapshot batch deadlines, `digestUrgency`, `taken`, `endedUncertainHolds` (`server/internal/assistant/supervise_signals.go`). |
+| supervise | digests and signals | message to a session | `assistant.supervision_dedup` reserved before dispatch (fenced); `SupervisePending` in `assistant.relay` | **Yes**, pending signals | Drain the sentinel deliveries (`sentinel.Component.WaitInflight`, `server/internal/assistant/task/sentinel`). Snapshot batch deadlines, `digestUrgency`, `taken`, `endedUncertainHolds` (`server/internal/assistant/supervise_signals.go`). |
 | supervise | Agent-send reply waits (`tasks.agentSendWaits`, `server/internal/assistant/tasks.go`) | supervisor wake | none | **No** | **Snapshot.** |
 | notifications | `notify.request` pushes | push | the hub's `handed_over` per (manager, id); ids are random | Partly (the outbox is durable) | Gate. Drain `notifs.deliveryWG`. Snapshot pending follow-ups. |
 | notifications | owner card reminders (`remindTimer`, `reminded`, `server/internal/assistant/conversation/cardbook`) | reminder push | none | **No** | **Snapshot.** |

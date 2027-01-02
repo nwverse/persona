@@ -84,6 +84,7 @@ inboxtranslate        5    # embeds platform.Base, platform.Routes
 maincompact           5    # embeds nothing
 memoryread            5    # embeds nothing
 task/taskapp          5    # embeds platform.Base
+task/sentinel         5    # embeds platform.Base
 activityread          4    # embeds agentdays.Host
 commandgate           4    # embeds nothing
 entitylinks           3    # embeds platform.Base, platform.Routes
