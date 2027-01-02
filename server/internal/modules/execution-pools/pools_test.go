@@ -1446,7 +1446,6 @@ func TestResolveTaskPlacementConflictRequiresKnownPoolMembers(t *testing.T) {
 	}
 }
 
-
 func TestResolveExecutionPoolDiskPrecheckProperty(t *testing.T) {
 	allMachines := []string{"m1", "m2", "m3", "m4"}
 	rapid.Check(t, func(rt *rapid.T) {

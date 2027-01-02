@@ -163,12 +163,12 @@ func (d *fakeDecl) LaunchersForChannel(ch string) []string {
 }
 
 type fakeHost struct {
-	t        testing.TB
-	settings *fakeSettings
-	decl     *fakeDecl
-	names    map[string]string
-	sessions map[string][]proto.Session
-	headroom map[string]float64 // "machine|launcher|model" -> H
+	t         testing.TB
+	settings  *fakeSettings
+	decl      *fakeDecl
+	names     map[string]string
+	sessions  map[string][]proto.Session
+	headroom  map[string]float64 // "machine|launcher|model" -> H
 	diskCheck func(string) *i18n.Message
 
 	claimsMu   sync.Mutex

@@ -133,7 +133,6 @@ func TestMachineDiskFloorChecker(t *testing.T) {
 	}
 }
 
-
 func TestMachineDiskFloorCheckerProperty(t *testing.T) {
 	int64Ptr := func(v int64) *int64 { return &v }
 	boolPtr := func(v bool) *bool { return &v }
