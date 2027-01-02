@@ -192,6 +192,40 @@ fn invalid_stored_rosters_are_not_edit_refusals() {
 }
 
 #[test]
+fn whitespace_only_labels_keep_the_view_but_suppress_both_markdown_results() {
+    let input = json!({"minutes":{"title":"Review","when":"Now","start":"2026-01-01T00:00:00Z","language":"en",
+        "overview":{"groups":[{"title":"","topics":[{"title":"T","bullets":[{"text":"Plan","at":60}]}]}]}}});
+    let absent = project(minutes_overview::project_json, &input);
+    assert!(absent["markdown"].is_string());
+    for path in ["/headline", "/groups/0/topics/0/bullets/0/who"] {
+        for value in ["", " ", "\t", "\u{00a0}", "\u{3000}", "\u{feff}", " A "] {
+            let mut request = input.clone();
+            let card = &mut request["minutes"]["overview"];
+            if path == "/headline" {
+                card["headline"] = json!(value);
+            } else {
+                card["groups"][0]["topics"][0]["bullets"][0]["who"] = json!(value);
+            }
+            let result = project(minutes_overview::project_json, &request);
+            assert_eq!(result["layout"], "overview");
+            let markdown = &result["markdown"];
+            assert_eq!(*markdown, project(minutes_debates::project_json, &request)["markdown"]);
+            if value == " A " {
+                assert_eq!(result["overview"].pointer(path), Some(&json!(value)));
+                assert!(markdown.as_str().unwrap().contains(value));
+            } else {
+                assert_eq!(result["overview"], absent["overview"]);
+                if value.is_empty() {
+                    assert_eq!(*markdown, absent["markdown"]);
+                } else {
+                    assert_eq!(*markdown, Value::Null, "{path}: {value:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn lossy_cards_keep_the_client_view_but_never_fabricate_markdown() {
     let input = json!({"minutes":{"title":"Sync","when":"now","start":"2026-01-01T00:00:00Z","language":"en",
         "overview":{"headline":"Ready","conclusions":[{"text":"C","at":0}],"groups":[{"title":"","topics":[

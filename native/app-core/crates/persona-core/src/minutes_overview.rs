@@ -149,8 +149,11 @@ pub(super) fn clean(raw: &Value) -> (Option<Card<'_>>, bool) {
     // Optional members can be absent. A wrong type can still yield a useful client
     // view but the writer cannot have produced this card. Do not render that lossy view.
     let optional_string = |v: &Value| v.is_null() || v.is_string();
+    // The writer skips only empty strings. Omitting a whitespace-only label from the
+    // client view must not silently remove a line or speaker suffix from its export.
+    let optional_label = |v: &Value| v.is_null() || v.as_str() == Some("") || text(v).is_some();
     let mut renderable =
-        optional_string(&raw["headline"]) && (raw["conclusions"].is_null() || raw["conclusions"].is_array());
+        optional_label(&raw["headline"]) && (raw["conclusions"].is_null() || raw["conclusions"].is_array());
     let mut groups = Vec::new();
     for g in source {
         // The display treats a whitespace-only title as absent. It is not a writer-produced
@@ -169,7 +172,7 @@ pub(super) fn clean(raw: &Value) -> (Option<Card<'_>>, bool) {
             for row in array(&t["bullets"]) {
                 if let Some(line) = line(row, &mut renderable) {
                     renderable &=
-                        optional_string(&row["who"]) && (row["decision"].is_null() || row["decision"].is_boolean());
+                        optional_label(&row["who"]) && (row["decision"].is_null() || row["decision"].is_boolean());
                     bullets.push(Bullet {
                         line,
                         who: text(&row["who"]),
