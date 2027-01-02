@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import { closeSync, realpathSync, unlinkSync } from 'node:fs'
 import { access, appendFile, readdir, readFile, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 
@@ -44,6 +44,11 @@ if (process.argv.includes('--list-models')) {
   if (process.env.KIRO_TEST_LIST_FAIL) {
     process.stderr.write('session listing failed\n')
     process.exit(1)
+  }
+  // KIRO_TEST_HOLD_LIST keeps a listing that already started from reading the files while `list-hold` exists.
+  if (process.env.KIRO_TEST_HOLD_LIST) {
+    await writeFile(join(root, 'list-started'), '')
+    while (await access(join(root, 'list-hold')).then(() => true, () => false)) await delay(15)
   }
   const entries = await readdir(root, { withFileTypes: true })
   const groups = new Map()
@@ -221,16 +226,25 @@ async function acp() {
       case 'session/new':
         // process.cwd() is resolved; a temporary folder can be behind a link (macOS /var -> /private/var).
         if (process.cwd() !== realpathSync(params.cwd)) throw new Error('wrong worker directory')
-        // KIRO_TEST_HOLD_NEW keeps session/new waiting while `new-hold` exists, so a start stays in flight.
-        if (process.env.KIRO_TEST_HOLD_NEW) {
-          await writeFile(join(root, 'new-started'), '')
-          while (await access(join(root, 'new-hold')).then(() => true, () => false)) await delay(15)
-        }
-        session = { info: { sessionId: randomUUID(), cwd: params.cwd }, updates: [], model: 'auto' }
+        // KIRO_TEST_NEW_ID makes session/new answer with that ID, even one already in use. KIRO_TEST_DATE_NEW dates the
+        // new session as real Kiro does, so sessions.history lists it before its first turn.
+        session = { info: { sessionId: process.env.KIRO_TEST_NEW_ID || randomUUID(), cwd: params.cwd }, updates: [], model: 'auto' }
+        if (process.env.KIRO_TEST_DATE_NEW) session.info.updatedAt = new Date().toISOString()
         modeId = startAgent
         await record({ type: 'new', cwd: params.cwd, mcpServers: params.mcpServers, args: process.argv.slice(2) })
-        // Real Kiro saves a session file on session/new; most tests keep the older behaviour.
+        // Real Kiro saves a session file on session/new, seconds before it answers; most tests keep the older behaviour.
         if (process.env.KIRO_TEST_SAVE_ON_NEW) await writeFile(join(root, session.info.sessionId + '.json'), JSON.stringify(session))
+        // KIRO_TEST_HOLD_NEW keeps session/new waiting while `new-hold` exists, so a start stays in flight;
+        // `new-<workspace name>-hold` holds only the starts in that workspace.
+        if (process.env.KIRO_TEST_HOLD_NEW) {
+          await writeFile(join(root, 'new-started'), '')
+          const held = (name) => access(join(root, name)).then(() => true, () => false)
+          while (await held('new-hold') || await held(`new-${basename(params.cwd)}-hold`)) await delay(15)
+        }
+        if (process.env.KIRO_TEST_NEW_FAIL) {
+          write({ id, error: { code: -32603, message: 'Internal error' } })
+          break
+        }
         reply(id, { sessionId: session.info.sessionId, models: models('auto'), modes: modes() })
         break
       case 'session/set_model': {

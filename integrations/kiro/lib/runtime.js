@@ -109,6 +109,8 @@ export function createKiroRuntime({
   let scanTimer
   let policyTimer
   let scanComplete = false
+  // session/new calls not answered yet: Kiro may already list the session, but its ID is not known here.
+  let opening = 0
   let stopping
   let stopped = false
   let catalog = [{ id: 'auto', name: 'auto', default: true }]
@@ -489,11 +491,18 @@ export function createKiroRuntime({
         const cwd = resolve(info.cwd)
         let s = nativeSessions.get(info.sessionId)
         if (!s) {
+          const savedRecord = saved.get(info.sessionId)
+          // An unknown session may be the one session/new is creating, and createNative() registers that one.
+          // Checked here rather than when the scan starts, so a scan already running is covered too. Any other
+          // session is found by the next scan. One with a saved identity cannot be new.
+          if (opening && !savedRecord) {
+            result.complete = false
+            continue
+          }
           s = state(info.sessionId, cwd, info)
           // The transcript's directory and the persisted identity both say whether this is
           // an assistant conversation, so a companion restart keeps passing Persona's MCP.
           s.assistant = isAssistantCwd(cwd, env)
-          const savedRecord = saved.get(s.raw)
           if (savedRecord) {
             s.assistant ||= savedRecord.assistant === true
             s.startedHere = !sessions.has(savedRecord.id)
@@ -1214,7 +1223,14 @@ export function createKiroRuntime({
     let modeSaved = false
     try {
       await acp.initialize()
-      const result = await acp.call('session/new', { cwd, mcpServers })
+      let result
+      opening++
+      try {
+        result = await acp.call('session/new', { cwd, mcpServers })
+      } finally {
+        opening--
+      }
+      // No await until nativeSessions has the session, or a scan could add it first.
       if (typeof result?.sessionId !== 'string' || !nativeID.test(result.sessionId) || nativeSessions.has(result.sessionId)) {
         throw new Error('Kiro ACP returned an invalid or duplicate session ID')
       }
