@@ -374,4 +374,91 @@ describe("ChatView one-click /compact preconditions", () => {
       t("chat-sessioninsights.tokens_scope_hint_partial"),
     );
   });
+
+  it("enables assistant compaction during a pure passive supervised wait, sends once, and stays guarded for foreground work and blocking commands", async () => {
+    mocks.features = [COMPACT_FEATURE];
+    const passiveWaitSession: Session = {
+      ...mocks.session,
+      assistant: true,
+      status: "idle",
+      state: "working",
+      background_working: true,
+      background_waiting: true,
+      view: { phase: "working", reason: { kind: "background", waiting: true }, rank: 32 },
+    };
+    mocks.session = passiveWaitSession;
+    mocks.transcript = {
+      ...mocks.transcript,
+      items: [
+        { id: "u1", seq: 1, role: "user", kind: "text", ts: "2026-11-20T10:00:00Z", text: "Monitor the release" },
+        { id: "a1", seq: 2, role: "assistant", kind: "text", ts: "2026-11-20T10:00:05Z", text: "Watching the release check in the background." },
+      ],
+      streaming: "",
+    };
+
+    await act(async () => {
+      root.render(<ChatView mid="hub" sid="c1" assistant />);
+    });
+    const meter = await waitForSelector<HTMLButtonElement>('[data-composer-usage] button[aria-haspopup="dialog"]', host);
+    await act(async () => {
+      meter.click();
+    });
+    const dialog = await waitForSelector<HTMLElement>("[data-session-insights]");
+    const readyBtn = dialog.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(readyBtn.disabled).toBe(false);
+    expect(readyBtn.getAttribute("data-insights-compact-disabled-reason")).toBeNull();
+
+    // Foreground streaming while passive wait is still projected must disable compaction
+    mocks.transcript = { ...mocks.transcript, streaming: "Drafting next reply…" };
+    await act(async () => {
+      root.render(<ChatView mid="hub" sid="c1" assistant />);
+    });
+    const streamingBtn = document.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(streamingBtn.disabled).toBe(true);
+    expect(streamingBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("busy");
+
+    // Local queue handoff / pending input must also stay guarded
+    mocks.transcript = { ...mocks.transcript, streaming: "" };
+    mocks.session = { ...passiveWaitSession, queued: ["Queued follow-up"] };
+    await act(async () => {
+      root.render(<ChatView mid="hub" sid="c1" assistant />);
+    });
+    expect(document.querySelector<HTMLButtonElement>("[data-insights-compact]")!.getAttribute("data-insights-compact-disabled-reason")).toBe("busy");
+
+    // Blocking background command or unknown runtime status must stay guarded
+    mocks.session = { ...passiveWaitSession, background: [{ id: "cmd-1", kind: "shell", command: "sleep 30" }] };
+    await act(async () => {
+      root.render(<ChatView mid="hub" sid="c1" assistant />);
+    });
+    expect(document.querySelector<HTMLButtonElement>("[data-insights-compact]")!.getAttribute("data-insights-compact-disabled-reason")).toBe("busy");
+
+    mocks.session = { ...passiveWaitSession, status: "unknown" };
+    await act(async () => {
+      root.render(<ChatView mid="hub" sid="c1" assistant />);
+    });
+    expect(document.querySelector<HTMLButtonElement>("[data-insights-compact]")!.getAttribute("data-insights-compact-disabled-reason")).toBe("busy");
+
+    // Reconciling back to pure passive wait with explicit done status and daemon-only background entry re-enables and sends once
+    mocks.session = {
+      ...passiveWaitSession,
+      status: "done",
+      background: [{ id: "svc-1", kind: "shell", daemon: true }],
+    };
+    await act(async () => {
+      root.render(<ChatView mid="hub" sid="c1" assistant />);
+    });
+    const recoveredBtn = document.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(recoveredBtn.disabled).toBe(false);
+    expect(recoveredBtn.getAttribute("data-insights-compact-disabled-reason")).toBeNull();
+
+    const compactCalls = () => mocks.api.mock.calls.filter(([url]) => url === "/assistant/conversations/c1/compact");
+    expect(compactCalls()).toHaveLength(0);
+
+    await act(async () => {
+      recoveredBtn.click();
+    });
+    expect(compactCalls()).toEqual([
+      ["/assistant/conversations/c1/compact", { method: "POST", json: { machine_id: "hub" } }],
+    ]);
+  });
 });

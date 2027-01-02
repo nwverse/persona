@@ -4,12 +4,13 @@
 // Unavailable metrics are returned as null so callers omit them honestly rather than displaying fake zeros.
 import { t } from "../i18n";
 import { contextUsage, type ContextUsage } from "./context-usage";
-import { sessionCan } from "./format";
+import { backgroundWaiting, sessionCan, stateOf, viewOf } from "./format";
 import { bareModel, replyModelName } from "./model-change";
 import { loadRateHistory, turnAverage, type RateHistory } from "./token-rate";
 import { itemUsage } from "./turn-usage";
 import { buildBlocks, isInterruptNotice, isUserInput } from "./turns";
-import type { ContextBreakdown, Item, Session, TokenUsage } from "./types";
+import { isBlockingBackground, type ContextBreakdown, type Item, type Session, type TokenUsage } from "./types";
+import { hasBlockingBackgroundCommand } from "./workflow-reads";
 
 export type ContextBreakdownKey = "system_and_rules" | "tools_and_mcp" | "conversation" | "tool_outputs";
 
@@ -621,8 +622,68 @@ export function dominantContextConsumer<K extends string>(
   };
 }
 
-const isSessionTurnRunning = (session: Session): boolean =>
-  session.state === "working" || session.status === "working" || Boolean(session.starting);
+function isConfirmedIdleStatus(status: string | undefined): boolean {
+  return status === "idle" || status === "done";
+}
+
+function hasActiveBackgroundWork(session: Session): boolean {
+  return Boolean(
+    (session.children?.working ?? 0) > 0 ||
+    (session.running_subagents ?? 0) > 0 ||
+    (session.running_workflows ?? 0) > 0 ||
+    session.subagents?.some((a) => a.running) ||
+    session.workflows?.some((w) => w.running),
+  );
+}
+
+function hasBlockingBackgroundWork(session: Session): boolean {
+  return Boolean(
+    hasActiveBackgroundWork(session) ||
+    hasBlockingBackgroundCommand(session) ||
+    session.background?.some(isBlockingBackground) ||
+    (session.background_tasks_count ?? 0) > 0 ||
+    (session.background_count ?? 0) > 0 ||
+    session.workflow_progress?.running ||
+    session.background_stalled_since,
+  );
+}
+
+/**
+ * Reports whether an assistant session's working presentation state comes solely from a passive supervised
+ * background wait while its runtime is explicitly idle/done (no blocking commands, subagents, workflows,
+ * startup, switching, pending interactions, or queued/pending input). Unknown or ambiguous states stay false.
+ */
+export function isCompactablePassiveBackgroundWait(session: Session | undefined, assistant?: boolean): boolean {
+  if (!session || !(assistant || session.assistant)) return false;
+  if (!isConfirmedIdleStatus(session.status)) return false;
+  if (session.state && session.state !== "working") return false;
+  if (stateOf(session) !== "working") return false;
+  if (session.starting || session.switching || session.pending_input || (session.queued?.length ?? 0) > 0) return false;
+  if ((session.pending_interactions ?? 0) > 0) return false;
+  if (!backgroundWaiting(session)) return false;
+  if (hasBlockingBackgroundWork(session)) return false;
+  return true;
+}
+
+const isSessionTurnRunning = (session: Session, assistant = false): boolean => {
+  if (
+    session.status === "working" ||
+    session.status === "blocked" ||
+    session.status === "unknown" ||
+    session.state === "unknown" ||
+    viewOf(session).reason?.kind === "host_unknown" ||
+    Boolean(session.starting) ||
+    Boolean(session.switching) ||
+    Boolean(session.pending_input) ||
+    (session.queued?.length ?? 0) > 0
+  ) {
+    return true;
+  }
+  if (session.state === "working" || stateOf(session) === "working") {
+    return !isCompactablePassiveBackgroundWait(session, assistant);
+  }
+  return false;
+};
 
 /**
  * Determines whether context compaction is supported for the session and whether it is temporarily disabled.
@@ -657,7 +718,7 @@ export function compactActionSupport(
     ? "compacting"
     : opts.routed
       ? "routed"
-      : opts.busy || isSessionTurnRunning(session)
+      : opts.busy || isSessionTurnRunning(session, isAssistant)
         ? "busy"
         : opts.blocked
           ? "blocked"

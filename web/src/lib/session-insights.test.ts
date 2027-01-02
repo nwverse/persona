@@ -705,4 +705,88 @@ describe("compactActionSupport", () => {
       disabledReason: "busy",
     });
   });
+
+  it("allows assistant compaction only during a confirmed idle passive supervised wait and keeps active/blocking/unknown states guarded", () => {
+    const passiveWait: Session = {
+      ...baseSession,
+      assistant: true,
+      status: "idle",
+      state: "working",
+      background_working: true,
+      background_waiting: true,
+      view: { phase: "working", reason: { kind: "background", waiting: true }, rank: 32 },
+    };
+
+    // Pure passive supervised wait with explicit idle or done runtime status (even with daemon-only background entry)
+    expect(compactActionSupport(passiveWait, { assistant: true, hubSupportsAssistantCompact: true })).toEqual({
+      supported: true,
+      mode: "assistant",
+      running: false,
+      disabled: false,
+      disabledReason: null,
+    });
+    expect(compactActionSupport(
+      { ...passiveWait, status: "done", view: undefined, background: [{ id: "svc-1", kind: "shell", daemon: true }] },
+      { assistant: true, hubSupportsAssistantCompact: true },
+    )).toEqual({
+      supported: true,
+      mode: "assistant",
+      running: false,
+      disabled: false,
+      disabledReason: null,
+    });
+
+    // Non-assistant agent stays guarded even with passive background wait flags
+    expect(compactActionSupport(
+      { ...passiveWait, assistant: false },
+      { hasSendCompact: true },
+    ).disabledReason).toBe("busy");
+
+    // Blocking commands, active background work, runtime busy/unknown, startup, switching, and queue handoff stay guarded
+    const guardedVariants: Partial<Session>[] = [
+      { status: "working" },
+      { status: "blocked" },
+      { status: "unknown" },
+      { status: "" },
+      { status: "offline" },
+      { state: "unknown", view: undefined },
+      { view: { phase: "working", reason: { kind: "turn" }, rank: 30 } },
+      { view: { phase: "working", reason: { kind: "background" }, rank: 31 }, background_waiting: false },
+      { view: { phase: "unknown_future" as Session["view"] extends { phase: infer P } | undefined ? P : never, reason: { kind: "background", waiting: true }, rank: 32 } },
+      { background: [{ id: "sh-1", kind: "shell", command: "sleep 60" }] },
+      { background: [{ id: "mon-1", kind: "monitor", description: "CI watch" }] },
+      { background_tasks_count: 1 },
+      { background_count: 1 },
+      { running_subagents: 1 },
+      { subagents: [{ id: "sa-1", session_id: "sub-1", running: true }] },
+      { running_workflows: 1 },
+      { workflows: [{ task_id: "wf-1", status: "running", running: true }] },
+      { workflow_progress: { task_id: "wf-1", status: "running", running: true } },
+      { children: { total: 1, working: 1, needs_you: 0 } },
+      { background_stalled_since: "2026-11-20T10:00:00Z" },
+      { starting: true },
+      { switching: true },
+      { pending_input: true },
+      { queued: ["follow up"] },
+      { pending_interactions: 1 },
+    ];
+    for (const patch of guardedVariants) {
+      expect(
+        compactActionSupport({ ...passiveWait, ...patch }, { assistant: true, hubSupportsAssistantCompact: true }).disabledReason,
+        `expected busy for ${JSON.stringify(patch)}`,
+      ).toBe("busy");
+    }
+
+    // Existing higher-priority and permission guards remain intact
+    expect(compactActionSupport(
+      { ...passiveWait, compaction: { state: "running", started_at: "2026-11-20T10:00:00Z" } },
+      { assistant: true, hubSupportsAssistantCompact: true },
+    ).disabledReason).toBe("compacting");
+    expect(compactActionSupport(passiveWait, { assistant: true, hubSupportsAssistantCompact: true, routed: true }).disabledReason).toBe("routed");
+    expect(compactActionSupport(passiveWait, { assistant: true, hubSupportsAssistantCompact: true, blocked: true }).disabledReason).toBe("blocked");
+    expect(compactActionSupport(
+      { ...passiveWait, capabilities: { send: false } },
+      { assistant: true, hubSupportsAssistantCompact: true },
+    ).supported).toBe(false);
+  });
 });
