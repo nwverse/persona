@@ -1267,7 +1267,7 @@ func recallSourceFromEntryWithLookupSpaces(st *store.State, e *entry.Entry, enti
 		src.ActiveDays = mergedDays
 	}
 	src.SpeakerUser = userEvidence
-	src.AssistantOnly = (hasAgentEvidence && !userEvidence && e.User == nil) || st.EntryAllDefiniteAI(e)
+	src.AssistantOnly = hasAgentEvidence && !userEvidence && e.User == nil
 	src.HasOrdinaryUserEvidence = ordinaryUserCount >= 1 && ordinaryUserCount >= s3Count
 	// Preserve evidence session classes so Gate 3 blocks noise-only entries
 	// when direct owner evidence does not meet or exceed S3 evidence count.

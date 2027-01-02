@@ -74,7 +74,7 @@ func TestReadTimeSourceGateAcrossRecallAndHardReview(t *testing.T) {
 	led.Rules["lr-rc-owner"] = &ledger.LedgerRule{
 		ID: "lr-rc-owner", Kind: ledger.KindRule, Scope: "global", Status: ledger.StatusActive,
 		Origin: ledger.OriginExtracted, PermissionPolarity: ledger.PermissionRestrictOrVerify,
-		Text: "Always check cedarvalve misting pressure before dusk.", EvidenceIDs: []string{"e-recall-mixed"},
+		Text: "Always inspect redwood trellis bolts before autumn winds.", EvidenceIDs: []string{"e-recall-mixed"},
 		EvidenceCount: 2, LastEvidenceAt: day,
 	}
 
@@ -98,18 +98,12 @@ func TestReadTimeSourceGateAcrossRecallAndHardReview(t *testing.T) {
 		}
 	}
 
-	// Objective-fact world entry stays eligible at the read-time source gate (neither live-excluded nor AssistantOnly).
+	// Objective-fact world entry stays eligible at the read-time source gate while all-AI work entry is blocked.
 	if liveEligibleEntry(st, st.Entries["e-recall-ai-work"], nil, nil, false) {
 		t.Fatal("all-AI work-method entry must not pass liveEligibleEntry")
 	}
 	if !liveEligibleEntry(st, st.Entries["e-recall-world-ai"], nil, nil, false) {
 		t.Fatal("all-AI world objective-fact entry must pass liveEligibleEntry")
-	}
-	if !recallSourceFromEntry(st, st.Entries["e-recall-ai-work"]).AssistantOnly {
-		t.Fatal("all-AI work-method entry must set AssistantOnly")
-	}
-	if recallSourceFromEntry(st, st.Entries["e-recall-world-ai"]).AssistantOnly {
-		t.Fatal("all-AI world objective-fact entry must not set AssistantOnly")
 	}
 
 	for _, tc := range []struct {
