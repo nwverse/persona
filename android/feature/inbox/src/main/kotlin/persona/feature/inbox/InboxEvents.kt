@@ -4,6 +4,7 @@ import androidx.annotation.StringRes
 import androidx.navigation3.runtime.NavKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -335,11 +336,15 @@ class LocalSuggestionAttemptLockSnapshot internal constructor(
 
 /** Repository-scoped store of local reply locks keyed by `(hubItemId, manager, version)`, surviving scroll, item switch, and page unmount. */
 internal class LocalUncertainAttemptStore {
+    private data class ActiveInFlight(val token: Long, val deferred: Deferred<SuggestionOutcome>)
+
     private val _snapshot = MutableStateFlow(LocalSuggestionAttemptLockSnapshot.Empty)
     val snapshot: StateFlow<LocalSuggestionAttemptLockSnapshot> = _snapshot
     private var lastContentSource: LarkContentSource? = null
     private var generation: Long = 0L
+    private var nextInFlightToken: Long = 0L
     private var scope: CoroutineScope? = null
+    private val activeInFlight = HashMap<SuggestionAttemptLockKey, ActiveInFlight>()
 
     private fun ensureScopeLocked(): CoroutineScope =
         scope ?: CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).also { scope = it }
@@ -352,6 +357,7 @@ internal class LocalUncertainAttemptStore {
                     generation++
                     scope?.cancel()
                     scope = null
+                    activeInFlight.clear()
                     _snapshot.value = LocalSuggestionAttemptLockSnapshot.Empty
                 }
                 lastContentSource = source
@@ -366,13 +372,20 @@ internal class LocalUncertainAttemptStore {
         attempt: InboxSuggestionAttempt,
         baselineAttempt: InboxSuggestionAttempt?,
         expectedGeneration: Long? = null,
+        inFlightToken: Long? = null,
     ) {
         val key = suggestionAttemptLockKey(itemId, manager, version)
         synchronized(this) {
             if (expectedGeneration != null && generation != expectedGeneration) return
             val cur = _snapshot.value
+            val nextInFlight = if (inFlightToken == null || activeInFlight[key]?.token == inFlightToken) {
+                if (inFlightToken != null) activeInFlight.remove(key)
+                cur.inFlight - key
+            } else {
+                cur.inFlight
+            }
             _snapshot.value = LocalSuggestionAttemptLockSnapshot(
-                inFlight = cur.inFlight - key,
+                inFlight = nextInFlight,
                 uncertain = cur.uncertain + (key to LocalUncertainAttempt(attempt, baselineAttempt)),
             )
         }
@@ -409,7 +422,8 @@ internal class LocalUncertainAttemptStore {
     /**
      * Runs a reply suggestion confirmation in a store-owned scope outliving the detail page, keeping the version
      * locked while in flight and recording an uncertain lock if response delivery fails or cancels unexpectedly.
-     * Never writes locks into a switched hub's generation.
+     * Coalesces concurrent same-key launches in the same generation and never writes locks into a switched hub's
+     * generation.
      */
     fun launchReplyConfirm(
         repository: InboxRepository,
@@ -423,17 +437,24 @@ internal class LocalUncertainAttemptStore {
     ): Deferred<SuggestionOutcome> {
         val capturedSource = repository.snapshot.value.contentSource
         val key = suggestionAttemptLockKey(itemId, manager, suggestion.version)
-        val (capturedGen, runner) = synchronized(this) {
+        val (existing, deferredToStart) = synchronized(this) {
             val prev = lastContentSource
             if (capturedSource != null) {
                 if (prev != null && prev !== capturedSource) {
                     generation++
                     scope?.cancel()
                     scope = null
+                    activeInFlight.clear()
                     _snapshot.value = LocalSuggestionAttemptLockSnapshot.Empty
                 }
                 lastContentSource = capturedSource
             }
+            activeInFlight[key]?.takeIf { !it.deferred.isCompleted }?.let { active ->
+                return@synchronized active.deferred to null
+            }
+            val capturedGen = generation
+            val token = ++nextInFlightToken
+            val runner = ensureScopeLocked()
             val cur = _snapshot.value
             val sendingAttempt = InboxSuggestionAttempt(
                 version = suggestion.version,
@@ -441,30 +462,70 @@ internal class LocalUncertainAttemptStore {
                 retryable = false,
                 text = attemptedText,
             )
-            _snapshot.value = LocalSuggestionAttemptLockSnapshot(
-                inFlight = cur.inFlight + (key to LocalUncertainAttempt(sendingAttempt, baselineAttempt)),
-                uncertain = cur.uncertain,
-            )
-            generation to ensureScopeLocked()
-        }
-        return runner.async {
-            try {
-                val outcome = repository.actOnSuggestion(request)
-                val latest = repository.snapshot.value.records.inboxRecord(itemId)
-                val latestAttempt = latest?.let { suggestionAttemptFor(suggestion, it.event.suggestionAttempts) }
-                settleInFlight(key, capturedGen, latestAttempt)
-                outcome
-            } catch (e: CancellationException) {
-                val currentSource = repository.snapshot.value.contentSource
-                val pairingChanged = (capturedSource != null && currentSource != null && capturedSource !== currentSource) ||
-                    e.message == "Pairing changed"
-                if (pairingChanged) {
-                    clearInFlight(key, capturedGen)
-                } else {
-                    val latest = repository.snapshot.value.records.inboxRecord(itemId)
+            val nextUncertain = if (cur.uncertain[key]?.isSupersededBy(baselineAttempt) == true) {
+                cur.uncertain - key
+            } else {
+                cur.uncertain
+            }
+            val deferred = runner.async(start = CoroutineStart.LAZY) {
+                try {
+                    val outcome = repository.actOnSuggestion(request)
+                    val currentSource = repository.snapshot.value.contentSource
+                    val pairingChanged = capturedSource != null && currentSource != null && capturedSource !== currentSource
+                    if (pairingChanged) {
+                        clearInFlight(key, capturedGen, token)
+                    } else {
+                        val latest = repository.snapshot.value.records.recordForLockKey(key)
+                        val latestAttempt = latest?.let { suggestionAttemptFor(suggestion, it.event.suggestionAttempts) }
+                        settleInFlight(key, capturedGen, token, latestAttempt)
+                    }
+                    outcome
+                } catch (e: CancellationException) {
+                    val currentSource = repository.snapshot.value.contentSource
+                    val pairingChanged = (capturedSource != null && currentSource != null && capturedSource !== currentSource) ||
+                        e.message == "Pairing changed"
+                    if (pairingChanged) {
+                        clearInFlight(key, capturedGen, token)
+                    } else {
+                        val latest = repository.snapshot.value.records.recordForLockKey(key)
+                        val cardGone = latest != null && (latest.item.isDone || latest.event.suggestion?.version != suggestion.version)
+                        val latestAttempt = latest?.let { suggestionAttemptFor(suggestion, it.event.suggestionAttempts) }
+                        if (!cardGone && (latestAttempt == null || (latestAttempt.status == "failed" && latestAttempt == baselineAttempt))) {
+                            lock(
+                                itemId = itemId,
+                                manager = manager,
+                                version = suggestion.version,
+                                attempt = InboxSuggestionAttempt(
+                                    version = suggestion.version,
+                                    status = "unknown",
+                                    retryable = false,
+                                    text = attemptedText,
+                                ),
+                                baselineAttempt = latestAttempt ?: baselineAttempt,
+                                expectedGeneration = capturedGen,
+                                inFlightToken = token,
+                            )
+                        } else {
+                            settleInFlight(key, capturedGen, token, latestAttempt)
+                        }
+                    }
+                    throw e
+                } catch (e: Exception) {
+                    val currentSource = repository.snapshot.value.contentSource
+                    val pairingChanged = capturedSource != null && currentSource != null && capturedSource !== currentSource
+                    if (pairingChanged) {
+                        clearInFlight(key, capturedGen, token)
+                        throw e
+                    }
+                    val latest = repository.snapshot.value.records.recordForLockKey(key)
                     val cardGone = latest != null && (latest.item.isDone || latest.event.suggestion?.version != suggestion.version)
                     val latestAttempt = latest?.let { suggestionAttemptFor(suggestion, it.event.suggestionAttempts) }
-                    if (!cardGone && (latestAttempt == null || (latestAttempt.status == "failed" && latestAttempt == baselineAttempt))) {
+                    val senderInvalidated = isInboxSenderInvalidation(e, hadSenderSelection)
+                    if (!senderInvalidated &&
+                        !cardGone &&
+                        isUncertainReplyFailure(e) &&
+                        (latestAttempt == null || (latestAttempt.status == "failed" && latestAttempt == baselineAttempt))
+                    ) {
                         lock(
                             itemId = itemId,
                             manager = manager,
@@ -473,57 +534,42 @@ internal class LocalUncertainAttemptStore {
                                 version = suggestion.version,
                                 status = "unknown",
                                 retryable = false,
+                                code = (e as? HubFailure)?.code,
                                 text = attemptedText,
                             ),
-                            baselineAttempt = latestAttempt,
+                            baselineAttempt = latestAttempt ?: baselineAttempt,
                             expectedGeneration = capturedGen,
+                            inFlightToken = token,
                         )
                     } else {
-                        clearInFlight(key, capturedGen)
+                        settleInFlight(key, capturedGen, token, latestAttempt)
                     }
-                }
-                throw e
-            } catch (e: Exception) {
-                val currentSource = repository.snapshot.value.contentSource
-                val pairingChanged = capturedSource != null && currentSource != null && capturedSource !== currentSource
-                if (pairingChanged) {
-                    clearInFlight(key, capturedGen)
                     throw e
                 }
-                val latest = repository.snapshot.value.records.inboxRecord(itemId)
-                val cardGone = latest != null && (latest.item.isDone || latest.event.suggestion?.version != suggestion.version)
-                val latestAttempt = latest?.let { suggestionAttemptFor(suggestion, it.event.suggestionAttempts) }
-                val senderInvalidated = isInboxSenderInvalidation(e, hadSenderSelection)
-                if (!senderInvalidated &&
-                    !cardGone &&
-                    isUncertainReplyFailure(e) &&
-                    (latestAttempt == null || (latestAttempt.status == "failed" && latestAttempt == baselineAttempt))
-                ) {
-                    lock(
-                        itemId = itemId,
-                        manager = manager,
-                        version = suggestion.version,
-                        attempt = InboxSuggestionAttempt(
-                            version = suggestion.version,
-                            status = "unknown",
-                            retryable = false,
-                            code = (e as? HubFailure)?.code,
-                            text = attemptedText,
-                        ),
-                        baselineAttempt = latestAttempt,
-                        expectedGeneration = capturedGen,
-                    )
-                } else {
-                    settleInFlight(key, capturedGen, latestAttempt)
-                }
-                throw e
             }
+            activeInFlight[key] = ActiveInFlight(token, deferred)
+            _snapshot.value = LocalSuggestionAttemptLockSnapshot(
+                inFlight = cur.inFlight + (key to LocalUncertainAttempt(sendingAttempt, baselineAttempt)),
+                uncertain = nextUncertain,
+            )
+            null to deferred
         }
+        if (existing != null) return existing
+        deferredToStart!!.start()
+        return deferredToStart
     }
 
-    private fun clearInFlight(key: SuggestionAttemptLockKey, expectedGeneration: Long) {
+    private fun List<InboxRecord>.recordForLockKey(key: SuggestionAttemptLockKey): InboxRecord? =
+        firstOrNull { record ->
+            val recordKey = suggestionAttemptLockKey(record.item.id, record.manager, key.version)
+            recordKey.hubItemId == key.hubItemId && recordKey.manager == key.manager
+        }
+
+    private fun clearInFlight(key: SuggestionAttemptLockKey, expectedGeneration: Long, token: Long) {
         synchronized(this) {
             if (generation != expectedGeneration) return
+            if (activeInFlight[key]?.token != token) return
+            activeInFlight.remove(key)
             val cur = _snapshot.value
             if (key !in cur.inFlight) return
             _snapshot.value = LocalSuggestionAttemptLockSnapshot(
@@ -533,17 +579,25 @@ internal class LocalUncertainAttemptStore {
         }
     }
 
-    private fun settleInFlight(key: SuggestionAttemptLockKey, expectedGeneration: Long, serverAttempt: InboxSuggestionAttempt?) {
+    private fun settleInFlight(
+        key: SuggestionAttemptLockKey,
+        expectedGeneration: Long,
+        token: Long,
+        serverAttempt: InboxSuggestionAttempt?,
+    ) {
         synchronized(this) {
             if (generation != expectedGeneration) return
+            val matchesToken = activeInFlight[key]?.token == token
+            if (matchesToken) activeInFlight.remove(key)
             val cur = _snapshot.value
             val nextUncertain = if (cur.uncertain[key]?.isSupersededBy(serverAttempt) == true) {
                 cur.uncertain - key
             } else {
                 cur.uncertain
             }
+            val nextInFlight = if (matchesToken) cur.inFlight - key else cur.inFlight
             _snapshot.value = LocalSuggestionAttemptLockSnapshot(
-                inFlight = cur.inFlight - key,
+                inFlight = nextInFlight,
                 uncertain = nextUncertain,
             )
         }
