@@ -34745,9 +34745,11 @@ class MockHTTPServer(ThreadingHTTPServer):
     # socketserver's default listen backlog is 5. Bursty suites open dozens of connections at once
     # (e.g. 24 concurrent recording retries); when a loaded CI runner delays the accept loop, the small
     # queue overflows and clients time out waiting for a response (#52881). The kernel still caps this at
-    # net.core.somaxconn; threads stay daemon so shutdown never waits on request handlers.
+    # net.core.somaxconn; threads stay daemon and block_on_close is False so server_close() never blocks
+    # waiting on active WebSocket or in-flight request handlers on SIGTERM (#53324).
     request_queue_size = 128
     daemon_threads = True
+    block_on_close = False
 
 
 if __name__ == "__main__":

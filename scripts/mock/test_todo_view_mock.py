@@ -10,11 +10,14 @@ the request that claimed the id alone.
 
     python3 -B scripts/mock/test_todo_view_mock.py
 """
+import ast
 import base64
 import functools
+import gc
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import struct
@@ -24,19 +27,29 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
-import mock_process
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import mock_process
+
 ROOT = HERE.parents[1]
 SCHEMA = "todo-view.schema.json"
 DOC = json.loads((ROOT / "schema" / "wire" / SCHEMA).read_text(encoding="utf-8"))
 TODOS_JS = ROOT / "docs" / "design" / "prototypes" / "todos" / "data" / "todos.js"
 OPENER = build_opener(ProxyHandler({}))  # loopback, never through a proxy the shell names
+STARTUP_TIMEOUT_SECONDS = 60
+STOP_TIMEOUT_SECONDS = 15
+# Shared CI runners can pause all parallel workers for ~30 s (#53324); keep positive waits above that stall while
+# leaving every short negative wait (seconds=1, ws.closed(3)) unchanged.
+REQUEST_TIMEOUT_SECONDS = 60
 
 _spec = importlib.util.spec_from_file_location("test_wire_schema", ROOT / "scripts" / "test" / "test_wire_schema.py")
 wire = importlib.util.module_from_spec(_spec)
@@ -44,49 +57,65 @@ _spec.loader.exec_module(wire)
 VALIDATOR = wire.ext.Validator({SCHEMA: DOC})
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 class Hub:
     """One mock hub on a free port with these MOCK_* variables (the caller's own left out)."""
 
     def __init__(self, **env):
-        self.port = free_port()
-        self.base = "http://127.0.0.1:%d" % self.port
         clean = {k: v for k, v in os.environ.items() if not k.startswith("MOCK_")}
-        self.log = tempfile.TemporaryFile()
-        self.process = subprocess.Popen([sys.executable, "-I", str(HERE / "mock_hub.py")],
-                                        env=dict(clean, PORT=str(self.port), **env), stdout=self.log, stderr=self.log)
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            if self.process.poll() is not None:
-                raise RuntimeError("mock hub exited: " + self.output())
-            try:
-                self.call("/api/v1/health")
-                return
-            except OSError:
+        # delete=False so output() reads by name without disturbing the child's write offset and works on Windows too.
+        self.log = tempfile.NamedTemporaryFile(prefix="todo-view-mock-", suffix=".log", delete=False)
+        self.port = None
+        self.base = ""
+        self.process = None
+        try:
+            # PORT=0 avoids pre-bind port-reuse races across parallel shard suites; -u flushes the port line under -I.
+            self.process = subprocess.Popen([sys.executable, "-I", "-u", str(HERE / "mock_hub.py")],
+                                            env=dict(clean, PORT="0", **env), stdout=self.log, stderr=self.log)
+            deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+            while time.monotonic() < deadline:
+                if self.process.poll() is not None:
+                    raise RuntimeError("mock hub exited: " + self.output())
+                if self.port is None:
+                    found = re.search(r"^mock hub on 127\.0\.0\.1:(\d+)$", self.full_output(), re.M)
+                    if found:
+                        self.port = int(found.group(1))
+                        self.base = "http://127.0.0.1:%d" % self.port
+                if self.port is not None:
+                    try:
+                        self.call("/api/v1/health", timeout=5)
+                        return
+                    except OSError:
+                        pass
                 time.sleep(0.1)
-        self.stop()
-        raise RuntimeError("mock hub did not answer in 60 s")
+            raise RuntimeError("mock hub did not answer in %d s: %s" % (STARTUP_TIMEOUT_SECONDS, self.output()))
+        except BaseException:
+            self.stop()
+            raise
+
+    def full_output(self):
+        try:
+            return Path(self.log.name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
 
     def output(self):
-        self.log.seek(0)
-        return self.log.read().decode(errors="replace")[-2000:]
+        return self.full_output()[-2000:]
 
     def stop(self):
-        mock_process.stop(self.process)
-        self.log.close()
+        try:
+            if self.process is not None:
+                mock_process.stop(self.process, timeout=STOP_TIMEOUT_SECONDS)
+        finally:
+            self.log.close()
+            mock_process.remove_log(self.log.name)
 
-    def call(self, path, method="GET", body=None, headers=None):
+    def call(self, path, method="GET", body=None, headers=None, timeout=REQUEST_TIMEOUT_SECONDS):
         """(status, headers, the JSON answer or None)."""
-        data = None if body is None else json.dumps(body).encode()
+        data = None if body is None else json.dumps(body).encode("utf-8")
         sent = dict({"Authorization": "Bearer mock", "Content-Type": "application/json"}, **(headers or {}))
         req = Request(self.base + path, data=data, method=method, headers=sent)
         try:
-            with OPENER.open(req, timeout=30) as r:
+            with OPENER.open(req, timeout=timeout) as r:
                 raw = r.read()
                 return r.status, r.headers, json.loads(raw) if raw else None
         except HTTPError as e:
@@ -105,20 +134,24 @@ class Socket:
     """A WebSocket to the mock, enough to read what it sends."""
 
     def __init__(self, port, query=""):
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=30)
-        key = base64.b64encode(os.urandom(16)).decode()
-        self.sock.sendall(("GET /api/v1/ws%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\n"
-                           "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
-                           % (query, port, key)).encode())
-        self.buf = b""
-        while b"\r\n\r\n" not in self.buf:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise AssertionError("no upgrade")
-            self.buf += chunk
-        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
-        if b" 101 " not in head.split(b"\r\n")[0]:
-            raise AssertionError(head)
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=REQUEST_TIMEOUT_SECONDS)
+        try:
+            key = base64.b64encode(os.urandom(16)).decode()
+            self.sock.sendall(("GET /api/v1/ws%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\n"
+                               "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                               % (query, port, key)).encode())
+            self.buf = b""
+            while b"\r\n\r\n" not in self.buf:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    raise AssertionError("no upgrade")
+                self.buf += chunk
+            head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+            if b" 101 " not in head.split(b"\r\n")[0]:
+                raise AssertionError(head)
+        except BaseException:
+            self.sock.close()
+            raise
 
     def read(self, n):
         while len(self.buf) < n:
@@ -142,11 +175,15 @@ class Socket:
         payload = self.read(n) if n else b""
         return None if payload is None else (head[0] & 0x0F, payload)
 
-    def message(self, want, seconds=30):
+    def message(self, want, seconds=REQUEST_TIMEOUT_SECONDS):
         """The first text message want takes; None when the socket closes or time runs out first."""
-        self.sock.settimeout(seconds)
+        deadline = time.monotonic() + seconds
         try:
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self.sock.settimeout(remaining)
                 f = self.frame()
                 if f is None or f[0] == 8:
                     return None
@@ -159,9 +196,13 @@ class Socket:
 
     def closed(self, seconds):
         """Whether the mock closes the socket within seconds."""
-        self.sock.settimeout(seconds)
+        deadline = time.monotonic() + seconds
         try:
             while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self.sock.settimeout(remaining)
                 f = self.frame()
                 if f is None or f[0] == 8:
                     return True
@@ -623,7 +664,7 @@ class ViewTests(Case):
         self.assertIsNotNone(ws.message(lambda m: m.get("type") == "hello"))
         self.assertEqual(self.hub.get("/mock/churn?todos=1&n=2&ms=100"), {"ok": True})
         self.assertIsNotNone(ws.message(lambda m: m.get("type") == "todos"))
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + REQUEST_TIMEOUT_SECONDS
         while self.hub.get("/mock/churned")["rounds"] < 2 and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(self.row("t05")["view"]["line"]["args"]["text"], "reading it through once more")
@@ -673,12 +714,13 @@ class LateTests(Case):
             self.assertEqual(self.hub.get("/api/v1/health")["features"].count("todo_view"), int(seen[-1][0]))
             self.assertTrue(all("view" in t for t in self.rows()))  # the routes answer as under 1 throughout
             if len(seen) < 4:
-                self.assertTrue(ws.closed(30), "the mock closes the socket, as a restarting hub does")
+                self.assertTrue(ws.closed(REQUEST_TIMEOUT_SECONDS),
+                                "the mock closes the socket, as a restarting hub does")
         self.assertEqual(seen, [(False, False), (True, True), (False, False), (True, True)])
         self.assertFalse(ws.closed(3), "after the fourth hello the socket stays")
         self.assertEqual(self.hub.get("/mock/todo-view")["phase"], 3)
         self.hub.get("/mock/reset")  # the sequence starts again: the socket closes, and the next hello lacks the view
-        self.assertTrue(ws.closed(30))
+        self.assertTrue(ws.closed(REQUEST_TIMEOUT_SECONDS))
         again = Socket(self.hub.port)
         self.addCleanup(again.close)
         self.assertNotIn("todo_view", again.message(lambda m: m.get("type") == "hello")["features"])
@@ -855,13 +897,31 @@ class InFlightReceiptTests(Case):
 
     def twice(self, path, body, want, **headers):
         """The first request's and the repeat's (status, answer), the repeat sent once the first said Processing."""
-        first = []
-        thread = threading.Thread(target=lambda: first.append(self.post(path, body, **headers)))
+        first, first_error = [], []
+
+        def run_first():
+            try:
+                first.append(self.post(path, body, **headers))
+            except BaseException as exc:
+                first_error.append(exc)
+
+        thread = threading.Thread(target=run_first, daemon=True)
         thread.start()
-        self.addCleanup(thread.join)
-        self.assertEqual(self.ws.message(want)["state"], "processing")
-        status, _, again = self.post(path, body, **headers)
-        thread.join()
+        self.addCleanup(thread.join, REQUEST_TIMEOUT_SECONDS + 5)
+        processing = self.ws.message(want)
+        self.assertIsNotNone(processing, "missing processing receipt; hub log:\n" + self.hub.output())
+        self.assertEqual(processing["state"], "processing")
+        try:
+            status, _, again = self.post(path, body, **headers)
+        except BaseException as exc:
+            thread.join(REQUEST_TIMEOUT_SECONDS + 5)
+            detail = "duplicate POST failed (%r); first_error=%r; hub log:\n%s" % (
+                exc, first_error[0] if first_error else None, self.hub.output())
+            raise AssertionError(detail) from exc
+        thread.join(REQUEST_TIMEOUT_SECONDS + 5)
+        self.assertFalse(thread.is_alive(), "first POST thread did not finish; hub log:\n" + self.hub.output())
+        if first_error:
+            raise AssertionError("first POST failed (%r); hub log:\n%s" % (first_error[0], self.hub.output())) from first_error[0]
         return (first[0][0], first[0][2]), (status, again)
 
     def test_the_same_op_id_twice(self):
@@ -897,6 +957,126 @@ class OldHubReceiptTests(Case):
         op = "0a1b2c3d-0000-4000-8000-0000000000ad"
         self.assertEqual(self.post(ROUTE, {"todo_id": "t01", "text": "Hi"}, **{"X-Persona-Op-Id": op})[0], 200)
         self.assertIsNone(ws.message(receipt("todo_send_state"), seconds=1))
+
+
+class HarnessAndFlightTests(unittest.TestCase):
+    """Deterministic unit coverage for flight-reset wakeups, MockHTTPServer shutdown config, and harness cleanup."""
+
+    def test_reset_wakes_inflight_waiters_and_clears_flight_books(self):
+        flight, claimed = receipts.join(receipts._state["ops"], "op-reset-test")
+        self.assertTrue(claimed)
+        msg_flight, msg_claimed = receipts.join(receipts._state["flying"], "msg-reset-test", receipts._state["taken"])
+        self.assertTrue(msg_claimed)
+        saved_hub = dict(receipts._hub)
+        saved_sessions = dict(receipts._state["sessions"])
+        saved_card = receipts._state["card"]
+        saved_mode = receipts.MODE
+
+        def restore():
+            receipts._hub.clear()
+            receipts._hub.update(saved_hub)
+            receipts._state["sessions"] = saved_sessions
+            receipts._state["card"] = saved_card
+            receipts.MODE = saved_mode
+
+        self.addCleanup(restore)
+        receipts.MODE = "1"
+        receipts._hub.clear()
+        receipts._hub.update(SESSIONS=[], REQUEST_LOCK=threading.RLock(),
+                            INTERACTIONS=[], RESOLVED=[], INTERACTION_HISTORY=[])
+        receipts._state["sessions"] = {}
+        receipts._state["card"] = {"id": receipts.PLAN_CARD}
+
+        receipts.reset()
+
+        self.assertTrue(flight.done.is_set())
+        self.assertEqual(flight.answer[0], 503)
+        self.assertTrue(msg_flight.done.is_set())
+        self.assertEqual(msg_flight.answer[0], 503)
+        self.assertEqual(receipts._state["ops"], {})
+        self.assertEqual(receipts._state["flying"], {})
+
+    def test_mock_http_server_sets_nonblocking_daemon_shutdown(self):
+        tree = ast.parse((HERE / "mock_hub.py").read_text(encoding="utf-8"))
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MockHTTPServer")
+        attrs = {}
+        for stmt in cls.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                attrs[stmt.targets[0].id] = ast.literal_eval(stmt.value)
+        self.assertTrue(attrs.get("daemon_threads"))
+        self.assertIs(attrs.get("block_on_close"), False)
+        self.assertGreaterEqual(attrs.get("request_queue_size", 0), 128)
+
+    def test_hub_startup_failure_and_socket_handshake_failure_clean_up(self):
+        created_log = []
+
+        class FakeExitedProcess:
+            pid = 999999
+
+            def poll(self):
+                return 1
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 1
+
+        def fake_popen(cmd, env=None, stdout=None, stderr=None):
+            created_log.append(stdout.name)
+            stdout.write(b"mock hub exploded\n")
+            stdout.flush()
+            return FakeExitedProcess()
+
+        spawn_log = []
+
+        def failing_popen(cmd, env=None, stdout=None, stderr=None):
+            spawn_log.append(stdout.name)
+            raise OSError("spawn failed")
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            with patch.object(subprocess, "Popen", side_effect=fake_popen):
+                with self.assertRaises(RuntimeError) as ctx:
+                    Hub()
+            self.assertIn("mock hub exploded", str(ctx.exception))
+            self.assertTrue(created_log)
+            self.assertFalse(os.path.exists(created_log[0]))
+
+            with patch.object(subprocess, "Popen", side_effect=failing_popen):
+                with self.assertRaises(OSError) as spawn_ctx:
+                    Hub()
+            self.assertIn("spawn failed", str(spawn_ctx.exception))
+            self.assertTrue(spawn_log)
+            self.assertFalse(os.path.exists(spawn_log[0]))
+
+            missing = Hub.__new__(Hub)
+            missing.log = type("MissingLog", (), {"name": spawn_log[0]})()
+            self.assertEqual(missing.full_output(), "")
+
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                port = listener.getsockname()[1]
+
+                def reject():
+                    conn, _ = listener.accept()
+                    with conn:
+                        conn.recv(4096)
+                        conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+
+                server_thread = threading.Thread(target=reject, daemon=True)
+                server_thread.start()
+                with self.assertRaises(AssertionError):
+                    Socket(port)
+                server_thread.join(5)
+
+            gc.collect()
+        resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(resource_warnings, [])
 
 
 if __name__ == "__main__":

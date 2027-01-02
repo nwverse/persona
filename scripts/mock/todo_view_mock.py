@@ -932,7 +932,7 @@ def answer_ask(h, tid, ask):
         if not claimed:
             if not flight.done.wait(10):
                 return h.send_json({"state": "pending"}, 202)
-            status, reply = flight.answer
+            status, reply = flight.answer or (502, {"error": "the first request never answered", "delivered": "unknown"})
             return h.send_json(reply, status)
 
         def then(status, reply):
@@ -948,6 +948,12 @@ def answer_ask(h, tid, ask):
 
         to_full_wanting(receipt("todo_send_state", "processing", todo_id=tid, client_op_id=op))
         answered(h, then)
+        try:
+            return answer_now(h, tid, ask)
+        finally:
+            if not flight.done.is_set():
+                flight.answer = (502, {"error": "the first request never answered", "delivered": "unknown"})
+                flight.done.set()
     return answer_now(h, tid, ask)
 
 
@@ -1156,7 +1162,7 @@ def receipts(h, path):
         if not claimed:
             if not flight.done.wait(10):
                 return h.send_json({"state": "pending"}, 202) or True
-            status, answer = flight.answer
+            status, answer = flight.answer or (502, {"error": "the first request never answered", "delivered": "unknown"})
             return h.send_json(answer, status) or True
         todo = body.get("todo_id") if isinstance(body.get("todo_id"), str) else ""
 
@@ -1213,9 +1219,15 @@ def reset():
     _state["delivery"] = ""
     _state["blocked"].clear()
     _state["answers"].clear()
-    _state["ops"].clear()
-    _state["flying"].clear()
-    _state["taken"].clear()
+    with _flights:
+        for book in (_state["ops"], _state["flying"]):
+            for flight in book.values():
+                if flight.answer is None:
+                    flight.answer = (503, {"error": "mock reset while request was in flight", "delivered": "unknown"})
+                flight.done.set()
+        _state["ops"].clear()
+        _state["flying"].clear()
+        _state["taken"].clear()
     first = _state["sessions"]
     _hub["SESSIONS"][:] = [copy.deepcopy(first[s["session_id"]]) if s["session_id"] in first else s
                            for s in _hub["SESSIONS"] if s["session_id"] != RETRIED]
