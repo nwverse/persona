@@ -146,7 +146,7 @@ func (s *Service) prMergeWakeRecorded(ctx context.Context, todoID, prURL string,
 func (s *Service) prMergeWakeTold(ctx context.Context, list []supervisequeue.Signal) {
 	var merged []supervisequeue.Signal
 	var coveredParents []supervisequeue.Signal
-	for _, g := range legacyTodoSignals(list) {
+	for _, g := range supervisequeue.WithoutDeliveries(list) {
 		switch g.Kind {
 		case supervisequeue.SigParentCloseout:
 			if len(g.MergedPRs) > 0 {

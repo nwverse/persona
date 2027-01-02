@@ -116,10 +116,6 @@ func (s *Service) outboxOwnsReviewWake(ctx context.Context, g supervisequeue.Sig
 	return owned, err
 }
 
-func legacyTodoSignals(list []supervisequeue.Signal) []supervisequeue.Signal {
-	return slices.DeleteFunc(slices.Clone(list), supervisequeue.Signal.HasTodoDelivery)
-}
-
 func (s *Service) todoSignalLive(ctx context.Context, g supervisequeue.Signal) (bool, error) {
 	if !g.HasTodoDelivery() {
 		return true, nil
@@ -167,7 +163,7 @@ func (s *Service) noteTodoRelay(ctx context.Context, msg relay.Message, ack bool
 				if ack {
 					continue // a receipt for an older transport cannot settle its replacement
 				}
-				if _, _, err := box.Dispatch(ctx, e, todoRelayTransport(msg.TodoDeliveryID)); err != nil {
+				if _, _, err := box.Dispatch(ctx, e, todoruntime.RelayTransport(msg.TodoDeliveryID)); err != nil {
 					return err
 				}
 			} else if ack {
@@ -180,8 +176,14 @@ func (s *Service) noteTodoRelay(ctx context.Context, msg relay.Message, ack bool
 	return nil
 }
 
-func todoRelayTransport(id string) todoruntime.Transport {
-	return todoruntime.NewTransport(todoruntime.Relay(), id, "", "")
+// noteRelayAdmission is noteTodoRelay for a message that waits in the queue now. The send records it again, and so does a
+// replay after a restart.
+func (s *Service) noteRelayAdmission(msg relay.Message) {
+	ctx, cancel := context.WithTimeout(context.Background(), relayWriteTimeout)
+	defer cancel()
+	if err := s.noteTodoRelay(ctx, msg, false); err != nil {
+		s.logf("to-do Outbox: could not record relay admission: %v", err)
+	}
 }
 
 func (s *Service) confirmTodoRelay(ctx context.Context, msg relay.Message) bool {
@@ -237,8 +239,8 @@ func (s *Service) replayTodoOutbox(ctx context.Context) error {
 	var failed error
 	for _, e := range rows {
 		if relayID, exists := active[e.Key()]; exists {
-			if relayID != "" && e.Transport() != todoRelayTransport(relayID) {
-				_, _, err := box.Dispatch(ctx, e, todoRelayTransport(relayID))
+			if relayID != "" && e.Transport() != todoruntime.RelayTransport(relayID) {
+				_, _, err := box.Dispatch(ctx, e, todoruntime.RelayTransport(relayID))
 				failed = errors.Join(failed, err)
 			}
 			continue

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -95,18 +94,6 @@ func (s *Service) reserveSupervision(ctx context.Context, entries []prompts.Supe
 	return s.reserveSupervisionDelivery(ctx, entries, signals, now, digestDelivery, dir...)
 }
 
-// Only the exact job incident or reminder is covered by a queued copy.
-func queuedSignalKey(g supervisequeue.Signal) [3]string {
-	if g.Kind == supervisequeue.SigAllStopped {
-		return [3]string{g.Recipient, g.ID(), g.Key}
-	}
-	key := g.Key
-	if j := g.BgJob; j != nil {
-		key = fmt.Sprintf("%s#%d#%d", key, j.IncidentSeq, j.Reminder)
-	}
-	return [3]string{g.To, g.ID(), key}
-}
-
 // Offline reservations stay local until confirmation. The node attempt has its own durable evidence.
 func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prompts.SuperviseEntry, signals []supervisequeue.Signal, now time.Time, delivery supervisionDelivery, dir ...*supervisequeue.DirectionReserveTarget[supervisequeue.Signal]) ([]prompts.SuperviseEntry, []supervisequeue.Signal, func(), error) {
 	return s.reserveBatch(ctx, entries, signals, now, delivery, nil, dir...)
@@ -146,7 +133,7 @@ func (s *Service) reserveBatch(ctx context.Context, entries []prompts.SuperviseE
 				continue
 			}
 			if g.Key != "" && !msg.Withdrawn {
-				queued[queuedSignalKey(g)] = true
+				queued[supervisequeue.QueuedKey(g)] = true
 				onWay = append(onWay, g)
 			}
 		}
@@ -184,7 +171,7 @@ func (s *Service) reserveBatch(ctx context.Context, entries []prompts.SuperviseE
 			blocked = append(blocked, g)
 			continue
 		}
-		if g := signals[i]; queued[queuedSignalKey(g)] {
+		if g := signals[i]; queued[supervisequeue.QueuedKey(g)] {
 			continue // durable relay admission already owns this signal
 		}
 		if owned, err := s.outboxOwnsReviewWake(ctx, signals[i]); err != nil {

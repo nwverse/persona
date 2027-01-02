@@ -570,7 +570,7 @@ func TestRelayCASConfirmationFailureRetainsHead(t *testing.T) {
 	box := todoruntime.NewOutbox(st)
 	e, _, err := box.Enqueue(t.Context(), key, "synthetic wake")
 	requireSupervisionOK(t, err)
-	if _, _, err = box.Dispatch(t.Context(), e, todoRelayTransport("delivery")); err != nil {
+	if _, _, err = box.Dispatch(t.Context(), e, todoruntime.RelayTransport("delivery")); err != nil {
 		t.Fatal(err)
 	}
 	g := supervisequeue.Signal{Todo: "synthetic-todo", Kind: supervisequeue.SigReview, Key: "round", Deliveries: []todoruntime.Key{key}}

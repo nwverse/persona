@@ -1612,6 +1612,19 @@ it the CLI declares only five-minute markers on an API key or a gateway, whateve
 Adding an always-loaded tool to the top-level list can invalidate a warm Claude conversation prefix. Test
 the full ordered list before and after discovery and reconnection, including a different upstream order.
 
+## A supervision message that is cut loses the tasks after the cut (#52112)
+
+A receiver without the tool to open a spilled event gets a long message cut at the event budget. For a digest that is
+not a shorter message but a loss: every signal in it was acknowledged, so nobody raises the tasks after the cut again.
+With 45 interrupted tasks the supervisor was told of 26. Split by whole tasks before the send, and save the rest in the
+same write as the round that goes out. Do not put the rest back into the outbox from the queue: signals that were
+admitted once are marked as told, and several kinds then drop at their own recheck. A message that cannot be split later,
+because it was tried or tells a task's result, needs the bound before it queues.
+
+Do not keep a message apart only because it has a receipt to settle. While tracked to-do deliveries each kept their own
+message, one busy supervisor collected a message per wake, and every one behind the first took a turn of its own. Moving
+the receipt to the message that tells the signal is enough.
+
 ## A supervision hold belongs to the turn that ended (#15549)
 
 Save the hold timestamp and promotion together. Clear the active record at the end of its turn and carry that

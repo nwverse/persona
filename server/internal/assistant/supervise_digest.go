@@ -39,20 +39,6 @@ type inboxReminderReader interface {
 	eventUnhandled(context.Context, string) bool
 }
 
-// hasPendingTurnSignalLocked reports whether pending already carries supervisequeue.SigReview or another turn-ending signal for todoID,
-// so a pre-lock activeReviews snapshot never re-holds supervisequeue.SigReport(done) after auto-review has finished.
-func hasPendingTurnSignalLocked(pending map[string]supervisequeue.Signal, todoID string) bool {
-	if _, ok := pending[todoID+"|"+supervisequeue.SigReview]; ok {
-		return true
-	}
-	for _, other := range pending {
-		if other.Todo == todoID && other.TurnSignalKind() {
-			return true
-		}
-	}
-	return false
-}
-
 // sendDigest puts the due signals into their supervisors' conversations, one supervision message each: now, or queued
 // behind its turn (a message still queued takes these in too). A signal goes to its task's leader, to the background
 // supervisor for a task no leader supervises (made here on first use, supervise_background.go), or to the main
@@ -129,7 +115,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 	now := time.Now()
 	b.retiring.Retry(now, s.superviseTimings().urgent, s.retirePending, s.armDigestLocked)
 	withReviewDeadline := func(g supervisequeue.Signal) (supervisequeue.Signal, bool) {
-		if g.Kind == supervisequeue.SigReport && g.Report == supervisequeue.UpReportDone && !hasPendingTurnSignalLocked(b.pending, g.Todo) {
+		if g.Kind == supervisequeue.SigReport && g.Report == supervisequeue.UpReportDone && !supervisequeue.HasPendingTurnSignal(b.pending, g.Todo) {
 			until, active := activeReviews[g.Todo]
 			g.NotBefore = maxTime(g.NotBefore, until)
 			return g, active
@@ -501,14 +487,23 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		}
 	}
 	toMachine := s.directionMachine(ctx, here, to)
-	if slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) && s.digestDirectBlocked(ctx, toMachine, to, kept, now) {
+	if slices.ContainsFunc(kept, supervisequeue.NeedsRevalidation) && s.digestDirectBlocked(ctx, toMachine, to, kept, now) {
 		var reval []supervisequeue.Signal
-		entries, kept, reval = supervisequeue.Queueable(entries, kept, supervisionSignalNeedsRevalidation, func(g supervisequeue.Signal) (string, bool, bool) {
+		entries, kept, reval = supervisequeue.Queueable(entries, kept, supervisequeue.NeedsRevalidation, func(g supervisequeue.Signal) (string, bool, bool) {
 			return g.Todo, g.Kind == supervisequeue.SigAgentSendReplies, supervisequeue.AgentSendReplyCovered(g.Kind)
 		})
 		if len(reval) > 0 {
 			s.restoreDigest(reval, time.Time{}, prev)
 		}
+	}
+	if in, later := s.splitRound(ctx, to, kept, entries, false); len(later) > 0 &&
+		(slices.ContainsFunc(kept, supervisequeue.Signal.HasTodoDelivery) || !s.digestDirectBlocked(ctx, toMachine, to, kept, now)) {
+		// The queue bounds what waits there as it leaves (recheckQueuedDigest), except a message with a delivery of its own.
+		// That one, and what an idle supervisor gets, is bounded here: the rest is still to be said.
+		rest := supervisequeue.Pick(kept, later)
+		s.releaseFailedStartBatches(ctx, rest)
+		s.restoreDigest(rest, time.Time{}, prev)
+		entries, kept = supervisequeue.Pick(entries, in), supervisequeue.Pick(kept, in)
 	}
 	entries, kept = s.screenModelSupervision(ctx, to, entries, kept, now, prev)
 	if len(entries) == 0 {
@@ -623,7 +618,13 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	}
 	s.attachDriftChecks(ctx, here, to, entries, kept)
 	render := func(list []prompts.SuperviseEntry) string { return s.renderQueuedDigest(ctx, to, list) }
-	queued := s.queuedDigestSignals(to)
+	if s.supervisionEventClipped(ctx, toMachine, to, kept, render(entries)) {
+		for i := range kept { // the round fitted without the advisories, and a cut would lose tasks
+			entries[i].DriftCheck = ""
+			clearSignalDriftCheck(&kept[i])
+		}
+	}
+	queued, carried := s.queuedDigest(to)
 	msg := digestRelayMsg(kept, now)
 	managed := slices.ContainsFunc(kept, supervisequeue.Signal.HasTodoDelivery)
 	result := len(kept) == 1 && kept[0].TaskResultID != ""
@@ -631,11 +632,9 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		// A recovered release of the same work can find the relay already admitted.
 		msg.OnceID = relay.MessageIDText(to, relay.Message{Tool: relay.SuperviseTool}, kept[0].Key)
 	}
-	if len(queued) > 0 && !managed && !result && msg.DecisionImageRefs == "" &&
+	if round := supervisequeue.OneRound(); len(queued) > 0 && round(queued) && round(kept) && msg.DecisionImageRefs == "" &&
 		!taskapp.RelayImageRefsPresent(queued, func(g supervisequeue.Signal) string { return g.DecisionImageAskKey }) &&
-		!slices.ContainsFunc(queued, func(g supervisequeue.Signal) bool {
-			return g.HasTodoDelivery() || g.TaskResultID != ""
-		}) && !slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
+		!slices.ContainsFunc(slices.Concat(queued, kept), supervisequeue.Signal.ToldAlone) && !slices.ContainsFunc(kept, supervisequeue.NeedsRevalidation) {
 		// The last message may still wait in the queue: this one takes its place with both.
 		recheckCtx := supervisequeue.WithQueuedNoticeBatch(ctx, turnSaidBatch(queued))
 		all := supervisequeue.MergeSignals(supervisequeue.MarkQueued(queued, func(g *supervisequeue.Signal) { g.QueuedCopy = true }), kept)
@@ -662,7 +661,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		}
 		msg.Text, msg.Urgent = render(allEntries), relay.AnyDecision(all)
 		msg.Signals = supervisequeue.EncodeSignals(all)
-		if replace && s.replaceQueuedSupervise(to, msg) {
+		if replace && s.replaceQueuedSupervise(to, msg.Tracked(to), carried) {
 			delivered = all
 			accepted, enqueued = true, true
 			b.mu.Lock()
@@ -691,7 +690,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	c, ok := s.session(ctx, toMachine, to)
 	msg.Interject = msg.Interject && !relaypriority.SuppressInterject(relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aHop.A2AOwnerTurnActive(to, now), msg.Interject, msg.Owner)
 	blocked := s.directRelayBlocked(ctx, toMachine, c, ok, to, msg)
-	if blocked && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
+	if blocked && slices.ContainsFunc(kept, supervisequeue.NeedsRevalidation) {
 		if s.restoreDeferred(dir.RetryOr(kept), now, prev, supervisequeue.InTurn(c, ok, to)) {
 			s.logf("supervise: %d signal(s) put back until conversation %s can take them", len(entries), short(to))
 		}
@@ -801,15 +800,6 @@ func (s *Service) digestDirectBlocked(ctx context.Context, machine, to string, k
 	return s.directRelayBlocked(ctx, machine, c, listed, to, msg)
 }
 
-// supervisionSignalNeedsRevalidation reports whether an untried signal must stay in pending for delivery-time
-// revalidation rather than being persisted into a rendered queued relay.
-func supervisionSignalNeedsRevalidation(g supervisequeue.Signal) bool {
-	return g.DeadlineWake() || g.MatterWake() || g.Kind == supervisequeue.SigAdmissionWait || g.Kind == supervisequeue.SigParkContactDue || g.Kind == supervisequeue.SigParkPRReviewDue || g.Kind == supervisequeue.SigPRConflict || g.Kind == supervisequeue.SigDraftPR || g.Kind == supervisequeue.SigPREvent || g.Kind == supervisequeue.SigDecisionReply || g.Kind == supervisequeue.SigTopicFollowup ||
-		g.Kind == supervisequeue.SigAgentSendReplies ||
-		g.Kind == supervisequeue.SigNeedsUserExternalInfo && g.PREventID != "" ||
-		g.Kind == supervisequeue.SigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled"
-}
-
 // queueDigest queues msg, the message of signals kept, behind conversation to's turn; at is when sendDigest
 // marked it as the last message and prev the last message before. When the relay queue can't be read nothing is
 // queued (false): the signals wait again, no longer marked told (a newer one of the same task and kind keeps its
@@ -818,7 +808,7 @@ func supervisionSignalNeedsRevalidation(g supervisequeue.Signal) bool {
 func (s *Service) queueDigest(to string, msg relay.Message, kept []supervisequeue.Signal, at, prev time.Time, retrySignals ...[]supervisequeue.Signal) bool {
 	restore := supervisequeue.FirstOrFallback(retrySignals, kept)
 	tried := !msg.TriedAt.IsZero() || !msg.DoubtedAt.IsZero()
-	if !tried && msg.TodoDeliveryID == "" && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
+	if !tried && msg.TodoDeliveryID == "" && slices.ContainsFunc(kept, supervisequeue.NeedsRevalidation) {
 		// Rendered relays cannot recheck PR facts, a source acknowledgment or a decision round. Keep untried signals
 		// pending so the next dispatch revalidates them; deliverDigest releases the unaccepted dedup reservation.
 		// Once tryDirectRelay has attempted the send, retain the exact rendered payload, OnceID, and attempt state in
@@ -855,9 +845,14 @@ func (s *Service) queueDigest(to string, msg relay.Message, kept []supervisequeu
 	return false
 }
 
-// replaceQueuedSupervise: a supervision message still waits in the queue: msg takes its place (true).
-func (s *Service) replaceQueuedSupervise(to string, msg relay.Message) bool {
-	return s.autoSupervisionOn(context.Background()) && s.relays.ReplaceDigest(context.Background(), to, msg)
+// replaceQueuedSupervise: the supervision message that carries those signals still waits in the queue: msg, which tells them
+// too, takes its place (true).
+func (s *Service) replaceQueuedSupervise(to string, msg relay.Message, carried string) bool {
+	replaced := s.autoSupervisionOn(context.Background()) && s.relays.ReplaceDigest(context.Background(), to, msg, carried)
+	if replaced {
+		s.noteRelayAdmission(msg)
+	}
+	return replaced
 }
 
 // digestEntryChecked revalidates a signal before delivery. A paused follow-up can leave the digest because

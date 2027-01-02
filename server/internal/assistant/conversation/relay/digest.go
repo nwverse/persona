@@ -27,17 +27,18 @@ func (w digestMail) Strike(m Message, replay []supervisequeue.Signal) Message {
 	return w.Carrying(m, replay)
 }
 
-// ReplaceDigest puts supervision message msg in the place of the one that waits for to, and reports whether one did and that
-// is saved.
-func (b *Ledger) ReplaceDigest(ctx context.Context, to string, msg Message) bool {
-	return b.signals().Replace(ctx, to, superseding{b, to, msg})
+// ReplaceDigest puts supervision message msg in the place of the one that waits for to and carries those signals, which msg
+// tells too, and reports whether one did and that is saved. Another one keeps its place: msg does not tell what it does.
+func (b *Ledger) ReplaceDigest(ctx context.Context, to string, msg Message, carried string) bool {
+	return b.signals().Replace(ctx, to, superseding{b, to, msg, carried})
 }
 
 // superseding is msg on its way to that place (Replacement).
 type superseding struct {
-	b   *Ledger
-	to  string
-	msg Message
+	b       *Ledger
+	to      string
+	msg     Message
+	carried string
 }
 
 // Blocked: a withdrawn, tried or doubtful supervision message still owns the outcome of its original send. A drain settles
@@ -45,7 +46,7 @@ type superseding struct {
 func (r superseding) Blocked(m Message) bool { return r.b.unresolved(r.to, m) }
 
 func (r superseding) Over(m Message) (Message, bool) {
-	return r.msg.Replacing(m, time.Now()), m.Tool == SuperviseTool // it waited since then
+	return r.msg.Replacing(m, time.Now()), m.Tool == SuperviseTool && m.Signals == r.carried // it waited since then
 }
 
 func (r superseding) Enter(pending map[string]supervisequeue.Signal) bool {
@@ -54,16 +55,29 @@ func (r superseding) Enter(pending map[string]supervisequeue.Signal) bool {
 	return len(signals) > 0
 }
 
+// Tracked is msg, to go to to, with an id for the to-do deliveries it tells to be recorded under (Outbox): the one it has,
+// or its own.
+func (msg Message) Tracked(to string) Message {
+	signals, _ := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
+	if msg.TodoDeliveryID == "" && slices.ContainsFunc(signals, supervisequeue.Signal.HasTodoDelivery) {
+		msg.TodoDeliveryID = MessageID(to, msg)
+	}
+	return msg
+}
+
 // Backlog is the signals of a supervision message that nobody tried, for one digest to say with others; false: it is to go in
 // as it is.
 func (msg Message) Backlog(inDoubt bool) ([]supervisequeue.Signal, bool) {
 	m := msg
-	if m.Tool != SuperviseTool || m.Withdrawn || m.DecisionImageRefs != "" || !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || m.Looks != 0 || !m.LookAfter.IsZero() || m.DeliveryQueued || m.TodoDeliveryID != "" || !m.Due.IsZero() || inDoubt {
+	if m.Tool != SuperviseTool || m.Withdrawn || m.DecisionImageRefs != "" || !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || m.Looks != 0 || !m.LookAfter.IsZero() || m.DeliveryQueued || !m.Due.IsZero() || inDoubt {
 		return nil, false
 	}
 	signals, structured := supervisequeue.DecodeSignals[supervisequeue.Signal](m.Signals)
-	if !structured || len(signals) == 0 || slices.ContainsFunc(signals, func(g supervisequeue.Signal) bool { return g.HasTodoDelivery() || g.TaskResultID != "" }) {
+	if !structured || len(signals) == 0 || slices.ContainsFunc(signals, supervisequeue.Signal.ToldAlone) {
 		return nil, false
+	}
+	if m.TodoDeliveryID != "" && !slices.ContainsFunc(signals, supervisequeue.Signal.HasTodoDelivery) {
+		return nil, false // no signal says what the delivery is of, so it cannot be recorded under another message
 	}
 	return signals, true
 }
@@ -75,6 +89,7 @@ type DigestChange = digestChangeRecord
 type digestChangeRecord struct {
 	Original            Message
 	Next                *Message // nil: nothing of it stays
+	Rest                *Message // what of it waits behind Next for a round of its own; nil: nothing
 	Absorbed            []Message
 	Anywhere, Untouched bool // it need not be the first; it may only be split while nobody tried it
 	Rewords             bool // it was tried, and Next is not what was sent
@@ -129,6 +144,9 @@ func (r movedRevision) Find(queue []Message) (rest []Message, at int, ok bool) {
 	if ok && len(r.Deferred) > 0 && doubted {
 		return rest, at, false
 	}
+	if ok && r.Rest != nil && (doubted || r.Original.pinned()) {
+		return rest, at, false // its receiver may have the whole of it
+	}
 	if ok && r.Untouched {
 		_, ok = r.Original.Backlog(doubted)
 	}
@@ -141,6 +159,13 @@ func (r movedRevision) Left() (Message, bool) {
 		return Message{}, false
 	}
 	return *r.Next, true
+}
+
+func (r movedRevision) Behind() (Message, bool) {
+	if r.Rest == nil {
+		return Message{}, false
+	}
+	return *r.Rest, true
 }
 
 func (r movedRevision) Moved(queues map[string][]Message, pending map[string]supervisequeue.Signal) (_ map[string]Message, ok bool) {

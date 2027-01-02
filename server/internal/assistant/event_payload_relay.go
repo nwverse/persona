@@ -84,10 +84,7 @@ func (s *Service) budgetSupervisionEvent(ctx context.Context, machine, to, onceI
 	if header == "" {
 		return text, false, nil
 	}
-	budget := eventSupervisionBytes
-	if in := prompts.ParseInjected(header); in != nil && in.Level == supervisequeue.SupervisionInfo {
-		budget = eventFYIBytes
-	}
+	budget := supervisionEventBudget(header)
 	if len(text) <= budget {
 		return text, false, nil
 	}
@@ -95,7 +92,7 @@ func (s *Service) budgetSupervisionEvent(ctx context.Context, machine, to, onceI
 	// A question, choice or owner answer can occur anywhere in the digest.
 	// Keep the entire actionable digest inline, including older queued text
 	// whose signals do not identify which parts are required.
-	if msg.ReportKind == supervisequeue.UpReportQuestion || msg.ReportKind == supervisequeue.UpReportBlocked || slices.ContainsFunc(signals, supervisionEventActionable) ||
+	if msg.ReportKind == supervisequeue.UpReportQuestion || msg.ReportKind == supervisequeue.UpReportBlocked || slices.ContainsFunc(signals, supervisequeue.EventActionable) ||
 		!known && msg.ReportKind == "" {
 		return text, false, nil
 	}
@@ -123,15 +120,16 @@ func (s *Service) budgetSupervisionEvent(ctx context.Context, machine, to, onceI
 	return header + "\n\n" + body, true, nil
 }
 
-func supervisionEventActionable(g supervisequeue.Signal) bool {
-	switch g.Kind {
-	case supervisequeue.SigNeedsYou, supervisequeue.SigAsk, supervisequeue.SigEscalated, supervisequeue.SigDecide, supervisequeue.SigRecheck, supervisequeue.SigUndecidable, supervisequeue.SigOwnerCannot, supervisequeue.SigCardlessWait,
-		supervisequeue.SigDecisionReply, supervisequeue.SigOwnerPresent, supervisequeue.SigDeliveryHold, supervisequeue.SigParkDecided, supervisequeue.SigOwnerWords:
-		return true
-	case supervisequeue.SigCheck:
-		return g.Report == supervisequeue.CheckDecidedReport
-	case supervisequeue.SigReport:
-		return g.Report == supervisequeue.UpReportQuestion || g.Report == supervisequeue.UpReportBlocked
+func supervisionEventBudget(header string) int {
+	if in := prompts.ParseInjected(header); in != nil && in.Level == supervisequeue.SupervisionInfo {
+		return eventFYIBytes
 	}
-	return false
+	return eventSupervisionBytes
+}
+
+// supervisionEventClipped reports whether budgetSupervisionEvent would cut text, the message of signals, for a receiver
+// that has no way to read the rest: the tasks after the cut would count as told.
+func (s *Service) supervisionEventClipped(ctx context.Context, machine, to string, signals []supervisequeue.Signal, text string) bool {
+	header := prompts.SupervisionEventHeader(text)
+	return header != "" && len(text) > supervisionEventBudget(header) && !slices.ContainsFunc(signals, supervisequeue.EventActionable) && !s.relayCanExpandEvent(ctx, machine, to)
 }
