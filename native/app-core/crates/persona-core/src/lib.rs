@@ -82,6 +82,8 @@ pub mod rewind_edit;
 pub mod screen_input;
 #[cfg(feature = "frame-replay")]
 pub mod screen_link;
+#[cfg(feature = "screen-tiers")]
+pub mod screen_tiers;
 #[cfg(feature = "frame-replay")]
 pub mod screen_video;
 pub mod session_info;

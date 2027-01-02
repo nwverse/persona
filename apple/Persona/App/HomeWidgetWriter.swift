@@ -561,8 +561,8 @@ enum HomeWidgetActions {
 
 /// The Agents widget's rows, as the Agents tab lists them: who waits for you first (oldest first, one row per session,
 /// `AgentsNeedsYou`), then who works and who finished unread (both newest first); only what the
-/// tab's badge counts (`TabBadges.place`: no muted agents, no quiet task's agents). Past `HomeSnapshot.Agents.cap` rows
-/// are counted, not listed.
+/// tab's badge counts (`AgentsNeedsYou.counts`: no muted agents, no quiet task's agents, no row whose cards are all
+/// held). Past `HomeSnapshot.Agents.cap` rows are counted, not listed.
 enum HomeAgents {
     static func build(needsYou: [AgentsNeedsYou.Row], sessions: [Session], place: (SessionKey) -> TabBadges.Place,
                       session: (SessionKey) -> Session?, machineName: (String) -> String?,

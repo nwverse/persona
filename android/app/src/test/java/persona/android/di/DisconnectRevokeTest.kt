@@ -1,5 +1,6 @@
 package persona.android.di
 
+import android.app.Application
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.net.InetAddress
 import kotlinx.coroutines.flow.first
@@ -28,7 +29,7 @@ import persona.core.hub.OkHttpHubConnection
  * only a revoked credential makes the hub drop the device's pushes and Live Activities.
  */
 @RunWith(AndroidJUnit4::class)
-@Config(sdk = [35])
+@Config(application = Application::class, sdk = [35])
 class DisconnectRevokeTest {
     private class Hub : AutoCloseable {
         val requests = mutableListOf<RecordedRequest>()

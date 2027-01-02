@@ -546,6 +546,25 @@ struct ChatView: View {
         return storeHasMore
     }
 
+    /// Whether U7 may settle missing-anchor causal cards at the tail.
+    /// Offline/degraded unanchored reads (`unanchoredFeedSettled`) release chronological and in-window cards via
+    /// `ChatLines.feedWindow`, but must not settle missing-anchor historical cards before an authoritative transcript
+    /// (or confirmed 404) lands.
+    nonisolated static func u7IsSettled(
+        assistant: Bool,
+        viewingBranchHistory: Bool,
+        anchored: Bool,
+        historyNotFound: Bool,
+        working: Bool,
+        rebuilding: Bool,
+        reloadingHistory: Bool
+    ) -> Bool {
+        guard assistant else { return false }
+        if viewingBranchHistory { return true }
+        let ready = anchored || historyNotFound
+        return ready && !working && !rebuilding && !reloadingHistory
+    }
+
     private struct LinesKeyContext {
         var key: ChatScratch.LinesKey
         var scope: ChatReadingCheckpoint.Scope?
@@ -606,7 +625,9 @@ struct ChatView: View {
         let drawn = makeLinesKeyContext(frozen: nil)
         guard let key = scratch.linesKey, key.stands(for: drawn.key), scratch.reading.scope == drawn.scope,
               drawn.publishedFeedWindow == itemsFeedWindow(store.items) else { return }
-        scratch.holdDrawnLines(under: makeLinesKeyContext(frozen: frozen).key)
+        let held = makeLinesKeyContext(frozen: frozen).key
+        guard held.feedSettled == drawn.key.feedSettled else { return }
+        scratch.holdDrawnLines(under: held)
         #if DEBUG
         ChatScratch.debugLinesHeldObserver?(shownKey)
         #endif
@@ -656,14 +677,17 @@ struct ChatView: View {
         let roundActive = Self.roundActive(frozen: frozen, running: status.isActive)
         let u7Error = style == .assistant
             && ((session?.failureReason?.isEmpty == false) || (session?.turnError?.isEmpty == false))
-        let u7Settled: Bool = {
-            guard style == .assistant else { return false }
-            if viewingBranchHistory { return true }
-            let ready = store.blocksWindow.anchored || store.anchored || store.unanchoredFeedSettled
-            let working = roundActive || status.isActive || store.hasLiveText
-                || !store.pending.isEmpty || !store.arriving.isEmpty
-            return ready && !working && !store.isRebuilding && !store.isReloadingHistory
-        }()
+        let u7Working = roundActive || status.isActive || store.hasLiveText
+            || !store.pending.isEmpty || !store.arriving.isEmpty
+        let u7Settled = Self.u7IsSettled(
+            assistant: style == .assistant,
+            viewingBranchHistory: viewingBranchHistory,
+            anchored: keysPublishedBlocks ? store.blocksWindow.anchored : store.anchored,
+            historyNotFound: store.historyNotFound,
+            working: u7Working,
+            rebuilding: store.isRebuilding,
+            reloadingHistory: store.isReloadingHistory
+        )
         let holdUnanchoredFeed = publishedFeedWindow?.holdUnanchored ?? false
         let feedRevision: TasksStore.FeedRevision = (style == .assistant && !holdUnanchoredFeed)
             ? TasksStore.shared.feedRevision(for: u7Conversation, includeBeforeClear: store.showingEarlierHistory)
