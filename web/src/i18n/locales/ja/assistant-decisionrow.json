@@ -1,5 +1,6 @@
 {
   "execution_target": "実行先",
+  "execution_shared_label": "実行環境",
   "execution_title": "ツール権限",
   "execution_role": "引き継ぐ役割",
   "execution_workspace": "作業場所",

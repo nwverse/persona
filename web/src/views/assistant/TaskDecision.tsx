@@ -245,7 +245,7 @@ export type NeedsYouPartProps =
  *  (startup-preload's budget): a decision's row, an open acceptance ask's row, a failed start's row (#10365), or a
  *  suggested rule's line (#5802). One chunk behind one component, so the first screen names one file for all. */
 export default function NeedsYouParts(props: NeedsYouPartProps) {
-  if ("decision" in props) return <><TaskDecision todo={props.decision} rowKey={props.rowKey} hideTitle={props.hideTitle} onOpenChat={props.onOpenChat} dock={props.dock} aside={props.aside} onCollapse={props.onCollapse} collapsible={props.collapsible} /><CriterionSummary todo={props.decision} /></>;
+  if ("decision" in props) return <><TaskDecision todo={props.decision} rowKey={props.rowKey} hideTitle={props.hideTitle} onOpenChat={props.onOpenChat} dock={props.dock} aside={props.aside} onCollapse={props.onCollapse} collapsible={props.collapsible} /><CriterionSummary todo={props.decision} defaultCollapsed={props.dock} /></>;
   if ("accept" in props) return (
     <div data-needs-row={props.rowKey} {...props.countsOpenAttr} className="min-w-0 rounded-control bg-field px-3 py-2.5">
       <CriterionSummary todo={props.accept} />

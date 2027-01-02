@@ -1,5 +1,6 @@
 {
   "execution_target": "Runs on",
+  "execution_shared_label": "Execution",
   "execution_title": "Tool permissions",
   "execution_role": "Next role",
   "execution_workspace": "Workspace",

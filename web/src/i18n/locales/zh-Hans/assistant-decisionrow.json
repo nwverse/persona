@@ -1,5 +1,6 @@
 {
   "execution_target": "运行环境",
+  "execution_shared_label": "执行环境",
   "execution_title": "工具权限",
   "execution_role": "接手角色",
   "execution_workspace": "工作区",

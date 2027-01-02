@@ -1732,7 +1732,7 @@ it("shows every evidence link on a decision row (#22595)", async () => {
   ]);
 });
 
-it("shows the lazy Second Opinion entry point only when module.second-opinion is enabled", async () => {
+it("shows the lazy Second Opinion entry point in the secondary chip row only when module.second-opinion is enabled", async () => {
   ask = decision;
   await mount();
   expect(host.querySelector("[data-decision-second-opinion]")).toBeNull();
@@ -1741,5 +1741,155 @@ it("shows the lazy Second Opinion entry point only when module.second-opinion is
     Object.assign(getState(), { features: ["module.second-opinion"] });
     root.render(<DecisionRow todo={todo} ask={decision} />);
   });
-  expect(host.querySelector("[data-decision-second-opinion]")).not.toBeNull();
+  const trigger = host.querySelector<HTMLButtonElement>("[data-decision-links] [data-decision-second-opinion] button");
+  expect(trigger).not.toBeNull();
+  expect(trigger!.textContent).toBe(t("assistant-second-opinion.trigger"));
+  expect(trigger!.title).toBe(t("assistant-second-opinion.advisory_only"));
+});
+
+it("hoists identical execution permissions into one shared bar, keeps leads_to inside buttons, and applies shared mode overrides", async () => {
+  const sharedOffer = {
+    mode: "bypassPermissions",
+    source: "agent",
+    role_label: "Developer",
+    workspace: "/demo",
+    machine: "demo",
+    host: "herdr",
+    agent: "claude",
+    allowed_modes: ["default", "auto", "bypassPermissions"],
+    revision: "v5",
+  };
+  ask = {
+    ...decision,
+    recommend: "Patch branch A",
+    default: "never",
+    deadline: undefined,
+    options: [
+      { label: "Patch branch A", leads_to: "Applies the fix on branch A", grants_execute: true, execution_permission: { ...sharedOffer } },
+      { label: "Patch branch B", leads_to: "Applies the fix on branch B", grants_execute: true, execution_permission: { ...sharedOffer } },
+      { label: "Keep report", leads_to: "Leaves workspace untouched" },
+    ],
+  };
+  await mount();
+  const sharedBars = row().querySelectorAll<HTMLElement>('[data-execution-permission="shared"]');
+  expect(sharedBars).toHaveLength(1);
+  expect(row().querySelectorAll("[data-execution-permission]")).toHaveLength(1);
+  const sharedBar = sharedBars[0];
+  expect(sharedBar.textContent).toContain("demo · herdr · Claude Code");
+  expect(sharedBar.querySelector("[data-execution-details]")).toBeNull();
+
+  const buttons = optionButtons();
+  expect(buttons).toHaveLength(3);
+  expect(buttons.map((b) => b.querySelector("[data-decision-leads]")?.textContent)).toEqual([
+    "Applies the fix on branch A",
+    "Applies the fix on branch B",
+    "Leaves workspace untouched",
+  ]);
+  expect(buttons[0].getAttribute("aria-describedby")).toBe(sharedBar.id);
+  expect(buttons[1].getAttribute("aria-describedby")).toBe(sharedBar.id);
+  expect(buttons[2].getAttribute("aria-describedby")).toBeNull();
+
+  // Expanding details reveals full workspace path and source settings link.
+  act(() => sharedBar.querySelector<HTMLButtonElement>("[data-execution-details-toggle]")!.click());
+  expect(sharedBar.querySelector("[data-execution-details]")?.textContent).toContain("/demo");
+  expect(sharedBar.querySelector("[data-execution-source]")?.textContent).toBe(t("assistant-decisionrow.execution_from_agent"));
+
+  // Choosing a one-time mode override in the shared bar applies when any shared option is clicked.
+  act(() => sharedBar.querySelector<HTMLButtonElement>("[data-execution-adjust]")!.click());
+  const picker = sharedBar.querySelector<HTMLElement>("[data-execution-picker]")!;
+  act(() => picker.querySelector<HTMLButtonElement>('button[data-execution-mode="default"]')!.click());
+  expect(sharedBar.textContent).toContain(t("assistant-decisionrow.execution_once"));
+  expect(posts).toEqual([]);
+
+  act(() => buttons[1].click());
+  await flush();
+  expect(posts.map((p) => p.body)).toEqual([
+    { asked_at: at, option: "Patch branch B", execution_mode: "default", execution_revision: "v5" },
+  ]);
+});
+
+it("renders self-contained bordered option containers when execution offers differ or are blocked", async () => {
+  ask = {
+    ...decision,
+    recommend: "Run on alpha",
+    default: "never",
+    deadline: undefined,
+    options: [
+      {
+        label: "Run on alpha",
+        leads_to: "Applies changes in /alpha",
+        grants_execute: true,
+        execution_permission: {
+          mode: "auto", source: "agent", workspace: "/alpha", machine: "alpha", host: "herdr", agent: "claude",
+          allowed_modes: ["default", "auto"],
+        },
+      },
+      {
+        label: "Run on beta",
+        leads_to: "Blocked on offline node",
+        grants_execute: true,
+        execution_permission: {
+          mode: "auto", source: "agent", workspace: "/beta", machine: "beta", host: "herdr", agent: "claude",
+          allowed_modes: [], reason: "unverified", unverified_cause: "computer_offline",
+        },
+      },
+    ],
+  };
+  await mount();
+  expect(row().querySelector('[data-execution-permission="shared"]')).toBeNull();
+  const cards = [...row().querySelectorAll<HTMLLIElement>("li[data-decision-option-card]")];
+  expect(cards).toHaveLength(2);
+  expect(cards[0].dataset.decisionOptionCard).toBe("execution");
+  expect(cards[1].dataset.decisionOptionCard).toBe("blocked");
+  // Each container keeps its action button (with leads_to) at the top above its own permission block.
+  const firstButton = cards[0].querySelector<HTMLButtonElement>("button")!;
+  const firstPerm = cards[0].querySelector<HTMLElement>("[data-execution-permission]")!;
+  expect(firstButton.querySelector("[data-decision-leads]")?.textContent).toBe("Applies changes in /alpha");
+  expect(firstButton.compareDocumentPosition(firstPerm) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(firstButton.getAttribute("aria-describedby")).toBe(firstPerm.id);
+  const secondButton = cards[1].querySelector<HTMLButtonElement>("button")!;
+  const secondPerm = cards[1].querySelector<HTMLElement>("[data-execution-permission]")!;
+  expect(secondButton.disabled).toBe(true);
+  expect(secondButton.querySelector("[data-decision-leads]")?.textContent).toBe("Blocked on offline node");
+  expect(secondButton.compareDocumentPosition(secondPerm) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+it("collapses CriterionSummary by default in docked decisions while keeping deliverables visible and expanding on click", async () => {
+  await mount();
+  const { default: NeedsYouParts } = await import("./TaskDecision");
+  const dockedTodo: Todo = {
+    ...todo,
+    notes: "Docked task notes",
+    supervision: {
+      supervisor: conversation,
+      state: "needs_user",
+      done_when: ["All checks pass", "PR is ready"],
+      criteria: [
+        {
+          criterion: "All checks pass",
+          state: "met",
+          artifacts: [{ kind: "pr", url: "https://github.com/example/demo/pull/99", label: "PR #99" }],
+        },
+        { criterion: "PR is ready", state: "pending" },
+      ],
+      reviews: [{ at, verdict: "needs_user" }],
+    },
+    ask: decision,
+  };
+  act(() => root.render(<NeedsYouParts decision={dockedTodo} rowKey="task:decision-task" dock />));
+  const summary = host.querySelector<HTMLElement>("[data-criterion-summary]")!;
+  expect(summary).not.toBeNull();
+  expect(summary.hasAttribute("data-criterion-collapsed")).toBe(true);
+  const toggle = summary.querySelector<HTMLButtonElement>("[data-criterion-summary-toggle]")!;
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(toggle.textContent).toContain(t("assistant-tasks.review_title"));
+  expect(summary.querySelector("ul")).toBeNull();
+  // Deliverables remain visible while the criteria checklist is collapsed.
+  expect(summary.querySelector("[data-task-deliverables]")).not.toBeNull();
+
+  act(() => toggle.click());
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(summary.hasAttribute("data-criterion-collapsed")).toBe(false);
+  expect(summary.textContent).toContain("All checks pass");
+  expect(summary.textContent).toContain("PR is ready");
 });

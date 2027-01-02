@@ -264,6 +264,9 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
   const admitted = admission ?? ownAdmission;
   const menu = useMenu();
   const fit = Math.min(options.length, OPTION_ROWS);
+  const visibleOptions = options.slice(0, fit);
+  const sharedExecution = execution.sharedFor(fit);
+  const renderedExecutionCount = visibleOptions.filter((o) => Boolean(o.execution_permission)).length;
   const [focusKeys, setFocusKeys] = useState<string[] | null>(null);
   const choiceList = useRef<HTMLUListElement>(null);
   const keys = trayKeys && !dock && !window.personaDesktop;
@@ -444,21 +447,49 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
       {!hideTitle && <CardHead word={t("assistant-tasks.review_needs_user")} name={todo.title} onName={open} nameTitle={t("assistant-brief.open_row", { title: todo.title })} right={collapse} wrapName={!collapse} />}
       {inlineCollapse ? <div className="flex min-w-0 items-start gap-2">{questionEl}{collapse}</div> : questionEl}
       {/* the owner's way in and the risk, directly under the decision itself: seen in the first second */}
-      {(ask.link || ask.links?.length || mark || canExpand) && (
-        <div data-decision-links className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <EvidenceLinks ask={ask} todoId={todo.id} chip={dock ? "field" : "surface"} />
-          {mark && (
-            <span data-decision-mark={ask.why_owner} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-orange-tint px-2 py-0.5 text-label font-medium text-orange">
-              <Icon name={ask.why_owner === "irreversible" ? "warning" : "users"} size={12} className="shrink-0" />
-              {mark}
-            </span>
-          )}
-          {canExpand && (
-            // the card's own fold (ui/Disclosure): "Details", "Hide details" once open
-            <DisclosureButton kind="details" open={expanded} onToggle={() => setExpanded((v) => !v)} testId="decision-expand" className="shrink-0" />
-          )}
-        </div>
-      )}
+      <div data-decision-links className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 empty:hidden">
+        {(ask.link || ask.links?.length || mark || canExpand) && (
+          <>
+            <EvidenceLinks ask={ask} todoId={todo.id} chip={dock ? "field" : "surface"} />
+            {mark && (
+              <span data-decision-mark={ask.why_owner} className="inline-flex shrink-0 items-center gap-1 rounded-full bg-orange-tint px-2 py-0.5 text-label font-medium text-orange">
+                <Icon name={ask.why_owner === "irreversible" ? "warning" : "users"} size={12} className="shrink-0" />
+                {mark}
+              </span>
+            )}
+            {canExpand && (
+              // the card's own fold (ui/Disclosure): "Details", "Hide details" once open
+              <DisclosureButton kind="details" open={expanded} onToggle={() => setExpanded((v) => !v)} testId="decision-expand" className="shrink-0" />
+            )}
+          </>
+        )}
+        {secondOpinionOn && answering.state !== "done" && !replyDone && (
+          <div data-decision-second-opinion className={cx("flex min-w-0", secondOpinionOpen ? "basis-full flex-col gap-1.5 pt-1" : "shrink-0 items-center")}>
+            {!secondOpinionOpen ? (
+              <Button
+                tone="quiet"
+                size="sm"
+                disabled={disabled}
+                title={t("assistant-second-opinion.advisory_only")}
+                onClick={() => setSecondOpinionOpenKey(secondOpinionTarget)}
+                className={cx("rounded-full px-2 py-0.5 text-label font-medium whitespace-nowrap text-ink-2", dock ? "bg-field" : "bg-surface")}
+              >
+                {t("assistant-second-opinion.trigger")}
+              </Button>
+            ) : (
+              <Suspense fallback={<Loading />}>
+                <SecondOpinionPanel
+                  key={secondOpinionTarget}
+                  kind="decision"
+                  decision={{ todo, ask }}
+                  manager={todo.manager}
+                  onClose={() => setSecondOpinionOpenKey(null)}
+                />
+              </Suspense>
+            )}
+          </div>
+        )}
+      </div>
       <DecisionContext body={body} mid={mediaMachine} />
       {direct ? (
         <DecisionEvidence body={{ ...body, evidence }} mid={mediaMachine} open={evidenceOpen} onToggle={() => setEvidenceOpen((v) => !v)} />
@@ -517,27 +548,6 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
           )}
         </div>
       )}
-      {secondOpinionOn && answering.state !== "done" && !replyDone && (
-        <div data-decision-second-opinion className="flex min-w-0 flex-col gap-1.5">
-          {!secondOpinionOpen ? (
-            <div className="flex items-center">
-              <Button tone="quiet" disabled={disabled} onClick={() => setSecondOpinionOpenKey(secondOpinionTarget)} className="whitespace-nowrap">
-                {t("assistant-second-opinion.trigger")}
-              </Button>
-            </div>
-          ) : (
-            <Suspense fallback={<Loading />}>
-              <SecondOpinionPanel
-                key={secondOpinionTarget}
-                kind="decision"
-                decision={{ todo, ask }}
-                manager={todo.manager}
-                onClose={() => setSecondOpinionOpenKey(null)}
-              />
-            </Suspense>
-          )}
-        </div>
-      )}
       <div className="flex min-w-0 flex-col gap-1.5">
       {answering.state === "done" ? (
         <p data-decision-done className="text-label text-ink-2 [overflow-wrap:anywhere]" title={answering.text}>
@@ -575,82 +585,104 @@ export function DecisionRow({ todo, ask, trayKeys = false, rowKey, admission, on
             </div>
           ))}
           {!kept && !replyDone && options.length > 0 && (
-            <ul ref={choiceList} data-choice-list={keys || undefined} onKeyDown={keys ? moveDecisionFocus : undefined}
-              className="group/choices flex min-w-0 flex-col gap-1.5 pt-0.5">
-              {options.slice(0, fit).map((o, i) => {
-                const permission = execution.choiceFor(o, i);
-                const effect = o.leads_to;
-                const isArmed = armed === i;
-                const filled = isArmed || (o === primaryExecution && !permission?.blocked);
-                const isRecommended = o === recommended;
-                const isDefault = i === defaultChoice;
-                const showKey = keys && !disabled && !permission?.blocked && (!isArmed || focusedChoice === i);
-                const hint = shortcuts[i];
-                return (
-                  <li key={i} className={cx("flex min-w-0 [[data-assistant-tray=needs]_&]:border-t [[data-assistant-tray=needs]_&]:border-line", permission && "flex-col gap-2 pt-2")}>
-                    {permission && <ExecutionPermission key={permission.key} choice={permission} disabled={disabled} />}
-                    <button
-                      type="button"
-                      aria-describedby={permission?.id}
-                      disabled={disabled || permission?.blocked}
-                      title={isRecommended ? t("assistant-decisionrow.choose_recommended", { option: o.label, title: todo.title }) : t("assistant-decisionrow.choose", { option: o.label, title: todo.title })}
-                      data-choice-index={keys ? i : undefined}
-                      data-choice-arrow={showKey && (hint === "↑" || hint === "↓") ? hint : undefined}
-                      data-choice-default={isDefault || undefined}
-                      aria-keyshortcuts={keys && !disabled && !permission?.blocked ? String(i + 1) : undefined}
-                      onFocus={keys ? () => {
-                        setFocusKeys(decisionKeys(fit, i, shortcuts));
-                        if (armed !== null && armed !== i) setArmed(null);
-                      } : undefined}
-                      onBlur={keys ? (event) => {
-                        if (!(event.relatedTarget instanceof Node) || !choiceList.current?.contains(event.relatedTarget)) setFocusKeys(null);
-                        if (isArmed) setArmed(null);
-                      } : undefined}
-                      onClick={() => choose(o, i)}
+            <>
+              <ul ref={choiceList} data-choice-list={keys || undefined} onKeyDown={keys ? moveDecisionFocus : undefined}
+                className="group/choices flex min-w-0 flex-col gap-1.5 pt-0.5">
+                {visibleOptions.map((o, i) => {
+                  const permission = execution.choiceFor(o, i);
+                  const hoisted = Boolean(sharedExecution && permission);
+                  const selfContained = Boolean(permission) && !hoisted && (permission!.blocked || renderedExecutionCount > 1 || o !== primaryExecution || dock);
+                  const describedBy = hoisted ? sharedExecution!.id : permission?.id;
+                  const effect = o.leads_to;
+                  const showLeadsInButton = Boolean(effect) && (!permission || hoisted || selfContained);
+                  const isArmed = armed === i;
+                  const filled = isArmed || (o === primaryExecution && !permission?.blocked);
+                  const isRecommended = o === recommended;
+                  const isDefault = i === defaultChoice;
+                  const showKey = keys && !disabled && !permission?.blocked && (!isArmed || focusedChoice === i);
+                  const hint = shortcuts[i];
+                  return (
+                    <li
+                      key={i}
+                      data-decision-option-card={selfContained && permission ? (permission.blocked ? "blocked" : "execution") : undefined}
                       className={cx(
-                        "flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control px-3 py-1.5 text-left transition-colors disabled:opacity-45 @max-md/decision:py-2.5",
-                        keys && "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
-                        filled ? "bg-ink text-surface enabled:hover:opacity-90" : cx(dock ? "bg-field" : "bg-surface", "enabled:hover:bg-hover [[data-assistant-tray=needs]_&]:bg-transparent [[data-assistant-tray=needs]_&]:enabled:hover:bg-hover", isRecommended && "ring-2 ring-inset ring-status-needs [[data-assistant-tray=needs]_&]:@md/decision:ring-0"),
+                        "flex min-w-0",
+                        selfContained && permission
+                          ? cx("flex-col overflow-hidden rounded-control border bg-surface [[data-assistant-tray=needs]_&]:bg-transparent", permission.blocked ? "border-orange/35" : "border-line")
+                          : cx("[[data-assistant-tray=needs]_&]:border-t [[data-assistant-tray=needs]_&]:border-line", permission && !hoisted && "flex-col gap-2 pt-2"),
                       )}
                     >
-                      {keys && (
-                        <span aria-hidden data-choice-number={i + 1}
-                          className={cx("inline-flex size-5 shrink-0 items-center justify-center rounded-full text-label font-medium tabular-nums",
-                            !permission && "self-start",
-                            filled ? "bg-surface/20" : focusedChoice === i ? "bg-accent/10 text-accent-ink" : "bg-inset text-ink-2")}>
-                          {i + 1}
-                        </span>
-                      )}
-                      {/* the effect sits beside the label when the whole sentence fits there, else it moves to the next line whole;
-                          never cut: seeing what an option does before pressing it is the point of the row (#23243) */}
-                      <span className="flex min-w-0 flex-1 flex-col gap-y-0.5 @md/decision:flex-row @md/decision:flex-wrap @md/decision:items-baseline @md/decision:gap-x-2.5 [[data-assistant-tray=needs]_&]:flex-col [[data-assistant-tray=needs]_&]:items-start">
-                        <span className="min-w-0 max-w-full text-meta font-semibold [overflow-wrap:anywhere] [[data-assistant-tray=needs]_&]:@md/decision:text-[12.5px] [[data-assistant-tray=needs]_&]:@md/decision:font-medium">
-                          <span data-decision-option={i} data-decision-armed={isArmed ? "" : undefined}>
-                            {isArmed ? t("assistant-decisionrow.confirm", { option: o.label }) : o.label}
-                          </span>
-                          {isRecommended && !isArmed && <RecommendedTag />}
-                        </span>
-                        {!permission && effect && (
-                          <span data-decision-leads className={cx("min-w-0 grow text-label [overflow-wrap:anywhere]", isArmed ? "opacity-80" : "text-ink-2")}>
-                            {effect}
+                      {permission && !hoisted && !selfContained && <ExecutionPermission key={permission.key} choice={permission} disabled={disabled} />}
+                      <button
+                        type="button"
+                        aria-describedby={describedBy}
+                        disabled={disabled || permission?.blocked}
+                        title={isRecommended ? t("assistant-decisionrow.choose_recommended", { option: o.label, title: todo.title }) : t("assistant-decisionrow.choose", { option: o.label, title: todo.title })}
+                        data-choice-index={keys ? i : undefined}
+                        data-choice-arrow={showKey && (hint === "↑" || hint === "↓") ? hint : undefined}
+                        data-choice-default={isDefault || undefined}
+                        aria-keyshortcuts={keys && !disabled && !permission?.blocked ? String(i + 1) : undefined}
+                        onFocus={keys ? () => {
+                          setFocusKeys(decisionKeys(fit, i, shortcuts));
+                          if (armed !== null && armed !== i) setArmed(null);
+                        } : undefined}
+                        onBlur={keys ? (event) => {
+                          if (!(event.relatedTarget instanceof Node) || !choiceList.current?.contains(event.relatedTarget)) setFocusKeys(null);
+                          if (isArmed) setArmed(null);
+                        } : undefined}
+                        onClick={() => choose(o, i)}
+                        className={cx(
+                          "flex min-h-11 w-full min-w-0 items-center gap-2.5 px-3 py-1.5 text-left transition-colors disabled:opacity-45 @max-md/decision:py-2.5",
+                          selfContained ? "rounded-none" : "rounded-control",
+                          keys && "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
+                          filled ? "bg-ink text-surface enabled:hover:opacity-90" : cx(dock ? "bg-field" : "bg-surface", "enabled:hover:bg-hover [[data-assistant-tray=needs]_&]:bg-transparent [[data-assistant-tray=needs]_&]:enabled:hover:bg-hover", isRecommended && "ring-2 ring-inset ring-status-needs [[data-assistant-tray=needs]_&]:@md/decision:ring-0"),
+                        )}
+                      >
+                        {keys && (
+                          <span aria-hidden data-choice-number={i + 1}
+                            className={cx("inline-flex size-5 shrink-0 items-center justify-center rounded-full text-label font-medium tabular-nums",
+                              (!permission || hoisted || selfContained) && "self-start",
+                              filled ? "bg-surface/20" : focusedChoice === i ? "bg-accent/10 text-accent-ink" : "bg-inset text-ink-2")}>
+                            {i + 1}
                           </span>
                         )}
-                      </span>
-                      {showKey && (
-                        <kbd aria-hidden data-choice-key={i + 1}
-                          className={cx("inline-flex size-5 shrink-0 items-center justify-center rounded-chip border font-sans text-label font-medium empty:invisible pointer-coarse:hidden pointer-coarse:group-has-focus-visible/choices:inline-flex pointer-coarse:group-focus-visible/question:inline-flex",
-                            isDefault && focusedChoice === null && "invisible group-focus/question:visible",
-                            filled ? "border-current/30 bg-surface/10" : "border-line bg-inset text-ink-2")}>
-                          {hint}
-                        </kbd>
+                        {/* the effect sits beside the label when the whole sentence fits there, else it moves to the next line whole;
+                            never cut: seeing what an option does before pressing it is the point of the row (#23243) */}
+                        <span className="flex min-w-0 flex-1 flex-col gap-y-0.5 @md/decision:flex-row @md/decision:flex-wrap @md/decision:items-baseline @md/decision:gap-x-2.5 [[data-assistant-tray=needs]_&]:flex-col [[data-assistant-tray=needs]_&]:items-start">
+                          <span className="min-w-0 max-w-full text-meta font-semibold [overflow-wrap:anywhere] [[data-assistant-tray=needs]_&]:@md/decision:text-[12.5px] [[data-assistant-tray=needs]_&]:@md/decision:font-medium">
+                            <span data-decision-option={i} data-decision-armed={isArmed ? "" : undefined}>
+                              {isArmed ? t("assistant-decisionrow.confirm", { option: o.label }) : o.label}
+                            </span>
+                            {isRecommended && !isArmed && <RecommendedTag />}
+                          </span>
+                          {showLeadsInButton && (
+                            <span data-decision-leads className={cx("min-w-0 grow text-label [overflow-wrap:anywhere]", filled ? "opacity-80" : "text-ink-2")}>
+                              {effect}
+                            </span>
+                          )}
+                        </span>
+                        {showKey && (
+                          <kbd aria-hidden data-choice-key={i + 1}
+                            className={cx("inline-flex size-5 shrink-0 items-center justify-center rounded-chip border font-sans text-label font-medium empty:invisible pointer-coarse:hidden pointer-coarse:group-has-focus-visible/choices:inline-flex pointer-coarse:group-focus-visible/question:inline-flex",
+                              isDefault && focusedChoice === null && "invisible group-focus/question:visible",
+                              filled ? "border-current/30 bg-surface/10" : "border-line bg-inset text-ink-2")}>
+                            {hint}
+                          </kbd>
+                        )}
+                        {/* The send icon would look like an Up shortcut beside a focused choice. */}
+                        {busy && answering.key === `option:${i}` ? <Spinner /> : isArmed && !showKey && <Icon name="up" size={14} className="shrink-0" />}
+                      </button>
+                      {selfContained && permission && (
+                        <div className={cx("border-t px-3 py-2", permission.blocked ? "border-orange/25 bg-orange-tint" : "border-line/70 bg-inset")}>
+                          <ExecutionPermission key={permission.key} choice={permission} disabled={disabled} hideLeadsTo compact />
+                        </div>
                       )}
-                      {/* The send icon would look like an Up shortcut beside a focused choice. */}
-                      {busy && answering.key === `option:${i}` ? <Spinner /> : isArmed && !showKey && <Icon name="up" size={14} className="shrink-0" />}
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
+                    </li>
+                  );
+                })}
+              </ul>
+              {sharedExecution && <ExecutionPermission key={sharedExecution.key} choice={sharedExecution} disabled={disabled} />}
+            </>
           )}
           {replyTarget && !kept && !writing && !replyDone && !replyBusy && !replyUncertain && (
             <button
