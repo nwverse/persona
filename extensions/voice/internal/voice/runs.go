@@ -47,6 +47,10 @@ type voiceRun struct {
 
 	// task is its own task (Tasks has the folded ones' too); message what was sent (a resend sends it again).
 	task, message string
+	// ask is what to ask the front lane about before the first send ("" nothing), and lead where the run goes instead of
+	// the bound conversation (front_lane.go; nil: nowhere else).
+	ask  string
+	lead *lead
 	// State is the run frame's (protocol 2), with why it was refused or failed: Code, Message (the hub's words),
 	// Draft and Clearable (409 input_draft).
 	State, Code, Message, Draft, Clearable string
@@ -352,7 +356,7 @@ func (t *tracker) check(ctx context.Context, r *voiceRun) {
 				r.owed = time.Time{}
 			case !t.asks.inScope(key) || now.Sub(r.owed) >= cardGrace: // no card says itself here, or none came
 				r.owed = time.Time{}
-				t.say(r, plainWords(prompts.RenderVoiceReport(prompts.VoiceReport{Lang: string(l), To: t.c.target.to(), Status: "needs_you",
+				t.say(r, plainWords(prompts.RenderVoiceReport(prompts.VoiceReport{Lang: string(l), To: r.to(t), Status: "needs_you",
 					Tasks: r.Tasks, Observed: r.Observed})), false)
 			}
 		}
@@ -464,13 +468,13 @@ func (t *tracker) check(ctx context.Context, r *voiceRun) {
 // word (nobody asked for it here). An agent's run whose answer was said is kept until the hub's triage of that turn is
 // in (keepTold): it may wait on something outside, and its run go on.
 func (t *tracker) finish(r *voiceRun, res *channel.Result, look channel.Look) {
-	l, to := string(t.c.language()), t.c.target.to()
+	l, to := string(t.c.language()), r.to(t)
 	t.c.toolsDone(r.appIDs)
 	r.appIDs = nil
 	t.obs.read(r, res.Last)
 	if res.End == channel.EndStopped {
 		r.Code = "stopped" // the app shows it as stopped, not done
-		if at := t.stopAsked.Load(); at != 0 && strings.TrimSpace(res.Answer) == "" && !time.Unix(0, at).Before(r.WaitFrom().Add(-time.Second)) {
+		if strings.TrimSpace(res.Answer) == "" && t.stoppedByVoice(r) {
 			t.drop(r) // the voice side stopped it: what the model was told of the stop is its end (stopped)
 			t.set(r, runDone)
 			return
@@ -522,6 +526,12 @@ func (t *tracker) finish(r *voiceRun, res *channel.Result, look channel.Look) {
 	}
 	t.drop(r)
 	t.set(r, state)
+}
+
+// stoppedByVoice: the voice side asked r's conversation, the bound one, to stop since r was sent.
+func (t *tracker) stoppedByVoice(r *voiceRun) bool {
+	at := t.stopAsked.Load()
+	return r.lead == nil && at != 0 && !time.Unix(0, at).Before(r.WaitFrom().Add(-time.Second))
 }
 
 // mainScreenApprovalWaiting reports whether the main conversation has a pending approval card that requires

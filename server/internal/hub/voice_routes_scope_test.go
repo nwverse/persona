@@ -56,7 +56,7 @@ var voiceRoutes = []struct {
 	{"POST /api/v1/sessions/{mid}/{sid}/messages", extwire.ScopeAgentsControl, "POST", "/api/v1/sessions/mb/b1/messages", `{"text":"hello","client_msg_id":"voice-0011223344556677"}`},
 	{"GET /api/v1/machines", extwire.ScopeMachinesRead, "GET", "/api/v1/machines", ""},
 	{"GET /api/v1/assistant", extwire.ScopeAssistantAsk, "GET", "/api/v1/assistant", ""},
-	{"POST /api/v1/assistant/conversations", extwire.ScopeAssistantAsk, "POST", "/api/v1/assistant/conversations", `{"prompt":"hello","main":true}`},
+	{"POST /api/v1/assistant/conversations", extwire.ScopeAssistantAsk, "POST", "/api/v1/assistant/conversations", `{"prompt":"hello","main":true}`}, {"POST /api/v1/assistant/conversations/{id}/front-lane", extwire.ScopeAssistantAsk, "POST", "/api/v1/assistant/conversations/b1/front-lane", `{"text":"hello"}`},
 }
 
 // closedToExtensions are routes no scope may ever open, and why: giving one a scope hands an extension more than the

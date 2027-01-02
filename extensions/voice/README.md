@@ -61,6 +61,7 @@ The package runs on an extension's scoped token, so it sees what every extension
 9. The owner's language is the one the hub gave at start (`initialize`'s locale, kept over the event socket's hello); the settings form is Chinese (the manifest's own text, shown for Simplified Chinese), with every setting and secret also in English and Japanese (`l10n/`), in the built-in's words.
 10. Missing key: the package shows "needs setup" and does not start; the built-in ran and said so in `/info`.
 11. Calls going on now, avatar listening/controls, snapshot refresh, quick read tools (`voice_kb_get`, `voice_todo_list`, `voice_schedule_list`, status/stop/answer-card controls), playout reports and transcription caption-tail fixes match the built-in; the hub build floor keeps the socket and live-call routes available.
+12. **A request for a direction lead** (#52331). In a call to the main conversation, the package asks the hub's front lane who a task belongs to before it sends it (`front_lane.go`). When that is a direction lead, the task goes to the lead, once, and the call says the lead's result. The hub answers so only while **Answer while Persona is busy** is on in Labs and the main conversation works. An older hub, an error, or no decision within 3 seconds leaves the task with the main conversation. The built-in does not do this.
 
 ## How the port is kept honest
 

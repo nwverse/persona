@@ -52,6 +52,9 @@ type fakeHub struct {
 	onLook, onRead func()
 	onPageSent     func(string, []proto.Item) // observes the after_seq response snapshot; called with mu held
 
+	// lane is the front lane's answer about words for the main conversation (nil: an older hub, 404).
+	lane func(text string) (int, string)
+
 	cards      []proto.Interaction // GET /api/v1/interactions
 	interrupts []string            // the sessions POST …/interrupt stopped
 	offline    bool                // the machine is not connected
@@ -206,6 +209,19 @@ func (h *fakeHub) server(t *testing.T) *httptest.Server {
 		h.mu.Unlock()
 		h.take(sentMsg{Session: "main1", Text: in.Prompt, OriginDevice: r.Header.Get(headerVoiceOriginDevice)})
 		_ = json.NewEncoder(w).Encode(map[string]any{"session": map[string]any{"machine_id": "m", "session_id": "main1", "assistant": true}})
+	})
+	mux.HandleFunc("POST /api/v1/assistant/conversations/{id}/front-lane", func(w http.ResponseWriter, r *http.Request) {
+		h.mu.Lock()
+		lane, main := h.lane, h.main
+		h.mu.Unlock()
+		var in struct{ Text string }
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || lane == nil || r.PathValue("id") != main {
+			http.NotFound(w, r)
+			return
+		}
+		status, body := lane(in.Text)
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
 	})
 	mux.HandleFunc("POST /api/v1/sessions/m/{sid}/messages", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
