@@ -25,9 +25,14 @@ func blockAll(t *testing.T, m *Machine, folders ...string) {
 	}
 }
 
-// saidRoster is a roster as the computer answers it while the Home Chat of the bot b1 is not listed: it is blocked or not, and not where it lives.
+// saidRoster is a roster as the computer answers it while the Home Chat of the bot b1 is not listed, and it knows itself where that runs: the bot
+// is blocked or not, and not where it lives.
 func saidRoster(blocked bool) json.RawMessage {
-	raw, _ := json.Marshal(proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{{BotID: "b1", Name: "Helper", Blocked: blocked}}})
+	bot := proto.OrcaBot{BotID: "b1", Name: "Helper", Blocked: blocked, HomeSessionID: "orca-new"}
+	if blocked {
+		bot.HomeSessionID = proto.OrcaHomeWithheld
+	}
+	raw, _ := json.Marshal(proto.OrcaBotRoster{Running: true, Bound: true, Bots: []proto.OrcaBot{bot}})
 	return raw
 }
 
@@ -92,7 +97,7 @@ func TestABotThatItsComputerSaysIsBlocked(t *testing.T) {
 			r.want(door+" door: the computer connects again", "", its)
 			other.want(door+" door: the same ids on another computer", "", "")
 
-			r.says(read, true, bots(proto.OrcaBot{})...)
+			r.says(read, true, bots(proto.OrcaBot{HomeSessionID: "orca-new"})...)
 			r.want(door+" door: it is not blocked any more", "", "")
 			r.says(read, true, bots(closed)...)
 			r.want(door+" door: it is again", "", its)
@@ -102,7 +107,7 @@ func TestABotThatItsComputerSaysIsBlocked(t *testing.T) {
 			r.want(door+" door: another rule", "", "")
 			block(t, r.m, "/private/helper")
 			r.want(door+" door: the same rule again", "", its)
-			r.says(read, true, bots(proto.OrcaBot{Folder: "/bots/old"})...)
+			r.says(read, true, bots(proto.OrcaBot{Folder: "/bots/old", HomeSessionID: "orca-home"})...)
 			r.want(door+" door: it lives where no rule holds again", "", "")
 			if sent := r.node.sent(); len(sent) != 0 {
 				t.Errorf("%s door: sent %v", door, sent)
@@ -112,8 +117,8 @@ func TestABotThatItsComputerSaysIsBlocked(t *testing.T) {
 }
 
 // The word that a bot is blocked is kept with the rules of then. Any of them may be the reason, so it holds while one of them stands. The
-// computer rules out those that it goes by when it says that the bot is not blocked. A rule that came later is never the reason. Where the bot is
-// known to live in a blocked folder, the rule on that is, whatever else the computer says.
+// computer rules out those that it goes by when it says that the bot is not blocked. A rule that came later is never the reason. Where the
+// roster itself has the bot in a blocked folder, the rule on that is.
 func TestTheWordOfABlockedBotGoesByTheRulesOfThen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		up := make(chan struct{})
@@ -127,7 +132,7 @@ func TestTheWordOfABlockedBotGoesByTheRulesOfThen(t *testing.T) {
 		rules := func(folders ...string) { t.Helper(); blockAll(t, r.m, folders...); later(time.Second) }
 		says := func(blocked bool) {
 			t.Helper()
-			r.m.asksRoster("agentbot.roster")(saidRoster(blocked))
+			r.m.asksRoster("agentbot.roster", nil)(saidRoster(blocked))
 			later(time.Second)
 		}
 		want := func(what string, kept bool) {
@@ -159,10 +164,10 @@ func TestTheWordOfABlockedBotGoesByTheRulesOfThen(t *testing.T) {
 		want("all are lifted", false)
 
 		rules("/bots/helper", "/elsewhere")
-		r.m.asksRoster("agentbot.roster")(json.RawMessage(`{"running":true,"bots":[{"bot_id":"b1","name":"Helper","folder":"/bots/helper","blocked":true}]}`))
-		later(time.Second)
 		says(true)
-		want("it is known to live in a blocked folder", true)
+		r.m.asksRoster("agentbot.roster", nil)(json.RawMessage(`{"running":true,"bots":[{"bot_id":"b1","name":"Helper","folder":"/bots/helper","blocked":true}]}`))
+		later(time.Second)
+		want("it lives in a blocked folder", true)
 		rules("/elsewhere")
 		want("the rule on that is lifted, and no other is the reason", false)
 	})
@@ -175,7 +180,7 @@ func TestARosterFromBeforeCountsForNothing(t *testing.T) {
 	d.opts.Store = newMemStore()
 	m := offlineMachine(d, "mac", "Studio Mac")
 	m.takeRows(botNode().sessions()) // b1 lives in /bots/helper, and its chat side is in /work/site
-	ask := func() func(json.RawMessage) { return m.asksRoster("agentbot.roster") }
+	ask := func() func(json.RawMessage) { return m.asksRoster("agentbot.roster", nil) }
 	want := func(what, chats string) {
 		t.Helper()
 		if got := blockedNow(d, "mac"); got != chats {
@@ -222,8 +227,9 @@ func TestARosterFromBeforeCountsForNothing(t *testing.T) {
 	want("nor does an earlier one say where it lives", "[]")
 }
 
-// Invariant: once a computer that goes by the rules of now has said how its bots are, the known chats of each that is blocked there are kept back,
-// whether or not it said where the bot lives. Those of any other are told, but for one that was last said to live in a folder which is blocked.
+// Invariant: what a computer said was blocked stays back while the bot has not moved and the rule on it stands, whatever that computer says after,
+// loses, or runs instead. Once one that goes by the rules of now and knows where its bots live has said how they are, the known chats of each that
+// is blocked there are kept back, whether or not it said where the bot lives. Those of any other are told, but for one that was last said to live in a folder which is blocked.
 // Between two rosters, whatever is moved, lifted or added, whatever else the computer answers, and for the next manager, a chat is kept back
 // exactly while there is a reason: a rule on the folder that its bot was last said to live in, or one that the computer went by when it said that
 // the bot is blocked and that it has not ruled out since. Ordinary sessions are always told.
@@ -234,13 +240,15 @@ func TestRapidWhatAComputerSaysOfABlockedBot(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		st := newMemStore()
 		type bot struct {
-			at, said string // where it lives, and where it was last said to
-			open     bool
+			at, said string   // where it lives, and where it was last said to
+			open     bool     // its Home Chat is listed
+			lost     bool     // while it is not, its computer does not know where the bot lives
 			reasons  []string // the rules that the computer went by when it said that the bot is blocked, without those it ruled out
+			word     []string // the rules of the last such word, as long as the bot has stayed since and was not found free
 		}
 		world := map[proto.BotID]*bot{"b1": {at: "/a"}, "b2": {at: "/b"}}
-		var rules, there []string // now, and as the computer goes by them
-		confirmed := false        // it has said so to this manager
+		var rules, there []string      // now, and as the computer goes by them
+		confirmed, old := false, false // it has said so to this manager, and it is an older one, which does not know blocked
 		var m *Machine
 		start := func() {
 			d := newTestDevices(t)
@@ -254,11 +262,17 @@ func TestRapidWhatAComputerSaysOfABlockedBot(t *testing.T) {
 			m.takeRows([]proto.Session{row, {SessionID: "plain", Cwd: site}})
 		}
 		for range rapid.IntRange(1, 30).Draw(rt, "steps") {
-			what := rapid.SampledFrom([]string{"move", "rules", "confirm", "roster", "roster", "roster", "silence", "restart"}).Draw(rt, "what")
+			what := rapid.SampledFrom([]string{"move", "rules", "confirm", "roster", "roster", "roster", "silence", "restart", "lose", "another program"}).Draw(rt, "what")
 			switch what {
 			case "move":
 				b := world[rapid.SampledFrom(bots).Draw(rt, "bot")]
-				b.at, b.open = rapid.SampledFrom(places).Draw(rt, "to"), rapid.Bool().Draw(rt, "a chat is open")
+				b.at, b.open, b.word = rapid.SampledFrom(places).Draw(rt, "to"), rapid.Bool().Draw(rt, "its Home Chat is listed"), nil
+			case "lose": // it starts again, or finds the bots
+				for _, id := range bots {
+					world[id].lost = rapid.Bool().Draw(rt, "it loses "+string(id))
+				}
+			case "another program":
+				old = !old
 			case "rules":
 				rules = []string{}
 				for _, place := range places {
@@ -275,27 +289,34 @@ func TestRapidWhatAComputerSaysOfABlockedBot(t *testing.T) {
 				there, confirmed = rules, true
 				m.tellsRules(append([]string{}, rules...))(nil)
 			case "roster":
-				roster := proto.OrcaBotRoster{Running: true}
+				roster := proto.OrcaBotRoster{Running: true, Bound: !old}
 				for _, id := range bots {
 					b := world[id]
-					says := proto.OrcaBot{BotID: proto.OrcaRef(id), Name: "Helper", Blocked: slices.Contains(there, b.at)}
+					knows := b.open || !b.lost
+					says := proto.OrcaBot{BotID: proto.OrcaRef(id), Name: "Helper", HomeSessionID: "orca-home"}
+					if !old {
+						says.Blocked = knows && slices.Contains(there, b.at)
+						if says.Blocked || !knows && len(there) > 0 {
+							says.HomeSessionID = proto.OrcaHomeWithheld
+						}
+					}
 					if b.open {
 						says.Folder, b.said = b.at, b.at
 					}
-					switch sure := confirmed && slices.Equal(there, rules); {
+					switch sure := confirmed && slices.Equal(there, rules) && knows && !old; {
 					case sure && !says.Blocked:
-						b.reasons = slices.DeleteFunc(b.reasons, func(rule string) bool { return slices.Contains(rules, rule) })
-					case sure && slices.Contains(rules, b.said):
-						b.reasons = nil
+						b.reasons, b.word = slices.DeleteFunc(b.reasons, func(rule string) bool { return slices.Contains(rules, rule) }), nil
+					case sure && b.open:
+						b.reasons, b.word = nil, slices.Clone(rules)
 					case sure:
-						b.reasons = slices.Clone(rules)
+						b.reasons, b.word = slices.Clone(rules), slices.Clone(rules)
 					}
 					roster.Bots = append(roster.Bots, says)
 				}
 				raw, _ := json.Marshal(roster)
-				m.asksRoster("agentbot.roster")(raw)
+				m.asksRoster("agentbot.roster", nil)(raw)
 			case "silence":
-				m.asksRoster("agentbot.roster")(rapid.SampledFrom([]json.RawMessage{nil, json.RawMessage(`{"running":false,"bots":[]}`), json.RawMessage(`{"running":true,"bots":[]}`)}).Draw(rt, "instead"))
+				m.asksRoster("agentbot.roster", nil)(rapid.SampledFrom([]json.RawMessage{nil, json.RawMessage(`{"running":false,"bots":[]}`), json.RawMessage(`{"running":true,"bots":[]}`)}).Draw(rt, "instead"))
 			case "restart":
 				writtenDown(rt, m)
 				start()
@@ -311,7 +332,10 @@ func TestRapidWhatAComputerSaysOfABlockedBot(t *testing.T) {
 			for _, id := range bots {
 				b, got := world[id], is(string(id))
 				blocked, said := slices.Contains(rules, b.at), slices.Contains(rules, b.said)
-				if what == "roster" && confirmed && slices.Equal(there, rules) {
+				if slices.Contains(b.word, b.at) && blocked && !got {
+					rt.Fatalf("after %s: %s was said to be blocked, has not moved and the rule on %s stands, and it is told", what, id, b.at)
+				}
+				if what == "roster" && confirmed && slices.Equal(there, rules) && !old && (b.open || !b.lost) {
 					if got != (blocked || said) {
 						rt.Fatalf("%s lives in %s, open %t, last said %q, rules %v: kept back %t", id, b.at, b.open, b.said, rules, got)
 					}

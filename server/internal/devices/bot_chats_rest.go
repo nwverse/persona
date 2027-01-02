@@ -139,16 +139,18 @@ func (r *restAsks) unanswered(now time.Time) {
 // asksRoster notes that the computer is about to be asked method, and answers what takes its answer on its way to who asked. That is noteRoster
 // when it is the bots' roster, and nothing else is looked at. The extensions' manager reads that by CallNode, when the computer connects, when
 // its bots change and every half minute; the hub would by Call.
-func (m *Machine) asksRoster(method string) (answered func(out json.RawMessage)) {
+func (m *Machine) asksRoster(method string, params json.RawMessage) (answered func(out json.RawMessage)) {
 	if method != "agentbot.roster" {
 		return func(json.RawMessage) {}
 	}
+	var request proto.OrcaBotRosterRequest
+	_ = json.Unmarshal(params, &request) // one that cannot be read binds nothing
 	c := &m.botChats
 	c.mu.Lock()
 	c.rosters++
 	asked, rules := c.rosters, c.rules
 	c.mu.Unlock()
-	return func(out json.RawMessage) { m.noteRoster(asked, rules, out) }
+	return func(out json.RawMessage) { m.noteRoster(asked, rules, request.Bound, out) }
 }
 
 // noteRoster takes from out, the computer's roster, whether a bot is blocked there, where the bots live now that a chat is known of, and which
@@ -157,10 +159,10 @@ func (m *Machine) asksRoster(method string) (answered func(out json.RawMessage))
 // back that did not work there. It says of no session whose it is. A computer whose Orca does not run says nothing, and a bot that the roster
 // does not have is what it was last known to be, as is where one lives that it has without a folder.
 //
-// asked is the how many-th roster it is, and rules what the computer went by when it was asked for. One that comes after a later one says nothing
-// any more. What it says of a block counts only for the rules of now, when the computer has gone by them all the while: it is asked again once it
-// has been told others.
-func (m *Machine) noteRoster(asked int, rules *[]string, out json.RawMessage) {
+// asked is the how many-th roster it is, rules what the computer went by when it was asked for, and binds the chats that the question named. One
+// that comes after a later one says nothing any more. What it says of a block counts only for the rules of now, when the computer has gone by
+// them all the while: it is asked again once it has been told others.
+func (m *Machine) noteRoster(asked int, rules *[]string, binds []proto.OrcaRef, out json.RawMessage) {
 	var roster proto.OrcaBotRoster
 	if json.Unmarshal(out, &roster) != nil || !roster.Running {
 		return
@@ -168,18 +170,14 @@ func (m *Machine) noteRoster(asked int, rules *[]string, out json.RawMessage) {
 	ctx := context.Background()
 	c, blocked, homes := m.knownBotChats(ctx), false, []string(nil)
 	now, err := m.blockingRules(ctx)
-	c.mu.Lock()
-	lived := maps.Clone(c.book.Homes)
-	c.mu.Unlock()
-	seen := map[proto.BotID]bool{} // blocked by where they are known to live
+	kept, _ := m.d.keptOn(m.cfg.ID)
+	seen := map[proto.BotID]bool{} // blocked by where the roster says that they live
 	for _, bot := range roster.Bots {
 		blocked = blocked || bot.Blocked
 		if bot.Folder != "" {
 			homes = append(homes, bot.Folder)
 		}
-		id := proto.BotID(bot.BotID)
-		home := cmp.Or(bot.Folder, lived[id])
-		seen[id] = home != "" && m.folderMatches(home, now)
+		seen[proto.BotID(bot.BotID)] = bot.Folder != "" && m.folderMatches(bot.Folder, now)
 	}
 	c.mu.Lock()
 	if asked < c.heard {
@@ -199,7 +197,7 @@ func (m *Machine) noteRoster(asked int, rules *[]string, out json.RawMessage) {
 		if known[id] && c.lives(id, bot.Folder) {
 			changed = true
 		}
-		if sure && id != "" && c.heardOf(id, bot.Blocked, seen[id], now) {
+		if sure && id != "" && c.heardOf(id, bot.Blocked, seen[id], freeBot(bot, roster.Bound, binds, kept), now) {
 			changed = true
 		}
 	}

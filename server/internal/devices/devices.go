@@ -1019,7 +1019,7 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (_ json.R
 	if p.Method == "sessions.list" {
 		snapshot = new(sessionSnapshot)
 	}
-	rosterAnswered := m.asksRoster(p.Method)
+	rosterAnswered := m.asksRoster(p.Method, params)
 	modeSID, modeFrom, modeTo, recordMode := m.modeSetFrom(p, params) // the record of mode changes (mode_changes.go)
 	var out json.RawMessage
 	var err error
@@ -1588,7 +1588,7 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	}
 	ctx, handedTP := propagateNodeTrace(ctx)
 	d.handedTrace(m.cfg.ID, handedTP)
-	rosterAnswered := m.asksRoster(method)
+	rosterAnswered := m.asksRoster(method, params)
 	var out json.RawMessage
 	_, routeMeta, err := m.callWithSessionLane(ctx, method, params, func(callParams json.RawMessage) error {
 		invoked = true

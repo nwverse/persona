@@ -572,7 +572,7 @@ func TestABookThatCannotBeRead(t *testing.T) {
 		t.Errorf("by the lists alone: %s", got)
 	}
 	m.tellsRules([]string{"/bots/helper"})(nil)
-	m.asksRoster("agentbot.roster")(json.RawMessage(`{"running":true,"bots":[{"bot_id":"b9","name":"Ninth","blocked":true}]}`)) // a bot that only the book knows a chat of
+	m.asksRoster("agentbot.roster", nil)(json.RawMessage(`{"running":true,"bots":[{"bot_id":"b9","name":"Ninth","blocked":true}]}`)) // a bot that only the book knows a chat of
 	eventually(t, 5*time.Second, "the write to end", func() bool { m.botChats.mu.Lock(); defer m.botChats.mu.Unlock(); return !m.botChats.writing })
 	st.unread.Store(false)
 	if st.has(botChatsKey("mac")) != string(book) {

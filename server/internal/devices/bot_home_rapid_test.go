@@ -80,10 +80,10 @@ func TestRapidABotsKnownChatsGoByWhereItWasLastSaidToLive(t *testing.T) {
 					}
 				}
 				raw, _ := json.Marshal(roster)
-				m.asksRoster("agentbot.roster")(raw)
+				m.asksRoster("agentbot.roster", nil)(raw)
 			case "no roster":
 				raw, _ := json.Marshal(proto.OrcaBotRoster{Bots: []proto.OrcaBot{{BotID: proto.OrcaRef(bot), Folder: folder}}}) // its Orca does not run
-				m.asksRoster("agentbot.roster")(rapid.SampledFrom([]json.RawMessage{raw, nil, json.RawMessage(`"busy"`)}).Draw(rt, "instead"))
+				m.asksRoster("agentbot.roster", nil)(rapid.SampledFrom([]json.RawMessage{raw, nil, json.RawMessage(`"busy"`)}).Draw(rt, "instead"))
 			case "answer":
 				home := rapid.SampledFrom([]string{folder, ""}).Draw(rt, "home")
 				m.botChats.mu.Lock()

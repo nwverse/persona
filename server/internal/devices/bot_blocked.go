@@ -63,11 +63,29 @@ func (m *Machine) blockedBotChat(ctx context.Context, session string) bool {
 // than can be seen here: where a bot lives while its Home Chat is not listed, as one without a message is not, which the roster does not say then,
 // and where a link leads. The word is kept with the rules that the computer went by, as each of them may be the reason. It holds while one of
 // those stands, for a computer that is away too. A rule that was not there then does not count, so a later one does not bring an old word back.
-// When it says that the bot is not blocked, the rules of then are none. Where the bot is known to live in a blocked folder no word is needed:
-// that goes by the rules of now alone.
+// When the roster itself says where the bot lives and a rule blocks that folder, no word is needed: that goes by the rules of now alone. Where it
+// was known to live before does not do, as it may have moved. The rules of then are ruled out once the computer knows where the bot lives and
+// finds it not blocked (freeBot).
+
+// freeBot: bot, of a roster, is not blocked, and its computer knew where it lives when it said so. Without blocked alone it may not: it says the
+// same of a bot that it cannot find, as after a restart, and an older one does not know the field. But while it goes by a rule it names a Home
+// Chat only when it knows where that runs and no rule blocks it, and withholds it otherwise (orcahost.BlocksChats). That shows when it went by
+// the question (bound, proto.OrcaBotRoster.Bound). Two are named whatever the rules say: one that the manager binds (binds), of which the Persona
+// session is withheld all the same, and one that the computer goes on listing (kept). With the folder that it runs in those count as well.
+func freeBot(bot proto.OrcaBot, bound bool, binds []proto.OrcaRef, kept []string) bool {
+	switch {
+	case bot.Blocked, !bound, bot.HomeSessionID == "", bot.HomeSessionID == proto.OrcaHomeWithheld:
+		return false
+	case bot.Folder != "":
+		return true
+	case bot.SessionID != "":
+		return !slices.Contains(kept, bot.SessionID.String())
+	}
+	return !slices.Contains(binds, bot.HomeSessionID)
+}
 
 // tellsRules notes that the computer is about to be told rules, the patterns of the blocking ones, nil when they cannot be read: it keeps those
-// that it has then. The function answered takes how that went. Until then, and after a failure, nobody knows which ones it goes by.
+// that it has then, and nobody knows which. The function answered takes how that went. Until then, and after a failure, nobody knows either.
 func (m *Machine) tellsRules(rules []string) (told func(err error)) {
 	c, telling := &m.botChats, &rules
 	c.mu.Lock()
@@ -76,21 +94,23 @@ func (m *Machine) tellsRules(rules []string) (told func(err error)) {
 	return func(err error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if err == nil && c.telling == telling {
+		if err == nil && rules != nil && c.telling == telling {
 			c.rules = telling
 		}
 	}
 }
 
-// heardOf notes what the computer's roster says of whether bot is blocked, when it went by rules. seen: where it is known to live is blocked by
-// them. It reports whether that is new. c.mu is held.
-func (c *botChats) heardOf(bot proto.BotID, blocked, seen bool, rules []string) bool {
+// heardOf notes what the computer's roster says of bot when it went by rules: that it is blocked, in a folder that the roster has and they block
+// (seen) or not, or that it is free (freeBot). Anything else says nothing of the reasons. It reports whether that is new. c.mu is held.
+func (c *botChats) heardOf(bot proto.BotID, blocked, seen, free bool, rules []string) bool {
 	was := c.book.Blocked[bot]
-	var now []string
+	now := was
 	switch {
-	case blocked && !seen:
+	case blocked && seen:
+		now = nil
+	case blocked:
 		now = rules
-	case !blocked:
+	case free:
 		now = slices.DeleteFunc(slices.Clone(was), func(rule string) bool { return slices.Contains(rules, rule) })
 	}
 	if slices.Equal(was, now) {

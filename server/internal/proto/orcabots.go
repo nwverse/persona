@@ -17,7 +17,8 @@ import (
 type OrcaRef string
 
 // OrcaHomeWithheld is the HomeSessionID of a bot that has a Home Chat open in a blocked Agent folder: it has one, and not
-// which. A manager that has named the chat itself is told that it is that one (OrcaBotRosterRequest).
+// which. While a rule blocks any, so is that of a bot of which the computer does not know where it lives. A manager that has named the
+// chat itself is told that it is that one (OrcaBotRosterRequest).
 const OrcaHomeWithheld OrcaRef = "withheld"
 
 // OrcaBotRosterRequest is what agentbot.roster takes. Bound are the Orca sessions that endpoints in manager.json bind on the

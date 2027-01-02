@@ -44,7 +44,7 @@ type botChat struct {
 
 // botChatBook is what is kept: the chats by Persona session, where each bot's Home Chat works, the sessions that the computer has seen to be
 // no bot's, and those that it has listed from Orca without a word on whose they are, with when it said so. Blocked are the bots that the
-// computer said are blocked when where they are known to live does not tell why, each with the rules that may be the reason (heardOf).
+// computer said are blocked when its roster did not have a folder that tells why, each with the rules that may be the reason (heardOf).
 type botChatBook struct {
 	Chats   map[string]botChat       `json:"chats"`
 	Homes   map[proto.BotID]string   `json:"homes,omitempty"`
