@@ -143,8 +143,8 @@ func TestReadTimeSourceGateAcrossRecallAndHardReview(t *testing.T) {
 	autoHardAI := &ledger.LedgerRule{
 		ID: "lr-ah-ai", Kind: ledger.KindRule, Scope: "global", Status: ledger.StatusHard,
 		Origin: ledger.OriginExtracted, ConfirmedBy: "evidence_auto", HardReason: ledger.HardViolationPromoted,
-		PermissionPolarity: ledger.PermissionRestrictOrVerify,
 		Text: "Always verify quartzrelay automated output.", EvidenceIDs: []string{"e-recall-ai-work"},
+		PermissionPolarity: ledger.PermissionRestrictOrVerify,
 	}
 	if reason := ledgerAutoHardBlockReason(led, autoHardAI, st); reason != entry.ExitReasonAutoHardNoUserQuote {
 		t.Fatalf("ledgerAutoHardBlockReason(all-AI) = %q, want %q", reason, entry.ExitReasonAutoHardNoUserQuote)
