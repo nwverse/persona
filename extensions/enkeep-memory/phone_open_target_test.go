@@ -1,12 +1,22 @@
 package main
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
+
+var actionOpenJSON = regexp.MustCompile(`"open":"(?:[^"\\]|\\.)*"`)
+
+// withoutActionTargets removes only serialized Action.open values. Navigation
+// targets intentionally contain entry IDs; every other part of a view is still
+// checked for leaked provenance refs.
+func withoutActionTargets(raw string) string {
+	return actionOpenJSON.ReplaceAllString(raw, `"open":""`)
+}
 
 func TestEvidenceOpenTargetBySource(t *testing.T) {
 	tests := []struct {
