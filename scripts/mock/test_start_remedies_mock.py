@@ -1,9 +1,17 @@
 """The populated hub's #10365 start-remedy fixtures and exact request bodies."""
 import json
+from pathlib import Path
+import sys
 import time
 import unittest
 
-from test_readiness_mock import Hub, hub
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from test_readiness_mock import Hub, hub  # noqa: E402
+
+# Retry schedules a 1.5 s mock startup timer; allow ample scheduling slack on contended CI runners (#53364).
+RETRY_START_TIMEOUT_SECONDS = 15
 
 
 class StartRemediesMockTests(unittest.TestCase):
@@ -41,12 +49,16 @@ class StartRemediesMockTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         _, log = h.call("GET", "/mock/start-remedies")
         self.assertEqual(log["requests"][-1]["raw_body"], json.dumps({"launcher": "codex"}))
-        for _ in range(30):
+        deadline = time.monotonic() + RETRY_START_TIMEOUT_SECONDS
+        while True:
             _, todos = h.call("GET", "/api/v1/todos")
             todo = next(t for t in todos["todos"] if t["id"] == "todo_remedy_launcher")
             if todo["agents"]:
                 break
-            time.sleep(0.1)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.fail(f"todo_remedy_launcher did not start an agent within {RETRY_START_TIMEOUT_SECONDS} s: {todo}")
+            time.sleep(min(0.1, remaining))
         self.assertEqual(todo["agents"][0]["agent"], "codex")
         _, plan = h.call("GET", "/api/v1/task-plans/plan_remedy_launcher")
         self.assertNotIn("error_code", plan["plan"]["tasks"][0])

@@ -5,20 +5,26 @@ server/internal/assistant/readiness_scenarios_test.go keeps in testdata/readines
 with presets_builtin.json; the rest (dismiss, warm, probe, adding and confirming a computer, the refusals the fake hub
 cannot make) with docs/protocol/protocol.md. Each case runs its own mock hub on a free port.
 """
+import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
-import mock_process
+from urllib.request import HTTPHandler, ProxyHandler, Request, build_opener
+from urllib.response import addinfourl
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import mock_process  # noqa: E402
+
 ROOT = HERE.parent.parent
 GOLDEN = ROOT / "server" / "internal" / "assistant" / "testdata" / "readiness_scenarios"
 PRESETS = ROOT / "server" / "internal" / "assistant" / "models" / "presets_builtin.json"
@@ -26,6 +32,56 @@ PRESETS = ROOT / "server" / "internal" / "assistant" / "models" / "presets_built
 NO_GOLDEN = {"demo", "assistant_offline"}
 # The fake hub of the Go test cannot refuse a start for an offline computer (test_offline_start_is_the_offline_machines).
 START_ELSEWHERE = {"offline"}
+# Loopback only, never through a proxy the shell names (docs/lessons/testing.md).
+OPENER = build_opener(ProxyHandler({}))
+# Contended CI runners can starve the mock hub process well past 10 s (#52641, #53364).
+STARTUP_TIMEOUT_SECONDS = 30
+REQUEST_TIMEOUT_SECONDS = 30
+HEALTH_PROBE_TIMEOUT_SECONDS = 5
+STOP_TIMEOUT_SECONDS = 15
+_LISTEN_RE = re.compile(r"^mock hub on 127\.0\.0\.1:(\d+)$", re.M)
+
+
+def _read_log(log_path, tail=None):
+    try:
+        text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return text[-tail:] if tail is not None else text
+
+
+def _parse_listen_port(output):
+    found = _LISTEN_RE.search(output)
+    return int(found.group(1)) if found else None
+
+
+def _wait_for_ready(process, log_path, *, timeout=STARTUP_TIMEOUT_SECONDS, opener=OPENER,
+                    monotonic=time.monotonic, sleep=time.sleep):
+    deadline = monotonic() + timeout
+    port = None
+    while True:
+        rc = process.poll()
+        if rc is not None:
+            raise RuntimeError(f"mock hub exited before startup (code {rc}): {_read_log(log_path, tail=2000)}")
+        if port is None:
+            port = _parse_listen_port(_read_log(log_path))
+        if port is not None:
+            base = f"http://127.0.0.1:{port}"
+            probe_timeout = min(HEALTH_PROBE_TIMEOUT_SECONDS, max(0.1, deadline - monotonic()))
+            try:
+                with opener.open(Request(base + "/api/v1/health"), timeout=probe_timeout):
+                    return base
+            except HTTPError as err:
+                err.close()
+            except (URLError, TimeoutError, OSError):
+                pass
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            rc = process.poll()
+            if rc is not None:
+                raise RuntimeError(f"mock hub exited before startup (code {rc}): {_read_log(log_path, tail=2000)}")
+            raise RuntimeError(f"mock hub startup timed out after {timeout} s: {_read_log(log_path, tail=2000)}")
+        sleep(min(0.1, remaining))
 
 
 class Hub:
@@ -33,54 +89,55 @@ class Hub:
         # PORT=0: the hub binds a free port itself and prints it. A port chosen here and handed over could be taken by
         # another suite of the shard in between, and the calls then reached that suite's hub with its own scenario.
         self.base = None
+        self.process = None
+        self._stopped = False
         # delete=False: output() reads the log by name while the hub writes it, and Windows refuses to open a
         # self-deleting NamedTemporaryFile a second time; stop() removes it (#32412).
         self.log = tempfile.NamedTemporaryFile(prefix="readiness-mock-", suffix=".log", delete=False)
         clean = {k: v for k, v in os.environ.items() if not k.startswith("MOCK_")}
-        self.process = subprocess.Popen(["python3", "-I", str(HERE / "mock_hub.py")],
-                                        env=dict(clean, **env, PORT="0"), stdout=self.log, stderr=self.log)
         try:
+            # -u: -I implies -E (ignoring PYTHONUNBUFFERED), so unbuffered stdio ensures the listen line flushes promptly.
+            self.process = subprocess.Popen(
+                [sys.executable, "-I", "-u", str(HERE / "mock_hub.py")],
+                env=dict(clean, **env, PORT="0"),
+                stdout=self.log,
+                stderr=self.log,
+            )
             self.wait_ready()
         except BaseException:
             # The caller never gets this object, so nothing else would stop the hub.
             self.stop()
             raise
 
-    def wait_ready(self):
-        for _ in range(100):
-            if self.process.poll() is not None:
-                raise RuntimeError("mock hub exited: %s" % self.output()[-2000:])
-            if self.base is None:
-                found = re.search(r"^mock hub on 127\.0\.0\.1:(\d+)$", self.output(), re.M)
-                self.base = "http://127.0.0.1:%s" % found.group(1) if found else None
-            if self.base is not None:
-                try:
-                    with urlopen(self.base + "/api/v1/health", timeout=1):
-                        return
-                except (URLError, TimeoutError, ConnectionError):
-                    pass
-            time.sleep(0.1)
-        raise RuntimeError("mock hub startup timed out")
+    def wait_ready(self, timeout=STARTUP_TIMEOUT_SECONDS):
+        self.base = _wait_for_ready(self.process, self.log.name, timeout=timeout)
 
     def output(self):
-        return Path(self.log.name).read_text(encoding="utf-8", errors="replace")
+        return _read_log(self.log.name)
 
     def stop(self):
-        mock_process.stop(self.process)
-        self.log.close()
-        mock_process.remove_log(self.log.name)
+        if self._stopped:
+            return
+        self._stopped = True
+        try:
+            if self.process is not None:
+                mock_process.stop(self.process, timeout=STOP_TIMEOUT_SECONDS)
+        finally:
+            self.log.close()
+            mock_process.remove_log(self.log.name)
 
-    def call(self, method, path, body=None, lang=None):
+    def call(self, method, path, body=None, lang=None, timeout=REQUEST_TIMEOUT_SECONDS):
         headers = {"Content-Type": "application/json"}
         if lang:
             headers["Accept-Language"] = lang
         data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
         req = Request(self.base + path, data=data, method=method, headers=headers)
         try:
-            with urlopen(req, timeout=5) as res:
+            with OPENER.open(req, timeout=timeout) as res:
                 return res.status, json.load(res)
         except HTTPError as e:
-            return e.code, json.load(e)
+            with e:
+                return e.code, json.load(e)
 
 
 def hub(test, **env):
@@ -119,6 +176,149 @@ class HubStartTests(unittest.TestCase):
         self.assertEqual(len(started), 1)
         self.assertIsNotNone(started[0].returncode, "the hub outlived its failed start")
         self.assertFalse(os.path.exists(logs[0].name), "the failed start left its log behind")
+
+    def test_parse_listen_port(self):
+        self.assertEqual(_parse_listen_port("booting\nmock hub on 127.0.0.1:43210\nready\n"), 43210)
+        self.assertIsNone(_parse_listen_port("mock hub on 0.0.0.0:43210\n"))
+        self.assertIsNone(_parse_listen_port(""))
+
+    def test_wait_for_ready_reports_log_on_early_exit_and_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "hub.log"
+            log_path.write_text("fatal: bad mock config\n", encoding="utf-8")
+
+            class ExitedProcess:
+                def poll(self):
+                    return 2
+
+            with self.assertRaises(RuntimeError) as err:
+                _wait_for_ready(ExitedProcess(), log_path, timeout=5, sleep=lambda _: None)
+            self.assertIn("code 2", str(err.exception))
+            self.assertIn("fatal: bad mock config", str(err.exception))
+
+            log_path.write_text("still initializing\n", encoding="utf-8")
+            now = [100.0]
+
+            class RunningProcess:
+                def poll(self):
+                    return None
+
+            def fake_sleep(seconds):
+                now[0] += max(seconds, 1.0)
+
+            with self.assertRaises(RuntimeError) as err:
+                _wait_for_ready(RunningProcess(), log_path, timeout=2, monotonic=lambda: now[0], sleep=fake_sleep)
+            self.assertIn("timed out after 2 s", str(err.exception))
+            self.assertIn("still initializing", str(err.exception))
+
+    def test_wait_for_ready_probes_loopback_and_closes_http_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "hub.log"
+            log_path.write_text("", encoding="utf-8")
+            now = [0.0]
+            seen = []
+            http_err_body = io.BytesIO(b'{"error": "warming"}')
+
+            class RunningProcess:
+                def poll(self):
+                    return None
+
+            class FakeResponse:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            class FakeOpener:
+                def open(self, request, timeout=None):
+                    seen.append((request.full_url, timeout))
+                    if len(seen) == 1:
+                        raise URLError("not listening yet")
+                    if len(seen) == 2:
+                        raise HTTPError(request.full_url, 503, "Service Unavailable", {}, http_err_body)
+                    return FakeResponse()
+
+            def fake_sleep(seconds):
+                now[0] += seconds
+                if not log_path.read_text(encoding="utf-8"):
+                    log_path.write_text("mock hub on 127.0.0.1:24680\n", encoding="utf-8")
+
+            base = _wait_for_ready(
+                RunningProcess(),
+                log_path,
+                timeout=30,
+                opener=FakeOpener(),
+                monotonic=lambda: now[0],
+                sleep=fake_sleep,
+            )
+            self.assertEqual(base, "http://127.0.0.1:24680")
+            self.assertEqual(
+                seen,
+                [("http://127.0.0.1:24680/api/v1/health", HEALTH_PROBE_TIMEOUT_SECONDS)] * 3,
+            )
+            self.assertTrue(http_err_body.closed)
+
+    def test_hub_init_uses_unbuffered_ephemeral_port_strips_mock_env_and_cleans_up(self):
+        captured = {}
+        fake_process = object()
+        stopped = []
+
+        def fake_popen(cmd, env=None, stdout=None, stderr=None):
+            captured["cmd"] = cmd
+            captured["env"] = dict(env)
+            captured["log_path"] = stdout.name
+            return fake_process
+
+        with mock.patch.dict(os.environ, {"MOCK_LEAKED_VAR": "1"}, clear=False), \
+                mock.patch.object(subprocess, "Popen", side_effect=fake_popen), \
+                mock.patch.object(sys.modules[__name__], "_wait_for_ready", side_effect=RuntimeError("boom")), \
+                mock.patch.object(mock_process, "stop", side_effect=lambda proc, timeout=5: stopped.append((proc, timeout))):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                Hub(MOCK_TASKS="1")
+
+        self.assertEqual(captured["cmd"][:3], [sys.executable, "-I", "-u"])
+        self.assertEqual(captured["env"].get("PORT"), "0")
+        self.assertNotIn("MOCK_LEAKED_VAR", captured["env"])
+        self.assertEqual(captured["env"].get("MOCK_TASKS"), "1")
+        self.assertEqual(stopped, [(fake_process, STOP_TIMEOUT_SECONDS)])
+        self.assertFalse(Path(captured["log_path"]).exists())
+
+    def test_hub_call_bypasses_proxy_uses_resilient_timeout_and_closes_http_error(self):
+        # No active proxy mappings are registered on OPENER (ProxyHandler({}) adds no *_open handlers).
+        self.assertEqual([h for h in OPENER.handlers if isinstance(h, ProxyHandler) and h.proxies], [])
+
+        h = object.__new__(Hub)
+        h.base = "http://127.0.0.1:1"
+        routed = []
+
+        def fake_http_open(_handler, req):
+            routed.append((req.host, req.selector))
+            resp = addinfourl(io.BytesIO(b'{"ok": true}'), {}, req.full_url, code=200)
+            resp.msg = "OK"
+            return resp
+
+        with mock.patch.dict(
+            os.environ,
+            {"HTTP_PROXY": "http://127.0.0.1:9", "http_proxy": "http://127.0.0.1:9", "NO_PROXY": "", "no_proxy": ""},
+            clear=False,
+        ), mock.patch.object(HTTPHandler, "http_open", fake_http_open):
+            self.assertEqual(h.call("GET", "/api/v1/health"), (200, {"ok": True}))
+        self.assertEqual(routed, [("127.0.0.1:1", "/api/v1/health")])
+
+        seen = []
+        body = io.BytesIO(b'{"code": "invalid"}')
+        err = HTTPError(h.base + "/api/v1/test", 400, "Bad Request", {}, body)
+
+        def fake_open(req, timeout=None):
+            seen.append((req.get_method(), req.full_url, req.get_header("Accept-language"), timeout))
+            raise err
+
+        with mock.patch.object(OPENER, "open", side_effect=fake_open):
+            status, payload = h.call("POST", "/api/v1/test", {"a": 1}, lang="en")
+        self.assertEqual((status, payload), (400, {"code": "invalid"}))
+        self.assertTrue(body.closed)
+        self.assertEqual(seen, [("POST", "http://127.0.0.1:1/api/v1/test", "en", REQUEST_TIMEOUT_SECONDS)])
 
 
 class ScenarioGoldenTests(unittest.TestCase):
@@ -231,7 +431,16 @@ class ReadinessMockTests(unittest.TestCase):
         h = hub(self, MOCK_READINESS="zero", MOCK_ADD_COMPUTER_JOIN="0.3")
         status, code = h.call("POST", "/api/v1/auth/pair-codes", {"add": {"name": "办公室的电脑", "os": "linux"}})
         self.assertEqual((status, code["trust"]), (200, "pending"))
-        time.sleep(0.8)
+        deadline = time.monotonic() + 15
+        while True:
+            _, listed = h.call("GET", "/api/v1/machines")
+            joined = next((m for m in listed["machines"] if m["id"] == code["machine"]), None)
+            if joined and joined.get("online"):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.fail(f"added computer {code['machine']} did not join within 15 s: {joined}")
+            time.sleep(min(0.1, remaining))
         _, r = h.call("GET", "/api/v1/assistant/readiness")
         self.assertEqual((r["steps"][0]["code"], r["steps"][0]["machine"]), ("machine_pending", code["machine"]))
         h.call("POST", "/api/v1/machines/%s/confirm" % code["machine"], {})
