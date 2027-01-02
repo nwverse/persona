@@ -123,9 +123,9 @@ func (n *Node) sessionStopCheck(ctx context.Context, id string) (devicewire.Sess
 // stopBaseClear checks the non-list guards shared by stopInventoryClear and workspace release.
 func (n *Node) stopBaseClear(ctx context.Context, id string, allowStartWindow bool) bool {
 	if !n.RecordsLoaded() || n.isAssistantSession(id) || n.runtimeAssistant(id) || n.desktopSession(id) ||
-		n.switching().UnderWay(id) || n.uncertainResumes.Settling(id, time.Now()) || n.startingSessionHoldAfter(id, 0) ||
+		n.switching().UnderWay(id) || n.sessionLaunch.Resumes().Settling(id, time.Now()) || n.startingSessionHoldAfter(id, 0) ||
 		n.codexLoaded(id) || !allowStartWindow && n.withinStartWindowAfter(id, 0) ||
-		n.freshFork(id) || n.resolveAlias(id) != id || n.codexBlocked(id) ||
+		n.sessionLaunch.Branches(&n.mu, n.state).Pending(id) || n.ResolveAlias(id) != id || n.CodexBlocked(id) ||
 		n.runtimes.TranscriptOf(id) != "" || n.runtimes.UnlistedTranscripts()[id] || n.resumePending(id) {
 		return false
 	}
@@ -179,8 +179,8 @@ func (n *Node) startingSessionHoldAfter(id string, stoppedAt int64) bool {
 	n.mu.Lock()
 	proc := n.processes.Has(id)
 	n.mu.Unlock()
-	if _, live := n.agent(id); proc || live || n.processes.ExternalStartPending(id) || n.starts.get(id) != nil ||
-		n.startsBegun.Within(id, time.Now(), n.startWait(), stoppedAt) {
+	if _, live := n.agent(id); proc || live || n.processes.ExternalStartPending(id) || n.sessionLaunch.Known(id) ||
+		n.sessionLaunch.Recent().Within(id, time.Now(), n.startWait(), stoppedAt) {
 		return true
 	}
 	if st, ok := n.state.Get(id); ok && (st.AwaitingFirstMessage() || codexask.IsWaitID(id) && st.Pane() != "") {
@@ -193,18 +193,6 @@ func (n *Node) startingSessionHoldAfter(id string, stoppedAt int64) bool {
 func (n *Node) withinStartWindowAfter(id string, stoppedAt int64) bool {
 	st, ok := n.state.Get(id)
 	return ok && !st.StartedAt().IsZero() && st.StartedAt().UnixNano() >= stoppedAt && time.Since(st.StartedAt()) < n.startWait()
-}
-
-// startsBegun is when the latest start of each session that startLog does not hold began: a synchronous start, and a
-// conversation started again once healClaudeRefusalTranscript removed its only, refused, turn with its file. Until its
-// process is listed it has no transcript, and the record's start time can be long past (StartingSession).
-type startsBegun struct{ sessionexec.RecentStarts }
-
-func (b *startsBegun) begin(id string, keep time.Duration) func() {
-	return b.Begin(id, time.Now(), keep)
-}
-func (b *startsBegun) within(id string, d time.Duration) bool {
-	return b.Within(id, time.Now(), d, 0)
 }
 
 // codexLoaded: a ready Codex app-server of this machine has session id's thread loaded (codexOwner), with or without

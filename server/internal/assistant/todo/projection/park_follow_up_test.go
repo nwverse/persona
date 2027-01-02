@@ -1,9 +1,10 @@
 package projection
 
 import (
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 func TestProjectionUnhandledParkReminderNeedsYou(t *testing.T) {

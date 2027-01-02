@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
+
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
@@ -137,7 +139,7 @@ func codexRunnerRetire(dataDir string, proc *atomic.Pointer[nodeassistant.Proces
 			return
 		}
 		if id, _, _, _ := p.StartedAs(); id != "" {
-			retireRunnerRecord(dataDir, id)
+			hosted.RetireRunnerRecord(dataDir, id)
 		}
 	}
 }
@@ -202,7 +204,7 @@ func (r codexRunner) checkpoint(p *nodeassistant.Process, cursor uint64, detach 
 // restore listens on the runner's gate socket again at the same path, restores its gate addresses, and rebuilds the
 // conversation's process and its app-server connection around the attached runner from the adapter state, then asks
 // the approvals the earlier process had not answered again.
-func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hosted, s *runnerHostStream) (*nodeassistant.Process, error) {
+func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hosted, s *hosted.Stream) (*nodeassistant.Process, error) {
 	var h codexHandover
 	if err := json.Unmarshal(entry.AdapterBlob, &h); err != nil {
 		return nil, fmt.Errorf("adapter state: %w", err)
@@ -241,7 +243,7 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 			}
 		}
 	}
-	client, meta := s.client, s.meta
+	client, meta := s.Connection()
 	// Inputs go on numbered above what the runner already wrote to the app-server, whichever node wrote them.
 	runner.ContinueInputs(max(entry.InSeq, client.InSeq()))
 	var proc atomic.Pointer[nodeassistant.Process]
@@ -274,7 +276,7 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 	n.seat().RestoreRunner(p)
 	for _, a := range h.Asks { // before anything is read: the end of their turn must find them
 		if h.EndedTurnID == "" || codexask.AskTurn(json.RawMessage(a.Params)) != h.EndedTurnID {
-			c.AskAgain(a, func(ctx context.Context) { runner.AwaitApplied(ctx, client.OutSeq(), runnerHandoverWithin) }, n.codexDecider(c))
+			c.AskAgain(a, func(ctx context.Context) { runner.AwaitApplied(ctx, client.OutSeq(), hosted.RunnerHandoverWithin) }, n.codexDecider(c))
 		}
 	}
 	p.Watch(releaseGates)

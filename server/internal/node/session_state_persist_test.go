@@ -600,7 +600,7 @@ func TestStartWritesFollowTheScan(t *testing.T) {
 		asked := &proto.Session{SessionID: fallback}
 		writes := []func(){
 			func() {
-				n.state.StartClaude(fallback, n.resolveAlias, record.NewStartPlace(recordwire.StartHost{Pane: pane}, nil, nil), start.Launcher, "/w",
+				n.state.StartClaude(fallback, n.ResolveAlias, record.NewStartPlace(recordwire.StartHost{Pane: pane}, nil, nil), start.Launcher, "/w",
 					recordwire.TerminalExecution{}, modelhttp.Source{}, recordwire.ClaudeStart{Readonly: start.DispatchReadonly, Visitor: start.Visitor}, nil)
 			},
 			func() {
@@ -608,9 +608,9 @@ func TestStartWritesFollowTheScan(t *testing.T) {
 			},
 			func() { n.applySessionContentTaint(fallback, taint, false) },
 			func() { n.applySessionBoundaryConstraints(fallback, limit) },
-			func() { n.state.IdentifyStart(asked, n.resolveAlias, "op") },
-			func() { n.state.ConfirmCreation(asked, n.resolveAlias, "creation", "incarnation", "todo_1") },
-			func() { n.state.AttachParent(asked, n.resolveAlias, sidB, "", "dispatch") },
+			func() { n.state.IdentifyStart(asked, n.ResolveAlias, "op") },
+			func() { n.state.ConfirmCreation(asked, n.ResolveAlias, "creation", "incarnation", "todo_1") },
+			func() { n.state.AttachParent(asked, n.ResolveAlias, sidB, "", "dispatch") },
 		}
 		at, written := rapid.IntRange(0, len(writes)-1).Draw(t, "scan at"), rapid.IntRange(0, len(writes)).Draw(t, "written after")
 		for i, write := range writes {

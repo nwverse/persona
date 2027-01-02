@@ -355413,6 +355413,1062 @@
         }
       }
     },
+    "A custom policy that matches none of the three presets. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "A custom policy that matches none of the three presets." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "自定义策略，与三套预设都不匹配。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "3つのプリセットのいずれにも一致しないカスタムポリシーです。" } }
+      }
+    },
+    "A launcher (such as Cursor) or a dispatch role can carry its own default for sessions or tasks it starts. It applies only there; everything else follows the global level. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "A launcher (such as Cursor) or a dispatch role can carry its own default for sessions or tasks it starts. It applies only there; everything else follows the global level." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "启动器（例如 Cursor）或派发角色可以为自己启动的会话或任务设置默认权限。它只在那里生效，其他情况都遵循全局等级。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "ランチャー（Cursor など）やディスパッチロールは、自身が開始するセッションやタスクに独自のデフォルトを設定できます。適用されるのはそこだけで、それ以外はグローバルレベルに従います。" } }
+      }
+    },
+    "Actions inside the saved limits and allowlists run without asking; anything beyond them asks first. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Actions inside the saved limits and allowlists run without asking; anything beyond them asks first." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "在已保存的额度与允许列表范围内的操作会自动执行，超出范围会先询问。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "保存済みの上限と許可リストの範囲内の操作は確認なしで実行され、それを超える場合は先に確認します。" } }
+      }
+    },
+    "Actions outside your computers: spending, health and privacy spaces, and speaking as you. Separate from workspace access. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Actions outside your computers: spending, health and privacy spaces, and speaking as you. Separate from workspace access." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "电脑之外的操作：消费、健康与隐私空间，以及以你的身份发言。与工作区权限相互独立。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "コンピュータ外の操作：支出、健康とプライバシー空間、本人としての発言。ワークスペース権限とは独立しています。" } }
+      }
+    },
+    "Agents ask before editing files or running commands. Assistant confirms each sensitive step. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Agents ask before editing files or running commands. Assistant confirms each sensitive step." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Agent 在编辑文件或运行命令前会询问你。Assistant 会对每个敏感步骤进行确认。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Agent はファイル編集やコマンド実行の前に確認します。Assistant は重要な手順を都度確認します。" } }
+      }
+    },
+    "Agents edit files and run commands without asking, and Assistant handles most steps automatically. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Agents edit files and run commands without asking, and Assistant handles most steps automatically." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Agent 无需询问即可编辑文件并运行命令，Assistant 也会自动处理大部分步骤。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Agent は確認なしでファイルを編集しコマンドを実行し、Assistant もほとんどの手順を自動で進めます。" } }
+      }
+    },
+    "Agents edit files and run commands without asking, while high-risk changes still confirm. Personal domains ask, credentials stay isolated, and automation follows allowlists. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Agents edit files and run commands without asking, while high-risk changes still confirm. Personal domains ask, credentials stay isolated, and automation follows allowlists." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Agent 可无需询问编辑文件并运行命令，但高风险变更仍需确认。个人领域每次询问，凭据保持隔离，自动化按规则允许列表执行。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Agent は確認なしでファイル編集とコマンド実行を行えますが、高リスクの変更は確認します。個人領域は毎回確認、認証情報は隔離、自動化は許可リストに従います。" } }
+      }
+    },
+    "Agents may edit files without asking and still ask before running commands. Engines without Auto-edit fall back to asking every time. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Agents may edit files without asking and still ask before running commands. Engines without Auto-edit fall back to asking every time." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Agent 可以直接编辑文件，但运行命令前仍会询问。不支持自动编辑的引擎会安全回退到每次询问。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Agent は確認なしでファイルを編集できますが、コマンド実行前には確認します。自動編集に対応しないエンジンは毎回確認に戻ります。" } }
+      }
+    },
+    "Allow and Save [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Allow and Save" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "允许并保存" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "許可して保存" } }
+      }
+    },
+    "Allow wider access? [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Allow wider access?" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "允许更广泛的权限？" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "より広い権限を許可しますか？" } }
+      }
+    },
+    "Allowed channels [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Allowed channels" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "允许的渠道" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "許可されたチャネル" } }
+      }
+    },
+    "Allowed external actions [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Allowed external actions" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "允许的外部操作" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "許可された外部操作" } }
+      }
+    },
+    "Allowed merchants [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Allowed merchants" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "允许的商户" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "許可された加盟店" } }
+      }
+    },
+    "Allowed recipients [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Allowed recipients" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "允许的接收方" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "許可された受信者" } }
+      }
+    },
+    "Allowed vault sites [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Allowed vault sites" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "允许的密码库站点" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "許可されたボルトサイト" } }
+      }
+    },
+    "Allowlisted [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Allowlisted" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "允许列表内" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "許可リストのみ" } }
+      }
+    },
+    "Ask every time [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Ask every time" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "每次询问" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "毎回確認" } }
+      }
+    },
+    "Asks before every workspace change and every personal action. Automations only draft; untrusted input is ignored. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Asks before every workspace change and every personal action. Automations only draft; untrusted input is ignored." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "每次工作区变更和个人操作都会先询问。自动化仅生成草稿，不受信任的输入会被忽略。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "ワークスペースの変更と個人の操作は毎回確認します。自動化は下書きのみ、信頼できない入力は無視します。" } }
+      }
+    },
+    "Auto within scope [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Auto within scope" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "范围内自动" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "範囲内で自動" } }
+      }
+    },
+    "Auto-edit [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Auto-edit" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "自动编辑" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "自動編集" } }
+      }
+    },
+    "Automation rules [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Automation rules" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "自动化规则" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "自動化ルール" } }
+      }
+    },
+    "Automation rules configured [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Automation rules configured" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已配置的自动化规则" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "設定済みの自動化ルール" } }
+      }
+    },
+    "Automation summary [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Automation summary" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "自动化摘要" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "自動化の概要" } }
+      }
+    },
+    "Automations can act without asking, within the other permission blocks. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Automations can act without asking, within the other permission blocks." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "自动化可在其他权限板块的限制内无需询问直接执行。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "自動化は他の権限ブロックの範囲内で確認なしに実行できます。" } }
+      }
+    },
+    "Automations may run only the actions and targets listed in their rules; anything else is denied or asks first. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Automations may run only the actions and targets listed in their rules; anything else is denied or asks first." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "自动化只能执行其规则中列出的动作与目标，其他操作会被拒绝或先询问。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "自動化はルールに列挙された操作と対象のみ実行でき、それ以外は拒否または確認になります。" } }
+      }
+    },
+    "Changing these permission choices and security settings. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Changing these permission choices and security settings." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "修改这些权限选项与安全设置。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "これらの権限設定やセキュリティ設定の変更。" } }
+      }
+    },
+    "Chosen for one conversation when it starts or from its menu. It applies only to that conversation and never changes this page. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Chosen for one conversation when it starts or from its menu. It applies only to that conversation and never changes this page." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "在会话开始时或从会话菜单中为单个会话选择。它只对该会话生效，绝不会修改此页面。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "セッションの開始時またはメニューから 1 つの会話に対して選びます。その会話にのみ適用され、このページは変更されません。" } }
+      }
+    },
+    "Confirm before high-risk changes [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Confirm before high-risk changes" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "高风险变更前确认" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "高リスクの変更前に確認" } }
+      }
+    },
+    "Credentials & Sovereignty [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Credentials & Sovereignty" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "凭据与自主权" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "認証情報と主権" } }
+      }
+    },
+    "Custom (newer server) [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Custom (newer server)" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "自定义（来自更新版本的服务端）" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "カスタム（新しいサーバー）" } }
+      }
+    },
+    "Custom [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Custom" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "自定义" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "カスタム" } }
+      }
+    },
+    "Daily cap [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Daily cap" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "每日上限" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "1 日の上限" } }
+      }
+    },
+    "Default Permissions, tool permissions, approval routing, supervisor": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Default Permissions, tool permissions, approval routing, supervisor" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "默认权限、工具权限、审批路由、监督" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "デフォルト権限、ツール権限、承認ルーティング、スーパーバイザー" } }
+      }
+    },
+    "Derived from your Permissions. This page is read-only. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Derived from your Permissions. This page is read-only." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "根据你的权限设置派生。此页面为只读。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "権限設定から導出されます。このページは読み取り専用です。" } }
+      }
+    },
+    "Developer velocity [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Developer velocity" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "开发者效率" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "開発者スピード" } }
+      }
+    },
+    "Device & physical locks [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Device & physical locks" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "设备与物理门锁" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "デバイスと物理ロック" } }
+      }
+    },
+    "Device and physical locks are controlled by Credentials & Sovereignty. Workspace Full access never unlocks them. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Device and physical locks are controlled by Credentials & Sovereignty. Workspace Full access never unlocks them." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "设备与物理门锁由“凭据与自主权”控制。工作区的完全访问永远不会解锁它们。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "デバイスと物理ロックは「認証情報と主権」で制御されます。ワークスペースのフルアクセスで解除されることはありません。" } }
+      }
+    },
+    "Disabled [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Disabled" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已禁用" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "無効" } }
+      }
+    },
+    "Discard changes [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Discard changes" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "放弃更改" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "変更を破棄" } }
+      }
+    },
+    "Draft only [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Draft only" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "仅生成草稿" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "下書きのみ" } }
+      }
+    },
+    "Editing permission settings [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Editing permission settings" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "修改权限设置" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "権限設定の変更" } }
+      }
+    },
+    "Every action here asks for your confirmation first. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Every action here asks for your confirmation first." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "该领域的每个操作都会先请你确认。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "この領域の操作は毎回確認を求めます。" } }
+      }
+    },
+    "Force-push, merging to protected branches, production deploys, and irreversible deletes ask for your confirmation first. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Force-push, merging to protected branches, production deploys, and irreversible deletes ask for your confirmation first." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "强制推送、合并到受保护分支、生产部署和不可逆删除会先请你确认。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "強制プッシュ、保護ブランチへのマージ、本番デプロイ、元に戻せない削除は、実行前に確認します。" } }
+      }
+    },
+    "Full Autonomy [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Full Autonomy" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "完全自主" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "フル自律" } }
+      }
+    },
+    "Full custody [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Full custody" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "完全托管" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "完全管理" } }
+      }
+    },
+    "Full delegation [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Full delegation" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "完全委托" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "完全委任" } }
+      }
+    },
+    "Global level [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Global level" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "全局等级" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "グローバルレベル" } }
+      }
+    },
+    "Guided [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Guided" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "引导模式" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "ガイド" } }
+      }
+    },
+    "Hard boundaries [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Hard boundaries" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "硬边界" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "絶対的な境界" } }
+      }
+    },
+    "Health & privacy spaces [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Health & privacy spaces" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "健康与隐私空间" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "健康とプライバシー空間" } }
+      }
+    },
+    "Health data, private spaces, and personal records. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Health data, private spaces, and personal records." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "健康数据、隐私空间与个人记录。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "健康データ、プライベート空間、個人の記録。" } }
+      }
+    },
+    "How Persona handles passwords, verification codes, locks, and changes to these permission settings. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "How Persona handles passwords, verification codes, locks, and changes to these permission settings." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Persona 如何处理密码、验证码、门锁，以及对这些权限设置的修改。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "パスワード、確認コード、ロック、およびこれらの権限設定の変更を Persona がどう扱うか。" } }
+      }
+    },
+    "Ignore & log [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Ignore & log" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "忽略并记录" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "無視して記録" } }
+      }
+    },
+    "Irreversible plans always wait for you to start them. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Irreversible plans always wait for you to start them." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "不可逆的计划始终会等你来启动。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "元に戻せない計画は、あなたが開始するまで必ず待機します。" } }
+      }
+    },
+    "Launcher and role exceptions [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Launcher and role exceptions" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "启动器与角色例外" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "ランチャーとロールの例外" } }
+      }
+    },
+    "Legacy Persona default permission [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Legacy Persona default permission" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "旧版 Persona 默认权限" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "旧バージョンの Persona デフォルト権限" } }
+      }
+    },
+    "Legacy task orchestration [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Legacy task orchestration" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "旧版任务编排" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "旧バージョンのタスクオーケストレーション" } }
+      }
+    },
+    "Managed in Permissions [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Managed in Permissions" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "在“权限”中管理" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "権限設定で管理" } }
+      }
+    },
+    "Managed vault auto-fill [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Managed vault auto-fill" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "托管密码库自动填充" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "管理ボルトの自動入力" } }
+      }
+    },
+    "Maximum delegation: Full access with high-risk confirmations off, and full delegation for personal domains, credentials, automation, and external triggers. Hard boundaries still apply. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Maximum delegation: Full access with high-risk confirmations off, and full delegation for personal domains, credentials, automation, and external triggers. Hard boundaries still apply." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "最大程度委托：完全访问且关闭高风险确认，个人领域、凭据、自动化和外部触发均为完全委托。硬边界仍然生效。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "最大限の委任：フルアクセスで高リスク確認をオフにし、個人領域、認証情報、自動化、外部トリガーをすべて完全委任にします。絶対的な境界は残ります。" } }
+      }
+    },
+    "Messages from unknown senders, external mail, and web pages are ignored and logged; Persona takes no action. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Messages from unknown senders, external mail, and web pages are ignored and logged; Persona takes no action." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "来自陌生发送者、外部邮件和网页的内容会被忽略并记录，Persona 不会采取行动。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "不明な送信者からのメッセージ、外部メール、Web ページは無視して記録し、Persona は操作しません。" } }
+      }
+    },
+    "Money & spending [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Money & spending" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "金钱与消费" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "お金と支出" } }
+      }
+    },
+    "No allowed actions listed — untrusted input stays read-only. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No allowed actions listed — untrusted input stays read-only." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未列出允许的操作——不受信任的输入保持只读。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "許可された操作がありません — 信頼できない入力は読み取り専用のままです。" } }
+      }
+    },
+    "No automation rules yet — automations that do not match a rule are denied. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No automation rules yet — automations that do not match a rule are denied." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "尚无自动化规则——不匹配规则的自动化会被拒绝。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "自動化ルールがまだありません — ルールに一致しない自動化は拒否されます。" } }
+      }
+    },
+    "No limits set — every action asks first. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No limits set — every action asks first." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未设置限制——每个操作都会先询问。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "上限が未設定です — すべての操作で先に確認します。" } }
+      }
+    },
+    "No vault sites allowlisted — every site asks first. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No vault sites allowlisted — every site asks first." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未允许任何密码库站点——每个站点都会先询问。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "許可されたボルトサイトがありません — すべてのサイトで先に確認します。" } }
+      }
+    },
+    "Older hubs stored the default for Persona chats, the supervisor, and scheduled tasks in a separate field. The server derives the policy above from it; saving here replaces the split legacy settings. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Older hubs stored the default for Persona chats, the supervisor, and scheduled tasks in a separate field. The server derives the policy above from it; saving here replaces the split legacy settings." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "旧版本的服务端把 Persona 聊天、后台监督和定时任务的默认权限保存在单独字段中。服务端会据此推导出上面的策略；在此保存会替换旧版拆分设置。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "旧バージョンのハブは、Persona のチャット、スーパーバイザー、スケジュールタスクのデフォルトを別フィールドに保存していました。サーバーはそこから上記のポリシーを導出します。ここで保存すると、分割された旧設定が置き換わります。" } }
+      }
+    },
+    "Older permission settings disagreed [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Older permission settings disagreed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "旧版权限设置存在冲突" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "以前の権限設定が食い違っています" } }
+      }
+    },
+    "One-time codes and two-step verification prompts. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "One-time codes and two-step verification prompts." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "一次性验证码与两步验证提示。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "ワンタイムコードと2段階認証の確認。" } }
+      }
+    },
+    "Only applies under Full access. Turn it off to let Agents run these changes without asking. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Only applies under Full access. Turn it off to let Agents run these changes without asking." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "仅在完全访问下生效。关闭后，Agent 执行这些变更时不再询问。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "フルアクセス時にのみ適用されます。オフにすると、Agent は確認なしでこれらの変更を実行します。" } }
+      }
+    },
+    "Only the actions and senders on the allowlist may run; everything else is denied or asks first. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Only the actions and senders on the allowlist may run; everything else is denied or asks first." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "只有允许列表中的操作与发送者可以执行，其他会被拒绝或先询问。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "許可リストの操作と送信者のみ実行でき、それ以外は拒否または確認になります。" } }
+      }
+    },
+    "Only you can use it in an isolated flow; Persona never reads or fills it. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Only you can use it in an isolated flow; Persona never reads or fills it." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "只有你能在隔离流程中使用，Persona 不会读取或填充。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "本人だけが隔離された画面で使用でき、Persona は読み取りも入力もしません。" } }
+      }
+    },
+    "Open Permissions [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Open Permissions" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "打开权限设置" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "権限設定を開く" } }
+      }
+    },
+    "Outward & Personal Domains [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Outward & Personal Domains" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "对外与个人领域" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "外向き・個人領域" } }
+      }
+    },
+    "Outward actions from health and privacy spaces are controlled by Outward & Personal Domains. Workspace Full access never lets private-space content be sent out. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Outward actions from health and privacy spaces are controlled by Outward & Personal Domains. Workspace Full access never lets private-space content be sent out." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "来自健康与隐私空间的对外操作由“对外与个人领域”控制。工作区的完全访问永远不会让隐私空间的内容被发送出去。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "健康とプライバシー空間からの外向き操作は「外向き・個人領域」で制御されます。ワークスペースのフルアクセスでプライベート空間の内容が送信されることはありません。" } }
+      }
+    },
+    "Owner-isolated only [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Owner-isolated only" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "仅限本人隔离使用" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "本人隔離のみ" } }
+      }
+    },
+    "Passwords & login [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Passwords & login" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "密码与登录" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "パスワードとログイン" } }
+      }
+    },
+    "Passwords, sign-in, and two-step verification are controlled by Credentials & Sovereignty, not by Workspace & Device. Workspace Full access never unlocks them. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Passwords, sign-in, and two-step verification are controlled by Credentials & Sovereignty, not by Workspace & Device. Workspace Full access never unlocks them." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "密码、登录与两步验证由“凭据与自主权”控制，而不是由“工作区与设备”控制。工作区的完全访问永远不会解锁它们。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "パスワード、ログイン、2段階認証は「ワークスペースとデバイス」ではなく「認証情報と主権」で制御されます。ワークスペースのフルアクセスで解除されることはありません。" } }
+      }
+    },
+    "Payments, purchases, and transfers. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Payments, purchases, and transfers." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "支付、购买与转账。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "支払い、購入、送金。" } }
+      }
+    },
+    "Per-transaction cap [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Per-transaction cap" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "单笔上限" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "1 回あたりの上限" } }
+      }
+    },
+    "Permissions [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Permissions" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "权限" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "権限" } }
+      }
+    },
+    "Permissions saved [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Permissions saved" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "权限已保存" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "権限を保存しました" } }
+      }
+    },
+    "Persona can act in this domain without asking. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Persona can act in this domain without asking." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Persona 可在该领域无需询问直接操作。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Persona はこの領域を確認なしで実行できます。" } }
+      }
+    },
+    "Persona fell back to the safer settings from the previous version. Review the choices below and save to confirm. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Persona fell back to the safer settings from the previous version. Review the choices below and save to confirm." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Persona 已回退到上一版本中更安全的设置。请检查下面的选项并保存以确认。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Persona は以前のバージョンのより安全な設定に戻りました。下の選択肢を確認して保存し、確定してください。" } }
+      }
+    },
+    "Persona fills allowlisted sites from the managed vault; anything else asks first. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Persona fills allowlisted sites from the managed vault; anything else asks first." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Persona 可从托管密码库为允许列表中的站点自动填充，其他情况会先询问。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Persona は許可リストのサイトには管理ボルトから自動入力し、それ以外は先に確認します。" } }
+      }
+    },
+    "Persona may read untrusted content and prepare drafts, but cannot act on it without your approval. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Persona may read untrusted content and prepare drafts, but cannot act on it without your approval." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Persona 可以读取不受信任的内容并准备草稿，但未经你批准不会据此执行操作。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Persona は信頼できない内容を読み、下書きを作れますが、承認なしに操作はしません。" } }
+      }
+    },
+    "Persona may use this credential without asking. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Persona may use this credential without asking." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Persona 可无需询问直接使用此类凭据。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Persona はこの認証情報を確認なしで使用できます。" } }
+      }
+    },
+    "Persona never acts in this domain. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Persona never acts in this domain." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Persona 不会在该领域代为操作。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Persona はこの領域で一切操作しません。" } }
+      }
+    },
+    "Persona never uses or fills this kind of credential. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Persona never uses or fills this kind of credential." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Persona 不会使用或填充此类凭据。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Persona はこの種類の認証情報を使用・入力しません。" } }
+      }
+    },
+    "Pick a starting point. Nothing changes on the server until you save. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Pick a starting point. Nothing changes on the server until you save." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择一个起点。在你保存之前，服务端不会有任何更改。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "出発点を選びます。保存するまでサーバーは変更されません。" } }
+      }
+    },
+    "Policy preset [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Policy preset" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "策略预设" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "ポリシープリセット" } }
+      }
+    },
+    "Presets [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Presets" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "预设" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "プリセット" } }
+      }
+    },
+    "Read-only & draft [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Read-only & draft" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "只读并生成草稿" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "読み取り専用と下書き" } }
+      }
+    },
+    "Read-only tasks can never be promoted to write access, even under Full access. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Read-only tasks can never be promoted to write access, even under Full access." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "只读任务永远不能被提升为写入权限，即使处于完全访问也一样。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "読み取り専用のタスクは、フルアクセスでも書き込み権限に昇格できません。" } }
+      }
+    },
+    "Recommended [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Recommended" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "推荐" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "おすすめ" } }
+      }
+    },
+    "Review your permission settings [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Review your permission settings" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "请检查你的权限设置" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "権限設定を確認してください" } }
+      }
+    },
+    "Rule allowlist [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Rule allowlist" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "规则允许列表" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "ルール許可リスト" } }
+      }
+    },
+    "Save changes [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Save changes" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "保存更改" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "変更を保存" } }
+      }
+    },
+    "Saved on server [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Saved on server" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已保存到服务端" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "サーバーに保存済み" } }
+      }
+    },
+    "Saved passwords and sign-in forms. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Saved passwords and sign-in forms." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已保存的密码与登录表单。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "保存済みパスワードとログインフォーム。" } }
+      }
+    },
+    "Saved permission settings couldn't be read [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Saved permission settings couldn't be read" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法读取已保存的权限设置" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "保存済みの権限設定を読み取れませんでした" } }
+      }
+    },
+    "Scheduled tasks, webhooks, and other automations can prepare drafts, but cannot act until you approve. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Scheduled tasks, webhooks, and other automations can prepare drafts, but cannot act until you approve." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "定时任务、Webhook 等自动化只能准备草稿，经你批准后才能执行。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "スケジュールタスクや Webhook などの自動化は下書きを作成できますが、承認するまで実行しません。" } }
+      }
+    },
+    "Screen locks, smart locks, and security systems. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Screen locks, smart locks, and security systems." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "屏幕锁、智能门锁与安防系统。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "画面ロック、スマートロック、防犯システム。" } }
+      }
+    },
+    "Sending messages and outward actions as you. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Sending messages and outward actions as you." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "以你的身份发送消息或执行对外操作。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "あなたとしてメッセージ送信や外向きの操作を行う。" } }
+      }
+    },
+    "Session permission [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Session permission" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "会话权限" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "セッション権限" } }
+      }
+    },
+    "Some saved settings from an earlier version need one confirmation. Nothing has been widened. Review the choices below and save to confirm. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Some saved settings from an earlier version need one confirmation. Nothing has been widened. Review the choices below and save to confirm." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "旧版本保存的部分设置需要确认一次。没有扩大任何权限。请检查下面的选项并保存以确认。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "以前のバージョンで保存された一部の設定には一度の確認が必要です。権限は拡大されていません。下の選択肢を確認して保存し、確定してください。" } }
+      }
+    },
+    "Speaking as the owner [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Speaking as the owner" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "以你的身份发言" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "本人としての発言" } }
+      }
+    },
+    "Strict control [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Strict control" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "严格管控" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "厳格な管理" } }
+      }
+    },
+    "Task orchestration saved. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Task orchestration saved." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "任务编排已保存。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "タスクオーケストレーションを保存しました。" } }
+      }
+    },
+    "The assistant did not confirm the permission policy. Reload and try again. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The assistant did not confirm the permission policy. Reload and try again." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "助手未确认权限策略。请重新加载后再试。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "アシスタントが権限ポリシーを確認しませんでした。再読み込みしてやり直してください。" } }
+      }
+    },
+    "The assistant did not confirm the task orchestration policy. Reload before trying again. [Agent Follow-Up]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The assistant did not confirm the task orchestration policy. Reload before trying again." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "助手未确认任务编排策略。请重新加载后再试。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "アシスタントがタスクオーケストレーションのポリシーを確認しませんでした。再読み込みしてからやり直してください。" } }
+      }
+    },
+    "The default for new work across Agents and Assistant on your computers. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "The default for new work across Agents and Assistant on your computers." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "在你电脑上，Agent 和 Assistant 新工作的默认权限。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "コンピュータ上の Agent と Assistant の新しい作業に対するデフォルトです。" } }
+      }
+    },
+    "These stay protected at every level: [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "These stay protected at every level:" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "以下边界在任何级别都保持生效：" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "どのレベルでも次の境界は守られます：" } }
+      }
+    },
+    "This change gives Persona or Agents more authority than your saved settings. Confirm to save it. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This change gives Persona or Agents more authority than your saved settings. Confirm to save it." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "此更改会给予 Persona 或 Agent 比你已保存设置更大的权限。确认后才会保存。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "この変更は、保存済みの設定より Persona または Agent に広い権限を与えます。保存するには確認してください。" } }
+      }
+    },
+    "This change widens access. Confirm to save it. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This change widens access. Confirm to save it." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "此更改会扩大权限。确认后才会保存。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "この変更は権限を広げます。保存するには確認してください。" } }
+      }
+    },
+    "Trigger Trust & Automation [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Trigger Trust & Automation" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "触发信任与自动化" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "トリガー信頼と自動化" } }
+      }
+    },
+    "Two-step verification [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Two-step verification" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "两步验证" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "2段階認証" } }
+      }
+    },
+    "Unsaved changes [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Unsaved changes" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "未保存的更改" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "未保存の変更" } }
+      }
+    },
+    "Untrusted external input [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Untrusted external input" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "不受信任的外部输入" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "信頼できない外部入力" } }
+      }
+    },
+    "Untrusted external input and automations can never change these permission settings. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Untrusted external input and automations can never change these permission settings." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "不受信任的外部输入和自动化永远不能修改这些权限设置。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "信頼できない外部入力と自動化は、これらの権限設定を変更できません。" } }
+      }
+    },
+    "Untrusted inputs can drive actions without asking, within the other permission blocks. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Untrusted inputs can drive actions without asking, within the other permission blocks." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "不受信任的输入可在其他权限板块的限制内无需询问直接触发操作。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "信頼できない入力も他の権限ブロックの範囲内で確認なしに操作を実行できます。" } }
+      }
+    },
+    "What Agents and Assistant may change on your computers: files, commands, and high-risk operations. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "What Agents and Assistant may change on your computers: files, commands, and high-risk operations." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Agent 和 Assistant 可以在你的电脑上改动什么：文件、命令与高风险操作。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Agent と Assistant があなたのコンピュータで変更できる範囲：ファイル、コマンド、高リスク操作。" } }
+      }
+    },
+    "What each scope covers [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "What each scope covers" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "各作用范围说明" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "各スコープの対象範囲" } }
+      }
+    },
+    "What scheduled tasks, webhooks, and other automations may do. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "What scheduled tasks, webhooks, and other automations may do." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "定时任务、Webhook 和其他自动化可以做什么。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "スケジュールタスク、Webhook、その他の自動化が何を行えるか。" } }
+      }
+    },
+    "What scheduled tasks, webhooks, and untrusted external inputs may do before you approve. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "What scheduled tasks, webhooks, and untrusted external inputs may do before you approve." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "定时任务、Webhook 和不受信任的外部输入在你批准前可以做什么。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "スケジュールタスク、Webhook、信頼できない外部入力が承認前に何を行えるか。" } }
+      }
+    },
+    "What unknown senders, external mail, and web pages may do. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "What unknown senders, external mail, and web pages may do." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "陌生发送者、外部邮件和网页可以做什么。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "不明な送信者、外部メール、Web ページが何を行えるか。" } }
+      }
+    },
+    "Workspace & Device [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Workspace & Device" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作区与设备" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "ワークスペースとデバイス" } }
+      }
+    },
+    "Workspace access [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Workspace access" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "工作区访问" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "ワークスペースアクセス" } }
+      }
+    },
+    "You have unsaved changes. They are not active until you save them to the server. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "You have unsaved changes. They are not active until you save them to the server." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "你有未保存的更改。保存到服务端之前，它们不会生效。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "未保存の変更があります。サーバーに保存するまで有効になりません。" } }
+      }
+    },
+    "Your saved settings from an earlier version gave conflicting answers. Persona kept the stricter reading and did not widen access. Review the choices below and save to confirm. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Your saved settings from an earlier version gave conflicting answers. Persona kept the stricter reading and did not widen access. Review the choices below and save to confirm." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "旧版本保存的设置给出了相互冲突的结果。Persona 采用了更严格的解读，没有扩大权限。请检查下面的选项并保存以确认。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "以前のバージョンで保存された設定の内容が食い違っていました。Persona はより厳しい解釈を採用し、権限を広げていません。下の選択肢を確認して保存し、確定してください。" } }
+      }
+    },
+    "Guided confirms each step. Full Autonomy lets routine plans, scheduling, and outgoing messages run without a confirmation card; passwords, sign-ins, and private-space boundaries still ask. [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Guided confirms each step. Full Autonomy lets routine plans, scheduling, and outgoing messages run without a confirmation card; passwords, sign-ins, and private-space boundaries still ask." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "引导模式会逐步确认。完全自主会让日常计划、定时调度和外发消息无需确认卡直接执行；密码、登录和隐私空间边界仍会询问。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "ガイドは各手順を確認します。フル自律では、通常の計画、スケジュール、外向きメッセージを確認カードなしで実行できますが、パスワード、ログイン、プライベート空間の境界は引き続き確認します。" } }
+      }
+    },
+    "Needs confirmation [Agent Permissions]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Needs confirmation" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "需要确认" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "確認が必要" } }
+      }
+    },
     "Read the group with /read": {
       "extractionState": "manual",
       "localizations": {

@@ -5,15 +5,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
-	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
@@ -339,7 +341,7 @@ func (s *Service) tellRelayResumed(ctx context.Context, to string, told []string
 
 // quietNoticeRefused: the conversation refused quiet task msg.From's notice for good, so the push the notice stood
 func (s *Service) quietNoticeRefused(ctx context.Context, msg relay.Message) {
-	t, ok := s.todoNow(msg.From)
+	t, ok := s.book().Now(msg.From)
 	if !ok {
 		return
 	}
@@ -399,7 +401,7 @@ func (s *Service) pendingUnroutedIx(id string) (proto.Interaction, bool) {
 }
 
 // newestUnroutedTaskCard is the newest pending card of task t's agents not held by a supervisor route.
-func (s *Service) newestUnroutedTaskCard(t Todo) (proto.Interaction, bool) {
+func (s *Service) newestUnroutedTaskCard(t todobook.Todo) (proto.Interaction, bool) {
 	want := map[string]map[string]bool{}
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil {

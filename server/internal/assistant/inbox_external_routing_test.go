@@ -96,7 +96,7 @@ func TestExternalInboxLarkTopicKeepsNativeOwnerMessageAndRoutesNewUpdatesOnce(t 
 	f := newExternalRoutingFixture(t)
 	target := f.todo(t, "todo_topic", "topic_agent")
 	ref := w.ExternalRef{Provider: "lark", Container: inboxview.ExternalNode("chat", testChat), Item: inboxview.ExternalNode("thread", testThread)}
-	thread := TodoThread{Channel: "feishu", ChatID: testChat, ThreadID: testThread}
+	thread := db.TodoThread{Channel: "feishu", ChatID: testChat, ThreadID: testThread}
 	if _, err := f.Service.bindThread(t.Context(), string(target.ID), thread, nil); err != nil {
 		t.Fatal(err)
 	}

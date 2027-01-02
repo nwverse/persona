@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
@@ -466,7 +468,7 @@ func (s *Service) ruleCount(ctx context.Context, now time.Time) (map[string]*rul
 		// query. ruleTodoScope still loads on its own when a plan is missing or a caller did not pre-warm its map.
 		seen := s.rulePlansForDecisions(ctx, decisions)
 		runs, recommended := ruleDecisionRuns(decisions, ruleEscalations(events), ruleOwnerDecisions(events), func(todo string) (string, string, bool) {
-			t, found := s.todoNow(todo)
+			t, found := s.book().Now(todo)
 			if !found {
 				return "", "", false
 			}
@@ -521,7 +523,7 @@ func (s *Service) rulePlansForDecisions(ctx context.Context, decisions []db.Todo
 	ids := make([]string, 0)
 	known := map[string]bool{}
 	for _, d := range decisions {
-		t, found := s.todoNow(d.TodoID)
+		t, found := s.book().Now(d.TodoID)
 		if !found || t.PlanID == "" || known[t.PlanID] {
 			continue
 		}
@@ -557,7 +559,7 @@ func (s *Service) markMissingRulePlans(ids []string, seen map[string]*TaskPlan) 
 // gave it (the repository, whatever checkout its agent got), else its agent's. None for a directory no grant may name,
 // and for a space that confirms what leaves it. The plans map is pre-warmed in batches by the rule count's callers; an
 // id it never held still loads here, so callers that pass a fresh map keep working.
-func (s *Service) ruleTodoScope(ctx context.Context, t Todo, plans map[string]*TaskPlan) (machineID, directory string, ok bool) {
+func (s *Service) ruleTodoScope(ctx context.Context, t todobook.Todo, plans map[string]*TaskPlan) (machineID, directory string, ok bool) {
 	if t.PlanID != "" {
 		p, seen := plans[t.PlanID]
 		if !seen {
@@ -676,7 +678,7 @@ func (s *Service) askSuggestion(ctx context.Context, id string, a *acceptance.As
 		if !ok || !yes {
 			continue
 		}
-		t, found := s.todoNow(id)
+		t, found := s.book().Now(id)
 		if !found {
 			return nil
 		}

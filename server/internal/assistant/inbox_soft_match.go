@@ -31,7 +31,7 @@ func (s *Service) matchPlannedInbox(ctx context.Context, machine, conversation s
 	if t.Brief != nil && t.Brief.Request != nil {
 		t.InboxMatchText = t.Brief.Request.Text
 	}
-	if todo, ok := s.todoNow(t.ReuseTodo); ok && todo.InboxItem != "" {
+	if todo, ok := s.book().Now(t.ReuseTodo); ok && todo.InboxItem != "" {
 		return nil
 	}
 	p, err := s.inboxLinks().Match(machine, conversation, plannedInbox(*t), cfg.Visibility, time.Now())

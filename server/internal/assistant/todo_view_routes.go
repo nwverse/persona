@@ -75,17 +75,19 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
-	list, err := projectBookRows(ctx, &s.todos, ids, nil, func(t Todo) listedTodo {
-		return listedTodo{Todo: formatOwnedTodo(t), hasChildren: len(s.todos.childrenByTodo[t.ID]) > 0}
-	})
+	rows, err := s.book().ListedRows(ctx, ids, nil)
 	if err != nil {
 		return nil, err
+	}
+	list := make([]listedTodo, 0, len(rows))
+	for _, row := range rows {
+		list = append(list, listedTodo{Todo: formatOwnedTodo(row.Todo()), hasChildren: row.HasChildren()})
 	}
 	records.ExtraSteps(list, func(t listedTodo) string { return t.PartOf }, func(t listedTodo) string { return t.ID }, func(t *listedTodo) { t.hasChildren = true })
 	return s.hydrateTodoReadRows(ctx, list, briefs, resultReports, true, ids, loc)
 }
 
-func fillHistoricalTodo(r *listedTodo, t *Todo) bool {
+func fillHistoricalTodo(r *listedTodo, t *todobook.Todo) bool {
 	if t.StateRevision != r.StateRevision || !records.SameStoredTime(t.UpdatedAt, r.UpdatedAt) || r.Historical != nil && t.Historical.Link.BriefID != r.Historical.Link.BriefID {
 		return false
 	}
@@ -99,8 +101,8 @@ func fillHistoricalTodo(r *listedTodo, t *Todo) bool {
 	return true
 }
 
-func historicalRows(rows []listedTodo) map[string]Todo {
-	out := map[string]Todo{}
+func historicalRows(rows []listedTodo) map[string]todobook.Todo {
+	out := map[string]todobook.Todo{}
 	for _, r := range rows {
 		if r.Historical != nil {
 			r.Agents = r.Historical.Agents
@@ -129,7 +131,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	}
 	hydrateTodoFreshness(ctx, cond(lifecycle, s.store(), nil), list, ids, s.viewBook.Now())
 	var links briefLinks
-	var history map[string]Todo
+	var history map[string]todobook.Todo
 	if briefs {
 		history = historicalRows(list)
 		links = s.briefLinksWith(history) // every lineage below is read from these, not from all the links each time
@@ -202,7 +204,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 		observeTodoListInput(ctx, reports, func(ctx context.Context) []*assistantwire.TaskResultReport {
 			current := make([]*assistantwire.TaskResultReport, 0, len(reportIDs))
 			for _, id := range reportIDs {
-				row, _ := s.todoNow(id)
+				row, _ := s.book().Now(id)
 				current = append(current, s.taskResultReport(ctx, row))
 			}
 			return current
@@ -213,18 +215,18 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	return list, nil
 }
 
-func (s *Service) listParent(id string, history map[string]Todo) (Todo, bool) {
+func (s *Service) listParent(id string, history map[string]todobook.Todo) (todobook.Todo, bool) {
 	if t, ok := history[id]; ok {
 		return t, true
 	}
-	return s.todoNow(id)
+	return s.book().Now(id)
 }
 
 // planMapForPieces reads in one batch the plans the request-gated pieces of list name (a piece whose root carries
 // RequireAcceptedAfter). It answers every named id, with nil for a plan that does not exist: the same distinction the
 // row pass used to get per id from loadPlan, whose errPlanNotFound read as nil and any other error failed the list.
 // Storeless, the plans still live in memory and each id is read there.
-func (s *Service) planMapForPieces(ctx context.Context, list []listedTodo, history map[string]Todo) (map[string]*TaskPlan, error) {
+func (s *Service) planMapForPieces(ctx context.Context, list []listedTodo, history map[string]todobook.Todo) (map[string]*TaskPlan, error) {
 	ids := make([]string, 0)
 	known := make(map[string]bool)
 	for i := range list {
@@ -342,7 +344,7 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension, lega
 		return listedTodo{}, nil, false, err
 	}
 	cfg, _ := s.settingsLastGood(ctx)
-	if err := s.todos.window.Ensure(ctx, id); err != nil {
+	if err := s.book().Ensure(ctx, id); err != nil {
 		return listedTodo{}, nil, false, err
 	}
 	// Always build the direction neighborhood: the Core task detail projects effective_direction_* too.
@@ -393,7 +395,7 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension, lega
 // todoDetailNeighborhood looks up the target's subtree and parent. Sibling metadata participates only in
 // legacy umbrella direction inheritance. The siblings' execution facts and sessions are never projected.
 func (s *Service) todoDetailNeighborhood(id string, directions bool) (map[string]bool, []listedTodo) {
-	ids, rows := s.todos.detailNeighborhood(id, directions)
+	ids, rows := s.book().DetailNeighborhood(id, directions)
 	if ids == nil {
 		return nil, nil
 	}
@@ -402,12 +404,6 @@ func (s *Service) todoDetailNeighborhood(id string, directions bool) (map[string
 		hierarchy = append(hierarchy, listedTodo{Todo: row})
 	}
 	return ids, hierarchy
-}
-
-func (b *todoBook) detailNeighborhood(id string, directions bool) (map[string]bool, []Todo) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.DetailNeighborhood(b.todos, b.childrenByTodo, id, directions)
 }
 
 func (s *Service) todoViewRoutes() {
@@ -423,7 +419,7 @@ func (s *Service) todoViewRoutes() {
 		if !s.todosReadable(r.Context(), w) {
 			return
 		}
-		known := s.todos.knownRow(id)
+		known := s.book().KnownRow(id)
 		if !known {
 			apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 			return

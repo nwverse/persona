@@ -71,7 +71,7 @@ func TestUserPromptSubmitPausesPendingAgentDecision(t *testing.T) {
 	}
 }
 
-func decisionAgentReplyBubble(t *testing.T) (*Service, *fakeHub, Todo) {
+func decisionAgentReplyBubble(t *testing.T) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	presenceTimes(t, 0, 0)
 	ownerTurnTimes(t, 0, 0)

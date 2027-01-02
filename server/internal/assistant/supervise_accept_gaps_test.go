@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func acceptanceGapTask(t *testing.T, reply string) (*Service, *fakeHub, Todo) {
+func acceptanceGapTask(t *testing.T, reply string) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f, todo := guardedReviewTask(t, reply)
 	// The inventory preview and transcript are independent fake inputs. The guard
@@ -32,16 +32,16 @@ func gapReport(field, value string) string {
 func TestAcceptanceGapsRefuseBareAccepted(t *testing.T) {
 	for _, tc := range []struct {
 		name, reply string
-		checks      []ReviewCheck
+		checks      []todobook.ReviewCheck
 		wantRefuse  bool
 	}{
-		{"unmet check", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: false, Evidence: "Not run"}}, true},
+		{"unmet check", "The analysis is ready.", []todobook.ReviewCheck{{Criterion: "Production validation", Met: false, Evidence: "Not run"}}, true},
 		{"report Missing refuses all-met", gapReport("Missing", "Production validation"), metChecks(), true},
 		{"report Waiting refuses all-met", gapReport("Waiting", "Platform approval for the launch gate"), metChecks(), true},
-		{"report legacy missing refuses all-met", gapReport("还缺", "Production validation"), metChecks(), true},                                                             // i18n-ignore: legacy field label
-		{"pending Chinese verification advisory on met", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "待验证"}}, false}, // i18n-ignore: agent evidence
-		{"missing Chinese screenshots advisory on met", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "仍缺截图"}}, false}, // i18n-ignore: agent evidence
-		{"explicit evidence wording advisory on met", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "Production verification is still missing"}}, false},
+		{"report legacy missing refuses all-met", gapReport("还缺", "Production validation"), metChecks(), true},                                                                      // i18n-ignore: legacy field label
+		{"pending Chinese verification advisory on met", "The analysis is ready.", []todobook.ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "待验证"}}, false}, // i18n-ignore: agent evidence
+		{"missing Chinese screenshots advisory on met", "The analysis is ready.", []todobook.ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "仍缺截图"}}, false}, // i18n-ignore: agent evidence
+		{"explicit evidence wording advisory on met", "The analysis is ready.", []todobook.ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "Production verification is still missing"}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, todo := acceptanceGapTask(t, tc.reply)
@@ -72,7 +72,7 @@ func TestAcceptanceGapsDispositions(t *testing.T) {
 			s, _, todo := acceptanceGapTask(t, "The analysis is ready.")
 			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Autonomous(v.Permissions) })
 			checks := metChecks()
-			checks[0] = ReviewCheck{Criterion: "Production validation", Met: false, Evidence: "Not run"}
+			checks[0] = todobook.ReviewCheck{Criterion: "Production validation", Met: false, Evidence: "Not run"}
 			fields := map[string]any{"verdict": todobook.ReviewAccepted, "checks": checks, "note": "The report is complete"}
 			switch disposition {
 			case "linked follow-up", "invalid follow-up", "unrelated scope":
@@ -115,9 +115,9 @@ func TestAcceptanceGapsDeferredScopeAliases(t *testing.T) {
 				title, notes := "Follow up the remaining check", ""
 				switch scenario {
 				case "long evidence by criterion":
-					checks[0] = ReviewCheck{Criterion: criterion, Met: true, Evidence: longEvidence}
+					checks[0] = todobook.ReviewCheck{Criterion: criterion, Met: true, Evidence: longEvidence}
 				case "unmet by criterion":
-					checks[0] = ReviewCheck{Criterion: criterion, Met: false, Evidence: "Not run"}
+					checks[0] = todobook.ReviewCheck{Criterion: criterion, Met: false, Evidence: "Not run"}
 				case "closeout by title":
 					reply = gapReport("Missing", "Production sign-off and validation")
 					title, scope = "Production sign-off and validation", "Track production sign-off and validation separately"
@@ -383,7 +383,7 @@ func TestAcceptanceGapsAllowOwnerDecision(t *testing.T) {
 	fields := map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": todobook.ReviewNeedsUser, "why_owner": "only_owner_knows",
 		"reason": "Should production validation continue?", "recommend": "Retire the experiment",
-		"options": []DecisionOption{
+		"options": []todobook.DecisionOption{
 			{Label: "Retire the experiment", LeadsTo: "Record that production validation will not be pursued"},
 			{Label: "Continue validation", LeadsTo: "Keep the task open for validation"},
 		},
@@ -465,7 +465,7 @@ func TestAcceptanceGapsDeclineRequiresRationale(t *testing.T) {
 	}
 }
 
-func multiScopeReviewTask(t *testing.T, title, prompt string, doneWhen []string, lastText string) (*Service, *fakeHub, Todo) {
+func multiScopeReviewTask(t *testing.T, title, prompt string, doneWhen []string, lastText string) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, nil)
 	f.judge = `{"verdict":"done","reason":"done"}`
@@ -497,12 +497,12 @@ func TestAcceptLeavesBriefScopeToSupervisor(t *testing.T) {
 	const criterion = "Webhook fix shipped"
 	s, _, todo := multiScopeReviewTask(t, "Webhook fix", brief, []string{criterion}, "Webhook fix shipped")
 	worker := todo.Agents[0]
-	_, reportErr := s.recordInvestigationFindings(t.Context(), todo, SessionRef{MachineID: worker.MachineID, SessionID: worker.SessionID}, []investigationFinding{}, time.Now())
+	_, reportErr := s.recordInvestigationFindings(t.Context(), todo, SessionRef{MachineID: worker.MachineID, SessionID: worker.SessionID}, []todobook.InvestigationFinding{}, time.Now())
 	requireSupervisionOK(t, reportErr)
 	raw := reviewRaw(t, todo.ID, map[string]any{
 		"verdict": todobook.ReviewAccepted,
 		"note":    "The webhook fix shipped. Alarm rules were left untouched.",
-		"checks":  []ReviewCheck{{Criterion: criterion, Met: true, Evidence: "Verified the webhook"}},
+		"checks":  []todobook.ReviewCheck{{Criterion: criterion, Met: true, Evidence: "Verified the webhook"}},
 	})
 	if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", raw); err != nil {
 		t.Fatalf("review with explicit criteria refused based on scope prose: %v", err)

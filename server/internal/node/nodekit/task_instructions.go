@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/pelletier/go-toml/v2"
@@ -185,12 +187,12 @@ func (r *RuntimeTaskInstructionReceipt) EchoText(fallbackPrompt string) string {
 }
 
 // AttachResult injects task_instruction_channel into a successful session.start map response.
-func (r *RuntimeTaskInstructionReceipt) AttachResult(result any, err error) {
+func (r *RuntimeTaskInstructionReceipt) AttachResult(result *inputwire.StartReply, err error) {
 	if r == nil || err != nil || r.channel == "" {
 		return
 	}
-	if m, ok := result.(map[string]any); ok {
-		m["task_instruction_channel"] = r.channel
+	if result != nil {
+		result.InstructionChannel = r.channel
 	}
 }
 

@@ -76,18 +76,18 @@ func completionOfDecision(d db.TodoDecisionRow) (time.Time, bool) {
 	return visual.CompletionOfDecision(d)
 }
 
-func earlierPhase(t Todo, d db.TodoDecisionRow) (time.Time, bool) {
+func earlierPhase(t todobook.Todo, d db.TodoDecisionRow) (time.Time, bool) {
 	return visual.EarlierPhase(t.DoneAt, d)
 }
 
-func earlierOutcomeSummary(t Todo, d db.TodoDecisionRow) (time.Time, bool) {
+func earlierOutcomeSummary(t todobook.Todo, d db.TodoDecisionRow) (time.Time, bool) {
 	at, earlier := earlierPhase(t, d)
 	return at, earlier && strings.HasSuffix(d.SourceMessage, "#o")
 }
 
 // recordTaskOutcome writes what task t came to; doneAt is when it was marked done. t is the todo as it was then, with
 // its agents. Nothing for a todo that is not a task (no origin), or one already recorded for this completion.
-func (s *Service) recordTaskOutcome(t Todo, doneAt time.Time) {
+func (s *Service) recordTaskOutcome(t todobook.Todo, doneAt time.Time) {
 	if t.Origin == "" {
 		return
 	}
@@ -118,7 +118,7 @@ func (s *Service) recordTaskOutcome(t Todo, doneAt time.Time) {
 	closing := s.outcomeClose(t, doneAt)
 	if len(agents) == 0 && closing.empty() {
 		if len(unlinked) > 0 {
-			recipient := cmp.Or(supervisorOf(t), t.Origin)
+			recipient := cmp.Or(todobook.SupervisorOf(t), t.Origin)
 			machine := s.conversationMachine(rctx, recipient, "")
 			s.logf("task %s: outcome: no agent reply to read: agy_unlinked %s", t.ID, s.agyUnlinkedDetail(rctx, t, unlinked, machine, recipient))
 			return
@@ -171,7 +171,7 @@ func (s *Service) recordTaskOutcome(t Todo, doneAt time.Time) {
 }
 
 // goRecordTaskOutcome records task t's outcome in the background (recordTaskOutcome), counted in tasks.outcomeRuns.
-func (s *Service) goRecordTaskOutcome(t Todo, doneAt time.Time) {
+func (s *Service) goRecordTaskOutcome(t todobook.Todo, doneAt time.Time) {
 	s.tasks.outcomeRuns.Add(1)
 	go func() {
 		defer s.tasks.outcomeRuns.Done()
@@ -201,7 +201,7 @@ func (s *Service) outcomeRecorded(ctx context.Context, todoID, key string) bool 
 // outcomeAgents are t's agents that said something last, the most recently linked first: their whole last reply
 // from the transcript (the turn's last text, turnExchange's), else the session list's clipped last_text. The task's
 // lessons read them so (task_lessons.go); only the outcome passes over lead-ins (recordTaskOutcome).
-func (s *Service) outcomeAgents(ctx context.Context, t Todo) ([]outcomeAgent, []supervisequeue.UnlinkedPane) {
+func (s *Service) outcomeAgents(ctx context.Context, t todobook.Todo) ([]outcomeAgent, []supervisequeue.UnlinkedPane) {
 	all, unlinked := s.taskOutcomeAgents(ctx, t, false)
 	return repliedAgents(all), unlinked
 }
@@ -214,7 +214,7 @@ func repliedAgents(agents []outcomeAgent) []outcomeAgent {
 // taskOutcomeAgents are t's agents still linked, the most recently linked first, each with its last reply ("" when it
 // has none to read): outcomeAgents' and, for where the work was done, those that said nothing usable too. skipLeadIn:
 // the reply is the outcome's (turnread.OutcomeReply), else the turn's last text (turnread.Exchange's).
-func (s *Service) taskOutcomeAgents(ctx context.Context, t Todo, skipLeadIn bool) (out []outcomeAgent, unlinked []supervisequeue.UnlinkedPane) {
+func (s *Service) taskOutcomeAgents(ctx context.Context, t todobook.Todo, skipLeadIn bool) (out []outcomeAgent, unlinked []supervisequeue.UnlinkedPane) {
 	awaitingAnswer := false
 	for i := len(t.Agents) - 1; i >= 0; i-- {
 		a := t.Agents[i]
@@ -275,9 +275,9 @@ func (c outcomeClose) empty() bool { return c.Note == "" && len(c.Checks) == 0 &
 // outcomeClose reads t's ledger, as the close at doneAt left it when it is still that close (t is the to-do as it was
 // before: the accepting review is only in the ledger after), else as t had it. The review counts only when the latest
 // is accepted, the report only when it is a done report; neither from before the to-do was last reopened.
-func (s *Service) outcomeClose(t Todo, doneAt time.Time) outcomeClose {
+func (s *Service) outcomeClose(t todobook.Todo, doneAt time.Time) outcomeClose {
 	v := t.Supervision
-	if cur, ok := s.todoNow(t.ID); ok && cur.Supervision != nil && cur.DoneAt != nil &&
+	if cur, ok := s.book().Now(t.ID); ok && cur.Supervision != nil && cur.DoneAt != nil &&
 		cur.DoneAt.Truncate(time.Microsecond).Equal(doneAt.Truncate(time.Microsecond)) {
 		v = cur.Supervision
 	}
@@ -320,7 +320,7 @@ func (s *Service) outcomeClose(t Todo, doneAt time.Time) outcomeClose {
 
 // pullOutcome asks the model what the task came to (the kb.project purpose: it writes the projects' timelines), from
 // its agents' replies and what its close says.
-func (s *Service) pullOutcome(ctx context.Context, t Todo, agents []outcomeAgent, closing outcomeClose) (taskOutcome, error) {
+func (s *Service) pullOutcome(ctx context.Context, t todobook.Todo, agents []outcomeAgent, closing outcomeClose) (taskOutcome, error) {
 	language := answerLanguage(s.hello(ctx).Locale)
 	in := prompts.TodoOutcomeInput{Language: language, Title: t.Title, Prompt: clipMiddle(strings.TrimSpace(t.Notes), 1500),
 		Report: closing.Report}
@@ -396,7 +396,7 @@ func tidyOutcome(o taskOutcome) taskOutcome {
 // completion's rows share its key, each with its own suffix, so the store keeps them once. The outcome's row goes
 // first and claims the completion: false when another assistant on the same store wrote it first, or the todo is gone
 // (nothing else is written then). Without a store there is nothing to claim: true.
-func (s *Service) outcomeDecisions(ctx context.Context, t Todo, key string, by outcomeAgent, o taskOutcome) bool {
+func (s *Service) outcomeDecisions(ctx context.Context, t todobook.Todo, key string, by outcomeAgent, o taskOutcome) bool {
 	st := s.todoDB()
 	if st == nil {
 		return true
@@ -437,23 +437,23 @@ func (s *Service) outcomeDecisions(ctx context.Context, t Todo, key string, by o
 	return true
 }
 
-func (s *Service) outcomeAgentsStaticHidden(ctx context.Context, t Todo, agents []outcomeAgent) bool {
+func (s *Service) outcomeAgentsStaticHidden(ctx context.Context, t todobook.Todo, agents []outcomeAgent) bool {
 	if len(agents) == 0 {
 		return s.workerOutcomeStaticHidden(ctx, t, "")
 	}
 	return slices.ContainsFunc(agents, func(a outcomeAgent) bool { return s.workerOutcomeStaticHidden(ctx, t, a.Cwd) })
 }
 
-func (s *Service) outcomeKBVerdict(ctx context.Context, t Todo, agents []outcomeAgent) todoVerdict {
+func (s *Service) outcomeKBVerdict(ctx context.Context, t todobook.Todo, agents []outcomeAgent) todoVerdict {
 	if s.outcomeAgentsStaticHidden(ctx, t, agents) {
 		return todoHidden
 	}
-	return s.todoVerdictsFor(ctx, []string{t.ID}, map[string]Todo{t.ID: t}, nil, workerOutcomeBlocked)[t.ID]
+	return s.todoVerdictsFor(ctx, []string{t.ID}, map[string]todobook.Todo{t.ID: t}, nil, workerOutcomeBlocked)[t.ID]
 }
 
 // outcomeLog appends "Outcome: …" to the timeline of t's resolved project(s) and, on supervisor acceptance, settles
 // project memory.jsonl. Fails closed for health/protected spaces and NoKBWrite/HideFromExtensions tracks.
-func (s *Service) outcomeLog(ctx context.Context, t Todo, agents []outcomeAgent, o taskOutcome, doneAt time.Time, accepted bool, bySession string) {
+func (s *Service) outcomeLog(ctx context.Context, t todobook.Todo, agents []outcomeAgent, o taskOutcome, doneAt time.Time, accepted bool, bySession string) {
 	if !s.knowledge.Writable(ctx) {
 		return
 	}
@@ -468,7 +468,7 @@ func (s *Service) outcomeLog(ctx context.Context, t Todo, agents []outcomeAgent,
 }
 
 // writeOutcomeLine is outcomeLog's write, its verdict told shown.
-func (s *Service) writeOutcomeLine(ctx context.Context, t Todo, agents []outcomeAgent, o taskOutcome, doneAt time.Time, accepted bool, bySession string) {
+func (s *Service) writeOutcomeLine(ctx context.Context, t todobook.Todo, agents []outcomeAgent, o taskOutcome, doneAt time.Time, accepted bool, bySession string) {
 	e, err := s.knowledge.Get(ctx)
 	if errors.Is(err, knowledge.ErrKBNotOpen) {
 		select { // it opens once the hub's hello came and the archive's zone is read: one more try
@@ -511,7 +511,7 @@ const outcomeLinesHeldKey = "assistant.outcome_lines_held"
 // heldOutcomeLine is an outcome line whose to-do's verdict could not be told when its task closed: the to-do as it was
 // then, its agents and what it came to.
 type heldOutcomeLine struct {
-	t         Todo
+	t         todobook.Todo
 	agents    []outcomeAgent
 	o         taskOutcome
 	doneAt    time.Time
@@ -520,7 +520,7 @@ type heldOutcomeLine struct {
 }
 
 type savedOutcomeLine struct {
-	Todo      Todo           `json:"todo"`
+	Todo      todobook.Todo  `json:"todo"`
 	Agents    []outcomeAgent `json:"agents,omitempty"`
 	Outcome   taskOutcome    `json:"outcome"`
 	DoneAt    time.Time      `json:"done_at,omitempty"`
@@ -689,7 +689,7 @@ func (s *Service) retryOutcomeLines() {
 		return
 	}
 	ids := make([]string, 0, len(held))
-	gone := make(map[string]Todo, len(held))
+	gone := make(map[string]todobook.Todo, len(held))
 	for _, l := range held {
 		ids = append(ids, l.t.ID)
 		gone[l.t.ID] = l.t
@@ -751,12 +751,12 @@ func (s *Service) retryOutcomeLines() {
 
 // outcomeProjects resolves t's KB projects using the same ownership chain as projectsForTask: live todo.Project,
 // then live project of t's unique direction, then each agent's working directory (deduplicated).
-func (s *Service) outcomeProjects(ctx context.Context, e *kb.Engine, t Todo, agents []outcomeAgent) []*kb.Project {
+func (s *Service) outcomeProjects(ctx context.Context, e *kb.Engine, t todobook.Todo, agents []outcomeAgent) []*kb.Project {
 	if p := ownProject(e, t); p != nil {
 		return []*kb.Project{p}
 	}
 	if _, d, ok := s.directionForTodo(ctx, t); ok && d.Project != "" {
-		if p := ownProject(e, Todo{Project: d.Project}); p != nil {
+		if p := ownProject(e, todobook.Todo{Project: d.Project}); p != nil {
 			return []*kb.Project{p}
 		}
 	}
@@ -824,7 +824,7 @@ func (s *Service) projectContextSlugs(ctx context.Context, machine, dir string) 
 
 // projectContextForTodoSlugs applies task ownership before directory inference. It is the read counterpart of the
 // worker-memory writer, so a spawned worker whose cwd belongs to another project still sees its explicit direction.
-func (s *Service) projectContextForTodoSlugs(ctx context.Context, machine, dir string, t Todo) (string, []string) {
+func (s *Service) projectContextForTodoSlugs(ctx context.Context, machine, dir string, t todobook.Todo) (string, []string) {
 	e, err := s.knowledge.Get(ctx)
 	if err != nil || e == nil {
 		return "", nil
@@ -864,27 +864,27 @@ func (s *Service) renderProjectContexts(ctx context.Context, e *kb.Engine, proje
 // of the directions the work belongs to (lead: the leader conversation supervising or starting it, "" none;
 // direction_notes.go) before that; the prompt as it is without any (or when it is empty: nothing to put it before).
 func (s *Service) withProjectContext(ctx context.Context, machine, dir, lead, prompt string) string {
-	return s.withProjectContextForTodo(ctx, machine, dir, lead, Todo{}, prompt)
+	return s.withProjectContextForTodo(ctx, machine, dir, lead, todobook.Todo{}, prompt)
 }
 
-func (s *Service) withProjectContextForTodo(ctx context.Context, machine, dir, lead string, t Todo, prompt string) string {
+func (s *Service) withProjectContextForTodo(ctx context.Context, machine, dir, lead string, t todobook.Todo, prompt string) string {
 	return s.withProjectContextForTodoAgent(ctx, machine, dir, lead, t, "", prompt)
 }
 
 // withProjectContextForAgent is withProjectContext for a known agent kind. An agy workflow
 // command keeps its body at byte 0 and receives the project context after it.
 func (s *Service) withProjectContextForAgent(ctx context.Context, machine, dir, lead, agent, prompt string) string {
-	return s.withProjectContextForTodoAgent(ctx, machine, dir, lead, Todo{}, agent, prompt)
+	return s.withProjectContextForTodoAgent(ctx, machine, dir, lead, todobook.Todo{}, agent, prompt)
 }
 
-func (s *Service) withProjectContextForTodoAgent(ctx context.Context, machine, dir, lead string, t Todo, agent, prompt string) string {
+func (s *Service) withProjectContextForTodoAgent(ctx context.Context, machine, dir, lead string, t todobook.Todo, agent, prompt string) string {
 	if strings.TrimSpace(prompt) == "" {
 		return prompt
 	}
 	return agentprompt.WithContext(agent, prompt, s.projectBackgroundForTodo(ctx, machine, dir, lead, t, prompt))
 }
 
-func (s *Service) projectBackgroundForTodo(ctx context.Context, machine, dir, lead string, t Todo, prompt string) string {
+func (s *Service) projectBackgroundForTodo(ctx context.Context, machine, dir, lead string, t todobook.Todo, prompt string) string {
 	background := s.projectHandoffContextForTodo(ctx, machine, dir, lead, t)
 	// The memory extension's entries the work bears on (memory_extension_source.go); a planned task's carry them in
 	// handOffMemory instead.
@@ -895,15 +895,15 @@ func (s *Service) projectBackgroundForTodo(ctx context.Context, machine, dir, le
 }
 
 func (s *Service) projectHandoffContext(ctx context.Context, machine, dir, lead string) string {
-	return s.projectHandoffContextForTodo(ctx, machine, dir, lead, Todo{})
+	return s.projectHandoffContextForTodo(ctx, machine, dir, lead, todobook.Todo{})
 }
 
-func (s *Service) projectHandoffContextForTodo(ctx context.Context, machine, dir, lead string, t Todo) string {
+func (s *Service) projectHandoffContextForTodo(ctx context.Context, machine, dir, lead string, t todobook.Todo) string {
 	cfg := s.settings(ctx)
 	return s.projectHandoffContextForTodoMode(ctx, machine, dir, lead, t, cfg.Prompt.WorkerSlim())
 }
 
-func (s *Service) projectHandoffContextForTodoMode(ctx context.Context, machine, dir, lead string, t Todo, slimIndex bool) string {
+func (s *Service) projectHandoffContextForTodoMode(ctx context.Context, machine, dir, lead string, t todobook.Todo, slimIndex bool) string {
 	if id, _, ok := s.directionForTodo(ctx, t); ok {
 		lead = id
 	}
@@ -927,16 +927,16 @@ func (s *Service) projectHandoffContextForTodoMode(ctx context.Context, machine,
 }
 
 // todoForPlanContext carries an explicit project and supervision even before the PlanTask's todo lookup refreshes.
-func (s *Service) todoForPlanContext(t *PlanTask) Todo {
+func (s *Service) todoForPlanContext(t *PlanTask) todobook.Todo {
 	if t.TodoID != "" {
-		if current, ok := s.todoNow(t.TodoID); ok {
+		if current, ok := s.book().Now(t.TodoID); ok {
 			current.Project = firstNonEmpty(current.Project, t.Project)
 			return current
 		}
 	}
-	out := Todo{ID: t.TodoID, Project: t.Project}
+	out := todobook.Todo{ID: t.TodoID, Project: t.Project}
 	if supervisor := s.taskSupervisorOf(t); supervisor != "" {
-		out.Supervision = &Supervision{Supervisor: supervisor}
+		out.Supervision = &todobook.Supervision{Supervisor: supervisor}
 	}
 	return out
 }

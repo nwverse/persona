@@ -5,6 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
@@ -26,14 +35,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/repositorywire"
-	"net/http"
-	"net/http/httptest"
-	"slices"
-	"strings"
-	"sync"
-	"sync/atomic"
-	"testing"
-	"time"
 )
 
 // agyTurn is a conversation switched from Claude Code (segment one, frozen at line 6) to agy (segment two, from
@@ -602,7 +603,7 @@ func automaticCloseout(waiting, artifact string, evidence map[string]any) string
 	return body + "</closeout>"
 }
 
-func automaticFixture(t *testing.T, reply string) (*Service, *fakeHub, Todo, proto.Session, time.Time) {
+func automaticFixture(t *testing.T, reply string) (*Service, *fakeHub, todobook.Todo, proto.Session, time.Time) {
 	t.Helper()
 	s, f, task, c, _ := mechanicalFixture(t)
 	holdDigest(s)
@@ -611,14 +612,12 @@ func automaticFixture(t *testing.T, reply string) (*Service, *fakeHub, Todo, pro
 	f.setSessions("box", c)
 	task.Delivery, task.Origin, task.PRURL = nil, "conv1", ""
 	task.Supervision.UpdatedAt = now.Add(-2 * time.Hour)
-	s.todos.mu.Lock()
 	copy := copyTodoLocked(&task)
-	s.todos.todos[task.ID] = &copy
-	s.todos.mu.Unlock()
+	seedTodoMap(s, map[string]*todobook.Todo{task.ID: &copy})
 	return s, f, task, c, now
 }
 
-func automaticMetadata(t *testing.T, v *Supervision) map[string]any {
+func automaticMetadata(t *testing.T, v *todobook.Supervision) map[string]any {
 	t.Helper()
 	if v == nil || len(v.Reviews) == 0 {
 		t.Fatal("automatic parking did not persist a review")
@@ -668,7 +667,7 @@ func (f *externalPRForge) PRStatus(_ context.Context, repo string, number int) (
 	return stages.TodoPRStatus{State: "open", HeadOID: "other-head"}, nil
 }
 
-func externalPRReceipt(t *testing.T, task Todo) map[string]any {
+func externalPRReceipt(t *testing.T, task todobook.Todo) map[string]any {
 	t.Helper()
 	raw, _ := json.Marshal(task.Supervision.Reviews)
 	var reviews []map[string]any
@@ -735,20 +734,28 @@ func personReplyObservation(now time.Time) map[string]any {
 	}
 }
 
-func parkPersonReply(t *testing.T, s *Service, todo Todo, now time.Time) {
+func parkPersonReply(t *testing.T, s *Service, todo todobook.Todo, now time.Time) {
 	t.Helper()
 	if _, err := reviewErr(s, todo.ID, personReplyParkArgs(now)); err != nil {
 		t.Fatalf("park person reply task: %v", err)
 	}
-	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
-		p := v.Parking()
-		if p == nil || len(v.Reviews) == 0 {
-			return false
+	cur := mustResident(t, s, todo.ID)
+
+	ledger := todobook.Supervision{}
+	if cur.Supervision != nil {
+		ledger = *cur.Supervision
+	}
+	supChanged := true
+	p := ledger.Parking()
+	if p == nil || len(ledger.Reviews) == 0 {
+		supChanged = false
+	} else {
+		ledger.Reviews[len(ledger.Reviews)-1].At = personReplyParkAt(now)
+	}
+	if supChanged {
+		if _, _, err := seedSupervisionValue(context.Background(), s, todo.ID, ledger); err != nil {
+			t.Fatalf("set deterministic park time: %v", err)
 		}
-		v.Reviews[len(v.Reviews)-1].At = personReplyParkAt(now)
-		return true
-	}); err != nil {
-		t.Fatalf("set deterministic park time: %v", err)
 	}
 }
 
@@ -815,7 +822,7 @@ func (d *ledgerDown) PutTodoSupervision(ctx context.Context, r db.TodoSupervisio
 // requireParkEnded checks the one change besides its receipt that ending a park makes to review history (#10798):
 // the park that ended records park_ended_at, no earlier than the park and no later than the wake. It returns after
 // with that field reset, so the caller still compares every other field with before.
-func requireParkEnded(t *testing.T, before *Supervision, after []TaskReview, wokeBy time.Time) []TaskReview {
+func requireParkEnded(t *testing.T, before *todobook.Supervision, after []todobook.TaskReview, wokeBy time.Time) []todobook.TaskReview {
 	t.Helper()
 	park := before.Parking()
 	if park == nil {
@@ -888,9 +895,9 @@ func seedLegacyPark(t *testing.T, s *Service, id, reason, waitingOn, until strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(context.Background(), id, func(v *todobook.Supervision) bool {
 		v.State = todobook.ReviewParked
-		v.Reviews = append(v.Reviews, TaskReview{At: at, Verdict: todobook.ReviewParked, Reason: reason, Until: deadline, WaitingOn: waitingOn, Parks: 1})
+		v.Reviews = append(v.Reviews, todobook.TaskReview{At: at, Verdict: todobook.ReviewParked, Reason: reason, Until: deadline, WaitingOn: waitingOn, Parks: 1})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -1274,22 +1281,20 @@ func itemReads(f *fakeHub) int {
 	return f.itemReads
 }
 
-// taskLedger is every todo as stored (the user's own included: todosOf leaves them out) and every item of these
-// conversations' feeds, for a before and after that a send must leave alone.
+// taskLedger is every todo as stored (the user's own included: ConversationHistory leaves them out) and every item of
+// these conversations' feeds, for a before and after that a send must leave alone.
 func taskLedger(t *testing.T, s *Service, convs ...string) string {
 	t.Helper()
-	s.todos.mu.RLock()
-	todos := make([]Todo, 0, len(s.todos.todos))
-	for _, td := range s.todos.todos {
-		copy := copyTodoLocked(td)
+	todos := s.book().TreeRows()
+	for i := range todos {
+		copy := todos[i]
 		if copy.Supervision != nil {
 			// These snapshots guard ownership and lifecycle; task_followup_test.go checks send receipts separately.
 			copy.Supervision.FollowedUpAt = nil
 		}
-		todos = append(todos, copy)
+		todos[i] = copy
 	}
-	s.todos.mu.RUnlock()
-	slices.SortFunc(todos, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
+	slices.SortFunc(todos, func(a, b todobook.Todo) int { return strings.Compare(a.ID, b.ID) })
 	feeds := map[string][]assistantwire.FeedItem{}
 	for _, c := range convs {
 		items, _, err := s.feed(t.Context(), c, time.Time{})

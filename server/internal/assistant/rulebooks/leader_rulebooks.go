@@ -44,7 +44,7 @@ func (c *Component) LeaderSection(ctx context.Context, machine, session string, 
 		return ""
 	}
 	project := ""
-	if p, open := c.host.DirectionProject(ctx, session); open {
+	if p, open := c.directionProject(ctx, session); open {
 		project = p
 	}
 	personal := ownersPersonal(ctx, machine, session)

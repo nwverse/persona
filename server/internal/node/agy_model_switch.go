@@ -372,7 +372,7 @@ func (c agyCLI) Busy(ctx context.Context, id string) string {
 }
 
 func (c agyCLI) StillOpen(id string) error {
-	if conv := c.n.agyHandoffConversation(id); conv != "" && agyPresenceHeld(c.n.agyRootFor(conv), conv) {
+	if conv := c.n.AgyHandoffConversation(id); conv != "" && agyPresenceHeld(c.n.agyRootFor(conv), conv) {
 		return errors.New("an Antigravity process still has the conversation open")
 	}
 	return nil
@@ -414,7 +414,7 @@ func (c agyCLI) CheckLauncher(ctx context.Context, launcher, _ string) error {
 	if err := c.n.launcherRuns(ctx, launcher, agyAgent); err != nil {
 		return err
 	}
-	if isDesktopLauncher(launcher) {
+	if desktopLauncher(launcher) {
 		return sessionexec.Refusal(proto.CodeSwitchOtherAgent, fmt.Sprintf("launcher %s does not run Antigravity in a terminal", launcher), nil)
 	}
 	return nil // fresh checks the model

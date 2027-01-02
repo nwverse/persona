@@ -13,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+
 	"github.com/nwverse/persona/server/internal/herdrcore"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
@@ -79,7 +82,7 @@ func TestHerdrCoreNativeLive(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			created, err := h.CreateSpaceEnv(ctx, cwd, "isolated live check", startShellEnv)
+			created, err := h.CreateSpaceEnv(ctx, cwd, "isolated live check", startShellEnvFor(""))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -105,7 +108,7 @@ func TestHerdrCoreNativeLive(t *testing.T) {
 				t.Logf("startup wait=%s\nscreen=%s", wait, text)
 				keys := codexstart.DialogKeys(text)
 				if agent == "claude" {
-					_, keys = matchStartDialog(claudeStartDialogs, text, startDialogPolicy{})
+					_, keys = claude.MatchDialog(text, inputwire.DialogPolicy{})
 				}
 				if strings.Contains(text, "trust") && keys != nil {
 					changeCtx, stop := context.WithTimeout(ctx, 10*time.Second)

@@ -489,6 +489,10 @@ struct SettingsV2CategoryView: View {
                 }
             }
 
+            if category == .automation {
+                PermissionsAutomationSummarySection(state: model.assistantConfig)
+            }
+
             Section {
                 Group {
                     ForEach(entries) { entry in

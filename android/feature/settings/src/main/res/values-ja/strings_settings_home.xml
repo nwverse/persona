@@ -99,9 +99,11 @@
     <string name="settings_group_system">システム</string>
     <string name="settings_group_system_footer">どのアシスタントを選んでいても、このデバイスとハブに共通の設定です。</string>
     <string name="settings_home_automation">自動化</string>
-    <string name="settings_home_automation_detail">Agent の自動フォローアップとタスクの自動化</string>
-    <string name="settings_search_automation_aliases">自動化 自動フォローアップ 振り分け セッション振り分け 自動フォロー 自動継続 定期実行 スケジュール</string>
-    <string name="settings_home_permissions_detail">継続的な権限と安全境界</string>
+    <string name="settings_home_automation_detail">読み取り専用の自動化サマリー、振り分け、タスクのフォローアップ</string>
+    <string name="settings_search_automation_aliases">自動化 自動フォローアップ 振り分け セッション振り分け 自動フォロー 自動継続 定期実行 スケジュール 権限 ポリシー 読み取り専用サマリー トリガー信頼</string>
+    <string name="settings_home_permissions_title">権限</string>
+    <string name="settings_home_permissions_detail">権限レベル、個人ドメイン、認証情報、安全境界</string>
+    <string name="settings_home_permissions_aliases">権限 権限ポリシー プリセット 厳格な管理 開発スピード 完全委任 ワークスペース フルアクセス 自動編集 毎回確認 個人ドメイン 支払い 健康プライバシー 本人として発言 認証情報 パスワード ログイン 二段階認証 デバイスロック トリガー信頼 自動化 継続的な承認 常に許可 取り消し マージ プッシュ デプロイ 安全境界</string>
     <string name="settings_search_sent_aliases">あなたの名前で送信 送信記録 履歴 権限 安全 監査</string>
     <string name="settings_home_repositories">リポジトリ</string>
     <string name="settings_home_repositories_detail">連携した Git リポジトリとタスクワークフロー</string>

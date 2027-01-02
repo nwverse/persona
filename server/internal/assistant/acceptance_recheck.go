@@ -21,8 +21,8 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-func deliveryRecheckKey(at time.Time, delivery *reviewDelivery) string {
-	var keyDelivery *reviewDelivery
+func deliveryRecheckKey(at time.Time, delivery *todobook.ReviewDelivery) string {
+	var keyDelivery *todobook.ReviewDelivery
 	if delivery != nil {
 		cp := *delivery
 		// Key on the substantive snapshot: metadata bumps (RepoRevision/Stage) and the
@@ -34,30 +34,13 @@ func deliveryRecheckKey(at time.Time, delivery *reviewDelivery) string {
 	}
 	raw, _ := json.Marshal(struct {
 		At       time.Time
-		Delivery *reviewDelivery
+		Delivery *todobook.ReviewDelivery
 	}{at.UTC(), keyDelivery})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }
 
-func deliveryChangeReason(before, after *reviewDelivery) string {
-	if before == nil || after == nil {
-		return "delivery"
-	}
-	bStage, aStage := before.Stage != nil, after.Stage != nil
-	var bPR, aPR string
-	var bPRs, aPRs []string
-	if before.Stage != nil {
-		bPR, bPRs = before.Stage.PR, before.Stage.PRs
-	}
-	if after.Stage != nil {
-		aPR, aPRs = after.Stage.PR, after.Stage.PRs
-	}
-	return taskapp.DeliveryChangeReason(before.CompletionMode, before.Gate, before.DeliverySnapshot, before.DeliveryPRs, before.DeliveryIssues, before.PRHeads, before.RepoRevision, bStage, bPR, bPRs,
-		after.CompletionMode, after.Gate, after.DeliverySnapshot, after.DeliveryPRs, after.DeliveryIssues, after.PRHeads, after.RepoRevision, aStage, aPR, aPRs)
-}
-
-func (s *Service) currentRecheckDelivery(ctx context.Context, t Todo) (*reviewDelivery, error) {
+func (s *Service) currentRecheckDelivery(ctx context.Context, t todobook.Todo) (*todobook.ReviewDelivery, error) {
 	brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
 	links, issues, excluded, revision, err := s.todoLinkedDeliveryRefs(ctx, t.ID, t.PRURL)
 	if err != nil {
@@ -67,11 +50,11 @@ func (s *Service) currentRecheckDelivery(ctx context.Context, t Todo) (*reviewDe
 	return s.deliveryProof(ctx, t, brief.CompletionModeNow, revision, prs, issues)
 }
 
-func (s *Service) attestationForAnswer(ctx context.Context, t Todo, a *acceptance.Ask, label, id string) *assistantwire.TodoOwnerAttestation { // #33743
+func (s *Service) attestationForAnswer(ctx context.Context, t todobook.Todo, a *acceptance.Ask, label, id string) *assistantwire.TodoOwnerAttestation { // #33743
 	if a == nil || a.ByDefault {
 		return nil
 	}
-	i := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == label })
+	i := slices.IndexFunc(a.Options, func(o todobook.DecisionOption) bool { return o.Label == label })
 	if i < 0 || !taskapp.AnswerAttests(ctx.Value(ownerDecisionCardKey{}) == true, a.ByDefault, a.WhyOwner, a.Options[i]) {
 		return nil
 	}
@@ -83,7 +66,7 @@ func (s *Service) attestationForAnswer(ctx context.Context, t Todo, a *acceptanc
 	return &at
 }
 
-func (s *Service) liftingAttestation(t Todo, p *reviewDelivery) *assistantwire.TodoOwnerAttestation {
+func (s *Service) liftingAttestation(t todobook.Todo, p *todobook.ReviewDelivery) *assistantwire.TodoOwnerAttestation {
 	a, ok := s.accept.Ask(t.ID)
 	if !ok || a.Answer == nil || a.Answer.Attestation == nil || p == nil || t.ReopenedAt != nil && a.Answer.Attestation.AttestedAt.Before(*t.ReopenedAt) {
 		return nil
@@ -109,7 +92,7 @@ var (
 	errAcceptDeliveryQuery = i18n.Err("assistant-reports.accept_delivery_query")
 )
 
-func (s *Service) resolveOwnerPassDelivery(ctx context.Context, t Todo, saved *reviewDelivery) (*reviewDelivery, error) {
+func (s *Service) resolveOwnerPassDelivery(ctx context.Context, t todobook.Todo, saved *todobook.ReviewDelivery) (*todobook.ReviewDelivery, error) {
 	current, err := s.currentRecheckDelivery(ctx, t)
 	if err != nil {
 		return nil, err
@@ -118,7 +101,7 @@ func (s *Service) resolveOwnerPassDelivery(ctx context.Context, t Todo, saved *r
 	legacyIncomplete := saved == nil || saved.Gate == "" || saved.Stage == nil || !saved.DeliverySnapshot || (tracksLinks && saved.RepoRevision == nil)
 
 	if !legacyIncomplete {
-		switch deliveryChangeReason(saved, current) {
+		switch todobook.DeliveryChangeReason(saved, current) {
 		case "":
 			// Substantive delivery is unchanged. Refresh RepoRevision and Stage for the closure
 			// transaction guard so non-substantive metadata updates (such as PR title refreshes or
@@ -177,11 +160,11 @@ func (s *Service) resolveOwnerPassDelivery(ctx context.Context, t Todo, saved *r
 	return qualified, nil
 }
 
-func (s *Service) checkLocalDelivery(ctx context.Context, id string, proof *reviewDelivery) error {
+func (s *Service) checkLocalDelivery(ctx context.Context, id string, proof *todobook.ReviewDelivery) error {
 	if s.todoDB() != nil {
 		return nil
 	}
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok {
 		return db.ErrTodoNotFound
 	}
@@ -189,14 +172,14 @@ func (s *Service) checkLocalDelivery(ctx context.Context, id string, proof *revi
 	if err != nil {
 		return err
 	}
-	if deliveryChangeReason(proof, current) != "" {
+	if todobook.DeliveryChangeReason(proof, current) != "" {
 		return db.ErrTodoDeliveryChanged
 	}
 	return nil
 }
 
 func (s *Service) requestAcceptanceRecheck(ctx context.Context, id string) error {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok {
 		return db.ErrTodoNotFound
 	}
@@ -211,25 +194,17 @@ func (s *Service) requestAcceptanceRecheck(ctx context.Context, id string) error
 	at := review.At
 	key := deliveryRecheckKey(at, current)
 	proofGuard := reviewDeliveryGuard(current, db.TodoReviewGuard{})
-	_, _, err = s.updateSupervisionGuarded(ctx, id, func(cur Todo) bool {
-		r := todobook.OwnerDeliveryReview(cur.Supervision)
-		return cur.DoneAt == nil && r != nil && r.At.Equal(at)
-	}, func(v *Supervision) bool {
-		r := todobook.OwnerDeliveryReview(v)
-		if r.DeliveryRecheck != nil && r.DeliveryRecheck.Key == key {
-			return false
-		}
-		r.DeliveryRecheck = &deliveryRecheck{Key: key, At: time.Now().UTC(), Reason: deliveryChangeReason(r.VerifiedDelivery, current), Delivery: current}
-		return true
-	}, db.TodoSupervisionGuard{Delivery: &proofGuard})
+	out, _, err := s.book().RequestAcceptanceRecheck(ctx, id, at, current, key, proofGuard, s.supervisionDB(), s.todoDB() != nil)
 	if err != nil {
 		return err
 	}
+	s.ledgerCommitEffects(ctx, id, out)
+	s.notifyLedgerProgress(out.Progress())
 	return s.enqueueAcceptanceRecheck(ctx, id)
 }
 
 func (s *Service) enqueueAcceptanceRecheck(ctx context.Context, id string) error {
-	t, ok := s.todoNow(id)
+	t, ok := s.book().Now(id)
 	if !ok || t.DoneAt != nil {
 		return nil
 	}
@@ -241,27 +216,22 @@ func (s *Service) enqueueAcceptanceRecheck(ctx context.Context, id string) error
 		return nil
 	}
 	key := pending.Key
-	_, _, err := s.updateSupervisionGuarded(ctx, id, func(cur Todo) bool {
-		p := todobook.PendingDeliveryRecheck(cur.Supervision)
-		return cur.DoneAt == nil && p != nil && p.Key == key
-	}, func(v *Supervision) bool {
-		r := todobook.OwnerDeliveryReview(v)
-		if r.DeliveryRecheck.QueuedAt != nil {
-			return false
-		}
-		next := *r.DeliveryRecheck
-		at := time.Now().UTC()
-		next.QueuedAt = &at
-		r.DeliveryRecheck = &next
-		return true
-	})
-	return err
+	out, _, err := s.book().EnqueueAcceptanceRecheck(ctx, id, key, s.supervisionDB(), s.todoDB() != nil)
+	if err != nil {
+		return err
+	}
+	s.ledgerCommitEffects(ctx, id, out)
+	s.notifyLedgerProgress(out.Progress())
+	return nil
 }
 
 // A ledger write can precede its outbox write across a crash or a temporary refusal.
 // Reconciliation resumes that request; the existing durable signal fingerprint prevents a second delivery.
 func (s *Service) sweepAcceptanceRechecks(ctx context.Context) {
-	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && todobook.PendingDeliveryRecheck(t.Supervision) != nil }) {
+	if s.ensureTodosLoaded(ctx) != nil {
+		return
+	}
+	for _, t := range s.book().PendingRechecks(ctx) {
 		if err := s.requestAcceptanceRecheck(ctx, t.ID); err != nil {
 			s.logf("task %s: retry acceptance recheck: %v", t.ID, err)
 		}
@@ -269,7 +239,7 @@ func (s *Service) sweepAcceptanceRechecks(ctx context.Context) {
 }
 
 func (s *Service) acceptanceRecheckDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
-	t, ok := s.todoNow(g.Todo)
+	t, ok := s.book().Now(g.Todo)
 	if !ok || t.DoneAt != nil {
 		return prompts.SuperviseEntry{}, false, false
 	}
@@ -283,7 +253,7 @@ func (s *Service) acceptanceRecheckDigestEntry(ctx context.Context, g superviseq
 	return e, true, false
 }
 
-func (s *Service) confirmAcceptanceRecheck(ctx context.Context, t Todo, key string) error {
+func (s *Service) confirmAcceptanceRecheck(ctx context.Context, t todobook.Todo, key string) error {
 	p := todobook.PendingDeliveryRecheck(t.Supervision)
 	stale := errors.New(i18n.T(s.lang(ctx), "assistant-reports.acceptance_recheck_stale", nil))
 	if p == nil || key == "" || key != p.Key {

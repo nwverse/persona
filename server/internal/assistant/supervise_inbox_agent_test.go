@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -180,12 +181,11 @@ func TestInboxReviewsKeepReachingSupervisorAfterAcceptance(t *testing.T) {
 	task := agentTask(t, s, f)
 	s.setTaskStage(ctx, task.ID, "review", linkedPRURL)
 	now := time.Now().UTC()
-	s.todos.mu.Lock()
-	current := s.todos.todos[task.ID]
-	current.DoneAt = &now
-	current.Supervision.State = todobook.ReviewAccepted
-	current.Supervision.Reviews = []TaskReview{{Verdict: todobook.ReviewAccepted, At: now}}
-	s.todos.mu.Unlock()
+	bookEditFull(s, task.ID, func(current *todobook.Todo) {
+		current.DoneAt = &now
+		current.Supervision.State = todobook.ReviewAccepted
+		current.Supervision.Reviews = []todobook.TaskReview{{Verdict: todobook.ReviewAccepted, At: now}}
+	})
 
 	it := linkedPRItem(s, "", "review:1", "Add a regression case for an expired request.")
 	it.Connector.ThreadState = "open"
@@ -236,15 +236,14 @@ func TestAcceptedTaskFeedbackDoesNotFollowClosedOrUnrelatedPRs(t *testing.T) {
 			ctx := t.Context()
 			s.setTaskStage(ctx, task.ID, "review", linkedPRURL)
 			now := time.Now().UTC()
-			s.todos.mu.Lock()
-			current := s.todos.todos[task.ID]
-			current.DoneAt = &now
-			current.Supervision.State = todobook.ReviewAccepted
-			current.Supervision.Reviews = []TaskReview{{Verdict: todobook.ReviewAccepted, At: now}}
-			if state == "cancelled" {
-				current.CancelledAt = &now
-			}
-			s.todos.mu.Unlock()
+			bookEditFull(s, task.ID, func(current *todobook.Todo) {
+				current.DoneAt = &now
+				current.Supervision.State = todobook.ReviewAccepted
+				current.Supervision.Reviews = []todobook.TaskReview{{Verdict: todobook.ReviewAccepted, At: now}}
+				if state == "cancelled" {
+					current.DoneBy = db.DoneByCancelled
+				}
+			})
 
 			it := linkedPRItem(s, task.ID, "review:1", "A new comment on the patch.")
 			switch state {

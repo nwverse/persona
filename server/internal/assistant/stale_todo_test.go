@@ -5,6 +5,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -12,16 +18,11 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"testing"
-	"time"
 )
 
 func staleTimePtr(at time.Time) *time.Time { return &at }
 
-func staleTestCandidate(t Todo, now time.Time) (string, int, bool) {
+func staleTestCandidate(t todobook.Todo, now time.Time) (string, int, bool) {
 	return staleTodoCandidate(t, now, defaultStaleTodoAfter)
 }
 
@@ -45,7 +46,7 @@ func TestStaleTodoEarlyCandidateAndGenericDueSemantics(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			at := now.Add(-tc.age)
-			task := Todo{ID: "todo_due_semantics", CreatedAt: at, UpdatedAt: at, DueAt: tc.dueAt, DueDate: tc.dueDate, WaitingKind: tc.waiting}
+			task := todobook.Todo{ID: "todo_due_semantics", CreatedAt: at, UpdatedAt: at, DueAt: tc.dueAt, DueDate: tc.dueDate, WaitingKind: tc.waiting}
 			_, _, got := staleTodoCandidate(task, now, tc.threshold)
 			failSupervisionIf(t, got != tc.want, "candidate = %v, want %v", got, tc.want)
 		})
@@ -71,7 +72,7 @@ func TestStaleTodoAfterSetting(t *testing.T) {
 func TestStaleTodoCandidateNeverStartedAndSuppressedWaits(t *testing.T) {
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	old := now.Add(-48 * time.Hour)
-	base := Todo{ID: "todo_stale", Title: "Never started", CreatedAt: old, UpdatedAt: old}
+	base := todobook.Todo{ID: "todo_stale", Title: "Never started", CreatedAt: old, UpdatedAt: old}
 
 	if key, minutes, ok := staleTestCandidate(base, now); !ok || key == "" || minutes < 48*60 {
 		t.Fatalf("never-started old to-do = %q, %d, %v; want one stale candidate", key, minutes, ok)
@@ -82,29 +83,31 @@ func TestStaleTodoCandidateNeverStartedAndSuppressedWaits(t *testing.T) {
 		t.Fatal("a fresh to-do must not be stale")
 	}
 
-	cases := map[string]func(*Todo){
-		"active agent": func(v *Todo) {
-			v.Agents = []TodoAgent{{LinkedAt: old}}
+	cases := map[string]func(*todobook.Todo){
+		"active agent": func(v *todobook.Todo) {
+			v.Agents = []todobook.TodoAgent{{LinkedAt: old}}
 		},
-		"parked review": func(v *Todo) {
-			v.Supervision = &Supervision{State: todobook.ReviewParked, UpdatedAt: old, Reviews: []TaskReview{{At: old, Verdict: todobook.ReviewParked}}}
+		"parked review": func(v *todobook.Todo) {
+			v.Supervision = &todobook.Supervision{State: todobook.ReviewParked, UpdatedAt: old, Reviews: []todobook.TaskReview{{At: old, Verdict: todobook.ReviewParked}}}
 		},
-		"needs_user review with stale running projection": func(v *Todo) {
+		"needs_user review with stale running projection": func(v *todobook.Todo) {
 			// Deliberately no execution_state field is consulted: this models the persisted disagreement where the
 			// board still says running but the latest review asks the owner and no Agent link remains.
-			v.Supervision = &Supervision{State: "", UpdatedAt: old, Reviews: []TaskReview{{At: old, Verdict: todobook.ReviewNeedsUser}}}
+			v.Supervision = &todobook.Supervision{State: "", UpdatedAt: old, Reviews: []todobook.TaskReview{{At: old, Verdict: todobook.ReviewNeedsUser}}}
 		},
-		"pending review": func(v *Todo) {
-			v.Supervision = &Supervision{State: todobook.ReviewPending, UpdatedAt: old}
+		"pending review": func(v *todobook.Todo) {
+			v.Supervision = &todobook.Supervision{State: todobook.ReviewPending, UpdatedAt: old}
 		},
-		"structured external wait":    func(v *Todo) { v.WaitingKind = db.WaitingKindExternal },
-		"structured owner decision":   func(v *Todo) { v.WaitingKind = db.WaitingKindOwnerDecision },
-		"future reminder":             func(v *Todo) { v.RemindAt = staleTimePtr(now.Add(24 * time.Hour)) },
-		"external responsible person": func(v *Todo) { v.Responsible = &TodoResponsible{Kind: db.ResponsiblePerson, Name: "owner"} },
-		"someday":                     func(v *Todo) { v.SomedayUntil = staleTimePtr(now.Add(7 * 24 * time.Hour)) },
-		"explicit personal note":      func(v *Todo) { v.ItemType = db.ItemTypePersonal },
-		"runtime wait":                func(v *Todo) { v.WaitState = &assistantwire.TaskWaitState{} },
-		"after prerequisite graph":    func(v *Todo) { v.After = []string{"todo_dependency"} },
+		"structured external wait":  func(v *todobook.Todo) { v.WaitingKind = db.WaitingKindExternal },
+		"structured owner decision": func(v *todobook.Todo) { v.WaitingKind = db.WaitingKindOwnerDecision },
+		"future reminder":           func(v *todobook.Todo) { v.RemindAt = staleTimePtr(now.Add(24 * time.Hour)) },
+		"external responsible person": func(v *todobook.Todo) {
+			v.Responsible = &todobook.TodoResponsible{Kind: db.ResponsiblePerson, Name: "owner"}
+		},
+		"someday":                  func(v *todobook.Todo) { v.SomedayUntil = staleTimePtr(now.Add(7 * 24 * time.Hour)) },
+		"explicit personal note":   func(v *todobook.Todo) { v.ItemType = db.ItemTypePersonal },
+		"runtime wait":             func(v *todobook.Todo) { v.WaitState = &assistantwire.TaskWaitState{} },
+		"after prerequisite graph": func(v *todobook.Todo) { v.After = []string{"todo_dependency"} },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -117,7 +120,7 @@ func TestStaleTodoCandidateNeverStartedAndSuppressedWaits(t *testing.T) {
 	}
 
 	released := base
-	released.Agents = []TodoAgent{{LinkedAt: old.Add(-time.Hour), ReleasedAt: staleTimePtr(old)}}
+	released.Agents = []todobook.TodoAgent{{LinkedAt: old.Add(-time.Hour), ReleasedAt: staleTimePtr(old)}}
 	if _, _, ok := staleTestCandidate(released, now); !ok {
 		t.Fatal("released Agents are not a current next step")
 	}
@@ -138,13 +141,13 @@ func TestStaleTodoDoesNotTrustRunningExecutionProjectionOverLatestNeedsUser(t *t
 	old := now.Add(-96 * time.Hour)
 	// execution_state=running is deliberately not represented on assistant.Todo: the scanner must not infer activity
 	// from it. The durable latest review and absence of current Agent links are authoritative.
-	task := Todo{ID: "todo_stale_running_projection", CreatedAt: old, UpdatedAt: old}
-	task.Supervision = &Supervision{State: "", UpdatedAt: old, Reviews: []TaskReview{{At: old, Verdict: todobook.ReviewNeedsUser}}}
+	task := todobook.Todo{ID: "todo_stale_running_projection", CreatedAt: old, UpdatedAt: old}
+	task.Supervision = &todobook.Supervision{State: "", UpdatedAt: old, Reviews: []todobook.TaskReview{{At: old, Verdict: todobook.ReviewNeedsUser}}}
 	if _, _, ok := staleTestCandidate(task, now); ok {
 		t.Fatal("latest needs_user review was ignored because execution_state may still say running")
 	}
 	task.Supervision.State = todobook.ReviewRework
-	task.Supervision.Reviews = []TaskReview{{At: old, Verdict: todobook.ReviewRework}}
+	task.Supervision.Reviews = []todobook.TaskReview{{At: old, Verdict: todobook.ReviewRework}}
 	if _, _, ok := staleTestCandidate(task, now); !ok {
 		t.Fatal("rework with no Agent or next step should remain stale despite a historically running projection")
 	}
@@ -153,7 +156,7 @@ func TestStaleTodoDoesNotTrustRunningExecutionProjectionOverLatestNeedsUser(t *t
 func TestStaleTodoBaselineIgnoresLifecycleClockAndResetsOnRealChange(t *testing.T) {
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	old := now.Add(-72 * time.Hour)
-	task := Todo{ID: "todo_old", CreatedAt: old, UpdatedAt: old}
+	task := todobook.Todo{ID: "todo_old", CreatedAt: old, UpdatedAt: old}
 	// Lifecycle review_at/last_reviewed_at/review_count are not projected onto assistant.Todo at all; the DB renewal
 	// query also leaves todos.updated_at untouched. Neither can renew this baseline.
 	key, _, ok := staleTestCandidate(task, now)
@@ -176,7 +179,7 @@ func TestStaleTodoBaselineIgnoresLifecycleClockAndResetsOnRealChange(t *testing.
 		t.Fatal("restore starts a new phase")
 	}
 	followed := task
-	followed.Supervision = &Supervision{UpdatedAt: old, FollowedUpAt: staleTimePtr(now.Add(-time.Hour))}
+	followed.Supervision = &todobook.Supervision{UpdatedAt: old, FollowedUpAt: staleTimePtr(now.Add(-time.Hour))}
 	if _, _, ok := staleTestCandidate(followed, now); ok {
 		t.Fatal("a real supervisor follow-up starts a new phase")
 	}
@@ -278,7 +281,7 @@ func TestStaleTodoDisabledSkipsSweepAndQueuedDelivery(t *testing.T) {
 	s, _ := newQuietServiceOn(t, &memStore{})
 	now := time.Now().UTC()
 	old := now.Add(-30 * time.Hour)
-	task := Todo{ID: "todo_stale_disabled", Title: "Disabled", CreatedAt: old, UpdatedAt: old}
+	task := todobook.Todo{ID: "todo_stale_disabled", Title: "Disabled", CreatedAt: old, UpdatedAt: old}
 	installStaleTestTodo(s, task)
 	off := false
 	setSettings(t, s, func(v *Settings) { v.StaleTodoEnabled = &off })
@@ -307,7 +310,7 @@ func TestStaleEarlySweepRoutesToDirectionAndDueChangeClearsSignal(t *testing.T) 
 	ctx := context.Background()
 	s, f := newQuietServiceOn(t, &memStore{})
 	now, at := time.Now().UTC(), time.Now().UTC().Add(-7*time.Hour)
-	task := Todo{ID: "todo_early_no_due", Title: "Early no due", CreatedAt: at, UpdatedAt: at, DirectionID: "dir1", Origin: "conv1"}
+	task := todobook.Todo{ID: "todo_early_no_due", Title: "Early no due", CreatedAt: at, UpdatedAt: at, DirectionID: "dir1", Origin: "conv1"}
 	installStaleTestTodo(s, task)
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "dir1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
@@ -328,7 +331,7 @@ func TestStaleTodoConfiguredThresholdCanBeShortened(t *testing.T) {
 	one := 1
 	setSettings(t, s, func(v *Settings) { v.StaleTodoAfterMinutes = &one })
 	now := time.Now().UTC()
-	task := Todo{ID: "todo_short_threshold", Title: "Short threshold", CreatedAt: now.Add(-2 * time.Minute), UpdatedAt: now.Add(-2 * time.Minute)}
+	task := todobook.Todo{ID: "todo_short_threshold", Title: "Short threshold", CreatedAt: now.Add(-2 * time.Minute), UpdatedAt: now.Add(-2 * time.Minute)}
 	installStaleTestTodo(s, task)
 	s.sweepStaleTodos(ctx, now)
 	if g := queuedStaleSignal(t, s, task.ID); g.Minutes < 2 {
@@ -368,7 +371,7 @@ func TestStaleScheduledFollowupSuppression(t *testing.T) {
 	}
 	s, _ := newQuietServiceOn(t, st)
 	old := now.Add(-30 * time.Hour)
-	installStaleTestTodo(s, Todo{ID: "todo_stale_schedule", Title: "Linked follow-up", CreatedAt: old, UpdatedAt: old})
+	installStaleTestTodo(s, todobook.Todo{ID: "todo_stale_schedule", Title: "Linked follow-up", CreatedAt: old, UpdatedAt: old})
 	s.sweepStaleTodos(ctx, now)
 	if _, ok := s.supervise.pending["todo_stale_schedule|"+supervisequeue.SigStaleTodo]; ok {
 		t.Fatal("to-do with a linked scheduled follow-up was reported stale")
@@ -409,10 +412,10 @@ func TestStaleTodoOwnerEscalationAtConfiguredThreshold(t *testing.T) {
 		v.StaleTodoOwnerAfterMinutes = &two
 	})
 	old := now.Add(-3 * time.Minute)
-	task := Todo{ID: "todo_stale_owner", Title: "Owner escalation", Origin: supervisor, CreatedAt: old, UpdatedAt: old}
+	task := todobook.Todo{ID: "todo_stale_owner", Title: "Owner escalation", Origin: supervisor, CreatedAt: old, UpdatedAt: old}
 	installStaleTestTodo(s, task)
 	s.sweepStaleTodos(ctx, now)
-	current, _ := s.todoNow(task.ID)
+	current, _ := s.book().Now(task.ID)
 	if current.DoneAt != nil || current.Cancelled() || len(current.Agents) != 0 {
 		t.Fatalf("stale escalation dispatched or closed the to-do: %+v", current)
 	}
@@ -523,7 +526,7 @@ func TestStaleTodoSweepDedupRestartAndNewPhase(t *testing.T) {
 	st := &memStore{}
 	now := time.Now().UTC()
 	old := now.Add(-48 * time.Hour)
-	task := Todo{ID: "todo_never_started", Title: "Never started", CreatedAt: old, UpdatedAt: old}
+	task := todobook.Todo{ID: "todo_never_started", Title: "Never started", CreatedAt: old, UpdatedAt: old}
 	s, _ := newQuietServiceOn(t, st)
 	installStaleTestTodo(s, task)
 
@@ -561,21 +564,20 @@ func TestStaleTodoSweepDedupRestartAndNewPhase(t *testing.T) {
 	}
 
 	// A current owner decision makes an already queued wake moot.
-	s.todos.mu.Lock()
-	current := s.todos.todos[task.ID]
-	current.Supervision = &Supervision{State: todobook.ReviewNeedsUser, UpdatedAt: now, Reviews: []TaskReview{{At: now, Verdict: todobook.ReviewNeedsUser}}}
-	s.todos.mu.Unlock()
+	if _, _, seedErr := seedSupervisionValue(ctx, s, task.ID, todobook.Supervision{State: todobook.ReviewNeedsUser, UpdatedAt: now, Reviews: []todobook.TaskReview{{At: now, Verdict: todobook.ReviewNeedsUser}}}); seedErr != nil {
+		t.Fatal(seedErr)
+	}
 	if _, ok := s.digestEntry(ctx, first, testWeb); ok {
 		t.Fatal("stale signal survived a newer needs_user review")
 	}
 
 	// The wait ends with a real edit at changedAt. Once that new phase crosses the threshold, one new key is allowed.
 	changedAt := now.Add(time.Hour)
-	s.todos.mu.Lock()
-	current.WaitingKind = db.WaitingKindExternal
-	current.Supervision = nil
-	current.UpdatedAt = changedAt
-	s.todos.mu.Unlock()
+	bookEditRow(s, task.ID, func(t *todobook.Todo) {
+		t.WaitingKind = db.WaitingKindExternal
+		t.UpdatedAt = changedAt
+	})
+	bookEditFull(s, task.ID, func(t *todobook.Todo) { t.Supervision = nil })
 	s.sweepStaleTodos(ctx, changedAt.Add(25*time.Hour))
 	s.supervise.mu.Lock()
 	delete(s.supervise.pending, first.ID())
@@ -585,9 +587,7 @@ func TestStaleTodoSweepDedupRestartAndNewPhase(t *testing.T) {
 		t.Fatal("structured wait must suppress stale sweep")
 	}
 
-	s.todos.mu.Lock()
-	current.WaitingKind = ""
-	s.todos.mu.Unlock()
+	bookEditRow(s, task.ID, func(t *todobook.Todo) { t.WaitingKind = "" })
 	later := changedAt.Add(26 * time.Hour)
 	s.sweepStaleTodos(ctx, later)
 	second := queuedStaleSignal(t, s, task.ID)
@@ -680,7 +680,7 @@ func TestStaleTodoPostgresTriage(t *testing.T) {
 	stopSupervisionTimers(s)
 	setSettings(t, s, func(v *Settings) { v.Main, v.SupervisionTriage = "conv1", new(true) })
 	old := time.Now().Add(-30 * time.Hour)
-	task := Todo{ID: "todo_stale_triage", Title: "Check shipment", Origin: "conv1", CreatedAt: old, UpdatedAt: old}
+	task := todobook.Todo{ID: "todo_stale_triage", Title: "Check shipment", Origin: "conv1", CreatedAt: old, UpdatedAt: old}
 	installStaleTestTodo(s, task)
 	s.sweepStaleTodos(ctx, time.Now())
 	g := queuedStaleSignal(t, s, task.ID)

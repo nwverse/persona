@@ -191,9 +191,9 @@ func TestParkEvidenceLegacyReadsDoNotInventContacts(t *testing.T) {
 			database := taskRecoveryDatabase(t)
 			s, _, todo := newSupervisedServiceOn(t, database)
 			at := time.Now().UTC().Add(-time.Hour)
-			_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+			_, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 				v.State = "parked"
-				v.Reviews = []TaskReview{{At: at, Verdict: "parked", Reason: "Legacy external wait", WaitingOn: waitingOn,
+				v.Reviews = []todobook.TaskReview{{At: at, Verdict: "parked", Reason: "Legacy external wait", WaitingOn: waitingOn,
 					Until: at.Add(72 * time.Hour), Parks: 2}}
 				return true
 			})
@@ -218,14 +218,14 @@ func TestParkEvidenceReadsLegacyTypedWaitWithoutNextActor(t *testing.T) {
 	database := taskRecoveryDatabase(t)
 	s, _, todo := newSupervisedServiceOn(t, database)
 	const saved = `{"kind":"external_event","target":"upstream run","wake":"The run finishes","url":"https://example.org/runs/1","recorded_by":"conv1"}`
-	var evidence ParkEvidence
+	var evidence todobook.ParkEvidence
 	if err := json.Unmarshal([]byte(saved), &evidence); err != nil {
 		t.Fatal(err)
 	}
 	at := time.Now().UTC().Add(-time.Hour)
-	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(context.Background(), todo.ID, func(v *todobook.Supervision) bool {
 		v.State = "parked"
-		v.Reviews = []TaskReview{{At: at, Verdict: "parked", Reason: "Wait for the run", WaitingOn: "external_event",
+		v.Reviews = []todobook.TaskReview{{At: at, Verdict: "parked", Reason: "Wait for the run", WaitingOn: "external_event",
 			Until: at.Add(24 * time.Hour), Parks: 1, Evidence: &evidence}}
 		return true
 	}); err != nil {
@@ -268,11 +268,11 @@ func TestParkSelfTodoURLRefusesOwnTaskURL(t *testing.T) {
 		{"worker session page", "https://hub.example.com/s/box/sess_1", false},
 		{"external run", "https://github.com/org/repo/actions/runs/123", false},
 	} {
-		target, err := s.resolveParkTarget(t.Context(), todo, &ParkEvidence{Kind: "external_event", URL: tc.url})
+		target, err := s.resolveParkTarget(t.Context(), todo, &todobook.ParkEvidence{Kind: "external_event", URL: tc.url})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := verifyParkTarget(Todo{ID: "todo_abc"}, target); (err != nil) != tc.want {
+		if err := verifyParkTarget(todobook.Todo{ID: "todo_abc"}, target); (err != nil) != tc.want {
 			t.Fatalf("%s: URL %q gave %v, want refusal %v", tc.name, tc.url, err, tc.want)
 		}
 	}
@@ -325,7 +325,7 @@ func TestExternalEventParkRefusesOwnWorkerURL(t *testing.T) {
 
 func TestExternalEventParkAllowsUnrelatedTabURL(t *testing.T) {
 	s, f := newQuietService(t)
-	todo := Todo{ID: "todo_1", Agents: []TodoAgent{{MachineID: "machine-a", SessionID: "worker"}}}
+	todo := todobook.Todo{ID: "todo_1", Agents: []todobook.TodoAgent{{MachineID: "machine-a", SessionID: "worker"}}}
 	f.setSessions("machine-a",
 		proto.Session{SessionID: "worker", SpaceID: "space/name", SlotID: "slot/name"},
 		proto.Session{SessionID: "worker-other", SpaceID: "space/name", SlotID: "slot/name"},
@@ -339,7 +339,7 @@ func TestExternalEventParkAllowsUnrelatedTabURL(t *testing.T) {
 		"/t/machine-a/space%2Fname/slot%2Fname/../../different/tab",
 		"/persona%5Cworker",
 	} {
-		evidence := &ParkEvidence{Kind: "external_event", URL: "https://example.test" + path}
+		evidence := &todobook.ParkEvidence{Kind: "external_event", URL: "https://example.test" + path}
 		target, err := s.resolveParkTarget(t.Context(), todo, evidence)
 		if err != nil {
 			t.Fatal(err)
@@ -432,7 +432,7 @@ func TestParkEvidenceContractHint(t *testing.T) {
 	}
 	for kind, wantWaitingOn := range waitingOn {
 		t.Run(kind, func(t *testing.T) {
-			_, missing := readParkEvidence(&ParkEvidence{Kind: kind}, "", "", now, parkDeploymentAdmission{})
+			_, missing := readParkEvidence(&todobook.ParkEvidence{Kind: kind}, "", "", now, parkDeploymentAdmission{})
 			joined := strings.Join(missing, "; ")
 			for _, want := range []string{
 				`contract for kind "` + kind + `"`,
@@ -447,8 +447,8 @@ func TestParkEvidenceContractHint(t *testing.T) {
 	}
 
 	t.Run("watch exclusivity", func(t *testing.T) {
-		_, missing := readParkEvidence(&ParkEvidence{
-			Kind: "watch", NextActor: nextActorExternal, Target: "host", Wake: "exit",
+		_, missing := readParkEvidence(&todobook.ParkEvidence{
+			Kind: "watch", NextActor: todobook.NextActorExternal, Target: "host", Wake: "exit",
 			URL: "https://example.org/object",
 		}, todobook.ParkExternalEvent, "", now, parkDeploymentAdmission{})
 		joined := strings.Join(missing, "; ")
@@ -464,7 +464,7 @@ func TestParkEvidenceContractHint(t *testing.T) {
 	})
 
 	t.Run("unknown kind lists valid kinds", func(t *testing.T) {
-		_, missing := readParkEvidence(&ParkEvidence{Kind: "bogus"}, "", "", now, parkDeploymentAdmission{})
+		_, missing := readParkEvidence(&todobook.ParkEvidence{Kind: "bogus"}, "", "", now, parkDeploymentAdmission{})
 		joined := strings.Join(missing, "; ")
 		for _, kind := range []string{"person_reply", "merge_review", "external_event", "watch", "date"} {
 			if !strings.Contains(joined, kind) {
@@ -487,9 +487,9 @@ func TestParkEvidenceContractHint(t *testing.T) {
 	})
 
 	t.Run("valid evidence needs no contract", func(t *testing.T) {
-		e := &ParkEvidence{
-			Kind: "person_reply", NextActor: nextActorExternal, Target: "reviewer-a", Wake: "The reply arrives",
-			Contact: &ParkContact{
+		e := &todobook.ParkEvidence{
+			Kind: "person_reply", NextActor: todobook.NextActorExternal, Target: "reviewer-a", Wake: "The reply arrives",
+			Contact: &todobook.ParkContact{
 				Channel: "project discussion", URL: "https://example.org/messages/request-1", Sender: "requester-a",
 				Request: "Please review", Status: "sent", SentAt: now.Add(-time.Hour),
 			},

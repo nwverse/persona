@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
@@ -20,18 +21,18 @@ import (
 func TestCompletedTodoOwnershipDoesNotBecomeActiveWork(t *testing.T) {
 	e := newTodoEnv(t, nil)
 	now, older := time.Now(), time.Now().Add(-8*24*time.Hour)
-	putTodo(e.s, Todo{ID: "old", Title: "Earlier task", DoneAt: &older,
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "history"}}})
-	putTodo(e.s, Todo{ID: "done", Title: "Completed task", DoneAt: &now, Origin: "conv1", Quiet: true,
-		Agents: []TodoAgent{
+	putTodo(e.s, todobook.Todo{ID: "old", Title: "Earlier task", DoneAt: &older,
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "history"}}})
+	putTodo(e.s, todobook.Todo{ID: "done", Title: "Completed task", DoneAt: &now, Origin: "conv1", Quiet: true,
+		Agents: []todobook.TodoAgent{
 			{MachineID: "box", SessionID: "history", ReleasedAt: &now},
 			{MachineID: "box", SessionID: "dismissed", DismissedAt: &now},
 			{MachineID: "box", SessionID: "reused"},
 		}})
-	putTodo(e.s, Todo{ID: "open", Title: "Current task",
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "reused"}}})
-	putTodo(e.s, Todo{ID: "cancelled", Title: "Cancelled task", DoneAt: &now, DoneBy: db.DoneByCancelled,
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "cancelled-history"}}})
+	putTodo(e.s, todobook.Todo{ID: "open", Title: "Current task",
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "reused"}}})
+	putTodo(e.s, todobook.Todo{ID: "cancelled", Title: "Cancelled task", DoneAt: &now, DoneBy: db.DoneByCancelled,
+		Agents: []todobook.TodoAgent{{MachineID: "box", SessionID: "cancelled-history"}}})
 	report := e.s.todoReport(context.Background())
 	if len(report.Links) != 1 || report.Links[0].TodoID != "open" {
 		t.Fatalf("completed work entered active links: %+v", report.Links)
@@ -43,7 +44,7 @@ func TestCompletedTodoOwnershipDoesNotBecomeActiveWork(t *testing.T) {
 		report.Completed[1].Cancelled || !report.Completed[1].Task { // a conversation opened it: hide_dispatched_agents asks (#40716)
 		t.Fatalf("completed ownership: %+v", report.Completed)
 	}
-	if _, ok := e.s.todos.activeTodo([2]string{"box", "history"}); ok {
+	if _, ok := e.s.book().ActiveTodo([2]string{"box", "history"}); ok {
 		t.Fatal("display-only ownership became supervised work")
 	}
 	if len(report.Quiet) != 1 || report.Quiet[0].SessionID != "history" {
@@ -54,10 +55,10 @@ func TestCompletedTodoOwnershipDoesNotBecomeActiveWork(t *testing.T) {
 // Every writer of a to-do's links or lifecycle shows in the kept cutoffs, also for one closed long ago.
 func TestCutoffsFollowWritersOfALongClosedTodo(t *testing.T) {
 	s, ctx, old := newFleetTestNoStore(t).s, context.Background(), time.Now().Add(-30*24*time.Hour)
-	agents := []TodoAgent{{MachineID: "mac", SessionID: "a"}, {MachineID: "mac", SessionID: "b"}, {MachineID: "mac", SessionID: "c"},
+	agents := []todobook.TodoAgent{{MachineID: "mac", SessionID: "a"}, {MachineID: "mac", SessionID: "b"}, {MachineID: "mac", SessionID: "c"},
 		{MachineID: "mac", SessionID: "d", Source: "space", Via: spaceKey("mac", "/sp")}}
-	putTodo(s, Todo{ID: "open"})
-	putTodo(s, Todo{ID: "old", DoneAt: &old, Spaces: []TodoSpace{{MachineID: "mac", Space: "/sp"}}, Agents: agents})
+	putTodo(s, todobook.Todo{ID: "open"})
+	putTodo(s, todobook.Todo{ID: "old", DoneAt: &old, Spaces: []todobook.TodoSpace{{MachineID: "mac", Space: "/sp"}}, Agents: agents})
 	before := s.supersededCutoffs()
 	for i, write := range []func(){
 		func() { _ = s.linkTodoAgent(ctx, "open", "mac", "a", "", "", "") },
@@ -71,7 +72,7 @@ func TestCutoffsFollowWritersOfALongClosedTodo(t *testing.T) {
 	} {
 		write()
 		kept := s.supersededCutoffs()
-		s.todos.touched() // the next read walks the whole book
+		s.book().BumpGen() // the next read walks the whole book
 		if whole := s.supersededCutoffs(); maps.Equal(before, kept) || !maps.Equal(kept, whole) {
 			t.Errorf("write %d: before %v, kept %v, whole book %v", i, before, kept, whole)
 		}
@@ -125,7 +126,7 @@ func TestAgentsListNeedsYouSupersessionWiring(t *testing.T) {
 		updated  time.Time
 		cardAt   time.Time
 		cardKind string
-		todo     Todo
+		todo     todobook.Todo
 	}
 	cases := []struct {
 		name string
@@ -133,15 +134,15 @@ func TestAgentsListNeedsYouSupersessionWiring(t *testing.T) {
 		want bool // true: the wait stays; false: it is superseded
 	}{
 		{"closed", setup{"s", proto.StatusDone, oldCard, oldCard, proto.IxPermission,
-			Todo{ID: "t", DoneAt: &now, Agents: []TodoAgent{{MachineID: "mac", SessionID: "s"}}}}, false},
+			todobook.Todo{ID: "t", DoneAt: &now, Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "s"}}}}, false},
 		{"cancelled", setup{"s", proto.StatusDone, oldCard, oldCard, proto.IxQuestion,
-			Todo{ID: "t", DoneAt: &now, DoneBy: db.DoneByCancelled, Agents: []TodoAgent{{MachineID: "mac", SessionID: "s"}}}}, false},
+			todobook.Todo{ID: "t", DoneAt: &now, DoneBy: db.DoneByCancelled, Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "s"}}}}, false},
 		{"reassigned", setup{"old", proto.StatusDone, oldCard, oldCard, proto.IxPermission,
-			Todo{ID: "t", Agents: []TodoAgent{{MachineID: "mac", SessionID: "old", ReleasedAt: &now}, {MachineID: "mac", SessionID: "new"}}}}, false},
+			todobook.Todo{ID: "t", Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "old", ReleasedAt: &now}, {MachineID: "mac", SessionID: "new"}}}}, false},
 		{"still working", setup{"s", proto.StatusWorking, freshCard, freshCard, proto.IxPermission,
-			Todo{ID: "t", Agents: []TodoAgent{{MachineID: "mac", SessionID: "s"}}}}, true},
+			todobook.Todo{ID: "t", Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "s"}}}}, true},
 		{"fresh wait after close", setup{"s", proto.StatusWorking, freshCard, freshCard, proto.IxPermission,
-			Todo{ID: "t", DoneAt: &closedAt, Agents: []TodoAgent{{MachineID: "mac", SessionID: "s", LinkedAt: closedAt.Add(-time.Hour)}}}}, true},
+			todobook.Todo{ID: "t", DoneAt: &closedAt, Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "s", LinkedAt: closedAt.Add(-time.Hour)}}}}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -181,7 +182,7 @@ func TestAgentsListNeedsYouSupersessionWiring(t *testing.T) {
 }
 
 // waitWorld decorates mac/s on a done todo with sess, triage work, cards and a settled close turn.
-func waitWorld(t *testing.T, todo Todo, sess proto.Session, settled time.Time, work *proto.WorkState, cards ...cardbooktest.Card) (*fleetTest, proto.Session, []proto.Interaction) {
+func waitWorld(t *testing.T, todo todobook.Todo, sess proto.Session, settled time.Time, work *proto.WorkState, cards ...cardbooktest.Card) (*fleetTest, proto.Session, []proto.Interaction) {
 	t.Helper()
 	ft := newFleetTestNoStore(t)
 	ft.s.fleet.rep.mu.Lock()
@@ -211,7 +212,7 @@ func waitCard(kind string, at time.Time) cardbooktest.Card {
 func TestAgentsListStaleTurnAsksAndReminder(t *testing.T) {
 	now := time.Now().UTC()
 	cut, old, fresh := now.Add(-2*time.Hour), now.Add(-3*time.Hour), now.Add(-time.Minute)
-	closed := Todo{ID: "t", DoneAt: &cut, Agents: []TodoAgent{{MachineID: "mac", SessionID: "s"}}}
+	closed := todobook.Todo{ID: "t", DoneAt: &cut, Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "s"}}}
 	asks := proto.Session{SessionID: "s", Cwd: "/c", Status: proto.StatusIdle, UpdatedAt: old, AsksRead: true, Asks: "?", LastText: "?"}
 	fsess := func(at time.Time) proto.Session { x := asks; x.UpdatedAt = at; return x }
 	plain := func(at time.Time) proto.Session { x := fsess(at); x.Asks, x.LastText = "", ""; return x }
@@ -224,7 +225,7 @@ func TestAgentsListStaleTurnAsksAndReminder(t *testing.T) {
 	both := []cardbooktest.Card{waitCard(proto.IxPermission, old), waitCard(proto.IxQuestion, fresh)}
 	for _, c := range []struct {
 		name, vis  string
-		todo       Todo
+		todo       todobook.Todo
 		sess       proto.Session
 		work       *proto.WorkState
 		cards      []cardbooktest.Card
@@ -241,10 +242,10 @@ func TestAgentsListStaleTurnAsksAndReminder(t *testing.T) {
 		{"fresh permission", "permission ", closed, plain(fresh), nil, pFresh, true, false},
 		{"fresh blocked terminal", "", closed, blocked(fresh), nil, nil, true, false},
 		{"fresh work", "", closed, fsess(fresh), work(fresh), nil, true, false},
-		{"open", "", Todo{ID: "o", Agents: []TodoAgent{{MachineID: "mac", SessionID: "s"}}}, asks, nil, nil, true, false},
-		{"orphan", "", Todo{ID: "r", Agents: []TodoAgent{{MachineID: "mac", SessionID: "s", ReleasedAt: &cut}}}, asks, nil, nil, true, false},
-		{"reassigned", "question ", Todo{ID: "t", Agents: []TodoAgent{{MachineID: "mac", SessionID: "s", ReleasedAt: &cut}, {MachineID: "mac", SessionID: "new", LinkedAt: cut}}}, plain(fresh), nil, both, true, true},
-		{"dismissed", "question ", Todo{ID: "t", Agents: []TodoAgent{{MachineID: "mac", SessionID: "s", DismissedAt: &cut}, {MachineID: "mac", SessionID: "new", LinkedAt: cut}}}, plain(fresh), nil, both, true, true},
+		{"open", "", todobook.Todo{ID: "o", Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "s"}}}, asks, nil, nil, true, false},
+		{"orphan", "", todobook.Todo{ID: "r", Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "s", ReleasedAt: &cut}}}, asks, nil, nil, true, false},
+		{"reassigned", "question ", todobook.Todo{ID: "t", Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "s", ReleasedAt: &cut}, {MachineID: "mac", SessionID: "new", LinkedAt: cut}}}, plain(fresh), nil, both, true, true},
+		{"dismissed", "question ", todobook.Todo{ID: "t", Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "s", DismissedAt: &cut}, {MachineID: "mac", SessionID: "new", LinkedAt: cut}}}, plain(fresh), nil, both, true, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ft, r, visible := waitWorld(t, c.todo, c.sess, old, c.work, c.cards...)
@@ -299,7 +300,7 @@ func TestAgentsListSettledTurnUserStoppedKeepsIdentity(t *testing.T) {
 		ft.d.setSessions("mac", []proto.Session{{SessionID: "s", Cwd: "/c", Status: proto.StatusIdle, UpdatedAt: at, AsksRead: true, Asks: ask, LastText: ask}})
 	}
 	set(oldTurn, "旧问题")
-	putTodo(ft.s, Todo{ID: "t", Title: "T", Agents: []TodoAgent{{MachineID: "mac", SessionID: "s"}}})
+	putTodo(ft.s, todobook.Todo{ID: "t", Title: "T", Agents: []todobook.TodoAgent{{MachineID: "mac", SessionID: "s"}}})
 	if _, ok := ft.s.applyTodoRow(context.Background(), "t", db.TodoRow{ID: "t", Title: "T", DoneAt: &closeAt, UpdatedAt: closeAt}, nil); !ok {
 		t.Fatal("close refused")
 	}

@@ -19,7 +19,7 @@ func init() {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
 		if in.Cwd != "" {
-			if err := n.guardAgentDirectory(ctx, in.Cwd); err != nil {
+			if err := n.agentDirectory().GuardAgentDirectory(ctx, in.Cwd); err != nil {
 				return nil, err
 			}
 		}
@@ -37,7 +37,7 @@ func init() {
 			return nil, err
 		}
 		if in.ForAgent {
-			if err := n.guardAgentDirectory(ctx, in.Cwd); err != nil {
+			if err := n.agentDirectory().GuardAgentDirectory(ctx, in.Cwd); err != nil {
 				return nil, err
 			}
 		}

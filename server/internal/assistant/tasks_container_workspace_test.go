@@ -129,7 +129,7 @@ func TestTaskPlanContainerMultiRepoPrepareLaunchAndRetry(t *testing.T) {
 		t.Fatalf("startPlan: %v", err)
 	}
 	waitFor(t, "container agent link", func() bool {
-		todo, ok := h.s.todoNow(task.ReservedTodoID)
+		todo, ok := h.s.book().Now(task.ReservedTodoID)
 		return ok && len(todo.Agents) == 1
 	})
 
@@ -167,7 +167,7 @@ func TestTaskPlanContainerMultiRepoPrepareLaunchAndRetry(t *testing.T) {
 		t.Fatalf("todo repositories not persisted: %+v err=%v", repoSet, err)
 	}
 	// Verify agent is linked to the todo.
-	todo, ok := h.s.todoNow(stTask.TodoID)
+	todo, ok := h.s.book().Now(stTask.TodoID)
 	if !ok || len(todo.Agents) != 1 || todo.Agents[0].Cwd != wantRoot {
 		t.Fatalf("todo agent not linked at container root: ok=%v todo=%+v", ok, todo)
 	}
@@ -206,7 +206,7 @@ func TestTaskPlanContainerMultiRepoPrepareLaunchAndRetry(t *testing.T) {
 		t.Fatalf("retryTask: %v", err)
 	}
 	waitFor(t, "container retry agent link", func() bool {
-		todo, ok := h.s.todoNow(failedPlan.Tasks[0].TodoID)
+		todo, ok := h.s.book().Now(failedPlan.Tasks[0].TodoID)
 		return ok && len(todo.Agents) == 1 && todo.Agents[0].SessionID != "stopped-agent"
 	})
 	retriedPlan, _ := h.s.loadPlan(ctx, p2.ID)
@@ -256,7 +256,7 @@ func TestTaskPlanContainerExistingPreparedAndExistingTodoMerge(t *testing.T) {
 			t.Fatalf("startPlan: %v", err)
 		}
 		waitFor(t, "prepared container agent link", func() bool {
-			cur, ok := h.s.todoNow(todo.ID)
+			cur, ok := h.s.book().Now(todo.ID)
 			return ok && len(cur.Agents) == 1
 		})
 
@@ -315,7 +315,7 @@ func TestTaskPlanContainerExistingPreparedAndExistingTodoMerge(t *testing.T) {
 			t.Fatalf("startPlan: %v", err)
 		}
 		waitFor(t, "merged container agent link", func() bool {
-			cur, ok := h.s.todoNow(todo.ID)
+			cur, ok := h.s.book().Now(todo.ID)
 			return ok && len(cur.Agents) == 1
 		})
 
@@ -596,7 +596,7 @@ func TestTaskPlanContainerWorkspaceRealPostgres(t *testing.T) {
 		if err != nil || len(saved.Tasks) != 1 || saved.Tasks[0].TodoID == "" {
 			return false
 		}
-		todo, ok := s.todoNow(saved.Tasks[0].TodoID)
+		todo, ok := s.book().Now(saved.Tasks[0].TodoID)
 		return ok && len(todo.Agents) == 1 && todo.Agents[0].SessionID == "pg_container_sess"
 	})
 	saved, err := s.loadPlan(t.Context(), p.ID)

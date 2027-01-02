@@ -1,16 +1,15 @@
 # Read-only AI code review powered by Ark Managed Agents and the personaside-bot GitHub App (#52660).
 #
 # Security boundary:
-# - Uses pull_request_target + workflow_dispatch so secrets are never exposed to untrusted PR code.
+# - Uses workflow_dispatch (from the default branch only) so secrets are never exposed to untrusted PR code
+#   and public repositories do not suffer GitHub's default `pull_request_target` startup_failure block.
+#   (Private repositories, or public repositories with an explicit Actions event policy allowing
+#   `pull_request_target` for this file, can opt into automatic triggers separately.)
 # - Checks out ONLY the repository's trusted default branch to execute scripts/ci/ai_review.py.
 # - Never checks out or executes PR code on the runner; zero GitHub write tokens enter the MA sandbox.
-# - Automatic pull_request_target runs require either repo variable AI_REVIEW_AUTO_ENABLED == 'true'
-#   or the 'ai-review' label on the PR; workflow_dispatch runs on demand for any PR number.
 name: AI Review
 
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -23,30 +22,9 @@ permissions: {}
 jobs:
   review:
     name: MA Review
-    if: >-
-      (
-        github.event_name == 'workflow_dispatch'
-        && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-      )
-      || (
-        github.event_name == 'pull_request_target'
-        && github.event.pull_request.draft != true
-        && !contains(github.event.pull_request.labels.*.name, 'ma-skip')
-        && vars.PERSONASIDE_BOT_APP_ID != ''
-        && vars.MA_REVIEW_ARK_BASE_URL != ''
-        && vars.MA_REVIEW_ENVIRONMENT_ID != ''
-        && (
-          (github.event.action != 'labeled' && github.event.action != 'unlabeled')
-          || (github.event.action == 'labeled' && github.event.label.name == 'ai-review')
-          || (github.event.action == 'unlabeled' && github.event.label.name == 'ma-skip')
-        )
-        && (
-          vars.AI_REVIEW_AUTO_ENABLED == 'true'
-          || contains(github.event.pull_request.labels.*.name, 'ai-review')
-        )
-      )
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     concurrency:
-      group: ai-review-${{ github.repository }}-${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
+      group: ai-review-${{ github.repository }}-${{ inputs.pr_number }}
       cancel-in-progress: true
     runs-on: persona-linux-fast
     timeout-minutes: 25
@@ -75,7 +53,7 @@ jobs:
           GITHUB_EVENT_NAME: ${{ github.event_name }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
-          PR_NUMBER: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
+          PR_NUMBER: ${{ inputs.pr_number }}
           PERSONASIDE_BOT_APP_ID: ${{ vars.PERSONASIDE_BOT_APP_ID }}
           PERSONASIDE_BOT_PRIVATE_KEY: ${{ secrets.PERSONASIDE_BOT_PRIVATE_KEY }}
           MA_REVIEW_ARK_API_KEY: ${{ secrets.MA_REVIEW_ARK_API_KEY }}

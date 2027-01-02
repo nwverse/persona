@@ -689,7 +689,7 @@ func TestIMessageSameSourcePostgres(t *testing.T) {
 			if err := store.PutExtension(ctx, before); err != nil {
 				t.Fatal(err)
 			}
-			subs := subscriptions.NewDBStore(store)
+			subs := subscriptions.NewDBStoreOf(store)
 			sub := subscriptions.Subscription{ID: "messages", Connector: before.ID, Source: "read", ToKB: true, Revision: 1,
 				CreatedAt: before.InstalledAt, UpdatedAt: before.UpdatedAt}
 			if err := subs.CreateSubscription(ctx, sub); err != nil {

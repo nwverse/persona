@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
@@ -25,7 +27,7 @@ import (
 func (h externalDispatch) Active(ctx context.Context, prior externalDelivery) (bool, error) {
 	s := h.Service
 	if prior.Target.Kind == w.ExternalTargetTodo {
-		t, ok := s.todoNow(string(prior.Target.ID))
+		t, ok := s.book().Now(string(prior.Target.ID))
 		return source.ExternalTodoActive(prior, t, ok), nil
 	}
 	_, d, ok, err := s.externalDirection(ctx, prior.Target)
@@ -141,7 +143,7 @@ func (h externalDispatch) SendOwner(ctx context.Context, work w.ExternalInboxWor
 
 func (s *Service) resolveExternalRecipient(ctx context.Context, ref w.ExternalRef, dest *externalDelivery, route w.ExternalDeliveryRoute) error {
 	if dest.Target.Kind == w.ExternalTargetTodo {
-		t, ok := s.todoNow(string(dest.Target.ID))
+		t, ok := s.book().Now(string(dest.Target.ID))
 		if source.ExternalDirectAgentAllowed(ref, route, t, ok) {
 			if r := s.resolveLatestBoundAgent(ctx, t, taskapp.LiveExternalAgent); r.found {
 				dest.Method, dest.Machine, dest.Session = "session", r.session.MachineID, r.session.SessionID
@@ -160,13 +162,13 @@ func (s *Service) resolveExternalSupervisor(ctx context.Context, dest *externalD
 		return err
 	}
 	var (
-		t              Todo
+		t              todobook.Todo
 		todoFound      bool
 		supervisorLive bool
 		taskDirection  string
 	)
 	if dest.Target.Kind == w.ExternalTargetTodo {
-		t, todoFound = s.todoNow(string(dest.Target.ID))
+		t, todoFound = s.book().Now(string(dest.Target.ID))
 		if todoFound && source.ExternalTodoOpen(t) {
 			if sup := t.Supervision; sup != nil && sup.Supervisor != "" {
 				if c, ok := s.session(ctx, s.directionMachine(ctx, here, sup.Supervisor), sup.Supervisor); ok && c.Assistant {
@@ -205,7 +207,7 @@ func (s *Service) recordExternalDelivery(ctx context.Context, work w.ExternalInb
 	todoOrigin := ""
 	leaderRef := false
 	if dest.Target.Kind == w.ExternalTargetTodo {
-		if t, ok := s.todoNow(id); ok {
+		if t, ok := s.book().Now(id); ok {
 			todoOrigin = t.Origin
 			leaderRef = t.Origin != "" && s.isLeaderRef(t.Origin)
 		}
@@ -250,7 +252,7 @@ func (s *Service) makeExternalTodo(ctx context.Context, work w.ExternalInboxWork
 			}
 		}
 	}
-	if _, exists := s.todoNow(id); exists {
+	if _, exists := s.book().Now(id); exists {
 		return nil
 	}
 	lead, d, directionOK, err := s.externalDirection(ctx, dest.Scope)

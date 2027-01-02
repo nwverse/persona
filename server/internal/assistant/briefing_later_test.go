@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -288,7 +289,7 @@ func TestBriefLaterRouteOnAStoreFailure(t *testing.T) {
 	e.st.FailPuts(nil)
 
 	restarted := newBoardEnvOn(t, e.st) // its to-dos are in memory: the question's one is still open
-	restarted.s.todos.todos["todo_a"] = &Todo{ID: "todo_a", Title: "todo_a", Origin: "conv1"}
+	putTodo(restarted.s, todobook.Todo{ID: "todo_a", Title: "todo_a", Origin: "conv1"})
 	e.st.FailSettings(errors.New("database unavailable"))
 	failed(restarted.s, "not read")
 	e.st.FailSettings(nil)
@@ -305,7 +306,7 @@ func TestBriefLaterRouteOnAStoreFailure(t *testing.T) {
 func TestBriefNamesAQuestionsAgentByItsTodoWhenItHasNoTitle(t *testing.T) {
 	e := newBriefEnv(t)
 	e.later("todo_a", "有标题的 Agent 问的", 2*time.Hour)
-	e.s.todos.todos["todo_b"] = &Todo{ID: "todo_b", Title: "迁移数据库", Origin: "conv1"}
+	putTodo(e.s, todobook.Todo{ID: "todo_b", Title: "迁移数据库", Origin: "conv1"})
 	e.s.laterQueue(context.Background(), "todo_b", "box", "ag_gone", "不在了的 Agent 问的", e.clk.Now().Add(-time.Hour))
 	f := e.s.briefFactsAt(context.Background(), e.clk.Now(), "")
 	if len(f.Later) != 2 || f.Later[0].From != "来自 Agent「登录修复」" || f.Later[1].From != "来自 Agent「迁移数据库」" {
@@ -335,7 +336,7 @@ func TestBriefCardWithEverySectionOverfullStaysInsideTheLimits(t *testing.T) {
 			e.verify(fmt.Sprintf("todo_more_%02d", i), fmt.Sprintf("另一件事%02d", i), "改了点什么", time.Duration(i+2)*time.Hour)
 			e.later(fmt.Sprint(i), "todo_a", fmt.Sprintf("可以晚点答的问题%02d", i), time.Duration(100-i)*time.Hour)
 			at := time.Now().Add(-time.Duration(i+1) * time.Minute)
-			e.s.todos.todos[fmt.Sprintf("todo_done_%02d", i)] = &Todo{ID: fmt.Sprintf("todo_done_%02d", i), Title: fmt.Sprintf("做完的事%02d", i), Origin: "conv1", DoneAt: &at}
+			putTodo(e.s, todobook.Todo{ID: fmt.Sprintf("todo_done_%02d", i), Title: fmt.Sprintf("做完的事%02d", i), Origin: "conv1", DoneAt: &at})
 			e.working(fmt.Sprintf("todo_w%02d", i), fmt.Sprintf("在做的事%02d", i), "develop", time.Duration(i+1)*time.Hour, &sessions)
 		}
 		e.f.setSessions("server", sessions...)

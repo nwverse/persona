@@ -27,7 +27,7 @@ func TestTaskWorkspaceDecisionFencesPostgres(t *testing.T) {
 	const first, second, personal = "todo_first", "todo_second", "todo_personal"
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	old := now.Add(-time.Minute)
-	options := []DecisionOption{{Label: "Stage the rollout"}, {Label: "Wait"}}
+	options := []todobook.DecisionOption{{Label: "Stage the rollout"}, {Label: "Wait"}}
 	asks := make(map[string]acceptance.Ask)
 	for _, id := range []string{first, second, personal} {
 		row := db.TodoRow{ID: id, Title: id, Project: "release", CreatedAt: old, UpdatedAt: now}
@@ -42,7 +42,7 @@ func TestTaskWorkspaceDecisionFencesPostgres(t *testing.T) {
 			_, err := st.LinkTodoAgent(ctx, id, "box", id, "Release Agent", "/code/app", "claude", "", old)
 			mustDo(t, err)
 		}
-		reviews, err := json.Marshal([]TaskReview{{At: now, Verdict: todobook.ReviewNeedsUser, Reason: "When should we ship?", Options: options}})
+		reviews, err := json.Marshal([]todobook.TaskReview{{At: now, Verdict: todobook.ReviewNeedsUser, Reason: "When should we ship?", Options: options}})
 		mustDo(t, err)
 		mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{
 			TodoID: id, Supervisor: supervisor, State: todobook.ReviewNeedsUser, Reviews: reviews, UpdatedAt: now,
@@ -113,7 +113,7 @@ func TestTaskWorkspaceDecisionFencesPostgres(t *testing.T) {
 	}
 	// The ledger can replace a round before the manager publishes its new ask. Even both matching cached values are stale.
 	next := now.Add(time.Second)
-	reviews, err := json.Marshal([]TaskReview{{At: next, Verdict: todobook.ReviewNeedsUser, Reason: "Has the shipping window changed?", Options: options}})
+	reviews, err := json.Marshal([]todobook.TaskReview{{At: next, Verdict: todobook.ReviewNeedsUser, Reason: "Has the shipping window changed?", Options: options}})
 	mustDo(t, err)
 	mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{
 		TodoID: second, Supervisor: "conv1", State: todobook.ReviewNeedsUser, Reviews: reviews, UpdatedAt: next,

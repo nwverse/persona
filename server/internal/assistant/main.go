@@ -719,9 +719,9 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	for key, e := range filed {
 		owners.File(key, e.Key(), true)
 	}
-	links, _ := s.todos.agentLinks()
+	links, _ := s.book().AgentLinks()
 	for _, l := range links {
-		owners.Link(l.MachineID, l.SessionID, l.todo, l.direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
+		owners.Link(l.MachineID, l.SessionID, l.Todo, l.Direction, l.DirectionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
 	}
 	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.PhysicalAliases), func(conversations map[string]string) map[string]string {
 		items := s.treeTodos()

@@ -88,12 +88,12 @@ func evalDrift(s *Service, ctx context.Context, to string, e prompts.SuperviseEn
 	return adv, attempted
 }
 
-func newDriftTestLeaderService(t *testing.T, now time.Time) (*Service, *fakeHub, Todo) {
+func newDriftTestLeaderService(t *testing.T, now time.Time) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	return newDriftTestLeaderServiceOn(t, nil, now)
 }
 
-func newDriftTestLeaderServiceOn(t *testing.T, st Store, now time.Time) (*Service, *fakeHub, Todo) {
+func newDriftTestLeaderServiceOn(t *testing.T, st Store, now time.Time) (*Service, *fakeHub, todobook.Todo) {
 	t.Helper()
 	s, f, todo := newSupervisedServiceOn(t, st)
 	stopSupervisionTimers(s)
@@ -127,7 +127,7 @@ func newDriftTestLeaderServiceOn(t *testing.T, st Store, now time.Time) (*Servic
 	todo.Supervision.Round = 2
 	todo.Supervision.StalledReworkRounds = 2
 	todo.Supervision.State = todobook.ReviewRework
-	todo.Supervision.Reviews = []TaskReview{
+	todo.Supervision.Reviews = []todobook.TaskReview{
 		{At: now.Add(-35 * time.Minute), Verdict: todobook.ReviewRework, Round: 1, ReworkKind: reworkRepeatedError, Note: "Missing RAM numbers; script failed with 403"},
 		{At: now.Add(-15 * time.Minute), Verdict: todobook.ReviewRework, Round: 2, ReworkKind: reworkRepeatedError, Note: "Still failing with same 403 error on scraping endpoint"},
 	}
@@ -349,7 +349,7 @@ func TestDriftCheckPrivacyIsolationComplete(t *testing.T) {
 	t.Run("health space todo skipped with zero API calls", func(t *testing.T) {
 		now := time.Now().UTC()
 		s, f, todo := newDriftTestLeaderService(t, now)
-		todo.Spaces = []TodoSpace{{Space: SpaceHealth}}
+		todo.Spaces = []todobook.TodoSpace{{Space: SpaceHealth}}
 		putTodo(s, todo)
 		model := newTextDriftModel(func(context.Context, string, string) (string, error) {
 			t.Fatal("API model must NEVER be called for policy-blocked Health todo")
@@ -370,7 +370,7 @@ func TestDriftCheckPrivacyIsolationComplete(t *testing.T) {
 		now := time.Now().UTC()
 		s, _, todo := newDriftTestLeaderService(t, now)
 		todo.Origin = "conv1" // main-origin todo
-		todo.Agents = []TodoAgent{{
+		todo.Agents = []todobook.TodoAgent{{
 			MachineID: "server", SessionID: "worker-health-cwd",
 			Cwd: "/Users/owner/.jarvis/health/reports",
 		}}
@@ -440,7 +440,7 @@ func TestDriftCheckPrivacyIsolationComplete(t *testing.T) {
 
 		pol := s.trackPolicy(ctx, "qa-isolated")
 		failSupervisionIf(t, pol.Redacts() || pol.ConfirmsOutbound() || !pol.HidesFromExtensions(), "unexpected test fixture policy for qa-isolated: %+v", pol)
-		todo.Agents = []TodoAgent{{
+		todo.Agents = []todobook.TodoAgent{{
 			MachineID: "server", SessionID: "worker-ext-hidden",
 			Cwd: "/Users/owner/.jarvis/tracks/qa-isolated/work",
 		}}
@@ -760,9 +760,9 @@ func TestDriftCheckTriggerThresholds(t *testing.T) {
 	now := time.Now().UTC()
 
 	t.Run("below threshold quick task skipped", func(t *testing.T) {
-		todo := Todo{
+		todo := todobook.Todo{
 			ID: "todo_fast", CreatedAt: now.Add(-10 * time.Minute),
-			Supervision: &Supervision{
+			Supervision: &todobook.Supervision{
 				Supervisor: "lead1", State: todobook.ReviewPending, Round: 0,
 			},
 		}
@@ -772,11 +772,11 @@ func TestDriftCheckTriggerThresholds(t *testing.T) {
 	})
 
 	t.Run("parked time excluded from active elapsed threshold", func(t *testing.T) {
-		todo := Todo{
+		todo := todobook.Todo{
 			ID: "todo_parked_long", CreatedAt: now.Add(-3 * time.Hour), StageKind: "general",
-			Supervision: &Supervision{
+			Supervision: &todobook.Supervision{
 				Supervisor: "lead1", State: todobook.ReviewPending, Round: 0,
-				Reviews: []TaskReview{
+				Reviews: []todobook.TaskReview{
 					{Verdict: todobook.ReviewParked, At: now.Add(-2*time.Hour - 50*time.Minute), ParkEndedAt: now.Add(-5 * time.Minute)},
 				},
 			},
@@ -787,9 +787,9 @@ func TestDriftCheckTriggerThresholds(t *testing.T) {
 	})
 
 	t.Run("non-code long active triggers at 30m", func(t *testing.T) {
-		todo := Todo{
+		todo := todobook.Todo{
 			ID: "todo_research", CreatedAt: now.Add(-32 * time.Minute), StageKind: "general",
-			Supervision: &Supervision{
+			Supervision: &todobook.Supervision{
 				Supervisor: "lead1", State: todobook.ReviewPending, Round: 0,
 			},
 		}
@@ -798,12 +798,12 @@ func TestDriftCheckTriggerThresholds(t *testing.T) {
 	})
 
 	t.Run("no-git-diff AutoReview failed with whyNoChange triggers on rework round 1", func(t *testing.T) {
-		todo := Todo{
+		todo := todobook.Todo{
 			ID: "todo_nodiff", CreatedAt: now.Add(-15 * time.Minute),
 			StageKind: "code", // explicit code stage still counts as no-diff when AutoReview reported whyNoChange
-			Supervision: &Supervision{
+			Supervision: &todobook.Supervision{
 				Supervisor: "lead1", State: todobook.ReviewPending, Round: 1,
-				AutoReview: &AutoReview{State: autoFailed, Round: 1, Error: whyNoChange},
+				AutoReview: &todobook.AutoReview{State: autoFailed, Round: 1, Error: whyNoChange},
 			},
 		}
 		ok, reason := shouldTriggerDriftCheck(todo, nil, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now)
@@ -811,12 +811,12 @@ func TestDriftCheckTriggerThresholds(t *testing.T) {
 	})
 
 	t.Run("fresh clean code AutoReview skips redundant drift check below 2 rounds", func(t *testing.T) {
-		todo := Todo{
+		todo := todobook.Todo{
 			ID: "todo_clean_code", CreatedAt: now.Add(-60 * time.Minute),
 			PRURL: "https://github.com/example/repo/pull/1",
-			Supervision: &Supervision{
+			Supervision: &todobook.Supervision{
 				Supervisor: "lead1", State: todobook.ReviewPending, Round: 1,
-				AutoReview: &AutoReview{State: autoClean, Round: 1},
+				AutoReview: &todobook.AutoReview{State: autoClean, Round: 1},
 			},
 		}
 		if ok, reason := shouldTriggerDriftCheck(todo, nil, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now); ok {
@@ -826,11 +826,11 @@ func TestDriftCheckTriggerThresholds(t *testing.T) {
 
 	t.Run("parked and needs_user states never trigger", func(t *testing.T) {
 		for _, st := range []string{todobook.ReviewParked, todobook.ReviewNeedsUser, todobook.ReviewUserCheck, todobook.ReviewAccepted, todobook.ReviewCancelled} {
-			todo := Todo{
+			todo := todobook.Todo{
 				ID: "todo_" + st, CreatedAt: now.Add(-2 * time.Hour),
-				Supervision: &Supervision{
+				Supervision: &todobook.Supervision{
 					Supervisor: "lead1", State: st, Round: 3,
-					Reviews: []TaskReview{{Verdict: st, At: now.Add(-time.Minute)}},
+					Reviews: []todobook.TaskReview{{Verdict: st, At: now.Add(-time.Minute)}},
 				},
 			}
 			if ok, reason := shouldTriggerDriftCheck(todo, nil, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle}, now); ok {
@@ -846,9 +846,9 @@ func TestDriftCheckCodeStageExpectNowAndParkedReviewExclusion(t *testing.T) {
 	now := time.Now().UTC()
 
 	t.Run("StageKind=code without PR uses 45m code threshold instead of 30m non-code", func(t *testing.T) {
-		codeTodo := Todo{
+		codeTodo := todobook.Todo{
 			ID: "todo_code_no_pr", CreatedAt: now.Add(-35 * time.Minute), StageKind: "code",
-			Supervision: &Supervision{
+			Supervision: &todobook.Supervision{
 				Supervisor: "lead1", State: todobook.ReviewPending, Round: 0,
 			},
 		}
@@ -862,9 +862,9 @@ func TestDriftCheckCodeStageExpectNowAndParkedReviewExclusion(t *testing.T) {
 	})
 
 	t.Run("WorkModeExecute without PR uses 45m code threshold", func(t *testing.T) {
-		execTodo := Todo{
+		execTodo := todobook.Todo{
 			ID: "todo_exec_no_pr", CreatedAt: now.Add(-35 * time.Minute),
-			Supervision: &Supervision{
+			Supervision: &todobook.Supervision{
 				Supervisor: "lead1", State: todobook.ReviewPending, Round: 0,
 			},
 		}
@@ -876,9 +876,9 @@ func TestDriftCheckCodeStageExpectNowAndParkedReviewExclusion(t *testing.T) {
 	})
 
 	t.Run("brief.ExpectNow overrides v.ExpectMinutes", func(t *testing.T) {
-		todo := Todo{
+		todo := todobook.Todo{
 			ID: "todo_expect_override", CreatedAt: now.Add(-50 * time.Minute), StageKind: "general",
-			Supervision: &Supervision{
+			Supervision: &todobook.Supervision{
 				Supervisor: "lead1", State: todobook.ReviewPending, Round: 0, ExpectMinutes: 20,
 			},
 		}
@@ -893,11 +893,11 @@ func TestDriftCheckCodeStageExpectNowAndParkedReviewExclusion(t *testing.T) {
 	})
 
 	t.Run("pure reviewParked entries excluded from countCurrentStretchReviews", func(t *testing.T) {
-		todo := Todo{
+		todo := todobook.Todo{
 			ID: "todo_parked_reviews", CreatedAt: now.Add(-15 * time.Minute),
-			Supervision: &Supervision{
+			Supervision: &todobook.Supervision{
 				Supervisor: "lead1", State: todobook.ReviewPending, Round: 0,
-				Reviews: []TaskReview{
+				Reviews: []todobook.TaskReview{
 					{At: now.Add(-12 * time.Minute), Verdict: todobook.ReviewParked, ParkEndedAt: now.Add(-11 * time.Minute)},
 					{At: now.Add(-9 * time.Minute), Verdict: todobook.ReviewParked, ParkEndedAt: now.Add(-8 * time.Minute)},
 					{At: now.Add(-5 * time.Minute), Verdict: todobook.ReviewParked, ParkEndedAt: now.Add(-4 * time.Minute)},
@@ -1105,7 +1105,7 @@ func TestDriftCheckFailOpenAndSanitization(t *testing.T) {
 // switch, round change, reopen, and policy block (keeping tried==true byte-identical), generation
 // token race safety against clearDriftCheck, and all lifecycle clearDriftCheck sites.
 func TestDriftCheckStaleQueuedClearingAndClearSitesAndInFlightRace(t *testing.T) {
-	queueBusyLeader := func(t *testing.T) (*Service, *fakeHub, Todo, relay.Message, *stubDriftModel) {
+	queueBusyLeader := func(t *testing.T) (*Service, *fakeHub, todobook.Todo, relay.Message, *stubDriftModel) {
 		t.Helper()
 		now := time.Now().UTC()
 		s, f, todo := newDriftTestLeaderService(t, now)
@@ -1193,7 +1193,7 @@ func TestDriftCheckStaleQueuedClearingAndClearSitesAndInFlightRace(t *testing.T)
 
 		// Policy-blocked check on a fresh queued message.
 		s2, _, todo2, queuedMsg2, _ := queueBusyLeader(t)
-		todo2.Spaces = []TodoSpace{{Space: SpaceHealth}}
+		todo2.Spaces = []todobook.TodoSpace{{Space: SpaceHealth}}
 		putTodo(s2, todo2)
 		next2, stale2, keep2, _ := s2.recheckQueuedDigestDetailed(ctx, "lead1", queuedMsg2)
 		failSupervisionIf(t, stale2 || keep2 || strings.Contains(next2.Text, "[Drift Check]"), "untried recheck after Health policy block must clear [Drift Check]: stale=%v keep=%v\n%s", stale2, keep2, next2.Text)
@@ -1298,7 +1298,7 @@ func TestDriftCheckStaleQueuedClearingAndClearSitesAndInFlightRace(t *testing.T)
 		// 4. afterReviewClose
 		s4, _, todo4 := newDriftTestLeaderService(t, now)
 		seedRecord(s4, todo4.ID)
-		row := todoRowOf(todo4)
+		row := todobook.RowFromTodo(todo4)
 		row.DoneAt = &now
 		s4.afterReviewClose(t.Context(), todo4, row, true)
 		failSupervisionIf(t, hasRecord(s4, todo4.ID), "afterReviewClose did not clear driftChecks")
@@ -1352,7 +1352,7 @@ func TestDriftCheckMultiSignalFilteringInSameDigest(t *testing.T) {
 	s.attachDriftChecks(ctx, s.settings(ctx), "lead1", entries, kept)
 
 	if model.callCount() != 1 {
-		t.Fatalf("expected sigOverdue to run after non-triggering sigIdle, got %d calls", model.callCount())
+		t.Fatalf("expected sigOverdue to run after non-triggering supervisequeue.SigIdle, got %d calls", model.callCount())
 	}
 	if entries[0].DriftCheck != "" || !strings.Contains(entries[1].DriftCheck, "action=converge") {
 		t.Fatalf("expected advisory on sigOverdue only: e0=%q e1=%q", entries[0].DriftCheck, entries[1].DriftCheck)

@@ -84,21 +84,20 @@ func TestAutomaticCloseoutParkingAdmission(t *testing.T) {
 			s, _, task, _, at := automaticFixture(t, tc.reply)
 			if tc.name == "ready source-bound review" || tc.name == "reuse recorded review source" || tc.name == "recorded review cannot hide deployment" ||
 				tc.name == "recorded review without next actor" {
-				s.todos.mu.Lock()
-				cur := s.todos.todos[task.ID]
-				cur.PRURL = "https://github.com/example/project/pull/42"
-				cur.PRStatus = &stages.TodoPRStatus{URL: cur.PRURL, State: "open", HeadOID: "head-1", CheckedAt: at}
-				if tc.name != "ready source-bound review" {
-					raw, _ := json.Marshal(parkEvidenceArgs("merge_review")["evidence"])
-					var evidence ParkEvidence
-					_ = json.Unmarshal(raw, &evidence)
-					if tc.name == "recorded review without next actor" {
-						evidence.NextActor = "" // recorded before admission required it
+				bookEditFull(s, task.ID, func(cur *todobook.Todo) {
+					cur.PRURL = "https://github.com/example/project/pull/42"
+					cur.PRStatus = &stages.TodoPRStatus{URL: cur.PRURL, State: "open", HeadOID: "head-1", CheckedAt: at}
+					if tc.name != "ready source-bound review" {
+						raw, _ := json.Marshal(parkEvidenceArgs("merge_review")["evidence"])
+						var evidence todobook.ParkEvidence
+						_ = json.Unmarshal(raw, &evidence)
+						if tc.name == "recorded review without next actor" {
+							evidence.NextActor = "" // recorded before admission required it
+						}
+						cur.Supervision.Reviews = []todobook.TaskReview{{At: at.Add(-time.Hour), Verdict: "parked",
+							WaitingOn: "someone_else", Until: at.Add(24 * time.Hour), Evidence: &evidence}}
 					}
-					cur.Supervision.Reviews = []TaskReview{{At: at.Add(-time.Hour), Verdict: "parked",
-						WaitingOn: "someone_else", Until: at.Add(24 * time.Hour), Evidence: &evidence}}
-				}
-				s.todos.mu.Unlock()
+				})
 			}
 			g := supervisequeue.Signal{Todo: task.ID, Kind: "idle"}
 			kept := s.screenMechanicalSignals(context.Background(), []supervisequeue.Signal{g}, at, at.Add(-time.Hour))
@@ -138,9 +137,7 @@ func TestAutomaticCloseoutThirdAttemptEscalatesAcrossReload(t *testing.T) {
 			cur := todoNow(s, task.ID)
 			v := todobook.SupervisionFromRow(cur.Supervision.Row(task.ID))
 			v.State = ""
-			s.todos.mu.Lock()
-			s.todos.todos[task.ID].Supervision = v
-			s.todos.mu.Unlock()
+			bookEditFull(s, task.ID, func(t *todobook.Todo) { t.Supervision = v })
 			c.UpdatedAt = c.UpdatedAt.Add(time.Minute)
 			f.setSessions("box", c)
 		}
@@ -194,10 +191,8 @@ func TestAutomaticCloseoutRetainsExistingSafetyGuards(t *testing.T) {
 			case "all stopped":
 				g.Kind = "all_stopped"
 			case "rework":
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].Supervision.State = "rework"
-				s.todos.todos[task.ID].Supervision.Round = 1
-				s.todos.mu.Unlock()
+				bookEditFull(s, task.ID, func(t *todobook.Todo) { t.Supervision.State = "rework" })
+				bookEditFull(s, task.ID, func(t *todobook.Todo) { t.Supervision.Round = 1 })
 			}
 			f.setSessions("box", c)
 			handled, retry := s.mechanicalSignal(context.Background(), g, now)
@@ -219,9 +214,7 @@ func TestAutomaticCloseoutNewSourceResetsStreak(t *testing.T) {
 	if handled, _ := s.mechanicalSignal(context.Background(), g, now); !handled {
 		t.Fatal("first source did not park")
 	}
-	s.todos.mu.Lock()
-	s.todos.todos[task.ID].Supervision.State = ""
-	s.todos.mu.Unlock()
+	bookEditFull(s, task.ID, func(t *todobook.Todo) { t.Supervision.State = "" })
 	c.UpdatedAt = c.UpdatedAt.Add(time.Minute)
 	c.LastText = strings.ReplaceAll(reply, "rollout-42", "rollout-43")
 	f.setSessions("box", c)
@@ -240,7 +233,7 @@ func TestAutomaticCloseoutSummaryDailyAndDurable(t *testing.T) {
 	if handled, _ := s.mechanicalSignal(ctx, supervisequeue.Signal{Todo: task.ID, Kind: "idle"}, now); !handled {
 		t.Fatal("external wait was not automatically parked")
 	}
-	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		raw, _ := json.Marshal(v.Reviews[0])
 		var r map[string]any
 		_ = json.Unmarshal(raw, &r)
@@ -276,7 +269,7 @@ func TestAutomaticCloseoutSummaryDailyAndDurable(t *testing.T) {
 		t.Fatalf("daily summary asks for ordinary unfinished-work triage: %s", text)
 	}
 	// An unchanged re-park while the supervisor is busy must refresh, not invalidate, its queued daily summary.
-	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
+	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *todobook.Supervision) bool {
 		v.Reviews[len(v.Reviews)-1].At = v.Reviews[len(v.Reviews)-1].At.Add(time.Minute)
 		return true
 	}); err != nil {
@@ -468,9 +461,7 @@ func TestAutomaticCloseoutPassivePRAdmission(t *testing.T) {
 			if tc.noFact {
 				fact = nil
 			}
-			s.todos.mu.Lock()
-			s.todos.todos[task.ID].PRURL, s.todos.todos[task.ID].PRStatus = source, fact
-			s.todos.mu.Unlock()
+			bookEditFull(s, task.ID, func(t *todobook.Todo) { t.PRURL, t.PRStatus = source, fact })
 			g := supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigIdle}
 			kept := s.screenMechanicalSignals(context.Background(), []supervisequeue.Signal{g}, now, now.Add(-time.Hour))
 			current := todoNow(s, task.ID)
@@ -613,23 +604,21 @@ func backfillInventory(agents ...proto.Session) machineSessions {
 	return lists
 }
 
-func reviewArtifactFixture(t *testing.T) (*Service, *fakeHub, Todo, proto.Session, time.Time) {
+func reviewArtifactFixture(t *testing.T) (*Service, *fakeHub, todobook.Todo, proto.Session, time.Time) {
 	t.Helper()
 	s, f, task, c, now := automaticFixture(t, reviewArtifactCloseout)
 	s.born = now
 	c.Rev = 7
 	f.setSessions(c.MachineID, c)
-	s.todos.mu.Lock()
-	task = copyTodoLocked(s.todos.todos[task.ID])
+	task = copyTodoLocked(todoRowsForTest(s)[task.ID])
 	task.PRURL = reviewArtifactURL
 	task.PRStatus = &stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-1", Review: "pending", CheckedAt: now}
-	*s.todos.todos[task.ID] = copyTodoLocked(&task)
-	s.todos.mu.Unlock()
+	putTodoAt(s, task.ID, copyTodoLocked(&task))
 	recordToldCloseout(t, s, task, c, now)
 	return s, f, task, c, now
 }
 
-func recordToldCloseout(t *testing.T, s *Service, task Todo, c proto.Session, now time.Time) {
+func recordToldCloseout(t *testing.T, s *Service, task todobook.Todo, c proto.Session, now time.Time) {
 	t.Helper()
 	told := now.Add(-time.Minute)
 	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
@@ -658,10 +647,8 @@ func TestAutomaticCloseoutReviewArtifactBinding(t *testing.T) {
 			s, f, task, c, now := reviewArtifactFixture(t)
 			c.LastText = tc.reply
 			f.setSessions(c.MachineID, c)
-			s.todos.mu.Lock()
-			s.todos.todos[task.ID].PRURL = tc.source
-			s.todos.todos[task.ID].PRStatus.URL = tc.source
-			s.todos.mu.Unlock()
+			bookEditFull(s, task.ID, func(t *todobook.Todo) { t.PRURL = tc.source })
+			bookEditFull(s, task.ID, func(t *todobook.Todo) { t.PRStatus.URL = tc.source })
 			kept := s.screenMechanicalSignals(context.Background(), []supervisequeue.Signal{{Todo: task.ID, Kind: supervisequeue.SigIdle}}, now, now.Add(-time.Hour))
 			cur := todoNow(s, task.ID)
 			if parked := cur.Supervision.State == todobook.ReviewParked; parked != tc.want || (len(kept) == 0) != tc.want {
@@ -737,9 +724,7 @@ func TestAutomaticCloseoutStartupBackfill(t *testing.T) {
 	}
 	// Reconstruct the persisted ledger and forget startup memory, as after a manager restart.
 	v := todobook.SupervisionFromRow(todoNow(s, task.ID).Supervision.Row(task.ID))
-	s.todos.mu.Lock()
-	s.todos.todos[task.ID].Supervision = v
-	s.todos.mu.Unlock()
+	bookEditFull(s, task.ID, func(t *todobook.Todo) { t.Supervision = v })
 	s.supervise.mu.Lock()
 	s.supervise.closeoutScanned = nil
 	s.supervise.mu.Unlock()
@@ -749,9 +734,7 @@ func TestAutomaticCloseoutStartupBackfill(t *testing.T) {
 		t.Fatalf("sweeps/reload repeated admission: %+v", cur.Supervision)
 	}
 	// After an event/deadline wake, a restart must not silently park that same stopped turn again.
-	s.todos.mu.Lock()
-	s.todos.todos[task.ID].Supervision.State = ""
-	s.todos.mu.Unlock()
+	bookEditFull(s, task.ID, func(t *todobook.Todo) { t.Supervision.State = "" })
 	s.supervise.mu.Lock()
 	s.supervise.closeoutScanned = nil
 	s.supervise.mu.Unlock()
@@ -794,9 +777,7 @@ func TestAutomaticCloseoutStartupBackfillReadinessAndGuards(t *testing.T) {
 			if len(inventory) > 0 {
 				inventory[0] = c
 			}
-			s.todos.mu.Lock()
-			*s.todos.todos[task.ID] = copyTodoLocked(&task)
-			s.todos.mu.Unlock()
+			putTodoAt(s, task.ID, copyTodoLocked(&task))
 			lists := backfillInventory(inventory...)
 			if guard == "missing inventory" {
 				lists[c.MachineID] = machineList{err: errors.New("node inventory unavailable")}
@@ -806,9 +787,9 @@ func TestAutomaticCloseoutStartupBackfillReadinessAndGuards(t *testing.T) {
 				t.Fatalf("%s was hidden by startup parking", guard)
 			}
 			if guard == "missing inventory" || guard == "stale PR" || guard == "missing PR" {
-				s.todos.mu.Lock()
-				s.todos.todos[task.ID].PRStatus = &stages.TodoPRStatus{URL: reviewArtifactURL, State: "open", HeadOID: "head-1", CheckedAt: now}
-				s.todos.mu.Unlock()
+				bookEditFull(s, task.ID, func(t *todobook.Todo) {
+					t.PRStatus = &stages.TodoPRStatus{URL: reviewArtifactURL, State: "open", HeadOID: "head-1", CheckedAt: now}
+				})
 				cur, _ = s.backfillCloseout(context.Background(), todoNow(s, task.ID), backfillInventory(c), now)
 				if cur.Supervision.State != todobook.ReviewParked {
 					t.Fatalf("early %s consumed the one startup inspection", guard)
@@ -870,13 +851,12 @@ func TestAutomaticCloseoutStartupBackfillChecksOnlyItsSource(t *testing.T) {
 				c.LastText = automaticCloseout("deployment rollout-42", "build "+source, nil)
 				f.setSessions(c.MachineID, c)
 			}
-			s.todos.mu.Lock()
-			cur := s.todos.todos[task.ID]
-			cur.PRs = []string{"https://github.com/example/project/pull/41"}
-			if deployment {
-				cur.PRStatus = nil
-			}
-			s.todos.mu.Unlock()
+			bookEditFull(s, task.ID, func(cur *todobook.Todo) {
+				cur.PRs = []string{"https://github.com/example/project/pull/41"}
+				if deployment {
+					cur.PRStatus = nil
+				}
+			})
 			current, _ := s.backfillCloseout(context.Background(), todoNow(s, task.ID), backfillInventory(c), now)
 			if current.Supervision.State != todobook.ReviewParked || current.Supervision.Parking().Evidence.URL != source {
 				t.Fatalf("unrelated missing PR facts blocked the evidenced wait: %+v", current.Supervision)
@@ -913,11 +893,10 @@ func TestAutomaticCloseoutStartupBackfillWriteFailureAndRecovery(t *testing.T) {
 	c := stopped(a.SessionID, reviewArtifactCloseout)
 	c.MachineID, c.UpdatedAt = a.MachineID, now.Add(-time.Hour)
 	f.setSessions(a.MachineID, c)
-	s.todos.mu.Lock()
-	cur := s.todos.todos[task.ID]
-	cur.PRURL = reviewArtifactURL
-	cur.PRStatus = &stages.TodoPRStatus{URL: reviewArtifactURL, State: "open", HeadOID: "head-1", CheckedAt: now}
-	s.todos.mu.Unlock()
+	bookEditFull(s, task.ID, func(cur *todobook.Todo) {
+		cur.PRURL = reviewArtifactURL
+		cur.PRStatus = &stages.TodoPRStatus{URL: reviewArtifactURL, State: "open", HeadOID: "head-1", CheckedAt: now}
+	})
 	before, _ := json.Marshal(todoNow(s, task.ID).Supervision)
 	database.down.Store(true)
 	s.backfillCloseout(ctx, todoNow(s, task.ID), backfillInventory(c), now)
@@ -950,9 +929,7 @@ func TestAutomaticCloseoutStartupBackfillBudget(t *testing.T) {
 		clone, agent := copyTodoLocked(&task), c
 		clone.ID, agent.SessionID = fmt.Sprintf("todo-backfill-%d", i), fmt.Sprintf("backfill-agent-%d", i)
 		clone.Agents[0].SessionID = agent.SessionID
-		s.todos.mu.Lock()
-		s.todos.todos[clone.ID] = &clone
-		s.todos.mu.Unlock()
+		putTodoAt(s, clone.ID, clone)
 		recordToldCloseout(t, s, clone, agent, now)
 		sessions, ids = append(sessions, agent), append(ids, clone.ID)
 	}

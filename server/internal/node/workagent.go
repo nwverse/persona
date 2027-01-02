@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
+
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
@@ -52,9 +54,8 @@ import (
 // which only reaches an agent herdr detects.
 
 const (
-	cursorAgent             = "cursor"
-	agyAgent                = "agy"
-	workAgentPaneLockPrefix = "run-agent-in-pane:"
+	cursorAgent = "cursor"
+	agyAgent    = "agy"
 )
 
 // workAgent is one such agent: its herdr name, and the program a start types when the launcher is the agent itself.
@@ -203,7 +204,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	before := n.sessionsBefore(kind == piAgent && nodekit.VisitorFrom(ctx))
 	herdrName, program, ok := workAgent(kind)
 	if !ok {
-		return nil, unsupportedAgentTypeError(kind)
+		return nil, agentexec.UnsupportedAgentTypeError(kind)
 	}
 	if err := orch.Validate(); err != nil {
 		return nil, sessionexec.Refusal("invalid_orchestrator_model", err.Error(), nil)
@@ -223,7 +224,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	if adoptedPane(ctx) == nil {
 		// Keep another start from taking this pane while its command or cleanup is still in flight. The adopted caller
 		// holds the same lock (runAgentInPane); acquiring it again here would deadlock.
-		unlock := n.execution().Writes().Take(workAgentPaneLockPrefix + pane)
+		unlock := n.execution().Writes().Take(startflow.PaneLockPrefix + pane)
 		defer unlock()
 		// The tab may have been claimed or adopted before the lock was acquired. Recheck instead of typing over its agent,
 		// using only this pane's host: a successful answer from another host cannot prove this pane is empty.
@@ -307,7 +308,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		}
 	}
 	var session *proto.Session
-	panes.WriteCurrent(id, n.resolveAlias, func(id string) { session = n.sessionFor(id, agent) }) // the look may be the scan that names it
+	panes.WriteCurrent(id, n.ResolveAlias, func(id string) { session = n.sessionFor(id, agent) }) // the look may be the scan that names it
 	session.Agent = herdrName
 	if autoDegraded {
 		session.AutoDegraded = true
@@ -386,10 +387,10 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 	if len(startTitle) > 0 {
 		title = startTitle[0]
 	}
-	id = n.state.StartWorkAgent(id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, mode, title, sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)))
+	id = n.state.StartWorkAgent(id, n.ResolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, mode, title, sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)))
 	n.BindPaneSeen(pane, id, time.Now)
 	n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
-	return panes.WriteCurrent(id, n.resolveAlias, func(id string) {
+	return panes.WriteCurrent(id, n.ResolveAlias, func(id string) {
 		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})
 	})
 }
@@ -418,7 +419,7 @@ func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited
 			detail := lastLines(screen, 12)
 			if herdrName == agyAgent {
 				// Post-dispatch registration timeout (#24107): the tab was opened and the start command typed, so this is
-				// not the pre-dispatch agy_companion_offline refusal ("Nothing ran", node/starthost.go). The dedicated
+				// not the pre-dispatch agy_companion_offline refusal ("Nothing ran", node/launch_host.go). The dedicated
 				// agy_start_timeout code lets the hub word the failure accurately and render the bridge's deterministic
 				// reason as last_error; the recent pane lines stay in the node message as the detail.
 				reason := n.agyBridgeLastError()

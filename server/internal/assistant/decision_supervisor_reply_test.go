@@ -127,13 +127,13 @@ func TestSupervisorConversationEmptyTextIgnored(t *testing.T) {
 }
 
 // addSecondSupervisedTodo puts another needs_user to-do supervised by conv1 with its own decide ask next to the fixture's to-do, so one message faces two open cards at once.
-func addSecondSupervisedTodo(t *testing.T, s *Service) Todo {
+func addSecondSupervisedTodo(t *testing.T, s *Service) todobook.Todo {
 	t.Helper()
 	now := time.Now().UTC()
-	second := Todo{
+	second := todobook.Todo{
 		ID: "todo_supervisor_second", Title: "Choose the rollback plan", Origin: "conv1",
-		Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Round: 1},
-		Agents:      []TodoAgent{},
+		Supervision: &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Round: 1},
+		Agents:      []todobook.TodoAgent{},
 	}
 	putTodo(s, second)
 	if !s.accept.Loaded() {
@@ -142,7 +142,7 @@ func addSecondSupervisedTodo(t *testing.T, s *Service) Todo {
 	acceptancetest.Put(s.accept, second.ID, acceptance.Ask{
 		Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "rollback strategy",
 		Recommend: "snapshot", AskedAt: now, DueAt: now.Add(time.Hour),
-		Options: []DecisionOption{
+		Options: []todobook.DecisionOption{
 			{Label: "snapshot", LeadsTo: "restore a snapshot"},
 			{Label: "redeploy", LeadsTo: "ship the previous build"},
 		},
@@ -174,13 +174,13 @@ func leaderDirectionRef() SessionRef {
 }
 
 // putLeaderDecisionTodo registers a needs_user to-do supervised by lead1 with its own decide ask, mirroring a card an independent direction raised through task_plan/task_review.
-func putLeaderDecisionTodo(t *testing.T, s *Service) Todo {
+func putLeaderDecisionTodo(t *testing.T, s *Service) todobook.Todo {
 	t.Helper()
 	now := time.Now().UTC()
-	leader := Todo{
+	leader := todobook.Todo{
 		ID: "todo_leader_direction", Title: "Choose the rollback plan", Origin: "lead1",
-		Supervision: &Supervision{Supervisor: "lead1", State: todobook.ReviewNeedsUser, Round: 1},
-		Agents:      []TodoAgent{},
+		Supervision: &todobook.Supervision{Supervisor: "lead1", State: todobook.ReviewNeedsUser, Round: 1},
+		Agents:      []todobook.TodoAgent{},
 	}
 	putTodo(s, leader)
 	if !s.accept.Loaded() {
@@ -189,7 +189,7 @@ func putLeaderDecisionTodo(t *testing.T, s *Service) Todo {
 	acceptancetest.Put(s.accept, leader.ID, acceptance.Ask{
 		Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "rollback strategy",
 		Recommend: "snapshot", AskedAt: now, DueAt: now.Add(time.Hour),
-		Options: []DecisionOption{
+		Options: []todobook.DecisionOption{
 			{Label: "snapshot", LeadsTo: "restore a snapshot"},
 			{Label: "redeploy", LeadsTo: "ship the previous build"},
 		},
@@ -266,9 +266,7 @@ func TestMainConversationDecisionReplyKeepsLegacyRouting(t *testing.T) {
 func TestLeaderDirectionExactChoiceDeliversToWorker(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Supervision.Supervisor = "lead1"
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.Supervisor = "lead1" })
 	want := askOf(s, todo.ID).Options[1].Label
 	sent := len(sentToAgent(f))
 	deliveredSupervisorChoice(t, s, leaderDirectionRef(), want, "leader-choice-1")
@@ -290,9 +288,7 @@ func TestLeaderDirectionExactChoiceDeliversToWorker(t *testing.T) {
 func TestAgentChatReplyOnLeaderTaskKeepsLegacyRouting(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	s.todos.mu.Lock()
-	s.todos.todos[todo.ID].Supervision.Supervisor = "lead1"
-	s.todos.mu.Unlock()
+	bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.Supervision.Supervisor = "lead1" })
 	a := askOf(s, todo.ID)
 	s.userSpokeText(context.Background(), SessionRef{MachineID: a.MachineID, SessionID: a.SessionID},
 		"let me think about the rollout risk first")
@@ -330,8 +326,8 @@ func TestSupervisorHandBackRoutingSurvivesRestart(t *testing.T) {
 	// A brand-new manager over the same store: nothing is carried in memory.
 	reloaded, _ := newQuietServiceTimed(t, st, heldSuperviseTimings())
 	setSettings(t, reloaded, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	putTodo(reloaded, Todo{ID: leader.ID, Title: leader.Title, Origin: "lead1",
-		Supervision: &Supervision{Supervisor: "lead1", State: todobook.ReviewNeedsUser, Round: 1}})
+	putTodo(reloaded, todobook.Todo{ID: leader.ID, Title: leader.Title, Origin: "lead1",
+		Supervision: &todobook.Supervision{Supervisor: "lead1", State: todobook.ReviewNeedsUser, Round: 1}})
 	if err := reloaded.ensureTodosLoaded(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -344,26 +340,26 @@ func TestSupervisorHandBackRoutingSurvivesRestart(t *testing.T) {
 
 // A change to a decision held for a briefing reaches the conversations' work counted before it (#39237): answered in words, or aged out by a shorter Can wait SLA, the counted work is the fresh count, no longer the held one.
 func TestBriefingHoldChangesReachCountedWork(t *testing.T) {
-	for _, change := range []func(*Service, Todo){
-		func(s *Service, todo Todo) {
+	for _, change := range []func(*Service, todobook.Todo){
+		func(s *Service, todo todobook.Todo) {
 			mustDo(t, s.answeredInWords(context.Background(), todo.ID, askOf(s, todo.ID).AskedAt))
 		},
-		func(s *Service, _ Todo) {
+		func(s *Service, _ todobook.Todo) {
 			setSettings(t, s, func(v *Settings) { v.TodosV2CanWaitSLAHours = intPtr(24) })
 		},
 	} {
 		s, _, todo := decisionAgentReplyService(t)
 		work := func() string {
-			return fmt.Sprint(s.todos.originWork(time.Now(), s.briefingHolds, s.tasks.starts.InFlight))
+			return fmt.Sprint(s.book().OriginWork(time.Now(), s.briefingHolds, s.tasks.starts.InFlight))
 		}
 		acceptancetest.Edit(s.accept, todo.ID, func(a *acceptance.Ask) {
 			a.ForBriefing, a.NoCard, a.AskedAt = true, true, time.Now().Add(-30*time.Hour) // held under the 48-hour default
 		})
-		s.todos.workCache.Invalidate()
+		s.book().InvalidateWork()
 		held := work()
 		change(s, todo)
 		got := work()
-		s.todos.workCache.Invalidate()
+		s.book().InvalidateWork()
 		if fresh := work(); got != fresh || got == held {
 			t.Fatalf("counted work %s after the change, want the fresh count %s, not the held %s", got, fresh, held)
 		}
@@ -403,10 +399,10 @@ func TestDismissedDecisionIgnoresSupervisorConversation(t *testing.T) {
 	st := &memStore{}
 	s, f := newQuietServiceOn(t, st)
 	now := time.Now().UTC()
-	todo := Todo{
+	todo := todobook.Todo{
 		ID: "todo_supervisor_dismissed", Title: "Choose the rollback plan", Origin: "conv1",
-		Supervision: &Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Round: 1,
-			Reviews: []TaskReview{{At: now, Verdict: todobook.ReviewNeedsUser, Note: "needs an owner choice"}}},
+		Supervision: &todobook.Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser, Round: 1,
+			Reviews: []todobook.TaskReview{{At: now, Verdict: todobook.ReviewNeedsUser, Note: "needs an owner choice"}}},
 	}
 	putTodo(s, todo)
 	if !s.accept.Ready(context.Background()) {
@@ -415,7 +411,7 @@ func TestDismissedDecisionIgnoresSupervisorConversation(t *testing.T) {
 	acceptancetest.Put(s.accept, todo.ID, acceptance.Ask{
 		Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "rollback strategy",
 		Recommend: "snapshot", AskedAt: now, DueAt: now.Add(time.Hour),
-		Options: []DecisionOption{
+		Options: []todobook.DecisionOption{
 			{Label: "snapshot", LeadsTo: "restore a snapshot"},
 			{Label: "redeploy", LeadsTo: "ship the previous build"},
 		},

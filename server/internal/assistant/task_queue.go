@@ -17,6 +17,7 @@ import (
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -130,7 +131,7 @@ func admissionWaitKey(planID string, q *TaskQueue) string {
 }
 
 func (s *Service) noticeAdmissionWait(ctx context.Context, planID string, t PlanTask, q TaskQueue, at time.Time, detailKey string) {
-	todo, ok := s.todoNow(t.TodoID)
+	todo, ok := s.book().Now(t.TodoID)
 	if !ok || todo.Supervision == nil || todo.DoneAt != nil || todo.Cancelled() {
 		return
 	}
@@ -145,7 +146,7 @@ func (s *Service) noticeLongPrerequisiteQueue(ctx context.Context, p *TaskPlan, 
 	if t.Queue == nil || len(t.Queue.Blockers) == 0 || !dispatchguard.QueueReminderDue(t.Queue.QueuedAt, now) {
 		return
 	}
-	todo, ok := s.todoNow(t.TodoID)
+	todo, ok := s.book().Now(t.TodoID)
 	if !ok || todo.DoneAt != nil || todo.Cancelled() || todo.Supervision == nil {
 		return
 	}
@@ -161,14 +162,17 @@ func (s *Service) queuedPlanDetails(t PlanTask) (reason string, labels []string)
 	}
 	labels = make([]string, 0, len(t.Queue.Blockers))
 	for _, id := range t.Queue.Blockers {
-		dep, _ := s.todoNow(id)
-		labels = append(labels, dispatchguard.BlockerLabel(id, dep.Title))
+		title := ""
+		if dep, ok := s.book().Now(id); ok {
+			title = dep.Title
+		}
+		labels = append(labels, dispatchguard.BlockerLabel(id, title))
 	}
 	return t.Queue.Reason, labels
 }
 
 // prerequisiteQueueSignalHolds verifies that the exact queue episode and blockers remain before delivery.
-func (s *Service) prerequisiteQueueSignalHolds(ctx context.Context, t Todo, g supervisequeue.Signal) bool {
+func (s *Service) prerequisiteQueueSignalHolds(ctx context.Context, t todobook.Todo, g supervisequeue.Signal) bool {
 	p, i, err := s.currentPlanAssignment(ctx, t)
 	if err != nil || p.State != planStarted || i < 0 || i >= len(p.Tasks) {
 		return false
@@ -177,7 +181,7 @@ func (s *Service) prerequisiteQueueSignalHolds(ctx context.Context, t Todo, g su
 	return q != nil && len(q.Blockers) > 0 && g.Key == "prerequisite-wait:"+p.ID+"@"+q.QueuedAt.UTC().Format(time.RFC3339Nano)
 }
 
-func (s *Service) admissionWaitSignalHolds(ctx context.Context, t Todo, g supervisequeue.Signal) (holds bool, err error) {
+func (s *Service) admissionWaitSignalHolds(ctx context.Context, t todobook.Todo, g supervisequeue.Signal) (holds bool, err error) {
 	p, i, err := s.currentPlanAssignment(ctx, t)
 	if errors.Is(err, errTaskNotInPlan) || errors.Is(err, errPlanNotFound) {
 		// Automatic placement queues before Agent binding; match its pending queue by fingerprint.
@@ -239,10 +243,10 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 				pt.planID, pt.planIndex, pt.Queue = p.ID, i, q
 				snapshot := startfailure.ClaimSnapshot(q, pt.run, pt.StartOpID)
 				visit(p.ID, i, pt.TodoID, snapshot, func() error {
-					todo, ok, _, err := s.todoNowResult(ctx, pt.TodoID)
-					if err != nil {
+					if err := s.book().Ensure(ctx, pt.TodoID); err != nil {
 						return err
 					}
+					todo, ok := s.book().Resident(pt.TodoID)
 					closed := todo.DoneAt != nil || todo.Cancelled()
 					if pt.closedAdmission != nil || ok && closed && pt.sentAdmission() {
 						return s.reconcileAdmissionStart(ctx, p, pt, true)
@@ -282,7 +286,7 @@ func (s *Service) sweepAdmissionQueueDue(ctx context.Context) time.Time {
 		plan *TaskPlan
 		idx  int
 		pt   PlanTask
-		todo Todo
+		todo todobook.Todo
 	}
 	var entries []queuedEntry
 	for _, p := range s.queueCandidatePlans(listCtx) {
@@ -292,7 +296,7 @@ func (s *Service) sweepAdmissionQueueDue(ctx context.Context) time.Time {
 		for i, pt := range p.Tasks {
 			pt.Queue = cmp.Or(pt.Queue, pt.closedAdmission)
 			if pt.Queue != nil {
-				td, _ := s.todoNow(pt.TodoID)
+				td, _ := s.book().Now(pt.TodoID)
 				entries = append(entries, queuedEntry{plan: p, idx: i, pt: pt, todo: td})
 			}
 		}
@@ -329,11 +333,12 @@ func (s *Service) sweepAdmissionQueueDue(ctx context.Context) time.Time {
 					s.logf("task %s: admission queue: clear ended task: %v", pt.TodoID, err)
 				}
 			}
-			todo, ok, loaded, readErr := s.todoNowResult(cctx, pt.TodoID)
-			if readErr != nil {
+			if readErr := s.book().Ensure(cctx, pt.TodoID); readErr != nil {
 				s.logf("task %s: admission queue: read todo: %v", pt.TodoID, readErr)
 				return
 			}
+			todo, ok := s.book().Resident(pt.TodoID)
+			loaded := true
 			if loaded && (!ok || todo.DoneAt != nil || todo.Cancelled()) {
 				if q.Key == pendingPlacementQueueKey {
 					s.placementSched.cooldowns.ClearTask(pt.TodoID)
@@ -508,7 +513,7 @@ func releaseOrphanedQueueClaim(s *Service, pt PlanTask, prev TaskQueue, launchAt
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), taskFailTimeout)
 	defer cancel()
-	if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) ||
+	if todo, ok := s.book().Now(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) ||
 		pt.hasOtherAgent(todo) ||
 		s.planRequestGate(pt) != "" {
 		s.replaceTaskQueue(ctx, pt, nil, queueCAS)
@@ -546,7 +551,7 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 	if observed == nil {
 		err = s.queuePlanTodo(ctx, &pt)
 	}
-	if todo, _ := s.todoNow(pt.TodoID); err == nil && pt.hasOtherAgent(todo) && !pt.sentAdmission() {
+	if todo, _ := s.book().Now(pt.TodoID); err == nil && pt.hasOtherAgent(todo) && !pt.sentAdmission() {
 		err = db.ErrTodoStateConflict // linked meanwhile: not a failed start
 	} else if err == nil && pt.ordinaryAdmissionClaim() {
 		var superseded bool

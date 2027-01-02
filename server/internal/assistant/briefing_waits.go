@@ -79,7 +79,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 	}
 
 	// Use one inventory for tasks and stale waits, including rows without an origin.
-	var todos []Todo
+	var todos []todobook.Todo
 	if s.ensureTodosLoaded(ctx) == nil {
 		todos = s.staleOpenTodos()
 	}
@@ -97,7 +97,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 		if isAskTodo(t.ID) { // Questions have their own rows, including legacy ones with an origin.
 			continue
 		}
-		id := cmp.Or(supervisorOf(t), t.Origin)
+		id := cmp.Or(todobook.SupervisorOf(t), t.Origin)
 		i, ok := byID[id]
 		if !ok {
 			i, ok = byID[cfg.Main]
@@ -161,7 +161,7 @@ func (s *Service) briefDirections(ctx context.Context, now time.Time, l i18n.Lan
 	return kept, s.briefDisabledRoutines(ctx, now, l, names)
 }
 
-func (s *Service) briefTaskWait(ctx context.Context, t Todo, agents []proto.Session, card *proto.Interaction, queue *TaskQueue,
+func (s *Service) briefTaskWait(ctx context.Context, t todobook.Todo, agents []proto.Session, card *proto.Interaction, queue *TaskQueue,
 	now time.Time, waits briefingadapt.WaitRules, reachable map[string]bool, orphanCache *taskapp.OrphanSessionCache) (prompts.BriefWait, bool) {
 	base := prompts.BriefWait{TodoID: t.ID, Title: clip(oneLine(t.Title), 80)}
 	v := t.Supervision

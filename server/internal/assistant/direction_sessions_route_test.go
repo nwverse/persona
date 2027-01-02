@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -386,13 +387,13 @@ func TestDirectionFilingRefusals(t *testing.T) {
 		}},
 		{name: "agent on supervised open task", status: http.StatusConflict, machine: "box", session: "agent-supervised", target: "conv_lead_a", prepare: func(e *todoEventEnv) {
 			e.f.setSessions("box", proto.Session{MachineID: "box", SessionID: "agent-supervised", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking})
-			id := e.task("Supervised task", func(todo *Todo) {
-				todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
-				todo.Agents = []TodoAgent{{MachineID: "box", SessionID: "agent-supervised"}}
+			id := e.task("Supervised task", func(todo *todobook.Todo) {
+				todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
+				todo.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "agent-supervised"}}
 			})
-			e.s.todos.mu.Lock()
-			e.s.todos.activeBySession[[2]string{"box", "agent-supervised"}] = id
-			e.s.todos.mu.Unlock()
+			if err := e.s.linkTodoAgentWithSource(context.Background(), id, "box", "agent-supervised", "", "", "", "", "manual", ""); err != nil {
+				t.Fatal(err)
+			}
 		}},
 		{name: "main conversation", status: http.StatusConflict, machine: "server", session: treeMain, target: "conv_lead_a"},
 		{name: "background supervisor", status: http.StatusConflict, machine: "server", session: "conv_background", target: "conv_lead_a"},
@@ -615,16 +616,16 @@ func TestDirectionFilingExtensionScopeAndSpaceIsolation(t *testing.T) {
 
 	// Hidden-space ended tasks and hidden-space sessions on an otherwise visible direction must be omitted for extensions.
 	doneAt := time.Now().UTC()
-	e.task("Visible done task", func(todo *Todo) {
+	e.task("Visible done task", func(todo *todobook.Todo) {
 		todo.DirectionID = "conv_lead_a"
 		todo.Origin = "conv_lead_a"
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
 		todo.DoneAt = &doneAt
 	})
-	e.task("Private health done task", func(todo *Todo) {
+	e.task("Private health done task", func(todo *todobook.Todo) {
 		todo.DirectionID = "conv_lead_a"
 		todo.Origin = "chat-health"
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_a"}
 		todo.DoneAt = &doneAt
 	})
 	directionFilingMustPut(t, e.s, "server", "agent-public", "conv_lead_a")
@@ -721,15 +722,12 @@ func TestDirectionFilingSessionInfoFallbackAndReadBack(t *testing.T) {
 		proto.Session{MachineID: "mac", SessionID: "conv_lead_a", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Android parity"},
 		proto.Session{MachineID: "mac", SessionID: "conv_lead_b", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Push relay"},
 	)
-	ft.s.todos.mu.Lock()
-	ft.s.todos.loaded = true
-	ft.s.todos.todos["todo-open-1"] = &Todo{
+	seedTodoMap(ft.s, map[string]*todobook.Todo{"todo-open-1": {
 		ID:          "todo-open-1",
 		Title:       "Open supervised task",
 		DirectionID: "conv_lead_b",
-		Supervision: &Supervision{Supervisor: "conv_lead_b"},
-	}
-	ft.s.todos.mu.Unlock()
+		Supervision: &todobook.Supervision{Supervisor: "conv_lead_b"},
+	}})
 
 	ft.f.answerNode("session.info", func(_ string, raw json.RawMessage) (any, error) {
 		var p struct {
@@ -902,10 +900,10 @@ func TestDirectionFilingAliasedSession(t *testing.T) {
 	}
 
 	// When the live pane joins an open supervised task under its canonical pane ID, both filing and read honor rule 1.
-	e.task("Pane task", func(todo *Todo) {
+	e.task("Pane task", func(todo *todobook.Todo) {
 		todo.DirectionID = "conv_lead_b"
-		todo.Supervision = &Supervision{Supervisor: "conv_lead_b"}
-		todo.Agents = []TodoAgent{{MachineID: "box", SessionID: "agy-ws1-p2"}}
+		todo.Supervision = &todobook.Supervision{Supervisor: "conv_lead_b"}
+		todo.Agents = []todobook.TodoAgent{{MachineID: "box", SessionID: "agy-ws1-p2"}}
 	})
 	if res := directionFilingPut(e.s, roleFull, "en", "box", "agy-conv-uuid-1", "conv_lead_b"); res.Status != http.StatusConflict || res.Code != "direction_supervised_task" {
 		t.Fatalf("file aliased supervised pane: %d %q, want 409 direction_supervised_task", res.Status, res.Code)

@@ -87,6 +87,7 @@ func TestSettingDecisionClass(t *testing.T) {
 		{"extension.demo", "set", false, DecisionOwnerKnows},
 		{"assistant.delivery_gate", "set", false, DecisionInPerson},
 		{"assistant.done_needs_delivery", "set", false, DecisionInPerson},
+		{"assistant.machine_id", "set", false, DecisionInPerson},
 		{"direction.d1.prompt", "set", false, DecisionDirection},
 		{"tasks.trust", "add", false, DecisionDirection},
 	}

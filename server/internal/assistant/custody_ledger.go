@@ -80,11 +80,11 @@ func (s *Service) noteTodoCustody(ctx context.Context, todoID, machine, session,
 	if source == sourceSpawned {
 		return
 	}
-	t, ok := s.todoNow(todoID)
+	t, ok := s.book().Now(todoID)
 	if !ok {
 		return
 	}
-	kind, mid, sid := todoCustodyParent(cmp.Or(supervisorOf(t), t.Origin))
+	kind, mid, sid := todoCustodyParent(cmp.Or(todobook.SupervisorOf(t), t.Origin))
 	s.noteCustody(ctx, db.CustodyRow{ChildMachine: machine, ChildSession: session, ParentKind: kind, ParentMachine: mid, ParentSession: sid, Origin: "todo", TodoID: todoID})
 }
 
@@ -93,13 +93,6 @@ func todoCustodyParent(ref string) (string, string, string) {
 		return db.CustodyParentAgent, machine, session
 	}
 	return db.CustodyParentConversation, "", ref
-}
-
-// sessionWork is the to-do an agent session works for, whom it reports to and whether it is bound to one.
-func (b *todoBook) sessionWork(machine, session string) (todoID, parent string, bound bool) {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.SessionWork(b.todos, b.activeBySession, machine, session)
 }
 
 // custodyParentKind tells whether the party machine/session that started an agent is an assistant conversation or an
@@ -117,7 +110,7 @@ func (s *Service) custodyParentKind(ctx context.Context, machine, session string
 	}
 	key := [2]string{machine, session}
 	launched := s.fleet.subagents.Has(key[0], key[1])
-	_, _, working := s.todos.sessionWork(machine, session)
+	_, _, working := s.book().SessionWork(machine, session)
 	if launched || working {
 		return db.CustodyParentAgent
 	}
@@ -174,7 +167,7 @@ func (s *Service) custodyOfTodo(ctx context.Context, machine, session string, st
 		s.custodyParentKind(ctx, link.ParentMachine, link.ParentSession) == db.CustodyParentAgent {
 		return db.CustodyRow{}, false
 	}
-	id, parent, _ := s.todos.sessionWork(machine, session)
+	id, parent, _ := s.book().SessionWork(machine, session)
 	if id == "" || parent == "" {
 		return db.CustodyRow{}, false
 	}

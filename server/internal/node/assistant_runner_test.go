@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/noderunner"
@@ -258,7 +260,7 @@ func TestAssistantRunnerReclaimsWhatAnEarlierNodeLeft(t *testing.T) {
 				}
 				// The node process that launched it is gone, with its control connection, gate listener and launch slot (its
 				// reader closes the listener, then frees the slot). Nothing adopts the runner.
-				if _, ok := p.RunnerProc().HandOff(runnerHandoverWithin); !ok {
+				if _, ok := p.RunnerProc().HandOff(hosted.RunnerHandoverWithin); !ok {
 					t.Fatal("the runner was not handed off")
 				}
 				cliWait(t, "the earlier node to let the runner go", func() bool { return nodeassistant.RunnerIn(id) == nil })
@@ -334,7 +336,7 @@ func TestRunnerStartHandlesADataFolderTooLongForItsSockets(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(long, ".cache"))
 	t.Setenv("LOCALAPPDATA", long)
 	if runtime.GOOS != "windows" {
-		if err := runnerPathsFit(long, newUUID()); err != nil {
+		if err := hosted.RunnerPathsFit(long, newUUID()); err != nil {
 			t.Fatal(err)
 		}
 		root, err := os.ReadFile(filepath.Join(long, "run", "runner-root"))

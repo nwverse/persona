@@ -22,13 +22,13 @@ import (
 )
 
 // Use existing entrypoints and raw wire maps so removing the implementation still compiles these regressions.
-func linkedFollowupTask(t *testing.T, database *db.DB, store Store) (*Service, *fakeHub, Todo, time.Time) {
+func linkedFollowupTask(t *testing.T, database *db.DB, store Store) (*Service, *fakeHub, todobook.Todo, time.Time) {
 	t.Helper()
 	s, f, task := newSupervisedServiceOn(t, store)
 	stopSupervisionTimers(s)
 	holdDigest(s)
 	now := time.Now().UTC().Truncate(time.Second)
-	th := TodoThread{Channel: "feishu", ChatID: "oc_example", ThreadID: "omt_example", Title: "Example questions"}
+	th := db.TodoThread{Channel: "feishu", ChatID: "oc_example", ThreadID: "omt_example", Title: "Example questions"}
 	requireSupervisionOK(t, database.SetTodoThread(context.Background(), task.ID, th, now.Add(-10*time.Minute)))
 	if _, err := s.bindThread(context.Background(), task.ID, th, nil); err != nil {
 		t.Fatal(err)
@@ -103,7 +103,7 @@ func TestLinkedTopicFollowupReachesAgentAndCurrentSupervisor(t *testing.T) {
 				f.setSessions("server",
 					proto.Session{SessionID: "conv1", Assistant: true, Status: proto.StatusIdle},
 					proto.Session{SessionID: "current", Assistant: true, Status: proto.StatusIdle})
-				if _, _, err := s.updateSupervision(context.Background(), task.ID, func(v *Supervision) bool {
+				if _, _, err := s.updateSupervision(context.Background(), task.ID, func(v *todobook.Supervision) bool {
 					v.Supervisor, v.SupervisorSource = "current", "explicit"
 					return true
 				}); err != nil {
@@ -519,7 +519,7 @@ func TestLinkedTopicFollowupBoundsReadsAndNotifiesUnsupervisedFallback(t *testin
 		if err != nil {
 			t.Fatal(err)
 		}
-		th := TodoThread{Channel: "feishu", ChatID: "oc_example", ThreadID: fmt.Sprintf("omt_example_%d", i)}
+		th := db.TodoThread{Channel: "feishu", ChatID: "oc_example", ThreadID: fmt.Sprintf("omt_example_%d", i)}
 		if err := database.SetTodoThread(context.Background(), task.ID, th, now.Add(-10*time.Minute)); err != nil {
 			t.Fatal(err)
 		}

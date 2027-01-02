@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	winio "github.com/tailscale/go-winio"
 )
 
@@ -59,7 +60,7 @@ func TestHerdrCoreNativeProgramTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := h.CreateSpaceEnv(ctx, dir, "test", startShellEnv)
+	c, err := h.CreateSpaceEnv(ctx, dir, "test", startShellEnvFor(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +155,7 @@ func TestHerdrCoreNativePowerShellFallback(t *testing.T) {
 
 func TestHerdrCoreNativeColdCodexDiscovery(t *testing.T) {
 	n := &Node{dir: t.TempDir(), home: t.TempDir()}
-	ctx := withStartHost(context.Background(), host.HerdrCore)
+	ctx := startflow.WithHost(context.Background(), host.HerdrCore)
 
 	useTestDiscovery(t)
 	tkSetDiscoveryLoaded(false)

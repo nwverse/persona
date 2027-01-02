@@ -19,21 +19,21 @@ var acceptanceEvidenceHasGap = acceptlanding.EvidenceHasGap
 type acceptanceGapDisposition = acceptgap.Disposition
 
 // doneWhenOf is t's acceptance criteria (none without supervision).
-func doneWhenOf(t Todo) []string {
+func doneWhenOf(t todobook.Todo) []string {
 	if t.Supervision == nil {
 		return nil
 	}
 	return t.Supervision.DoneWhen
 }
 
-func coveredByGapDisposition(d acceptanceGapDisposition, t Todo) acceptanceGapDisposition {
+func coveredByGapDisposition(d acceptanceGapDisposition, t todobook.Todo) acceptanceGapDisposition {
 	return d.WithCoveredBy(t.ID, t.Title, t.Notes, doneWhenOf(t)...)
 }
 
 func (s *Service) acceptanceGapDisposition(doneWhen []string, scope, followUpID string) acceptanceGapDisposition {
 	d := acceptgap.NewDisposition(doneWhen, scope, followUpID)
 	if followUpID != "" {
-		followUp, _ := s.todoNow(followUpID)
+		followUp, _ := s.book().Now(followUpID)
 		d = d.WithFollowUp(followUp.Title, followUp.Notes, doneWhenOf(followUp)...)
 	}
 	return d
@@ -44,7 +44,7 @@ type acceptedGapCheck = acceptgap.AcceptedGapCheck
 // acceptedGapError guards explicit unmet criteria (!check.Met) and structured Closeout
 // Missing/Waiting lines so they carry a recorded disposition; Met: true evidence wording is
 // advisory only.
-func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []assistantwire.ReviewCheck, note, reason string, disposition acceptanceGapDisposition) (acceptedGapCheck, error) {
+func (s *Service) acceptedGapError(ctx context.Context, t todobook.Todo, checks []assistantwire.ReviewCheck, note, reason string, disposition acceptanceGapDisposition) (acceptedGapCheck, error) {
 	for i, check := range checks {
 		if check.Met && acceptanceEvidenceHasGap(check.Evidence) {
 			s.logf("task %s: advisory acceptance evidence wording on met check %d: %s", t.ID, i+1, clip(oneLine(check.Evidence), 120))
@@ -60,7 +60,7 @@ func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []assista
 // acceptanceCloseoutGaps reads active worker agents' attributed latest-turn Closeout Missing and Waiting lines. A clipped
 // final report is re-fetched in full; when that fails the acceptance is refused retryably. A worker whose latest turn
 // cannot be read is returned in unread (AcceptedGapCheck.UnreadError refuses for it unless its session is gone or keeps no transcript).
-func (s *Service) acceptanceCloseoutGaps(ctx context.Context, t Todo) ([]acceptgap.Gap, []acceptgap.UnreadReport, error) {
+func (s *Service) acceptanceCloseoutGaps(ctx context.Context, t todobook.Todo) ([]acceptgap.Gap, []acceptgap.UnreadReport, error) {
 	gaps, unread := []acceptgap.Gap(nil), []acceptgap.UnreadReport(nil)
 	for _, agent := range s.taskRunLinks(ctx, t.Agents) {
 		if agent.ReleasedAt != nil || agent.DismissedAt != nil || agent.Source == todobook.SourceReview || agent.SessionID == "" {

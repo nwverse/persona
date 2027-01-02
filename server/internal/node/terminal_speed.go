@@ -20,7 +20,7 @@ import (
 )
 
 func (n *Node) terminalSpeedPane(id, pane string) bool {
-	if pane == "" || host.ParsePane(pane).Kind == host.Botmux || n.codexBlocked(id) || len(n.alsoOpenIn(id)) != 0 {
+	if pane == "" || host.ParsePane(pane).Kind == host.Botmux || n.CodexBlocked(id) || len(n.AlsoOpenIn(id)) != 0 {
 		return false
 	}
 	h, _ := n.hosts.Pane(pane)

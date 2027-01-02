@@ -53,9 +53,8 @@ func withRoles(books []assistantwire.RulebookConfig, as func(string) (string, bo
 	return out
 }
 
-// shownRulebooks are the rulebooks the owner set up as anyone outside reads them.
-func (c *Component) shownRulebooks(ctx context.Context) ([]assistantwire.RulebookConfig, error) {
-	books := c.LoadRulebooks(ctx)
+// shown are saved books as anyone outside reads them.
+func (c *Component) shown(ctx context.Context, books []assistantwire.RulebookConfig) ([]assistantwire.RulebookConfig, error) {
 	ids, err := c.identities(ctx, books...)
 	if err != nil {
 		return nil, err

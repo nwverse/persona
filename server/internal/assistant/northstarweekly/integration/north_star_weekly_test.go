@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
@@ -46,7 +47,7 @@ type agentArchive = archiveread.Record
 type PlanTask = assistant.PlanTask
 type TaskWorkspace = assistant.TaskWorkspace
 type TaskWorkspaceResolved = assistant.TaskWorkspaceResolved
-type AutoReview = assistant.AutoReview
+type AutoReview = todobook.AutoReview
 
 type weeklyNorthStar struct {
 	ReadingDay string            `json:"reading_day"`

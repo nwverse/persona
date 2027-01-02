@@ -4,10 +4,11 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
@@ -36,7 +37,7 @@ func (s *Service) backgroundRoundDelivered(ctx context.Context, to string, msg r
 			continue
 		}
 		snap := background.NewSnapshot(g.Key, false, "", 0, time.Time{})
-		if t, ok := s.todoNow(g.Todo); ok {
+		if t, ok := s.book().Now(g.Todo); ok {
 			state, reviews, updated := "", 0, time.Time{}
 			if t.Supervision != nil {
 				state = t.Supervision.StateOf(t)
@@ -154,11 +155,11 @@ func (s *Service) applyBackgroundBreaker(ctx context.Context, here Settings, to 
 }
 
 // backgroundHost adapts the task facts and logging the background breaker rule reads to the owner package. The
-// package holds the breaker lock; todoNow takes the to-do read lock in the same order the old locked block did.
+// package holds the breaker lock; Book.Now takes the to-do read lock in the same order the old locked block did.
 type backgroundHost struct{ s *Service }
 
 func (h backgroundHost) TaskFact(id string) (background.TaskFact, bool) {
-	t, ok := h.s.todoNow(id)
+	t, ok := h.s.book().Now(id)
 	if !ok {
 		return background.TaskFact{}, false
 	}

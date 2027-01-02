@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -97,10 +98,8 @@ func TestPRLifecycleLinkEditsPruneOnlyStageDelta(t *testing.T) {
 				remove: {URL: remove, State: "open", HeadOID: "remove-head"},
 			}
 			setStage(s, todo.ID, stage)
-			s.todos.mu.Lock()
-			s.todos.todos[todo.ID].PRStatus = stage.PRStatus
-			s.todos.todos[todo.ID].OtherPRs = stage.OtherPRFacts()
-			s.todos.mu.Unlock()
+			bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.PRStatus = stage.PRStatus })
+			bookEditFull(s, todo.ID, func(t *todobook.Todo) { t.OtherPRs = stage.OtherPRFacts() })
 			mustDo(t, st.UpsertPRFollowups(ctx, todo.ID, fupSup, "conv_origin", []string{keep, remove, demote}, time.Now().UTC().Add(-time.Hour)))
 			set, err := st.TodoRepositories(ctx, todo.ID)
 			mustDo(t, err)
@@ -210,10 +209,10 @@ func TestPRLifecycleReadinessFiltersEvidenceAndKeepsDeliveryControl(t *testing.T
 				Links:  []repository.TaskLink{{Kind: "pull_request", CanonicalURL: reference, Role: repository.LinkRoleReference}},
 			}}})
 			st.setSeen(pre.ID, reference, removed)
-			s.todos.mu.Lock()
-			s.todos.todos[pre.ID].PRURL = removed
-			s.todos.todos[pre.ID].PRStatus = &stages.TodoPRStatus{URL: removed, State: "merged", CheckedAt: time.Now().UTC()}
-			s.todos.mu.Unlock()
+			bookEditFull(s, pre.ID, func(t *todobook.Todo) { t.PRURL = removed })
+			bookEditFull(s, pre.ID, func(t *todobook.Todo) {
+				t.PRStatus = &stages.TodoPRStatus{URL: removed, State: "merged", CheckedAt: time.Now().UTC()}
+			})
 			summary, err := s.ReconcileTodoBlockers(ctx, pre.ID)
 			mustDo(t, err)
 			if len(summary.ResolvedIDs) != 0 {
@@ -231,12 +230,11 @@ func TestPRLifecycleReadinessFiltersEvidenceAndKeepsDeliveryControl(t *testing.T
 				},
 			}}})
 			st.setSeen(pre.ID, reference, removed, delivery)
-			s.todos.mu.Lock()
-			current := s.todos.todos[pre.ID]
+			current, _ := s.book().Resident(pre.ID)
 			current.PRURL, current.PRs = delivery, []string{reference, removed}
 			current.PRStatus = &stages.TodoPRStatus{URL: delivery, State: "merged", CheckedAt: time.Now().UTC()}
 			current.OtherPRs = []stages.TodoPRStatus{{URL: removed, State: "merged"}, {URL: reference, State: "merged"}}
-			s.todos.mu.Unlock()
+			seedTodoMap(s, map[string]*todobook.Todo{pre.ID: &current})
 			summary, err = s.ReconcileTodoBlockers(ctx, pre.ID)
 			if err != nil || len(summary.ResolvedIDs) != 1 {
 				t.Fatalf("genuine delivery did not resolve blocker: %+v, %v", summary, err)
@@ -250,9 +248,7 @@ func TestPRLifecycleReadinessFiltersEvidenceAndKeepsDeliveryControl(t *testing.T
 			}
 
 			doneAt := time.Now().UTC()
-			s.todos.mu.Lock()
-			s.todos.todos[pre.ID].DoneAt = &doneAt
-			s.todos.mu.Unlock()
+			bookEditFull(s, pre.ID, func(t *todobook.Todo) { t.DoneAt = &doneAt })
 			prereq, satisfied, err := s.prerequisiteSatisfied(ctx, todoNow(s, pre.ID), false, v2)
 			if err != nil || !satisfied || !slices.Equal(prereq.MergedPRs, []string{delivery}) {
 				t.Fatalf("completed prerequisite display = %+v, %v, %v; want only delivery", prereq, satisfied, err)
@@ -268,7 +264,7 @@ func TestPRLifecycleDemotionReopensOnlyEligibleSatisfiedDependents(t *testing.T)
 	s, _ := newTodoReadyService(t, st)
 	root := createRequestAndPiece(t, s, "conv1", "request", "", "", nil)
 	pre := createRequestAndPiece(t, s, "conv1", "open prerequisite", "", root.ID, nil)
-	newDependent := func(title string) Todo {
+	newDependent := func(title string) todobook.Todo {
 		return createRequestAndPiece(t, s, "conv1", title, "", root.ID, []string{pre.ID})
 	}
 	dep := newDependent("idle dependent")
@@ -276,16 +272,16 @@ func TestPRLifecycleDemotionReopensOnlyEligibleSatisfiedDependents(t *testing.T)
 	finished := newDependent("finished dependent")
 	mustDo(t, s.linkTodoAgent(ctx, started.ID, "box", "started-agent", "working", "/work/app", "claude"))
 	doneAt := time.Now().UTC()
-	s.todos.mu.Lock()
-	s.todos.todos[finished.ID].DoneAt = &doneAt
-	s.todos.todos[pre.ID].PRURL = delivery
-	s.todos.todos[pre.ID].PRStatus = &stages.TodoPRStatus{URL: delivery, State: "merged", CheckedAt: doneAt}
-	s.todos.mu.Unlock()
+	bookEditFull(s, finished.ID, func(t *todobook.Todo) { t.DoneAt = &doneAt })
+	bookEditFull(s, pre.ID, func(t *todobook.Todo) { t.PRURL = delivery })
+	bookEditFull(s, pre.ID, func(t *todobook.Todo) {
+		t.PRStatus = &stages.TodoPRStatus{URL: delivery, State: "merged", CheckedAt: doneAt}
+	})
 	st.setRepo(pre.ID, repository.TaskSet{Revision: 1, Repositories: []repository.TaskRepository{{
 		RepoID: "repo_1", Links: []repository.TaskLink{{Kind: "pull_request", CanonicalURL: delivery}},
 	}}})
 	st.setSeen(pre.ID, delivery)
-	for _, candidate := range []Todo{dep, started, finished} {
+	for _, candidate := range []todobook.Todo{dep, started, finished} {
 		rows, err := st.ListTodoBlockersByTodo(ctx, candidate.ID)
 		if err != nil || len(rows) != 1 {
 			t.Fatalf("blockers for %s = %+v, %v", candidate.ID, rows, err)
@@ -295,7 +291,7 @@ func TestPRLifecycleDemotionReopensOnlyEligibleSatisfiedDependents(t *testing.T)
 		}
 	}
 	s.todoReadyTold(ctx, []supervisequeue.Signal{{Todo: dep.ID, Kind: supervisequeue.SigTodoReady, Key: todoReadyKey(dep), To: "conv1"}})
-	if recorded, err := s.todos.markers.ReadyRecorded(ctx, dep.ID, todoReadyKey(dep)); err != nil || !recorded {
+	if recorded, err := s.book().ReadyRecorded(ctx, dep.ID, todoReadyKey(dep)); err != nil || !recorded {
 		t.Fatalf("seed readiness marker = %v, %v", recorded, err)
 	}
 	set, err := st.TodoRepositories(ctx, pre.ID)
@@ -308,13 +304,13 @@ func TestPRLifecycleDemotionReopensOnlyEligibleSatisfiedDependents(t *testing.T)
 	if err != nil || len(rows) != 1 || rows[0].State != db.TodoBlockerStateActive || rows[0].EdgeEpoch != 2 || rows[0].ResolvedAt != nil || rows[0].ObservedAt != nil || rows[0].WakePending {
 		t.Fatalf("idle dependent blocker = %+v, %v; want active epoch 2 with no old observation", rows, err)
 	}
-	for _, candidate := range []Todo{started, finished} {
+	for _, candidate := range []todobook.Todo{started, finished} {
 		rows, err := st.ListTodoBlockersByTodo(ctx, candidate.ID)
 		if err != nil || len(rows) != 1 || rows[0].State != db.TodoBlockerStateSatisfied || rows[0].EdgeEpoch != 1 {
 			t.Fatalf("%s blocker changed: %+v, %v", candidate.Title, rows, err)
 		}
 	}
-	if recorded, err := s.todos.markers.ReadyRecorded(ctx, dep.ID, todoReadyKey(dep)); err != nil || recorded {
+	if recorded, err := s.book().ReadyRecorded(ctx, dep.ID, todoReadyKey(dep)); err != nil || recorded {
 		t.Fatalf("old readiness marker survived demotion: %v, %v", recorded, err)
 	}
 	if prereqs, ready, err := s.checkTodoAfterReady(ctx, dep); err != nil || ready {
@@ -334,11 +330,11 @@ func TestPRLifecycleCompletedPrerequisiteKeepsSatisfiedDependents(t *testing.T) 
 	pre := createRequestAndPiece(t, s, "conv1", "completed prerequisite", "", root.ID, nil)
 	dep := createRequestAndPiece(t, s, "conv1", "dependent", "", root.ID, []string{pre.ID})
 	doneAt := time.Now().UTC()
-	s.todos.mu.Lock()
-	s.todos.todos[pre.ID].DoneAt = &doneAt
-	s.todos.todos[pre.ID].PRURL = delivery
-	s.todos.todos[pre.ID].PRStatus = &stages.TodoPRStatus{URL: delivery, State: "merged", CheckedAt: doneAt}
-	s.todos.mu.Unlock()
+	bookEditFull(s, pre.ID, func(t *todobook.Todo) { t.DoneAt = &doneAt })
+	bookEditFull(s, pre.ID, func(t *todobook.Todo) { t.PRURL = delivery })
+	bookEditFull(s, pre.ID, func(t *todobook.Todo) {
+		t.PRStatus = &stages.TodoPRStatus{URL: delivery, State: "merged", CheckedAt: doneAt}
+	})
 	st.setRepo(pre.ID, repository.TaskSet{Revision: 1, Repositories: []repository.TaskRepository{{
 		RepoID: "repo_1", Links: []repository.TaskLink{{Kind: "pull_request", CanonicalURL: delivery}},
 	}}})

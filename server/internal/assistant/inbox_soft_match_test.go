@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -126,7 +127,7 @@ func TestInboxSoftMatchPlanAndStart(t *testing.T) {
 			if err != nil || started.Tasks[0].Error != "" {
 				t.Fatalf("start=%+v err=%v", started, err)
 			}
-			todo, _ := s.todoNow(started.Tasks[0].TodoID)
+			todo, _ := s.book().Now(started.Tasks[0].TodoID)
 			if todo.InboxItem != want {
 				t.Fatalf("todo=%+v", todo)
 			}
@@ -174,7 +175,7 @@ func TestInboxSoftMatchDelayedStart(t *testing.T) {
 				t.Fatalf("start=%+v err=%v", started, err)
 			}
 			got := started.Tasks[0]
-			todo, _ := s.todoNow(got.TodoID)
+			todo, _ := s.book().Now(got.TodoID)
 			if got.InboxItem != "" || todo.InboxItem != "" || got.InboxNotice == "" {
 				t.Fatalf("stale link retained or no notice: %+v", got)
 			}
@@ -198,7 +199,7 @@ func TestInboxSoftMatchConcurrentAdmission(t *testing.T) {
 	if err := s.matchPlannedInbox(ctx, "box", "chat", &task); err != nil {
 		t.Fatal(err)
 	}
-	todos := make([]Todo, 2)
+	todos := make([]todobook.Todo, 2)
 	for i := range todos {
 		var err error
 		todos[i], err = s.createTodo(ctx, "Investigate", "", "chat", "")
@@ -220,7 +221,7 @@ func TestInboxSoftMatchConcurrentAdmission(t *testing.T) {
 	wg.Wait()
 	wins := 0
 	for i, err := range errs {
-		td, _ := s.todoNow(todos[i].ID)
+		td, _ := s.book().Now(todos[i].ID)
 		if err == nil {
 			wins++
 			if td.InboxItem != it.ID {
@@ -236,7 +237,7 @@ func TestInboxSoftMatchConcurrentAdmission(t *testing.T) {
 	s.inbox.Hold()
 	winner := it.Agent.TodoID
 	s.inbox.Release()
-	td, _ := s.todoNow(winner)
+	td, _ := s.book().Now(winner)
 	task.ReservedTodoID = winner
 	if _, err := s.linkPlannedInbox(ctx, "chat", task, td); err != nil {
 		t.Fatalf("idempotent retry: %v", err)
@@ -422,7 +423,7 @@ func TestInboxSoftMatchSurvivesRestart(t *testing.T) {
 	if err != nil || p.Tasks[0].Error != "" || p.Tasks[0].InboxItem != it.ID {
 		t.Fatalf("restart lost match: %+v %v", p, err)
 	}
-	todo, _ := reloaded.todoNow(p.Tasks[0].TodoID)
+	todo, _ := reloaded.book().Now(p.Tasks[0].TodoID)
 	if todo.InboxItem != it.ID {
 		t.Fatal("restart lost task source")
 	}

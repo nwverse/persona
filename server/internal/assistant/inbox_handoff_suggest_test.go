@@ -16,6 +16,7 @@ import (
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -44,7 +45,7 @@ func seedHandoffTargets(t *testing.T, s *Service, f *fakeHub, includeProcessing 
 	if _, err := s.archive().Set(context.Background(), "server", "lead-arch", true, titleByUser); err != nil {
 		t.Fatalf("archive lead-arch: %v", err)
 	}
-	putTodo(s, Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1"})
+	putTodo(s, todobook.Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1"})
 }
 
 func handoffSuggestHub(t *testing.T) (*inboxHub, *extensionLark, *record.InboxItem) {
@@ -143,7 +144,7 @@ func TestInboxSuggestHandoffRefusesIneligibleTargets(t *testing.T) {
 	it.Handoffs = nil
 	h.Service.inbox.Release()
 	doneAt := time.Now().UTC()
-	putTodo(h.Service, Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1", DoneAt: &doneAt})
+	putTodo(h.Service, todobook.Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1", DoneAt: &doneAt})
 	if _, err := suggestTool(t, h, `{"kind":"handoff","machine":"server","session":"task-chat-1","text":"Still about login"}`); err == nil || !strings.Contains(err.Error(), "not an eligible handoff target") {
 		t.Fatalf("closed task conversation: %v", err)
 	}
@@ -449,7 +450,7 @@ func TestInboxHandoffTargetUsesTransferredTaskSupervisor(t *testing.T) {
 	h.f.mu.Lock()
 	h.f.sessions["server"] = append(h.f.sessions["server"], proto.Session{SessionID: "sup-chat-2", Assistant: true, Title: "Transferred owner", Status: proto.StatusIdle})
 	h.f.mu.Unlock()
-	putTodo(h.Service, Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1", Supervision: &Supervision{Supervisor: "sup-chat-2", SupervisorSource: "transfer"}})
+	putTodo(h.Service, todobook.Todo{ID: "todo_1", Title: "Fix login crash", Origin: "task-chat-1", Supervision: &todobook.Supervision{Supervisor: "sup-chat-2", SupervisorSource: "transfer"}})
 	var sessions []string
 	for _, tgt := range h.Service.inboxPromptHandoffTargets(context.Background(), "todo_1") {
 		sessions = append(sessions, tgt.Role+":"+tgt.Session)

@@ -93,7 +93,7 @@ func (n *Node) ompFallbackPanes() []familyPane {
 var piFamilyIDGrace = 8 * time.Second
 
 // resolveAlias turns a fallback row id a client opened (or sent to) into the session its pane turned out to run.
-func (n *Node) resolveAlias(id string) string {
+func (n *Node) ResolveAlias(id string) string {
 	if resolved, ok := n.panes.View().Alias(id); ok {
 		return resolved
 	}
@@ -103,8 +103,8 @@ func (n *Node) resolveAlias(id string) string {
 // resolveSessionAlias extends resolveAlias for gone agy pane placeholder rows (agy-<workspace>-<pane>): once the pane
 // is no longer a live row, reads/sends/watch/info resolve via n.agyShown to the companion's agy-<conversation>
 // row. Close/retire/stop stay on the gone pane id so they never archive the companion conversation by accident.
-func (n *Node) resolveSessionAlias(method, id string) string {
-	if resolved := n.resolveAlias(id); resolved != id {
+func (n *Node) ResolveSessionAlias(method, id string) string {
+	if resolved := n.ResolveAlias(id); resolved != id {
 		return resolved
 	}
 	if !strings.HasPrefix(id, agyAgent+"-") {

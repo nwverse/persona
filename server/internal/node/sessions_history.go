@@ -328,7 +328,7 @@ func (n *Node) codexHistory(ctx context.Context, q historywire.Query, ownedOnly 
 	}
 	keep := n.listPolicy.KeepSnapshot()
 	out, err := historyread.CollectBounded(ctx, slices.Collect(maps.Values(newest)), 0, func(c cand) (item sessionhistory.Item[historywire.Row], ok bool) {
-		if n.isAssistantSession(c.id) || n.listPolicy.Filtered(n.home, "codex", c.path) && !keep[c.id] || n.codexBlocked(c.id) {
+		if n.isAssistantSession(c.id) || n.listPolicy.Filtered(n.home, "codex", c.path) && !keep[c.id] || n.CodexBlocked(c.id) {
 			return item, false
 		}
 		m := n.metaQuick(c.path, c.st)

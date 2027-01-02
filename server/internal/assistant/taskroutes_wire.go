@@ -2,11 +2,11 @@ package assistant
 
 import (
 	"context"
-	"errors"
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -87,7 +87,12 @@ func (h taskRoutesHost) EditTask(ctx context.Context, id string, e db.TodoEdit) 
 }
 
 func (h taskRoutesHost) TaskFound(ctx context.Context, id string) (bool, error) {
-	_, found, err := h.s.todo(ctx, id)
+	_, found, err := func() (todobook.Todo, bool, error) {
+		if err := h.s.ensureTodosLoaded(ctx); err != nil {
+			return todobook.Todo{}, false, err
+		}
+		return h.s.book().Detail(ctx, id)
+	}()
 	return found, err
 }
 
@@ -97,7 +102,7 @@ func (h taskRoutesHost) WriteRepositoriesError(w http.ResponseWriter, err error)
 	taskRepositoriesError(w, err)
 }
 
-func (s *Service) taskWritten(t Todo) assistantwire.TaskWritten {
+func (s *Service) taskWritten(t todobook.Todo) assistantwire.TaskWritten {
 	return taskview.Written(s.taskManagerID(), (&todoview.Facts{
 		ID: t.ID, Title: t.Title, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, StartError: t.StartError,
 		DoneAt: t.DoneAt, ReopenedAt: t.ReopenedAt, SeenAt: t.SeenAt, CancelledAt: t.CancelledAt, Agents: projectionAgents(t.Agents),
@@ -105,7 +110,7 @@ func (s *Service) taskWritten(t Todo) assistantwire.TaskWritten {
 	}).WithSessions(true, s.nodeSession), t.Cancelled(), t.Notes)
 }
 
-func (s *Service) writeTaskReply(w http.ResponseWriter, t Todo) {
+func (s *Service) writeTaskReply(w http.ResponseWriter, t todobook.Todo) {
 	apierr.WriteJSON(w, assistantwire.TaskWriteReply{Task: s.taskWritten(t)})
 }
 
@@ -123,25 +128,19 @@ func (s *Service) CommitInboxTask(ctx context.Context, row db.TodoRow, commit fu
 			return assistantwire.TaskWritten{}, taskapp.ErrInvalidPlacement
 		}
 	}
-	s.todos.writing.Lock()
-	defer func() {
-		s.todos.writing.Unlock()
-		if _, ok := s.todoNow(row.ID); ok {
-			s.categoryAfterTodoWrite(ctx, row.ID)
-		}
-	}()
-	if row.PartOf != "" {
-		if _, err := s.checkPieces("", pieceEdit{PartOf: &row.PartOf}); err != nil {
-			return assistantwire.TaskWritten{}, errors.Join(taskapp.ErrInvalidPlacement, err)
-		}
+	// Direction is resolved inside the write boundary, ahead of the single-use store transaction. The closure is not
+	// retained by Book and runs the caller's transaction exactly once.
+	txCommit := func(ctx context.Context, row *db.TodoRow) error {
+		s.setCreatedDirection(ctx, row)
+		return commit(ctx, *row)
 	}
-	s.setCreatedDirection(ctx, &row)
-	if err := commit(ctx, row); err != nil {
+	out, err := s.book().CreateInboxTask(ctx, row, txCommit)
+	if _, ok := s.book().Now(row.ID); ok {
+		s.categoryAfterTodoWrite(ctx, row.ID)
+	}
+	if err != nil {
 		return assistantwire.TaskWritten{}, err
 	}
-	s.todos.mu.Lock()
-	out := s.addTodoRowLocked(ctx, row)
-	s.todos.mu.Unlock()
 	return s.taskWritten(out), nil
 }
 
@@ -171,7 +170,7 @@ func (s *Service) RepositoryTaskLinks(ctx context.Context, id string) ([]assista
 	if err != nil {
 		return nil, err
 	}
-	todo, _ := s.todoNow(id)
+	todo, _ := s.book().Now(id)
 	var out []assistantwire.TaskLinkRecord
 	for _, row := range set.Repositories {
 		for _, link := range row.Links {

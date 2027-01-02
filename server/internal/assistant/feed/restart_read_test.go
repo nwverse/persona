@@ -33,7 +33,7 @@ func TestClosedSpaceReadsAfterRestartKeepEqualAccess(t *testing.T) {
 	}
 	list := func() []proto.Session {
 		h := memoryHost(t)
-		return New(h).ExtensionViewConversations(ctx, append([]proto.Session(nil), rows...))
+		return h.component().ExtensionViewConversations(ctx, append([]proto.Session(nil), rows...))
 	}
 	if got := list(); len(got) != 2 || got[0].SessionID != "space-chat" || !got[0].Archived {
 		t.Fatalf("archived and active conversations under the same grant = %+v, want both in order", got)
@@ -50,7 +50,7 @@ func TestClosedSpaceReadsAfterRestartKeepEqualAccess(t *testing.T) {
 		h := memoryHost(t)
 		h.interactions = store
 		h.spaces = map[string]string{"space-chat": "closed-space"}
-		return New(h)
+		return h.component()
 	}
 	query := url.Values{"machine_id": {"mac"}, "session_id": {"space-chat"}}
 
@@ -75,7 +75,7 @@ func TestClosedSpaceReadsAfterRestartKeepEqualAccess(t *testing.T) {
 	hidden.interactions = &cardStore{recs: records}
 	hidden.SetSessions("mac", proto.Session{MachineID: "mac", SessionID: "space-chat", Space: "closed-space"})
 	hidden.hiddenSpaces = map[string]bool{"closed-space": true}
-	if code, body := history(t, New(hidden), query, extHeaders); code != http.StatusOK || body != "{\"interactions\":[]}\n" {
+	if code, body := history(t, hidden.component(), query, extHeaders); code != http.StatusOK || body != "{\"interactions\":[]}\n" {
 		t.Fatalf("hidden closed-space history: %d %q; want an empty list", code, body)
 	}
 }
