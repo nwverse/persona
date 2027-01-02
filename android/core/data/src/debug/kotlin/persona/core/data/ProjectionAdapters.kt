@@ -26,6 +26,7 @@ import persona.core.contracts.generated.TodoBoardDue
 import persona.core.domain.sort.AgentBotLine
 import persona.core.domain.tasks.PassedUpFrom
 import persona.core.domain.tasks.TodoDueSection
+import persona.core.domain.tasks.TrayNeedsYou
 import persona.core.contracts.api.ChatActions
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.HubPreferenceSet
@@ -85,9 +86,9 @@ object ProjectionAdapters {
 
     fun botLine(bot: AgentBot, local: AgentBotLine?) = bots.line(bot, local)
     fun botOrder(input: List<AgentBot>, rows: List<AgentBot>) = bots.order(input, rows)
-    fun passedUpCards(main: String?, conversation: String, manager: String?, sessions: List<Session>,
-        pending: List<Interaction>, from: PassedUpFrom, own: List<Interaction>) =
-        passedUp.observe(main, conversation, manager, AssistantManagerChoice.current.value, sessions, pending, from, own)
+    fun passedUpCards(main: String?, manager: String?, sessions: List<Session>, pending: List<Interaction>,
+        from: PassedUpFrom, local: TrayNeedsYou) = passedUp.observe(main, local.conversation, manager,
+        AssistantManagerChoice.current.value, sessions, pending, from, local.own, local.asking)
     fun dueTasks(delegate: TasksApi): TasksApi = ShadowDueTasks(delegate, due)
     fun dueWait(boundary: String?, now: Instant) = due.waitStep(boundary, now, 0)
     fun personalDue(board: TodoBoardDue, shown: List<PersonalTodoItem>, narrowed: Boolean,

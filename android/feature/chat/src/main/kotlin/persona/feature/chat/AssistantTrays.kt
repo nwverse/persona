@@ -469,8 +469,8 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
             host.conversation, entries, requests, inbox, groupByOrigin,
             includeSessionlessOwnerCards = main == host.conversation, passedUpFrom = passedUpFrom,
         )
-        if (ProjectionAdapters.enabled) ProjectionAdapters.passedUpCards(main, host.conversation, host.manager,
-            host.sessions, host.pending, passedUpFrom, local.own)
+        if (ProjectionAdapters.enabled) ProjectionAdapters.passedUpCards(main, host.manager, host.sessions,
+            host.pending, passedUpFrom, local)
         local
     }
     val own = needs.own

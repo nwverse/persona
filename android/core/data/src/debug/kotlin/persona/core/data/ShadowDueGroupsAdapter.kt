@@ -17,6 +17,7 @@ import persona.core.contracts.api.PersonalTodoItem
 import persona.core.contracts.api.TasksApi
 import persona.core.contracts.api.TodoListSnapshot
 import persona.core.contracts.generated.TodoBoardDue
+import persona.core.contracts.generated.TodoBoardDueKey
 import persona.core.domain.tasks.TodoDueSection
 import persona.core.domain.tasks.consumeBoardDue
 import persona.core.domain.tasks.dueBoundaryDelayMs
@@ -41,9 +42,11 @@ internal class ShadowDueGroupsAdapter(
     fun board(due: TodoBoardDue, todos: List<Todo>, now: Instant) {
         waitStep(due.nextBoundary, now, 0)
         worker.submit(ProjectionKind.DueBoard, { records(due, todos.size) }) {
-            if (todos.any { it.id.length > 512 }) return@submit ProjectionRule.Unsupported
+            if (todos.any { it.id.isBlank() || it.id.length > 512 }) return@submit ProjectionRule.Unsupported
             val byId = todos.associateBy { it.id }
             val local = consumeBoardDue(due, byId)
+            // The board displays the supplied total verbatim; the core clamps it to the drawn count.
+            if (local.any { it.count < it.items.size }) return@submit ProjectionRule.Unsupported
             val items = byId.values.map { row ->
                 meta(row.id, row.dueAt != null || row.dueDate != null, row.doneAt != null,
                     !row.startError.isNullOrBlank(), !row.somedayUntil.isNullOrBlank())
@@ -69,11 +72,18 @@ internal class ShadowDueGroupsAdapter(
 
     fun personal(due: TodoBoardDue, shown: List<PersonalTodoItem>, narrowed: Boolean,
         read: () -> List<TodoDueSection<PersonalTodoItem>>) = worker.submit(ProjectionKind.DuePersonal, { records(due, shown.size) }) {
-        if (shown.any { it.id.raw.length > 512 }) return@submit ProjectionRule.Unsupported
+        if (shown.any { it.id.raw.isBlank() || it.id.raw.length > 512 }) return@submit ProjectionRule.Unsupported
+        val sections = read()
+        // The personal reader keeps visible future keys and repeated items; the board join drops
+        // them. They are outside the common contract. Never change the screen's rows to force parity.
+        val drawn = HashSet<String>()
+        if (sections.any { section -> section.key !in TodoBoardDueKey.ALL || section.items.any { !drawn.add(it.id.raw) } }) {
+            return@submit ProjectionRule.Unsupported
+        }
         val items = shown.map { row ->
             meta(row.id.raw, row.dueAt != null || row.dueDate != null, row.doneAt != null, false, !row.somedayUntil.isNullOrBlank())
         }
-        compare(due, items, narrowed, read()) { it.id.raw }
+        compare(due, items, narrowed, sections) { it.id.raw }
     }
 
     private fun records(due: TodoBoardDue, shown: Int): Int {

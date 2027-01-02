@@ -38,10 +38,12 @@ import persona.core.domain.sort.AgentPreferences
 import persona.core.domain.sort.AgentQuickFilter
 import persona.core.domain.sort.agentBotRows
 import persona.core.domain.sort.line
+import persona.core.domain.tasks.AssistantEntries
+import persona.core.domain.tasks.NeedsYouEntry
 import persona.core.domain.tasks.PassedUpFrom
+import persona.core.domain.tasks.TriageStatus
 import persona.core.domain.tasks.TodoDueSection
 import persona.core.domain.tasks.assistantEntries
-import persona.core.domain.tasks.consumeBoardDue
 import persona.core.domain.tasks.otherConversations
 import persona.core.domain.tasks.passedUpFrom
 import persona.core.domain.tasks.trayNeedsYou
@@ -89,6 +91,18 @@ class BotsCardsDueProjectionTest {
             worker.expect(ProjectionRule.Unsupported)
             adapter.line(bot.copy(botId = null), bot.line)
             worker.expect(ProjectionRule.Unsupported)
+            val approval = bot.copy(status = AgentBotStatus.NeedsYou, needsYou = 0)
+            adapter.line(approval, approval.line)
+            worker.expect(ProjectionRule.Match)
+            for (unavailable in listOf(approval.copy(ask = "Choice"), bot.copy(name = "☃".repeat(67)),
+                bot.copy(botId = "☃".repeat(67)), bot.copy(preview = "NO_REPLY"), bot.copy(preview = "x".repeat(201)))) {
+                adapter.line(unavailable, unavailable.line)
+                worker.expect(ProjectionRule.Unsupported)
+            }
+            // The published text is already plain. Report a second normalization that changes it.
+            val markup = bot.copy(preview = "**Report**")
+            adapter.line(markup, markup.line)
+            worker.expect(ProjectionRule.BotWords)
             adapter.line(bot, AgentBotLine.Words("changed"))
             worker.expect(ProjectionRule.BotWords)
             val other = bot.copy(id = "first")
@@ -106,9 +120,9 @@ class BotsCardsDueProjectionTest {
         val from = if (isMain) passedUpFrom(otherConversations(sessions, main, owner, owner), sessions, key, mutes) else PassedUpFrom()
         val requests = trayRequests(key, cards, sessions, emptySet(), owner, owner, isMain, from)
         val entries = assistantEntries(conversation, main, emptyList(), sessions, requests, emptyList(), emptyList(), now = 0L)
-        val own = trayNeedsYou(conversation, entries, requests, emptyList(), isMain, isMain, from).own
-        observer.observe(main, conversation, owner, choice.copy(defaultId = owner), sessions, cards, from, own)
-        return own.map { it.id }
+        val local = trayNeedsYou(conversation, entries, requests, emptyList(), isMain, isMain, from)
+        observer.observe(main, conversation, owner, choice.copy(defaultId = owner), sessions, cards, from, local.own, local.asking)
+        return local.own.map { it.id }
     }
 
     @Test fun bothTraysUseTheOriginalAskerAndTheEffectiveMuteSet() {
@@ -158,6 +172,36 @@ class BotsCardsDueProjectionTest {
         }
     }
 
+    @Test fun rowOwnedCardsAndInvalidKeysAreNotNativeFailuresOrFalseMatches() {
+        val lead = Session("hub", "lead", assistant = true)
+        val agent = Session("box", "agent")
+        val passed = Interaction("passed", "box", "agent", foldedUnder = "lead", kind = "question", delegate = Delegate(reason = "review"))
+        val direct = Interaction("direct", "hub", "main", kind = "permission")
+        val from = PassedUpFrom(setOf("lead"))
+        ShadowProjectionWorker { }.use { worker ->
+            val observer = ShadowPassedUpCardsAdapter(worker) { error("outside the native contract") }
+            for (row in listOf(NeedsYouEntry.Task(Todo("todo"), TriageStatus.NeedsYou, listOf(passed)),
+                NeedsYouEntry.Agent(agent, listOf(passed)))) {
+                val entries = AssistantEntries(listOf(row), emptyList(), emptyList())
+                val cards = listOf(passed, direct)
+                val local = trayNeedsYou("main", entries, cards, emptyList(), false, true, from)
+                assertEquals(listOf(direct), local.own)
+                assertEquals(listOf(row), local.asking)
+                observer.observe("main", "main", null, choice, listOf(lead, agent), cards, from, local.own, local.asking)
+                worker.expect(ProjectionRule.Unsupported)
+            }
+            for (cards in listOf(listOf(direct, direct), listOf(direct.copy(id = "")), listOf(direct.copy(machineId = "")),
+                listOf(direct.copy(kind = "")), listOf(direct.copy(machineId = "bad/key")))) {
+                observer.observe("main", "main", null, choice, emptyList(), cards, PassedUpFrom(), emptyList())
+                worker.expect(ProjectionRule.Unsupported)
+            }
+            for (rows in listOf(listOf(agent, agent), listOf(Session("box", "")))) {
+                observer.observe("main", "main", null, choice, rows, emptyList(), PassedUpFrom(), emptyList())
+                worker.expect(ProjectionRule.Unsupported)
+            }
+        }
+    }
+
     @Test fun realBoardResponseIsReturnedUnchangedAndNoExtraRefreshIsScheduled() = runBlocking {
         val root = File(System.getProperty("persona.repo.root"), "spec/fixtures/todo-board/cases.json")
         val sample = JsonCodec.parseToJsonElement(root.readText()).jsonObject.getValue("cases").jsonArray.first {
@@ -181,7 +225,10 @@ class BotsCardsDueProjectionTest {
                 val shown = todos.map { PersonalTodoItem(TodoID(it.id), "private", createdAt = "", updatedAt = "", dueDate = it.dueDate) }
                 val groups = due.copy(groups = due.groups + TodoBoardDueGroup(TodoBoardDueKey.Unknown("future"), 9, 9, listOf(TodoID("a"))))
                 adapter.board(groups, todos, clock.plusMillis(n.toLong() - 64))
-                adapter.personal(groups, shown, n and 4 != 0) { consumeBoardDue(groups, shown.associateBy { it.id.raw }, n and 4 != 0) }
+                val visible = shown.sortedByDescending { it.id.raw }
+                val count = if (n and 4 != 0) visible.size else 5
+                val local = if (visible.isEmpty()) emptyList() else listOf(TodoDueSection(TodoBoardDueKey.Later, visible, count))
+                adapter.personal(due, shown, n and 4 != 0) { local }
                 for (tries in 0..2) adapter.waitStep(clock.plusSeconds((n - 1) * 180L).toString(), clock, tries)
                 worker.expect(ProjectionRule.Match)
             }
@@ -191,6 +238,16 @@ class BotsCardsDueProjectionTest {
             assertEquals(772, reports.size)
             assertTrue(reports.all { it.rule == ProjectionRule.Match })
             adapter.board(due.copy(groups = listOf(due.groups.last().copy(totalCount = 0))), listOf(Todo("b")), clock)
+            worker.expect(ProjectionRule.Unsupported)
+            val a = PersonalTodoItem(TodoID("a"), "one", createdAt = "", updatedAt = "")
+            val future = TodoBoardDueKey.Unknown("this_week")
+            val unknown = TodoBoardDue(listOf(TodoBoardDueGroup(future, 1, 1, listOf(a.id))))
+            adapter.personal(unknown, listOf(a), false) { listOf(TodoDueSection(future, listOf(a), 1)) }
+            worker.expect(ProjectionRule.Unsupported)
+            val repeated = TodoBoardDue(listOf(TodoBoardDueGroup(TodoBoardDueKey.Later, 1, 1, listOf(a.id, a.id))))
+            adapter.personal(repeated, listOf(a), false) { listOf(TodoDueSection(TodoBoardDueKey.Later, listOf(a, a), 2)) }
+            worker.expect(ProjectionRule.Unsupported)
+            adapter.personal(due, listOf(a), false) { listOf(TodoDueSection(TodoBoardDueKey.Later, listOf(a), 4)) }
             worker.expect(ProjectionRule.DueSections)
             ShadowDueGroupsAdapter(worker) { "0" }.waitStep(due.nextBoundary, clock, 0)
             worker.expect(ProjectionRule.DueDelay)

@@ -12,6 +12,20 @@ import persona.core.contracts.generated.TodoID
 import persona.core.domain.tasks.TodoDueSection
 
 class DueProjectionsTest {
+    @Test fun thePersonalReaderActuallyRetainsVisibleUnknownBucketsAndRepeatedIds() {
+        val row = PersonalTodoItem(TodoID("a"), "one", createdAt = "", updatedAt = "")
+        val visible = listOf(row)
+        val future = TodoBoardDueKey.Unknown("this_week")
+        val due = TodoBoardDue(listOf(TodoBoardDueGroup(future, 1, 1, listOf(row.id)),
+            TodoBoardDueGroup(TodoBoardDueKey.Later, 1, 1, listOf(row.id, row.id))))
+        val local = TasksKernelFormat.personalDueSections(PersonalTodoPage(visible, due), visible, false)
+        observePersonalDue(due, visible, false, local) { _, _, _, read ->
+            val sections = read()
+            assertEquals(listOf(future, TodoBoardDueKey.Later), sections.map { it.key })
+            assertEquals(listOf(1, 2), sections.map { it.count })
+            assertEquals(listOf(row, row), sections.last().items)
+        }
+    }
     @Test fun readerForwardsTheActualRowsAndCountsWithoutMappingOnTheCaller() {
         val a = PersonalTodoItem(TodoID("a"), "one", createdAt = "", updatedAt = "")
         val b = a.copy(id = TodoID("b"))

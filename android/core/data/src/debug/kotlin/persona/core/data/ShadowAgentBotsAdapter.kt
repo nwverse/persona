@@ -53,8 +53,14 @@ internal class ShadowAgentBotsAdapter(
     // line normalization and selection under the published status. Never infer permission or availability.
     fun line(bot: AgentBot, local: AgentBotLine?) = worker.submit(ProjectionKind.BotLine, { 1 + bot.waiting.size }) {
         val id = bot.botId ?: return@submit ProjectionRule.Unsupported
-        if (bot.blocked || listOf(id, bot.machineId, bot.name, bot.preview, bot.ask, bot.purpose).any { (it?.length ?: 0) > 4096 } ||
-            bot.waiting.any { it.id.length > 256 }) return@submit ProjectionRule.Unsupported
+        // A blocked approval can have zero items. With no item the roster cannot encode an ask,
+        // even if an older hub kept its words. A registration title and ID are capped in bytes.
+        if (bot.blocked || bot.needsYou < 0 || bot.needsYou == 0 && bot.ask != null && bot.status == AgentBotStatus.NeedsYou ||
+            listOf(id, bot.name).any { it.length > 200 || it.isBlank() || it.encodeToByteArray().size > 200 } ||
+            bot.machineId.length > 512 || bot.machineId.isBlank() || bot.name.trim() != bot.name ||
+            bot.waiting.any { it.id.length > 256 || it.id.isBlank() } || bot.waiting.mapTo(HashSet()) { it.id }.size != bot.waiting.size ||
+            listOfNotNull(bot.preview, bot.ask, bot.purpose).any { it.length > 400 || it == "NO_REPLY" ||
+                it.codePointCount(0, it.length) > 200 }) return@submit ProjectionRule.Unsupported
         val request = buildJsonObject {
             put("operation", "row")
             // No home or send capability is asserted. The row reader still normalizes all three lines.
