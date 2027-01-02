@@ -100,7 +100,29 @@ func nativeAlignment(t *testing.T, raw json.RawMessage) any {
 	if failure != nil {
 		return nil
 	}
-	lines := buildSegments(t, in.Segments)
+	// The shared fixture helper calls Fatal on invalid constructors. Use the
+	// same constructors here so a rejected segment can be compared as well.
+	lines := make([]sp.Segment, 0, len(in.Segments))
+	for _, line := range in.Segments {
+		start, sf := outcome.Unpack(sp.ParseSeconds(line.Start))
+		end, ef := outcome.Unpack(sp.ParseSeconds(line.End))
+		if sf != nil || ef != nil {
+			return nil
+		}
+		span, f := outcome.Unpack(sp.NewSpan(start, end))
+		if f != nil {
+			return nil
+		}
+		echo := sp.EchoSpeech()
+		if line.Echo {
+			echo = sp.EchoPersona()
+		}
+		segment, f := outcome.Unpack(sp.NewSegment(span, parseSourceWord(line.Source), echo, sp.ParseLineText(line.Text)))
+		if f != nil {
+			return nil
+		}
+		lines = append(lines, segment)
+	}
 	if request.Operation == "align" {
 		q := parseQualityWord(in.Quality)
 		if q == (sp.Quality{}) {

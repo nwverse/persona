@@ -8,10 +8,10 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 use crate::agent_view_wire::AgentPhase;
-use crate::projection_input::{Record, Time, finite_number, record};
+use crate::projection_input::{Record, Time, finite_number, nullable, record};
 use crate::state::AgentState;
 use crate::turns::timestamp_text;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use session::{Row, Stamp};
 
@@ -23,44 +23,56 @@ const DAY: i128 = 86_400 * SECOND;
 #[serde(deny_unknown_fields)]
 struct Inventory {
     now: Stamp,
-    records: Vec<Record<Signals>>,
+    #[serde(deserialize_with = "nullable")]
+    records: Vec<Option<Record<Signals>>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(transparent)]
+struct Frequency(#[serde(deserialize_with = "finite_number")] f64);
+
+// A missing session has no reference, so the adapter drops that candidate
+// without discarding valid rows from the same inventory.
+fn session_row<'de, D: Deserializer<'de>>(d: D) -> Result<Row, D::Error> {
+    crate::projection_input::optional_record(d).map(Option::unwrap_or_default)
 }
 
 #[derive(Deserialize)]
 struct Signals {
-    session: Record<Row>,
+    #[serde(default, deserialize_with = "session_row")]
+    session: Row,
     seen_at: Option<Stamp>,
     last_opened_at: Option<Stamp>,
     last_user_msg_at: Option<Stamp>,
-    #[serde(default, deserialize_with = "finite_number")]
-    open_ema: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
+    open_ema: Frequency,
+    #[serde(default, deserialize_with = "nullable")]
     muted: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pin_session: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pin_space: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     folded: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     hidden_by_directory: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     is_botmux: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     show_botmux: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     todo_open: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     todo_urgent: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     todo_title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     direction_member: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     direction_title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     supervised: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     external: bool,
 }
 
@@ -215,7 +227,7 @@ impl Engagement {
         };
         let open = self.open_score();
         let msg = self.message.map_or(0.0, |at| 15.0 * decay(self.now, at, 24.0));
-        let frequency = r.open_ema.max(0.0) * self.opened.map_or(1.0, |at| decay(self.now, at, 168.0));
+        let frequency = r.open_ema.0.max(0.0) * self.opened.map_or(1.0, |at| decay(self.now, at, 168.0));
         let ema = (2.0 * (1.0 + frequency).log2()).min(8.0);
         let (unread, done, working) = match active {
             Activity::Unread if !r.session.woke_by_task => (24.0, 0.0, 0.0),
@@ -389,7 +401,7 @@ pub fn project_json(input: &str) -> Result<String, &'static str> {
     let now = now.known().ok_or(INVALID)?;
     let mut seen = BTreeSet::new();
     let (mut needs, mut focused, mut recent) = (Vec::new(), Vec::new(), Vec::new());
-    for r in &records {
+    for r in records.iter().flatten() {
         if !r.eligible() || !seen.insert((&r.session.machine_id, &r.session.session_id)) {
             continue;
         }

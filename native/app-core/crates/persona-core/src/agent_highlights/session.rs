@@ -3,7 +3,7 @@
 
 use crate::agent_view_wire::AgentView;
 use crate::ids_wire::{MachineID, SessionID};
-use crate::projection_input::{Time, go_timestamp};
+use crate::projection_input::{Time, go_timestamp, nullable};
 use crate::turns::timestamp_text;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
@@ -21,29 +21,12 @@ pub(super) struct Stamp(Time, String);
 impl<'de> Deserialize<'de> for Stamp {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let raw = String::deserialize(d)?;
-        let (at, text) = normalized_time(&raw).ok_or_else(|| serde::de::Error::custom(INVALID))?;
+        let (at, text) = go_timestamp(&raw).ok_or_else(|| serde::de::Error::custom(INVALID))?;
         if at != ZERO && i64::try_from(at.0).is_err() {
             return Err(serde::de::Error::custom(INVALID));
         }
         Ok(Self(at, text))
     }
-}
-
-pub(super) fn normalized_time(raw: &str) -> Option<(Time, String)> {
-    let at = go_timestamp(raw)?;
-    let zone = if raw.ends_with('Z') { "Z" } else { &raw[raw.len() - 6..] };
-    let zone = if matches!(zone, "+00:00" | "-00:00") { "Z" } else { zone };
-    let mut text = raw[..19].to_owned();
-    if matches!(raw.as_bytes()[19], b'.' | b',') {
-        let digits = raw[20..].split(['Z', '+', '-']).next()?;
-        let fraction = digits[..digits.len().min(9)].trim_end_matches('0');
-        if !fraction.is_empty() {
-            text.push('.');
-            text.push_str(fraction);
-        }
-    }
-    text.push_str(zone);
-    Some((at, text))
 }
 
 impl Stamp {
@@ -69,6 +52,7 @@ impl TryFrom<Fields> for Attached {
     type Error = &'static str;
 
     fn try_from(mut view: Fields) -> Result<Self, Self::Error> {
+        view.retain(|_, value| !value.is_null());
         let mut fields = json!({
             "phase":view.remove("phase").unwrap_or_else(|| "".into()),
             "rank":view.remove("rank").unwrap_or_else(|| 0.into()),
@@ -78,7 +62,7 @@ impl TryFrom<Fields> for Attached {
         {
             fields["counted"] = true.into();
         }
-        if let Some(raw) = view.get("reason").filter(|r| !r.is_null()) {
+        if let Some(raw) = view.get("reason") {
             fields["reason"] = super::summary::reason(raw.as_object().ok_or(INVALID)?)?;
         }
         let parsed = serde_json::from_value(fields.clone()).map_err(|_| INVALID)?;
@@ -98,37 +82,65 @@ impl Attached {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(super) struct Row {
+    #[serde(deserialize_with = "nullable")]
     pub machine_id: MachineID,
+    #[serde(deserialize_with = "nullable")]
     pub session_id: SessionID,
     pub view: Option<Attached>,
+    #[serde(deserialize_with = "nullable")]
     pub status: String,
+    #[serde(deserialize_with = "nullable")]
     pub state: String,
+    #[serde(deserialize_with = "nullable")]
     pub pending_interactions: i64,
+    #[serde(deserialize_with = "nullable")]
     pub turn_error: String,
+    #[serde(deserialize_with = "nullable")]
     pub awaits_reply: bool,
+    #[serde(deserialize_with = "nullable")]
     pub background_waiting: bool,
+    #[serde(deserialize_with = "nullable")]
     pub quiet: bool,
+    #[serde(deserialize_with = "nullable")]
     pub woke_by_task: bool,
     pub seen_at: Option<Stamp>,
     pub updated_at: Option<Stamp>,
     state_since: Option<Stamp>,
+    #[serde(deserialize_with = "nullable")]
     assistant: bool,
+    #[serde(deserialize_with = "nullable")]
     archived: bool,
+    #[serde(deserialize_with = "nullable")]
     deleted: bool,
+    #[serde(deserialize_with = "nullable")]
     is_subagent: bool,
+    #[serde(deserialize_with = "nullable")]
     folded_under: SessionID,
+    #[serde(deserialize_with = "nullable")]
     hidden_by_directory: bool,
+    #[serde(deserialize_with = "nullable")]
     source_kind: String,
+    #[serde(deserialize_with = "nullable")]
     agent: String,
+    #[serde(deserialize_with = "nullable")]
     parent_thread_id: String,
+    #[serde(deserialize_with = "nullable")]
     parent_session_id: SessionID,
+    #[serde(deserialize_with = "nullable")]
     root_session_id: SessionID,
+    #[serde(deserialize_with = "nullable")]
     host: String,
+    #[serde(deserialize_with = "nullable")]
     pane_id: String,
+    #[serde(deserialize_with = "nullable")]
     title: String,
+    #[serde(deserialize_with = "nullable")]
     cwd: String,
+    #[serde(deserialize_with = "nullable")]
     started_by_persona: bool,
+    #[serde(deserialize_with = "nullable")]
     last_text: String,
+    #[serde(deserialize_with = "nullable")]
     activity: String,
     #[serde(flatten)]
     extra: super::summary::Extra,

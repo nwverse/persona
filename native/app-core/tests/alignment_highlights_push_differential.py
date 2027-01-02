@@ -67,12 +67,16 @@ def intervals():
             segment = dict(start=80, end=82 + d, source='hub', text=text)
             yield dict(operation='quality', input=dict(base, duration=100, attendees=2, segments=[segment],
                                                        turns=[[0, 60, 's1']]))
+    for patch in [dict(merged_into=''), dict(merged_into=None), dict(me=None, minor=None), dict(name=None)]:
+        yield dict(operation='pair', input=dict(next=2, people=[dict(id='s1', **patch)], prev_turns=[], raw_turns=[]))
     for bad in [[0, 0, 'a'], [-1, 5, 'a'], [2, 1, 'a'], [0, 2, '  '], [0, 1], [0, '1', 'c']]:
         yield dict(operation='number', input=dict(raw_turns=[bad]))
     for patch in [dict(next=2), dict(next=-1), dict(people=[dict(id='s1', merged_into='s2')]), dict(timing='future'),
                   dict(people=[dict(id='s1', minor=True, merged_into='s1')]), dict(turns=[[0, 1, 's01']]),
                   dict(covered=[[1, 0]]), dict(people=[dict(id='s2'), dict(id='s2')])]:
         yield dict(operation='stats', input={**base, **patch})
+    for segment in [dict(line, start=-1), dict(line, end=-1), dict(line, start=11), dict(line, source='future')]:
+        yield dict(operation='align', input=dict(base, quality='ok', segments=[segment]))
     yield dict(operation='align', input=dict(base, quality='future'))
     yield dict(operation='quality', input=dict(base, duration=100, attendees=-1))
 
@@ -85,6 +89,8 @@ def inventories():
     def record(key, **values):
         return dict(machine_id='m', session_id=key, **values)
     yield snapshot()
+    yield dict(now=NOW, records=None)
+    yield snapshot(None, {}, dict(session=None), dict(session=record('present', state='working')))
     times = [None, ZERO, NOW, '2024-11-17T10:00:00Z', '2026-12-07T20:00:00.123456789+08:00',
              '2026-12-07T11:00:00.0001234Z', '2026-12-06T00:00:00Z', '2026-12-08T00:00:00Z']
     for day in [6, 4, 0]:  # 24h, 72h and 7d; equality and both one-nanosecond neighbors.
@@ -161,6 +167,20 @@ def inventories():
         yield snapshot(dict(session=record('bad', state='working', **{key: value})))
     for bad in [dict(last_opened_at='broken'), dict(open_ema='bad'), dict(muted=1)]:
         yield snapshot(dict(session=record('a'), **bad))
+    for view in [dict(phase='working', rank=0, counted=None), dict(phase=None, rank=None),
+                 dict(phase='working', rank=None, reason={'kind': None}), dict(rank=None, counted=True)]:
+        yield snapshot(dict(session=record('a', state='working', view=view)))
+    for field in ['started_by_persona', 'quiet', 'turn_error', 'title', 'pending_interactions', 'folded_under',
+                  'archived', 'source_kind', 'is_subagent', 'session_id', 'machine_id', 'last_text', 'awaits_reply']:
+        yield snapshot(dict(session={**record('a', state='working'), field: None}))
+    for field in ['muted', 'open_ema', 'pin_session', 'pin_space', 'todo_title', 'direction_member', 'supervised']:
+        yield snapshot(dict(session=record('a', state='working'), **{field: None}))
+    for modes in [['plan', None], [None, 'auto', 'auto'], 1, ['auto', 1], [], None]:
+        yield snapshot(dict(session=record('a', state='working', capabilities={'permission_modes': modes},
+                                           work={'questions': [{'options': []}, {'options': None}, {}, None],
+                                                 'closeout': {'did': [None, 'done']}}, start_error_args={'k': None},
+                                           updated_at='2026-12-07T12:00:00-00:00', state_since='0001-01-01T00:00:00+00:00'),
+                            last_opened_at='1970-01-01T00:00:00Z'))
     yield dict(now='bad', records=[])
 
 
@@ -170,7 +190,7 @@ def decisions():
     for rule, labels, recommend, owner in itertools.product(
         [None, '', 'answer', 'open_only', 'future', 'Answer', ' '],
         [[], [''], ['B', 'B', ' A ', 'A'], ['a', 'b', 'c', 'd', 'B'], ['\t', '　', ' '],
-         ['A', '👩‍💻' * 160, 'B'], ['line\nbreak', '<a&b>', 'x z', '\0']],
+         ['A', '👩‍💻' * 160, 'B'], ['line\nbreak', '<a&b>', 'x\u2028z', '\0']],
         ['B', ' A ', 'missing', '', '<a&b>', '👩‍💻' * 160], ['', 'm', 'other']):
         todo = dict(base, recommend=recommend, options=labels, responses=['no'])
         if rule is not None:
@@ -182,9 +202,16 @@ def decisions():
             'https://bad:port/', 'http://a:1:2/', 'https://bad\\host', 'https://a/b c', 'https://a/b，',
             'https://a/?q=%ZZ', 'https://a/%xx', 'https://a/#x%zz', 'https://%64omain.invalid',
             'https://a/b#ok', 'https://a/?x=1&y=2', 'https://a/?key=🐾', 'http://é@example.org/',
+            'https://example.com/#a\x01', 'https://example.com/#\x7f', 'https://example.com/a\x0b',
+            'https://example.com/?a\x01', 'https://example.com/a\x7f', 'https://example.com/p\\a',
+            'https://example.com/?a b', 'https://example.com/#x\x0by',
     ] + [f'https://%{n:02X}.example.org/' for n in range(256)]):
         yield dict(owner='m', todo=dict(base, lockscreen=rule, link=link))
-    for stamp in ['2026-12-07t00:00:00z', '2026-12-07T00:00:00,901Z', '2026-12-07T00:00:00.999999999999-05:00']:
+    for fields in [dict(lockscreen=None, options=['A']), dict(LOCKSCREEN='open_only'), dict(LockScreen='later'),
+                   dict(LOCKSCREEN='answer', OPTIONS=[None, 'B']),
+                   dict(lockscreen='answer', options=None), dict(lockscreen='answer', ask=None, link=None, responses=[None])]:
+        yield dict(owner='m', todo={**base, **fields})
+    for stamp in ['2026-01-01T1:01:59Z', '2026-12-07t00:00:00z', '2026-12-07T00:00:00,901Z', '2026-12-07T00:00:00.999999999999-05:00']:
         yield dict(owner='m', todo=dict(base, asked_at=stamp))
     for bad in [[], 42, 'wrong']:
         yield dict(owner='m', todo=bad)

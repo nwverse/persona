@@ -2,8 +2,9 @@
 //! Project those optional fields before ranking: a malformed field is a bad
 //! snapshot even if the row would later be filtered or fall below the cap.
 
-use super::session::{Fields, ZERO, normalized_time};
+use super::session::{Fields, ZERO};
 use super::{INVALID, SECOND};
+use crate::projection_input::go_timestamp;
 use crate::turns::timestamp_text;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,12 +42,16 @@ impl<'a> Selection<'a> {
 
     fn arguments(&mut self, name: &str) -> Check<()> {
         if let Some(value) = self.get(name) {
-            let fields = value
-                .as_object()
-                .filter(|a| a.values().all(Value::is_string))
-                .ok_or(INVALID)?;
+            let mut fields = value.as_object().ok_or(INVALID)?.clone();
+            for item in fields.values_mut() {
+                if item.is_null() {
+                    *item = "".into();
+                } else if !item.is_string() {
+                    return Err(INVALID);
+                }
+            }
             if !fields.is_empty() {
-                self.out.insert(name.into(), value.clone());
+                self.out.insert(name.into(), Value::Object(fields));
             }
         }
         Ok(())
@@ -88,7 +93,7 @@ impl<'a> Selection<'a> {
     fn times(&mut self, names: &[&str], keep_zero: bool) -> Check<()> {
         for &name in names {
             if let Some(value) = self.get(name) {
-                let (at, text) = normalized_time(value.as_str().ok_or(INVALID)?).ok_or(INVALID)?;
+                let (at, text) = go_timestamp(value.as_str().ok_or(INVALID)?).ok_or(INVALID)?;
                 if keep_zero || at != ZERO {
                     self.out.insert(name.into(), text.into());
                 }
@@ -115,8 +120,14 @@ impl<'a> Selection<'a> {
     fn list(&mut self, name: &str, keep_empty: bool, select: impl Fn(&mut Selection) -> Check<()>) -> Check<()> {
         if let Some(raw) = self.get(name) {
             let mut list = Vec::new();
+            let empty = Fields::new();
             for item in raw.as_array().ok_or(INVALID)? {
-                let mut child = Self::new(item.as_object().ok_or(INVALID)?);
+                let fields = if item.is_null() {
+                    &empty
+                } else {
+                    item.as_object().ok_or(INVALID)?
+                };
+                let mut child = Selection::new(fields);
                 select(&mut child)?;
                 list.push(Value::Object(child.out));
             }
@@ -178,7 +189,7 @@ fn capabilities(c: &mut Selection) -> Check<()> {
     if let Some(values) = c
         .get("permission_modes")
         .and_then(Value::as_array)
-        .filter(|v| v.iter().all(Value::is_string))
+        .filter(|v| v.iter().all(|v| v.is_string() || v.is_null()))
     {
         let modes = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"];
         let selected: Vec<_> = modes
@@ -263,12 +274,12 @@ fn work(w: &mut Selection) -> Check<()> {
         ])?;
         c.defaults(&["status"], "".into());
         if let Some(value) = c.get("did") {
-            let list = value
-                .as_array()
-                .filter(|a| a.iter().all(Value::is_string))
-                .ok_or(INVALID)?;
+            let list: Vec<Option<String>> = serde_json::from_value(value.clone()).map_err(|_| INVALID)?;
             if !list.is_empty() {
-                c.out.insert("did".into(), value.clone());
+                c.out.insert(
+                    "did".into(),
+                    json!(list.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>()),
+                );
             }
         }
         c.object("checked", |v| {
@@ -355,7 +366,7 @@ impl TryFrom<Fields> for Extra {
         row.times(&["turn_error_resets_at", "activity_at"], true)?;
         for name in ["background_stalled_since", "foreground_stalled_since"] {
             if let Some(v) = row.get(name) {
-                let (at, _) = normalized_time(v.as_str().ok_or(INVALID)?).ok_or(INVALID)?;
+                let (at, _) = go_timestamp(v.as_str().ok_or(INVALID)?).ok_or(INVALID)?;
                 let secs = at.0 / SECOND;
                 if (1..=i128::from(u32::MAX)).contains(&secs) {
                     row.out.insert(name.into(), json!(timestamp_text(secs * SECOND)));

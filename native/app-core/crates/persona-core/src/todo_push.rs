@@ -3,18 +3,19 @@
 
 use crate::hub_url::{hub_host, valid_escapes};
 use crate::ids_wire::TodoID;
-use crate::projection_input::{Record, Time, escape_json, go_timestamp, record, word};
+use crate::projection_input::{Time, embedded_fields, escape_json, go_timestamp, record, word};
 use crate::turns::timestamp_text;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Map, Value, json, value::RawValue};
 
 const INVALID: &str = "todo_push: invalid decision";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Envelope {
+struct Envelope<'a> {
     owner: String,
-    todo: Record<Decision>,
+    #[serde(borrow)]
+    todo: &'a RawValue,
 }
 
 #[derive(Default, Deserialize)]
@@ -35,9 +36,9 @@ struct Decision {
     asked_at: String,
     recommend: String,
     #[serde(default)]
-    options: Vec<String>,
+    options: Vec<Option<String>>,
     #[serde(rename = "responses")]
-    _responses: Option<Vec<String>>,
+    _responses: Option<Vec<Option<String>>>,
     #[serde(default)]
     ask: String,
     #[serde(default, deserialize_with = "word")]
@@ -57,6 +58,7 @@ fn web_link(raw: &str) -> Option<&str> {
     ]) {
         return None;
     }
+    // net/url.Parse cuts off the fragment before checking the base for control bytes.
     let (base, fragment) = rest.split_once('#').unwrap_or((rest, ""));
     let path = base.split_once('?').map_or(base, |(path, _)| path);
     let (authority, path) = path.split_once('/').unwrap_or((path, ""));
@@ -84,14 +86,37 @@ fn web_link(raw: &str) -> Option<&str> {
 }
 
 impl Decision {
+    // The embedded bus record follows the Go field-name folds: a newer rule
+    // spelled LOCKSCREEN must never be mistaken for an older manager. Reject
+    // ambiguous duplicate inputs rather than choosing a more permissive value.
+    fn parse(raw: &str) -> Option<Self> {
+        let mut fields = Map::new();
+        embedded_fields(raw, |key, value| {
+            if matches!(
+                key,
+                "id" | "asked_at" | "recommend" | "options" | "responses" | "ask" | "lockscreen" | "link"
+            ) && fields.insert(key.to_owned(), value.clone()).is_some()
+            {
+                return None;
+            }
+            Some(())
+        })?;
+        // JSON null leaves optional strings at the manager's zero value.
+        // A non-string value is malformed, never a legacy or answer rule.
+        fields.retain(|key, value| {
+            !value.is_null() || !matches!(key.as_str(), "ask" | "options" | "link" | "lockscreen")
+        });
+        serde_json::from_value(Value::Object(fields)).ok()
+    }
+
     fn labels(&self) -> Vec<&str> {
         // Look for the recommendation before taking four. Do not synthesize it
         // when it is not an option; the untrimmed string is the answer identity.
         let mut labels = Vec::with_capacity(4);
-        if !self.recommend.trim().is_empty() && self.options.contains(&self.recommend) {
+        if !self.recommend.trim().is_empty() && self.options.iter().flatten().any(|label| label == &self.recommend) {
             labels.push(self.recommend.as_str());
         }
-        for label in &self.options {
+        for label in self.options.iter().flatten() {
             if !label.trim().is_empty() && !labels.contains(&label.as_str()) {
                 labels.push(label);
                 if labels.len() == 4 {
@@ -115,7 +140,8 @@ pub fn project_json(input: &str) -> Result<String, &'static str> {
         return Err(INVALID);
     }
     let Envelope { owner, todo } = record(input).ok_or(INVALID)?;
-    let Time(at) = go_timestamp(&todo.asked_at).ok_or(INVALID)?;
+    let todo = Decision::parse(todo.get()).ok_or(INVALID)?;
+    let (Time(at), _) = go_timestamp(&todo.asked_at).ok_or(INVALID)?;
     let asked_at = timestamp_text(at).ok_or(INVALID)?;
     let mut fields = json!({"id": todo.id, "asked_at": asked_at, "recommend": todo.recommend});
     if !owner.is_empty() {

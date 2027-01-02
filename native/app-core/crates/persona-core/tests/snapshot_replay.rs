@@ -240,6 +240,39 @@ fn only_explicit_answer_can_offer_whole_distinct_options() {
 }
 
 #[test]
+fn null_signals_are_zero_values_not_a_failed_fleet() {
+    let row = json!({"state":"working", "session_id":"s", "machine_id":"m", "title":null,
+        "quiet":null, "pending_interactions":null, "view":{"phase":null,"rank":null,"counted":null},
+        "capabilities":{"permission_modes":[null,"plan","future"]}});
+    let result = run(
+        agent_highlights::project_json,
+        json!({"now":"2026-12-07T12:00:00Z",
+        "records":[{"session":row,"pin_session":null,"muted":null,"open_ema":null}]}),
+    );
+    let item = &result["groups"][0]["items"][0];
+    assert_eq!(item["reason_code"], "working");
+    assert_eq!(item["summary"]["view"], json!({"phase":"","rank":0}));
+    assert_eq!(item["summary"]["capabilities"]["permission_modes"], json!(["plan"]));
+}
+
+#[test]
+fn embedded_rule_aliases_and_url_fragments_follow_the_bus_reader() {
+    let input = |rule: &str, link: &str| {
+        json!({"owner":"m","todo":{"id":"t","asked_at":"2026-01-01T1:01:59Z",
+        "recommend":"A", "LOCKSCREEN":rule,"options":[null, "B"], "link":link}})
+    };
+    let open = run(todo_push::project_json, input("new", "https://example.com/?x\u{1}"));
+    assert_eq!(open["category"], "TODO_DECIDE_OPEN");
+    assert_eq!(open["todo"]["lockscreen"], "open_only");
+    assert!(open["todo"].get("link").is_none());
+    let fragment = "https://example.com/#x\u{1}";
+    let answer = run(todo_push::project_json, input("answer", fragment));
+    assert_eq!(answer["todo"]["link"], fragment);
+    assert_eq!(answer["todo"]["options"], json!(["B"]));
+    assert_eq!(answer["todo"]["asked_at"], "2026-01-01T01:01:59Z");
+}
+
+#[test]
 fn refuse_bad_clocks_tags_or_positional_objects() {
     for case in [
         r#"{"now":"2026-02-30T00:00:00Z","records":[]}"#,
@@ -249,12 +282,21 @@ fn refuse_bad_clocks_tags_or_positional_objects() {
     ] {
         assert!(agent_highlights::project_json(case).is_err(), "{case}");
     }
+    let null_rule = json!({"owner":"m","todo":{"id":"t","asked_at":"2026-01-01T00:00:00Z","recommend":"a",
+        "lockscreen":null, "ask":"not-forwarded", "options":["a"]}});
+    assert_eq!(
+        run(todo_push::project_json, null_rule),
+        json!({
+            "category":"TODO_DECIDE", "mutable_content":false,
+            "todo":{"id":"t","asked_at":"2026-01-01T00:00:00Z","recommend":"a","manager":"m"}
+        })
+    );
     for rule in [
         r#"{"answer":null}"#,
         "true",
         "[]",
         "1",
-        "null",
+        r#""answer","LOCKSCREEN":"open_only""#,
         r#""answer","lockscreen":"open_only""#,
     ] {
         let raw =

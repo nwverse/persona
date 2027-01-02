@@ -6,20 +6,34 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{EPS, INVALID, MAX_CELLS, MAX_WORK};
-use crate::projection_input::{Record, finite_number};
+use crate::projection_input::{Record, finite_number, nullable};
 
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) struct StableId(i64);
 
 impl<'de> Deserialize<'de> for StableId {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(d)?;
+        Self::parse(&String::deserialize(d)?).ok_or_else(|| serde::de::Error::custom(INVALID))
+    }
+}
+
+impl StableId {
+    fn parse(raw: &str) -> Option<Self> {
         raw.strip_prefix('s')
             .filter(|n| matches!(n.as_bytes().first(), Some(b'1'..=b'9')))
             .and_then(|n| n.parse().ok())
             .map(Self)
-            .ok_or_else(|| serde::de::Error::custom(INVALID))
     }
+}
+
+fn merge_target<'de, D: Deserializer<'de>>(d: D) -> Result<Option<StableId>, D::Error> {
+    let raw: String = nullable(d)?;
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    StableId::parse(&raw)
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom(INVALID))
 }
 
 impl Serialize for StableId {
@@ -44,13 +58,13 @@ impl TryFrom<String> for Cluster {
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Member {
     pub id: StableId,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "String::is_empty")]
     name: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "std::ops::Not::not")]
     me: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "merge_target", skip_serializing_if = "Option::is_none")]
     pub merged_into: Option<StableId>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, deserialize_with = "nullable", skip_serializing_if = "std::ops::Not::not")]
     pub minor: bool,
 }
 
@@ -173,7 +187,7 @@ pub(super) struct Pairing {
     pub prev_turns: Vec<Timed<StableId>>,
     #[serde(default)]
     pub next: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub people: Vec<Record<Member>>,
 }
 

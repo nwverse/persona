@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::projection_input::{Record, finite_number, record, replay_request, word};
+use crate::projection_input::{Record, finite_number, nullable, record, replay_request, word};
 use crate::reply_language::script::han;
 use timeline::{
     Cluster, Interval, Member, Pairing, Roster, StableId, Timed, duration, index, overlap, pair, trim, union,
@@ -66,9 +66,9 @@ struct Line {
     end: f64,
     #[serde(deserialize_with = "word")]
     source: LineSource,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     echo: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     text: String,
 }
 
@@ -119,7 +119,7 @@ struct Timeline {
     timing: Timing,
     #[serde(default)]
     next: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     people: Vec<Record<Member>>,
     segments: Vec<Record<Line>>,
     #[serde(default, deserialize_with = "crate::projection_input::optional_word")]
