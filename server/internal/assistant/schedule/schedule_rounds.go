@@ -99,6 +99,7 @@ type schedRound struct {
 	label    string
 	briefing bool
 	proof    runProof // of the conversation this round started (schedule_run_proof.go)
+	ownStart bool     // the round starts a conversation of the task's own, until AdoptConversation saves it
 }
 
 func (r schedRound) matchesRun(run ScheduleRun) bool {
@@ -135,7 +136,27 @@ func (c *Component) noteStartRound(machine, session string, task Task, at time.T
 	if i := c.sched.IndexLocked(task.ID); proof == runClean && (i < 0 || !c.sched.Tasks[i].ownerTrusted()) {
 		proof = runUnproven
 	}
-	c.sched.noteRoundLocked(machine, session, schedRound{Task: task.ID, runID: task.promptRunID, at: at, proof: proof}, snapshot)
+	c.sched.noteRoundLocked(machine, session, schedRound{Task: task.ID, runID: task.promptRunID, at: at, proof: proof, ownStart: true}, snapshot)
+}
+
+// startingOwnLocked reports whether a task is starting session as its own conversation right now and has not saved it yet.
+// Like RunSessionID it goes by the session alone.
+func (sc *Schedule) startingOwnLocked(session string, now time.Time) bool {
+	for k, rounds := range sc.rounds {
+		if strings.HasSuffix(k, "\x00"+session) && slices.ContainsFunc(rounds, func(r schedRound) bool { return r.ownStart && now.Sub(r.at) <= RoundTTL }) {
+			return true
+		}
+	}
+	return false
+}
+
+// startedOwnLocked ends what startingOwnLocked reports: from here on the task's RunSessionID says whose session is.
+func (sc *Schedule) startedOwnLocked(machine, session, task string) {
+	for i, r := range sc.rounds[RoundKey(machine, session)] {
+		if r.Task == task {
+			sc.rounds[RoundKey(machine, session)][i].ownStart = false
+		}
+	}
 }
 
 func (sc *Schedule) noteRoundLocked(machine, session string, round schedRound, snapshot ...Task) {
