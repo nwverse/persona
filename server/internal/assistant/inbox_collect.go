@@ -213,20 +213,6 @@ func isOpenActionCIItem(t connector.InboxThing) bool {
 	return t.Kind == "ci_failed" && t.Tier == connector.TierAction && t.Done == "" && !t.Read
 }
 
-func taskReceivesPRCI(m todoForwardMatch, prURL string, forward, direct bool) bool {
-	if !taskOpen(m.todo) || m.todo.StartError != "" || m.todo.Phase == assistantwire.TaskPhaseReviewing {
-		return false
-	}
-	if needsUserWakeEligible(m.todo) || (m.todo.WaitState != nil && m.todo.WaitState.WaitingOn == assistantwire.WaitUser) {
-		return false
-	}
-	parked := m.todo.WaitingKind == string(assistantwire.WaitExternal) || (m.todo.WaitState != nil && m.todo.WaitState.WaitingOn == assistantwire.WaitExternal)
-	if m.todo.WaitingKind != "" && !parked {
-		return false
-	}
-	return m.todo.CIGoesToAgent(prURL, forward, parked, direct)
-}
-
 // demoteOwnedPRCIItems moves PR ci_failed items to FYI when an active task
 // already owns the matching PR with a proven CI handoff and is not waiting on the owner.
 func (s *Service) demoteOwnedPRCIItems(ctx context.Context, srcID string, things []connector.InboxThing) {
@@ -260,12 +246,12 @@ func (s *Service) demoteOwnedPRCIItems(ctx context.Context, srcID string, things
 			continue
 		}
 		prURL := prs[0]
-		matches := idx.forwardMatches(links.Subject(&probe))
-		if slices.ContainsFunc(matches, func(m todoForwardMatch) bool {
-			return taskReceivesPRCI(m, prURL, forward, direct)
+		matches := idx.Candidates(links.Subject(&probe))
+		if slices.ContainsFunc(matches, func(m inboxlink.Candidate) bool {
+			return inboxlink.ReceivesPRCI(m.Todo(), prURL, forward, direct)
 		}) {
 			t.Tier = connector.TierFYI
-			t.Why = "该 PR 正由自主任务处理，CI 失败由任务跟进"
+			t.Why = "该 PR 正由自主任务处理，CI 失败由任务跟进" // i18n-ignore: persisted Inbox reason matched verbatim
 		}
 	}
 }

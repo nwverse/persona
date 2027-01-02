@@ -7,6 +7,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // filedCI says the PR status claim filed the item for a CI failure it saw.
@@ -18,6 +20,22 @@ func filedCI(it *record.InboxItem) bool {
 func FilesCI(url string) bool {
 	_, link, err := repository.ParseTaskLink(url)
 	return err == nil && link.Kind == "pull_request"
+}
+
+// ReceivesPRCI reports whether a task already owns the PR CI failure and is not waiting for the owner.
+func ReceivesPRCI(t todobook.Todo, prURL string, forward, direct bool) bool {
+	if !taskOpen(t) || t.StartError != "" || t.Phase == assistantwire.TaskPhaseReviewing {
+		return false
+	}
+	if NeedsUser(t) || (t.WaitState != nil && t.WaitState.WaitingOn == assistantwire.WaitUser) {
+		return false
+	}
+	parked := t.WaitingKind == string(assistantwire.WaitExternal) ||
+		(t.WaitState != nil && t.WaitState.WaitingOn == assistantwire.WaitExternal)
+	if t.WaitingKind != "" && !parked {
+		return false
+	}
+	return t.CIGoesToAgent(prURL, forward, parked, direct)
 }
 
 // CI is an item about a CI failure, empty for any other.
