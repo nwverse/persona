@@ -6,6 +6,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -36,6 +37,14 @@ class ShadowStorageAdapterTest {
     private val directory by lazy { temporary.newFolder() }
     private fun adapter() = ShadowStorageAdapter(owner, directory, reports::add)
     private fun row(id: String, seq: Int) = Item(id = id, seq = seq, role = "user", kind = "text", text = "private body")
+    private fun chatPath() = "chats/${snapshotHash(key.machineId)}__${snapshotHash(key.sessionId)}.bin"
+    private fun rows(items: List<Item>) = items.map { ItemRow(owner.path, key.machineId, key.sessionId, it.seq, 0, it.id, JsonCodec.encodeToString(it)) }
+
+    private class MemoryChatCache : ChatItemsCache {
+        val stored = mutableMapOf<SessionKey, CachedChat>()
+        override suspend fun load(session: SessionKey): CachedChat = stored[session] ?: CachedChat()
+        override suspend fun save(session: SessionKey, snapshot: CachedChat) { stored[session] = snapshot }
+    }
 
     @Test fun realWorkerReopensEverySharedWindowAndKeepsRepeatedKeys() = runBlocking {
         val cases = FixtureReader.read("cache-window")
@@ -182,5 +191,170 @@ class ShadowStorageAdapterTest {
         observer.cleared(key)
         ShadowStorageDiagnostics.awaitIdle()
         assertFalse(directory.exists())
+    }
+
+    @Test fun corruptBinFilesAreQuarantinedWithEnumOnlyDifferencesAndRecoverOnNextWrite() = runBlocking {
+        val chatItems = listOf(row("id-1", 1), row("id-2", 2))
+        val snapshot = CachedChat(chatItems, "history", 2, false)
+        val launch = """[{"session_id":"one","title":"private title"}]"""
+        for (fault in listOf("magic", "crc", "truncated")) {
+            for (target in listOf("chat", "launch")) {
+                reports.clear()
+                val shadow = temporary.newFolder()
+                val nativeLists = ListSnapshotStore(temporary.newFolder())
+                val nativeCache = MemoryChatCache()
+                nativeCache.save(key, snapshot)
+                nativeLists.write("sessions", launch)
+                val first = ShadowStorageAdapter(owner, shadow, reports::add)
+                first.saved(key, snapshot, chatItems, rows(chatItems))
+                first.list("sessions", launch, true)
+                first.close().await()
+                assertTrue("$fault/$target seed reports=$reports", reports.isEmpty())
+                val chatFile = File(shadow, chatPath())
+                val launchFile = File(shadow, "snapshot.bin")
+                assertTrue(chatFile.isFile)
+                assertTrue(launchFile.isFile)
+                assertTrue(File(shadow, "manifest.json").isFile)
+                val file = if (target == "chat") chatFile else launchFile
+                val good = file.readBytes()
+                val damaged = when (fault) {
+                    "magic" -> good.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() }
+                    "crc" -> good.copyOf().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 1).toByte() }
+                    else -> good.copyOfRange(0, 5)
+                }
+                file.writeBytes(damaged)
+                val quarantine = File(file.path + ".corrupt-1")
+                reports.clear()
+                val second = ShadowStorageAdapter(owner, shadow, reports::add)
+                if (target == "chat") {
+                    second.loaded(key, snapshot)
+                    second.list("sessions", launch, false)
+                    ShadowStorageDiagnostics.awaitIdle()
+                    assertEquals(listOf(StorageDifference.MissingChat), reports.toList())
+                } else {
+                    second.list("sessions", launch, false)
+                    second.loaded(key, snapshot)
+                    ShadowStorageDiagnostics.awaitIdle()
+                    assertEquals(listOf(StorageDifference.MissingLaunch), reports.toList())
+                }
+                assertFalse(file.exists())
+                assertTrue(quarantine.isFile)
+                assertTrue(damaged.contentEquals(quarantine.readBytes()))
+                assertEquals(snapshot, nativeCache.load(key))
+                assertEquals(launch, nativeLists.read("sessions"))
+                reports.clear()
+                if (target == "chat") second.saved(key, snapshot, chatItems, rows(chatItems))
+                else second.list("sessions", launch, true)
+                second.close().await()
+                assertTrue("$fault/$target recovery reports=$reports", reports.isEmpty())
+                assertFalse(quarantine.exists())
+                val third = ShadowStorageAdapter(owner, shadow, reports::add)
+                third.loaded(key, snapshot)
+                third.list("sessions", launch, false)
+                third.close().await()
+                assertEquals(2, third.comparisons)
+                assertTrue("$fault/$target restart reports=$reports", reports.isEmpty())
+                assertEquals(snapshot, nativeCache.load(key))
+                assertEquals(launch, nativeLists.read("sessions"))
+            }
+        }
+    }
+
+    @Test fun newerManifestVersionsAreRefusedWithoutRewritingFilesAndKeepNativeReadsIntact() = runBlocking {
+        val chatItems = listOf(row("id-1", 1), row("id-2", 2))
+        val snapshot = CachedChat(chatItems, "history", 2, false)
+        val launch = """[{"session_id":"one","title":"private title"}]"""
+        for (field in listOf("envelope_version", "content_version")) {
+            reports.clear()
+            val shadow = temporary.newFolder()
+            val nativeLists = ListSnapshotStore(temporary.newFolder())
+            val nativeCache = MemoryChatCache()
+            nativeCache.save(key, snapshot)
+            nativeLists.write("sessions", launch)
+            val first = ShadowStorageAdapter(owner, shadow, reports::add)
+            first.saved(key, snapshot, chatItems, rows(chatItems))
+            first.list("sessions", launch, true)
+            first.close().await()
+            assertTrue("$field seed reports=$reports", reports.isEmpty())
+            val manifest = File(shadow, "manifest.json")
+            val launchFile = File(shadow, "snapshot.bin")
+            val chatFile = File(shadow, chatPath())
+            val parsed = Json.parseToJsonElement(manifest.readText()).jsonObject
+            assertEquals(owner.path, parsed.getValue("scope").jsonPrimitive.content)
+            assertEquals("1", parsed.getValue("envelope_version").jsonPrimitive.content)
+            assertEquals("1", parsed.getValue("content_version").jsonPrimitive.content)
+            val original = manifest.readText()
+            assertTrue(original.contains("\"$field\":1"))
+            manifest.writeText(original.replace("\"$field\":1", "\"$field\":2"))
+            val manifestBytes = manifest.readBytes()
+            val launchBytes = launchFile.readBytes()
+            val chatBytes = chatFile.readBytes()
+            reports.clear()
+            val second = ShadowStorageAdapter(owner, shadow, reports::add)
+            second.loaded(key, snapshot)
+            second.list("sessions", launch, false)
+            second.saved(key, snapshot, chatItems, rows(chatItems))
+            second.list("sessions", launch, true)
+            second.close().await()
+            assertEquals(
+                listOf(StorageDifference.MissingChat, StorageDifference.MissingLaunch,
+                    StorageDifference.MissingChat, StorageDifference.MissingLaunch),
+                reports.toList(),
+            )
+            assertTrue(manifestBytes.contentEquals(manifest.readBytes()))
+            assertTrue(launchBytes.contentEquals(launchFile.readBytes()))
+            assertTrue(chatBytes.contentEquals(chatFile.readBytes()))
+            assertEquals(setOf("manifest.json", "snapshot.bin", "chats"), shadow.list()!!.toSet())
+            assertEquals(listOf(chatFile.name), File(shadow, "chats").list()!!.toList())
+            assertFalse(File(launchFile.path + ".corrupt-1").exists())
+            assertFalse(File(chatFile.path + ".corrupt-1").exists())
+            assertEquals(snapshot, nativeCache.load(key))
+            assertEquals(launch, nativeLists.read("sessions"))
+        }
+    }
+
+    @Test fun interruptedTemporaryFilesAreRemovedWithoutDisturbingCommittedFilesOrNativeReads() = runBlocking {
+        reports.clear()
+        val chatItems = listOf(row("id-1", 1), row("id-2", 2))
+        val snapshot = CachedChat(chatItems, "history", 2, false)
+        val launch = """[{"session_id":"one","title":"private title"}]"""
+        val shadow = temporary.newFolder()
+        val nativeLists = ListSnapshotStore(temporary.newFolder())
+        val nativeCache = MemoryChatCache()
+        nativeCache.save(key, snapshot)
+        nativeLists.write("sessions", launch)
+        val first = ShadowStorageAdapter(owner, shadow, reports::add)
+        first.saved(key, snapshot, chatItems, rows(chatItems))
+        first.list("sessions", launch, true)
+        first.close().await()
+        assertTrue(reports.isEmpty())
+        val manifest = File(shadow, "manifest.json")
+        val launchFile = File(shadow, "snapshot.bin")
+        val chatFile = File(shadow, chatPath())
+        val manifestBytes = manifest.readBytes()
+        val launchBytes = launchFile.readBytes()
+        val chatBytes = chatFile.readBytes()
+        val temps = listOf(
+            File(shadow, "manifest.json.tmp"),
+            File(shadow, "snapshot.bin.tmp"),
+            File(shadow, "${chatPath()}.tmp"),
+        )
+        for (file in temps) file.writeBytes("partial".toByteArray())
+        val unrelated = listOf(File(shadow, "other.tmp"), File(shadow, "chats/unrelated.tmp"))
+        for (file in unrelated) file.writeBytes("partial".toByteArray())
+        reports.clear()
+        val second = ShadowStorageAdapter(owner, shadow, reports::add)
+        second.loaded(key, snapshot)
+        second.list("sessions", launch, false)
+        second.close().await()
+        assertEquals(2, second.comparisons)
+        assertTrue(reports.toString(), reports.isEmpty())
+        for (file in temps) assertFalse(file.name, file.exists())
+        for (file in unrelated) assertTrue(file.name, file.isFile)
+        assertTrue(manifestBytes.contentEquals(manifest.readBytes()))
+        assertTrue(launchBytes.contentEquals(launchFile.readBytes()))
+        assertTrue(chatBytes.contentEquals(chatFile.readBytes()))
+        assertEquals(snapshot, nativeCache.load(key))
+        assertEquals(launch, nativeLists.read("sessions"))
     }
 }
