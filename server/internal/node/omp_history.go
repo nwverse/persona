@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
@@ -37,10 +38,11 @@ func (n *Node) ompDiskAny(id string) (light.DiskSession, bool) {
 }
 
 // ompHistory lists every stopped omp session updated in the window, whatever its age or count. It is the uncapped
-// counterpart of ompOfflineRows. runtimeIDs names session ids a connected omp-family runtime already serves through
+// counterpart of OmpOfflineRows. runtimeIDs names session ids a connected omp-family runtime already serves through
 // its own listHistory (the omp extension runs as runtime omp-<pid>); those rows are not duplicated here. A session
 // a live omp pane may still be writing is left to the live row, exactly as the live list does.
-func (n *Node) ompHistory(q historywire.Query, ownedOnly bool, runtimeIDs map[string]bool) []sessionhistory.Item[historywire.Row] {
+func (source piCLI) OmpHistory(q historywire.Query, ownedOnly bool, runtimeIDs map[string]bool) []sessionhistory.Item[historywire.Row] {
+	n := source.n
 	dir := filepath.Join(light.AgentDir(n.home), "sessions")
 	keep := n.listPolicy.KeepSnapshot()
 	var out []sessionhistory.Item[historywire.Row]
@@ -65,9 +67,9 @@ func (n *Node) ompHistory(q historywire.Query, ownedOnly bool, runtimeIDs map[st
 		}
 		var r historywire.Row
 		r.Session = s
-		r.Source = historySourceOmp
+		r.Source = sessionexec.HistorySourceOmp
 		r.ActiveAt = updated
-		out = append(out, n.historyItem(r))
+		out = append(out, n.publisher().HistoryItem(r))
 	}
 	return sessionhistory.Sorted(out)
 }

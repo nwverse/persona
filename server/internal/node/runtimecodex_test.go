@@ -168,7 +168,7 @@ func TestCodexThreadNamedTwice(t *testing.T) {
 			}
 		}
 	}
-	if (*runtimeowner.Directory)(nil).CodexThreads() != nil || (*listRound)(nil).runtimeOf(thread) != (runtimewire.CodexThreadClaim{}) {
+	if (*runtimeowner.Directory)(nil).CodexThreads() != nil || (*listRound)(nil).round().RuntimeOf(thread) != (runtimewire.CodexThreadClaim{}) {
 		t.Fatal("no registry, no pass: nothing named")
 	}
 }

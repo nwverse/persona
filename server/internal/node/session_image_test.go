@@ -78,7 +78,7 @@ func TestSessionImagePreview(t *testing.T) {
 		})
 	}
 	n.logical = n.execution().Connect(t.Context())
-	mu := n.pushLock(sid)
+	mu := n.output().Lock(sid)
 	mu.Lock()
 	defer mu.Unlock()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)

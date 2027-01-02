@@ -6,10 +6,11 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func (n *Node) terminalModesRow(s *proto.Session, m quickMeta) {
+func (n *Node) terminalModesRow(s *proto.Session, m metadata.Meta) {
 	confirmed, at := n.books().Picks().ProjectEffort(s)
 	s.PermissionMode, s.Effort = n.currentModesWithEffort(s.SessionID, m, confirmed, at)
 }

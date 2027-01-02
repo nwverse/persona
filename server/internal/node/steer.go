@@ -61,8 +61,8 @@ func (n *Node) steerRuntime(ctx context.Context, h *runtimeowner.Conn, id string
 // Until Claude writes text or uses a tool, leave the current prompt running
 // and let the follow-up take its ordinary queue path. Stop remains explicit.
 func canSteerClaude(n *Node, id string) bool {
-	f, err := n.file(id)
-	return err == nil && n.refresh(id, f) == nil && f.ClaudeTurnHasProgress()
+	f, err := n.files().Open(id)
+	return err == nil && n.output().Refresh(id, f) == nil && f.ClaudeTurnHasProgress()
 }
 
 func (n *Node) steerOutside(ctx context.Context, id string) error {

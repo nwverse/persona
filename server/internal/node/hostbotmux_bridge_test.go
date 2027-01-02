@@ -418,7 +418,7 @@ func TestHostRemovalDuringAListBuild(t *testing.T) {
 				seedLiveAgents(n, map[string]host.Agent{sidA: bmxAgent(sidA, "claude", proto.StatusIdle)})
 				setAgentsListMarker(n, sidA, true)
 				started, done := make(chan struct{}), make(chan struct{})
-				go func() { close(started); n.sessionList(t.Context(), false); close(done) }()
+				go func() { close(started); n.listing().List(t.Context(), false); close(done) }()
 				<-started
 				remove(n)
 				<-done

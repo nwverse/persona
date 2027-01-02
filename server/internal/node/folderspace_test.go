@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -47,8 +48,8 @@ func TestFolderSpaceDesktopSessionsJoinTheHerdrWorkspace(t *testing.T) {
 		desktop  = "abcdabcd-0000-4000-8000-000000000001" // the Claude desktop app's, nothing runs it now
 	)
 	n, herdr, home := herdrNode(t)
-	forgetOfflineScan()
-	t.Cleanup(forgetOfflineScan)
+	sessionlist.ForgetOfflineScan()
+	t.Cleanup(sessionlist.ForgetOfflineScan)
 	app := mkdir(t, filepath.Join(physicalTempDir(t), "code", "app"))
 	dir := mkdir(t, filepath.Join(home, ".claude", "projects", "-code-app"))
 	writeTranscriptIn(t, dir, desktop, app, "claude-desktop")

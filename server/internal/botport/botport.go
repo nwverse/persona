@@ -136,6 +136,54 @@ type SyncService interface {
 	PrimaryTier(ctx context.Context) string
 }
 
+// MentionClient is the client subset the mention service uses. It is an unnamed interface alias
+// so the Lark module can declare the same interface without importing botport.
+type MentionClient = interface {
+	AppID() string
+	Message(ctx context.Context, messageID string) ([]botcard.Item, error)
+}
+
+// MentionTarget is the paired bot client and group policy for one mention-wake attempt. It is an
+// unnamed interface alias so the module's structurally identical declaration matches without
+// importing botport.
+type MentionTarget = interface {
+	Client() MentionClient
+	OwnerID() string
+	OwnerChatID() string
+	PairedAt() time.Time
+	Blocked(chatID string) bool
+	Topic(chatID string) bool
+}
+
+// OwnerTokenGrants is the owner grant holder the history lookup refreshes.
+type OwnerTokenGrants = interface {
+	OwnerToken(ctx context.Context, owner, scope, refused string) (token string, granted bool, err error)
+}
+
+// MentionsHost is what the portable mention-wake service asks of the extension manager. The
+// manager keeps authorization, native-route classification and the assistant handoff.
+type MentionsHost interface {
+	Clock() time.Time
+	Wait(ctx context.Context, delay time.Duration) bool
+	Logf(format string, args ...any)
+	BotInfo(api MentionClient) (openID, name string)
+	OwnerGrants() OwnerTokenGrants
+	// NativeRoute reports whether the event is handled by an opted-in topic, /topics, /ai or /read path.
+	NativeRoute(ev botcard.MessageEvent, botOpenID string, reads bool) bool
+	Notice(ctx context.Context, api MentionClient, ownerID, ownerChatID, chatID, status, uuid string)
+	Accept(api MentionClient, ownerID string, pairedAt time.Time, ev botcard.MessageEvent, message assistantwire.FeishuMessage, now time.Time) error
+	MaxRequestBytes() int
+}
+
+// Mentions is the Feishu group-mention wake recognition shared by the built-in Lark module and the
+// standalone Lark extension. Target serves the feishu_bot_identity call, Claim serves feishu_bot_wake
+// and Observe records official group mentions.
+type Mentions interface {
+	Target(target MentionTarget, raw json.RawMessage) (map[string]string, error)
+	Claim(target MentionTarget, raw json.RawMessage) error
+	Observe(target MentionTarget, ev botcard.MessageEvent, botOpenID string, reads bool, now time.Time) bool
+}
+
 // MeetingClient is the subset of Client the meeting service needs (an unnamed interface alias so
 // internal/modules/lark/meetingbot can declare the same Host without importing botport).
 type MeetingClient = interface {
@@ -244,6 +292,8 @@ type Provider struct {
 	Sync larksyncwire.Provider
 	// NewSyncService constructs the manager's user sync service (routes, connector, scheduler and state).
 	NewSyncService func(host SyncHost) SyncService
+	// NewMentions constructs the group mention-wake recognition service (ledger, matching and history lookup).
+	NewMentions func(host MentionsHost) Mentions
 	// SyncSuccessor names the verified extension that may take the sync capability and its connector.
 	SyncSuccessor capabilitywire.SuccessorDecl
 	// InboxSuccessor names the verified extension that may collect the Inbox, and the hub connector its own one feeds.
@@ -380,6 +430,14 @@ func NewSyncService(host SyncHost) SyncService {
 		return nil
 	}
 	return provided.NewSyncService(host)
+}
+
+// NewMentions constructs the Lark mention-wake service for host (nil when the module is not provided).
+func NewMentions(host MentionsHost) Mentions {
+	if provided == nil || provided.NewMentions == nil {
+		return nil
+	}
+	return provided.NewMentions(host)
 }
 
 type nopMeetingService struct{}

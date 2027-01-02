@@ -156,7 +156,7 @@ func TestCodexSessionStartServiceTier(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			n.codexPaneControls(&row, n.metaNow(path, info))
+			n.codexPaneControls(&row, n.metadata().Fresh(path, info))
 			if row.ServiceTier != tier {
 				t.Fatalf("first turn reported %q, want %q", row.ServiceTier, tier)
 			}

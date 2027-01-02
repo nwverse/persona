@@ -116,7 +116,7 @@ func TestSessionsChangedOnlyWhenTheBytesDiffer(t *testing.T) {
 				case "notify":
 					n.notifyList(s.list, false)
 				case "publish":
-					n.publish(s.list, false)
+					n.publisher().Publish(s.list, false)
 				case "list":
 					list()
 				case "pending": // an answer being built or written
@@ -158,7 +158,7 @@ func TestEngineSwitchPushesItsListOnce(t *testing.T) {
 	n, w, _ := dedupeNode(t)
 	writeTranscript(t, n.home, "/w/app", sidA, time.Now().Add(-time.Minute), `{"type":"custom-title","customTitle":"a"}`)
 	n.setKept([]string{sidA}) // listed however short
-	list := n.sessionList(context.Background(), false)
+	list := n.listing().List(context.Background(), false)
 	if len(list) != 1 {
 		t.Fatalf("listed %d sessions, want the one transcript", len(list))
 	}
@@ -172,7 +172,7 @@ func TestEngineSwitchPushesItsListOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.engLists.Wait()
-	n.publishGen(stale, gen, false)
+	n.publisher().PublishGen(stale, gen, false)
 	got := w.changed()
 	if len(got) != 2 || !bytes.Equal(got[0], got[1]) {
 		t.Fatalf("after the switch: %d lists (want 2, the same bytes)", len(got))

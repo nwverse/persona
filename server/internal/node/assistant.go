@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -44,6 +45,7 @@ import (
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/promptcontent"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -430,7 +432,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		if m.input.Superseded(&n.processes, state.StopCause().UserStopped()) {
 			return "", errAssistantRecoveryCancelled
 		}
-		if err := n.relay().Recheck(ctx, id, n.sessionList); err != nil {
+		if err := n.relay().Recheck(ctx, id, n.listing().List); err != nil {
 			return "", err
 		}
 	}
@@ -2057,7 +2059,7 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 	}
 	if p.StartedWith().Round && ev.SessionID != "" && ev.SessionID != p.ID() && validID(ev.SessionID) {
 		if n.processes.NoteRoundFork(n.state, ev.SessionID, p.ID()) {
-			forgetOfflineScan()
+			sessionlist.ForgetOfflineScan()
 			n.notifySessionsSoon()
 		}
 	}
@@ -2269,8 +2271,8 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 		if done.Compaction && !n.successorCompacts(p) { // /compact ended without a boundary
 			n.compactions().NoBoundary(p.ID(), done, ev.IsError, ev.Result, ev.Errors)
 		}
-		if f, err := n.file(p.ID()); err == nil {
-			n.refresh(p.ID(), f)
+		if f, err := n.files().Open(p.ID()); err == nil {
+			n.output().Refresh(p.ID(), f)
 		}
 		n.emitLive(p, "")
 		if !recovering {
@@ -2467,7 +2469,7 @@ func (n *Node) recoverAssistantTaskBatch(ctx context.Context, send func(id, text
 	}
 }
 
-func (n *Node) assistantSessionsIn(pass *listRound) []proto.Session {
+func (n *Node) AssistantSessionsIn(pass *listRound) []proto.Session {
 	n.mu.Lock()
 	procs := make([]*nodeassistant.Process, 0, n.processes.Count())
 	for _, p := range n.processes.Active() {
@@ -2509,27 +2511,27 @@ func (n *Node) assistantSessionsIn(pass *listRound) []proto.Session {
 		if p.StartedWith().Agent != "" {
 			s.Agent = p.StartedWith().Agent
 		}
-		var record turnFailure // the transcript's word on a failed turn
-		var m quickMeta
+		var record metadata.Failure // the transcript's word on a failed turn
+		var m metadata.Meta
 		if path := n.transcriptPathIn(p.ID(), pass); path != "" {
-			if st, err := pass.files().stat(path); err == nil {
-				m = n.meta(path, st)
-				s.Title, s.Model, s.LastText, s.Rev = m.title, m.model, snippet(nodeassistant.AnswerText(m.answer, m.lastText)), st.Size()
-				s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
+			if st, err := pass.files().Stat(path); err == nil {
+				m = n.metadata().Read(path, st)
+				s.Title, s.Model, s.LastText, s.Rev = m.Tail().Title, m.Tail().Model, metadata.Snippet(nodeassistant.AnswerText(m.Tail().Answer, m.Tail().LastText)), st.Size()
+				s.Loop, s.Goal, s.Plan = m.Loop(), m.Goal(), m.Plan()
 				n.setSessionContext(&s, m)
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
 				// they start, and a list shows them (channel.Background).
 				n.setBackground(&s, m)
 				s.Subagents = n.subagentsInPass(p.ID(), pass.files()) // native Agent children, as in sessions.go (#29846)
-				s.ModelFallback = m.modelFallback
+				s.ModelFallback = m.Tail().ModelFallback
 				n.setModelRestore(&s, path, m)
-				untitled(&s, m)
+				metadata.Untitled(&s, m)
 				if !busy {
-					s.UpdatedAt = lastUsed(m, st)
-					record = m.turnErr
-				} else if !chained && !m.turnClosed && (m.turnOpen || m.claudeTurn) {
-					if nodekit.ApplyManagedProgress(&s, parentTextAt, m.activity, m.doingAt) {
-						m.putActivity(&s)
+					s.UpdatedAt = metadata.LastUsed(m, st)
+					record = m.Failure()
+				} else if !chained && !m.Tail().TurnClosed && (m.Tail().TurnOpen || m.Tail().ClaudeTurn) {
+					if nodekit.ApplyManagedProgress(&s, parentTextAt, m.Tail().Activity, m.Tail().DoingAt) {
+						m.PutActivity(&s)
 					}
 				}
 			}
@@ -2543,15 +2545,15 @@ func (n *Node) assistantSessionsIn(pass *listRound) []proto.Session {
 		s.PermissionMode, s.Effort = n.currentModes(p.ID(), m)
 		if !busy { // a finished turn's failure: what Codex's app-server said, else the transcript's (Claude Code's, a rollout's)
 			if turnError != "" {
-				record = reported(turnError, turnErrorKind, record)
+				record = metadata.Reported(turnError, turnErrorKind, record)
 			}
-			record.set(&s)
+			record.Set(&s)
 		}
 		liveCodex := p.NativeCodex() != nil
 		queueRevision, queueUnverified, queueInternal := "", false, 0
 		if liveCodex {
 			checklist, threadID := p.Codex().Plan()
-			checklist.Apply(&s, m.codexPlanAt)
+			checklist.Apply(&s, m.CodexPlanAt())
 			n.assistantSpeedRow(p.Codex(), &s)
 			// Project the persistent queue even while paused or idle; the cache also carries hidden counts.
 			if threadID != "" {
@@ -2596,7 +2598,7 @@ func (n *Node) notifySessions() {
 	if n.peer == nil {
 		return
 	}
-	list, incomplete := n.sessionListWithCompleteness(context.Background(), false)
+	list, incomplete := n.listing().Snapshot(context.Background(), false)
 	n.notifyList(list, incomplete)
 }
 
@@ -2625,8 +2627,8 @@ func (n *Node) scheduleSessionsSoon(notify bool) <-chan struct{} {
 		if buildNotify {
 			n.notifySessions()
 		} else {
-			list, incomplete := n.sessionListWithCompleteness(context.Background(), false)
-			n.publish(list, incomplete)
+			list, incomplete := n.listing().Snapshot(context.Background(), false)
+			n.publisher().Publish(list, incomplete)
 		}
 	}, notify)
 }
@@ -2638,11 +2640,11 @@ var listPushWait = 3 * time.Second
 
 // notifyList is notifySessions with the list built.
 func (n *Node) notifyList(list []proto.Session, incomplete bool) {
-	if !n.canPublishSessionList() {
-		n.noteSessionGateDrop("notify")
+	if !n.publisher().Ready() {
+		n.publisher().NoteDrop("notify")
 		return
 	}
-	list = n.visibleSessions(list)
+	list = n.publisher().Visible(list)
 	n.inventory.Record(list, incomplete, time.Now(), false, nil, 0)
 	list = n.inventory.ForManager(list)
 	n.sent.Send(n.peer, list, incomplete, n.managerListPatch.Load(), false, &n.outsideListGen, 0)
@@ -2651,8 +2653,8 @@ func (n *Node) notifyList(list []proto.Session, incomplete bool) {
 func (n *Node) StopCause(id string) proto.StopCause            { return n.stopCause(id) }
 func (n *Node) Refusal(code, reason string) error              { return sessionexec.Refusal(code, reason, nil) }
 func (n *Node) PeerCall() turnresume.PeerCall                  { return n.peer }
-func (n *Node) Transcript(id string) (*transcript.File, error) { return n.file(id) }
-func (n *Node) Refresh(id string, f *transcript.File) error    { return n.refresh(id, f) }
+func (n *Node) Transcript(id string) (*transcript.File, error) { return n.files().Open(id) }
+func (n *Node) Refresh(id string, f *transcript.File) error    { return n.output().Refresh(id, f) }
 func (n *Node) EchoTag(id string, items []proto.Item) []proto.Item {
 	return n.echoes.Tag(id, transcriptindex.EchoInTranscript, items)
 }

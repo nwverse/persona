@@ -112,7 +112,7 @@ func (n *Node) InputAccess(ctx context.Context, id string) error {
 		return assistantguest.ErrAgent
 	}
 
-	return n.relay().Recheck(ctx, id, n.sessionList)
+	return n.relay().Recheck(ctx, id, n.listing().List)
 }
 
 func (n *Node) AssistantInput(id string) bool {

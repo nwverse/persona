@@ -320,8 +320,8 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	n.engLists.Add(1)
 	go func() {
 		defer n.engLists.Done()
-		list, incomplete := n.sessionListWithCompleteness(rpc.ConnContext(ctx), true)
-		n.publishGen(list, gen, incomplete)
+		list, incomplete := n.listing().Snapshot(rpc.ConnContext(ctx), true)
+		n.publisher().PublishGen(list, gen, incomplete)
 	}()
 	return nil
 }

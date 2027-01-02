@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -29,10 +30,10 @@ func TestStoppedAgentRowIsReadOnly(t *testing.T) {
 				strings.Repeat("done ", 600)+`"}]},"uuid":"a1","parentUuid":"u1"}`) // over the 2 KB a listed session has
 	}
 	n.sessionLaunch.BranchCreatedLocked(sidB)
-	offlineCache.Lock()
-	offlineCache.at = time.Time{} // scanned now, not from another test's look
-	offlineCache.Unlock()
-	rows := byID(n.sessionList(t.Context(), false))
+	sessionlist.CachedScan().Lock()
+	sessionlist.CachedScan().Restamp(time.Time{}) // scanned now, not from another test's look
+	sessionlist.CachedScan().Unlock()
+	rows := byID(n.listing().List(t.Context(), false))
 	if s := rows[sidA]; s.Status != proto.StatusOffline || s.Capabilities == nil || s.Capabilities.Send || !s.Capabilities.Read ||
 		!s.Capabilities.Terminal || s.ReadOnlyReason != startflow.StoppedReason {
 		t.Errorf("stopped row = %+v (%+v)", s, s.Capabilities)

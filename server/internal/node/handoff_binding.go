@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,12 +30,12 @@ func (p ownershipView) Reserved(id, thread string) bool {
 }
 
 func (p *codexRound) DirectoryEntries(dir string) ([]string, error) {
-	return p.rolloutFacts().files().dirNames(dir)
+	return p.rolloutFacts().files().DirNames(dir)
 }
 
 func (p *codexRound) Origin(path string) codexdesktop.Origin { return readCodexOriginIn(path, p) }
 func (p *codexRound) RealPath(path string) string {
-	return p.rolloutFacts().files().realPath(path)
+	return p.rolloutFacts().files().RealPath(path)
 }
 
 func (p *codexRound) Resolve(path string) (string, error) {
@@ -42,7 +43,7 @@ func (p *codexRound) Resolve(path string) (string, error) {
 }
 
 func (p *codexRound) Stat(path string) (os.FileInfo, error) {
-	return p.rolloutFacts().files().stat(path)
+	return p.rolloutFacts().files().Stat(path)
 }
 
 type sidebarView struct {
@@ -83,12 +84,13 @@ func (n *Node) inspectList(pass *listRound) codexhandoff.Inspection {
 
 type handoffCatalog struct{ n *Node }
 
-func (m quickMeta) turnFacts() codexhandoff.Turn {
-	return codexhandoff.Turn{Cwd: m.cwd, Failure: m.turnErr.code + " " + m.turnErr.text, Open: m.turnOpen && !m.turnClosed}
+func turnFacts(meta metadata.Meta) codexhandoff.Turn {
+	m := meta.Tail()
+	return codexhandoff.Turn{Cwd: m.Cwd, Failure: m.TurnErr.Code + " " + m.TurnErr.Text, Open: m.TurnOpen && !m.TurnClosed}
 }
 
 func (p handoffCatalog) Turn(path string, st os.FileInfo) codexhandoff.Turn {
-	return p.n.meta(path, st).turnFacts()
+	return turnFacts(p.n.metadata().Read(path, st))
 }
 
 func (p handoffCatalog) List() []proto.Session { return p.n.codexSessions(map[string]bool{}) }

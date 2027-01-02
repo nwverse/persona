@@ -22,7 +22,7 @@ func TestCardDecisionScopeAndMetaUnit(t *testing.T) {
 		leaders: map[string]bool{"conv_lead": true},
 		bound:   map[string]string{"conv_lead": "天气-app"},
 	}
-	c := New(host)
+	c := New(host, host.collaborators())
 
 	for _, tc := range []struct {
 		ix             proto.Interaction
