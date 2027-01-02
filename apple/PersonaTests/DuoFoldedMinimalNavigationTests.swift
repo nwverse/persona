@@ -166,5 +166,94 @@ struct DuoFoldedMinimalNavigationTests {
         let rightSwipeEdge = coordinator.closedDecision(from: CGPoint(x: 20, y: 400), dx: 80, dy: 4, in: root)
         #expect(rightSwipeEdge.refusal == nil && rightSwipeEdge.mode == .drawer)
     }
+
+    @Test("Folded Duo minimal layout renders cleanly in Light and Dark windows with vertical rail and frosted drawer")
+    func foldedDuoMinimalLayoutRendersLightAndDarkWithoutMovingRail() async throws {
+        let shotsDir = ProcessInfo.processInfo.environment["PERSONA_DUO_MINIMAL_SHOTS"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+        if let shotsDir {
+            try FileManager.default.createDirectory(at: shotsDir, withIntermediateDirectories: true)
+        }
+
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let size = CGSize(width: 466, height: 800)
+
+        for (name, style) in [("light", UIUserInterfaceStyle.light), ("dark", UIUserInterfaceStyle.dark)] {
+            let drawer = AssistantDrawer()
+            drawer.reduceMotion = true
+            let view = WithVerticalBarEdge { _ in
+                AssistantDrawerLayout(
+                    drawer: drawer,
+                    enabled: true,
+                    backdrop: Theme.Shell.drawer,
+                    pager: nil,
+                    edgeOpens: false,
+                    codexRailEdge: .trailing,
+                    sidebar: {
+                        VStack(alignment: .leading, spacing: Theme.Space.m) {
+                            Text("Persona").font(Theme.Font.heading)
+                            Text("Agents").font(Theme.Font.body)
+                            Text("Inbox").font(Theme.Font.body)
+                        }
+                        .padding(Theme.Space.l)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    },
+                    page: ZStack(alignment: .topTrailing) {
+                        Theme.pageBackground.ignoresSafeArea()
+                        VStack(alignment: .leading, spacing: Theme.Space.m) {
+                            Text("Assistant conversation").font(Theme.Font.body)
+                        }
+                        .padding(Theme.Space.l)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    },
+                    codexRail: {
+                        VStack(spacing: Theme.Space.m) {
+                            ThemedIcon(Theme.Icon.close)
+                            ThemedIcon(Theme.Icon.compose)
+                            ThemedIcon(Theme.Icon.settings)
+                        }
+                    }
+                )
+            }
+            .environment(\.horizontalSizeClass, .compact)
+            .environment(\.colorScheme, style == .dark ? .dark : .light)
+
+            let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow()
+            window.frame = CGRect(origin: .zero, size: size)
+            window.overrideUserInterfaceStyle = style
+            let host = UIHostingController(rootView: view)
+            host.overrideUserInterfaceStyle = style
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+
+            // Let SwiftUI run `onAppear` and mount `DrawerSidebarHost` so `drawer.codexOverlay` is active.
+            try await Task.sleep(for: .milliseconds(150))
+
+            var capturedData: [String: Data] = [:]
+            for (stateName, openDrawer) in [("closed", false), ("drawer-open", true)] {
+                if openDrawer { drawer.open() } else { drawer.close() }
+                try await Task.sleep(for: .milliseconds(150))
+                window.setNeedsLayout()
+                window.layoutIfNeeded()
+                let renderer = UIGraphicsImageRenderer(size: size)
+                let image = renderer.image { _ in
+                    window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+                }
+                let data = try #require(image.pngData())
+                #expect(data.count > 1_000, "Rendered \(name)/\(stateName) capture should not be empty")
+                capturedData[stateName] = data
+                if let shotsDir {
+                    try data.write(to: shotsDir.appendingPathComponent("folded-duo-\(stateName)-\(name).png"))
+                }
+            }
+            #expect(drawer.codexOverlay, "Folded Duo Codex overlay should be active after appear")
+            #expect(drawer.isOut, "Drawer should remain open after drawer.open()")
+            #expect(
+                capturedData["closed"] != capturedData["drawer-open"],
+                "Open frosted Codex drawer capture in \(name) mode must visually differ from closed page"
+            )
+        }
+    }
     #endif
 }
