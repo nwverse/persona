@@ -86,10 +86,9 @@ func TopicBindingForSession(sessions map[string]*ChatThread, machine, session st
 	if len(sessionChats) != 1 {
 		return "", "", false // no binding, or the conversation is bound to more than one group chat
 	}
-	chat := ""
 	var mine []binding
-	for c, keys := range sessionChats {
-		chat, mine = c, keys
+	for _, keys := range sessionChats {
+		mine = keys
 	}
 	var canonical, roots []binding
 	for _, b := range mine {
@@ -107,13 +106,9 @@ func TopicBindingForSession(sessions map[string]*ChatThread, machine, session st
 	case len(roots) != 1:
 		return "", "", false // no canonical topic and not exactly one legacy root alias
 	}
-	// Root-only for this session: fail closed if the chat already has any canonical topic (it may have been
-	// canonicalized and rebound to another session), so a stale root cannot target a replaced route.
-	for _, b := range valid[chat] {
-		if !strings.HasPrefix(b.thread, "om_") {
-			return "", "", false
-		}
-	}
+	// Root-only for this session: a single legacy root is returned. Other sessions may own canonical topics in the
+	// same multi-topic group; their keys must not suppress this conversation's root. Live group/space authorization
+	// is rechecked by MirrorGroupAllowed before the send.
 	return roots[0].chat, roots[0].thread, true
 }
 

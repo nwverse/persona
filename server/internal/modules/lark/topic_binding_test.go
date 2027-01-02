@@ -136,15 +136,16 @@ func TestTopicBindingForSessionCanonicalIsAuthoritativeOverRoots(t *testing.T) {
 	}
 }
 
-func TestTopicBindingForSessionStaleRootFailsAfterRebindToAnotherSession(t *testing.T) {
+func TestTopicBindingForSessionRootNotSuppressedByOtherSessionsCanonical(t *testing.T) {
 	now := time.Unix(1000, 0)
 	sessions := map[string]*assistantwire.ChatThread{
-		// The chat was canonicalized and rebound to space-2; space-1's root alias is stale.
+		// A canonical topic owned by space-2 coexists in the same group; space-1's single legacy root stays valid.
 		"oc_g/omt_a": personaThread("server", "space-2", now),
 		"oc_g/om_b":  personaThread("server", "space-1", now.Add(-time.Hour)),
 	}
-	if _, _, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor); ok {
-		t.Fatal("a stale root in a chat that now has a canonical topic for another session must fail closed")
+	chat, thread, ok := assistantwire.TopicBindingForSession(sessions, "server", "space-1", now, botThreadsKeepFor)
+	if !ok || chat != "oc_g" || thread != "om_b" {
+		t.Fatalf("space-1 root = %q/%q %v; want oc_g/om_b", chat, thread, ok)
 	}
 }
 
@@ -222,7 +223,6 @@ func TestTopicBindingForSessionRapid(t *testing.T) {
 				// Independent view of the non-expired entries matching this session.
 				type key struct{ chat, thread string }
 				var mine []key
-				chatHasCanonical := map[string]bool{}
 				for k, th := range m {
 					if th == nil {
 						continue
@@ -232,9 +232,6 @@ func TestTopicBindingForSessionRapid(t *testing.T) {
 					if !found || expired {
 						continue
 					}
-					if !strings.HasPrefix(tid, "om_") {
-						chatHasCanonical[c] = true
-					}
 					if th.Target.Kind == assistantwire.ChatPersona &&
 						th.Target.MachineID == machine && th.Target.SessionID == session {
 						mine = append(mine, key{c, tid})
@@ -243,10 +240,8 @@ func TestTopicBindingForSessionRapid(t *testing.T) {
 				chats := map[string]bool{}
 				canonical := 0
 				roots := 0
-				onlyChat := ""
 				for _, k := range mine {
 					chats[k.chat] = true
-					onlyChat = k.chat
 					if strings.HasPrefix(k.thread, "om_") {
 						roots++
 					} else {
@@ -270,7 +265,7 @@ func TestTopicBindingForSessionRapid(t *testing.T) {
 					if strings.HasPrefix(thread, "om_") {
 						t.Fatalf("root alias %q returned despite canonical topic", thread)
 					}
-				case roots == 1 && !chatHasCanonical[onlyChat]:
+				case canonical == 0 && roots == 1:
 					var rootThread string
 					for _, k := range mine {
 						if strings.HasPrefix(k.thread, "om_") {
@@ -278,7 +273,7 @@ func TestTopicBindingForSessionRapid(t *testing.T) {
 						}
 					}
 					if !ok || thread != rootThread {
-						t.Fatalf("legacy root-only binding = %q/%q ok=%v, want root %q", chat, thread, ok, rootThread)
+						t.Fatalf("single legacy root = %q/%q ok=%v, want %q", chat, thread, ok, rootThread)
 					}
 				default:
 					if ok {
