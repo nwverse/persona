@@ -284,6 +284,23 @@ struct FrontLaneTests {
         #expect(hub.sent("POST", path).isEmpty)
     }
 
+    /// Deleted while its reply was in doubt, then taken after all: Undo must not put a second copy beside the feed's.
+    @Test func undoBringsNothingBackOnceTheFeedHasTheMessage() throws {
+        let (app, _) = try fixture()
+        let here = SessionKey(machineID: "m", sessionID: "front-lane-undo")
+        var lost = PendingMessage(text: "When is the dentist?", images: [])
+        lost.state = .failed
+        app.undoDiscard(here, lost, at: 0)
+        #expect(app.chat(here).pending.map(\.id) == [lost.id], "nothing has it yet: Undo works")
+
+        app.chat(here).pending = []
+        let json = #"{"id":"undo-\#(lost.id.uuidString)","conversation":"front-lane-undo","at":"2026-12-31T10:00:00Z","kind":"notice","body":{"text":"x","front_lane":{"client_msg_id":"\#(lost.id.uuidString.lowercased())","said":"When is the dentist?","answer":"Friday"}}}"#
+        TasksStore.shared.received(try JSON.decoder.decode(FeedItem.self, from: Data(json.utf8)))
+        defer { TasksStore.shared.forget() }
+        app.undoDiscard(here, lost, at: 0)
+        #expect(app.chat(here).pending.isEmpty)
+    }
+
     @Test func theFeedsReceiptAlsoTakesAMessageWhoseWordsCameIn() throws {
         let (app, _) = try fixture()
         let message = PendingMessage(text: "When is the dentist?", images: [])
