@@ -160,8 +160,8 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `*.log` | [Local services](../../server/internal/node/machineops/probe/storage.go) | No | No | Top-level service logs are operational diagnostics. |
 | `*.log.*` | [Local services](../../server/internal/node/machineops/probe/storage.go) | No | No | Rotated copies of top-level service logs. |
 | `*.sock` | [Node and local runtimes](../../server/internal/nodeclient/nodeclient.go) | No | No | Top-level Unix sockets and their filesystem placeholders. |
-| `runtime.pipe` | [Windows Node](../../server/internal/node/runtimeendpoint_windows.go), read by the Runtime SDK | No | No | User-only discovery record for the running node's random pipe; recreated on startup, not restored during rollback. |
-| `runtime.pipe.tmp-*` | [Windows Node](../../server/internal/node/runtimeendpoint_windows.go) | No | No | Empty or user-only temporary records for atomic endpoint publication. |
+| `runtime.pipe` | [Windows Node](../../server/internal/node/runtimehost/runtimeendpoint_windows.go), read by the Runtime SDK | No | No | User-only discovery record for the running node's random pipe; recreated on startup, not restored during rollback. |
+| `runtime.pipe.tmp-*` | [Windows Node](../../server/internal/node/runtimehost/runtimeendpoint_windows.go) | No | No | Empty or user-only temporary records for atomic endpoint publication. |
 | `*.lock` | [Local services](../../server/cmd/persona-link/nodeswitch.go) | No | No | Top-level process locks belong to the running installation. |
 | `*.run` | [Local services](../../server/internal/link/local.go) | No | No | Top-level running-service markers are local process state. |
 | `node-attach.*` | [Resident Node](../../server/internal/node/attach.go) | No | No | Resident Node's attach socket, locks, and log files. |
@@ -225,7 +225,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `lark-read/` | [Manager Lark integration](../../server/internal/modules/lark/read.go) | No | No | Files exported locally for Lark reads can be fetched again. |
 | `iphone/` | [Node phone bridge](../../server/internal/modules/phone-extra/iphone/manager.go) | No | No | Phone bridge pairings are owned by the computer running the bridge. |
 | `phone-screen.json` | [Node phone tool](../../server/internal/modules/screen-share/nodescreen/phonescreen.go) | No | No | Node-local phone screen settings belong to that computer. |
-| `daemons.json` | [Node runtime host](../../server/internal/node/daemons.go) | No | No | Node-side runtime daemon configuration has its own lifecycle. |
+| `daemons.json` | [Node runtime host](../../server/internal/node/runtimehost/daemons.go) | No | No | Node-side runtime daemon configuration has its own lifecycle. |
 | `t3code-waiting.json` | [Node T3 Code bridge](../../server/internal/node/agentexec/t3code/t3codebridge_waiting.go) | No | No | Which T3 Code thread each started waiting session goes on in belongs to that computer's bridge. |
 | `managed-agents.json` | [Managed Agents runtime](../../integrations/managed-agents/lib/config.js) | No | No | The Managed Agents runtime reads its own configuration on the Node. |
 | `kiro-runtime/` | [Kiro CLI runtime](../../integrations/kiro/lib/identity.js) | No | No | The Kiro companion's Persona-to-Kiro session ID map belongs to that computer, beside Kiro's own session store. |

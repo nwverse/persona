@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/sessionhost"
@@ -44,7 +45,7 @@ func adoptWindowsHandoverStartup(dataDir string, logger *log.Logger) string {
 	return pipe
 }
 
-func configureResidentRuntimeHost(rh *node.RuntimeHost, handoverPipe string) {
+func configureResidentRuntimeHost(rh *runtimehost.Host, handoverPipe string) {
 	if rh != nil && handoverPipe != "" {
 		rh.SetHandoverPipe(handoverPipe)
 	}
@@ -54,7 +55,7 @@ func configureResidentRuntimeHost(rh *node.RuntimeHost, handoverPipe string) {
 // mark, saves the active runtime pipe name for the replacement node, waits for the runtime pipe
 // listener to close, closes the attach listener and sweeps stale AF_UNIX socket files under the run lock, and exits with nodeproto.RestartExitCode (75) so the supervisor
 // restarts the replacement executable immediately.
-func spawnResidentReplacement(exe, dataDir string, transport *node.ResidentTransport, rh *node.RuntimeHost, logger *log.Logger) error {
+func spawnResidentReplacement(exe, dataDir string, transport *node.ResidentTransport, rh *runtimehost.Host, logger *log.Logger) error {
 	handoverDir := node.WindowsHandoverDir(dataDir)
 	return nodeupdate.SpawnRestart(exe, func() error {
 		markRestart(logger)
@@ -78,7 +79,7 @@ func NewWindowsHandoverSpawner(
 	exe, dataDir string,
 	resumeMode bool,
 	transport *node.ResidentTransport,
-	rh *node.RuntimeHost,
+	rh *runtimehost.Host,
 	updater *nodeupdate.Manager,
 	logger *log.Logger,
 ) (*SpawnSpawner, error) {

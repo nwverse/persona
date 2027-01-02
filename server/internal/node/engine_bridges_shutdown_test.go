@@ -3,9 +3,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-
 	"context"
 	"errors"
 	"io"
@@ -17,6 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -36,7 +36,7 @@ func stubEngineBridgesForShutdownTest(t *testing.T, home string) (started <-chan
 	swap(t, &orcaClient, func() *orcart.Client {
 		return &orcart.Client{MetaPath: filepath.Join(home, "missing-orca-meta.json")}
 	})
-	swap(t, &paseoBridgeCommand, func(ctx context.Context, _ *RuntimeHost) (*exec.Cmd, error) {
+	swap(t, &paseoBridgeCommand, func(ctx context.Context, _ runtimehost.PaseoLaunch) (*exec.Cmd, error) {
 		select {
 		case startedCh <- struct{}{}:
 		default:
@@ -50,44 +50,15 @@ func stubEngineBridgesForShutdownTest(t *testing.T, home string) (started <-chan
 	return startedCh, ctxDoneCh, releaseFn
 }
 
-func assertEngineBridgesStopped(t *testing.T, where string, rh *RuntimeHost) {
+func assertEngineBridgesStopped(t *testing.T, where string, rh *runtimehost.Host) {
 	t.Helper()
-	for _, b := range []struct {
-		name   string
-		mu     *sync.Mutex
-		cancel *context.CancelFunc
-		done   *chan struct{}
-	}{
-		{"paseo", &rh.paseo().mu, &rh.paseo().cancel, &rh.paseo().done},
-		{"orca", &rh.orca().mu, &rh.orca().cancel, &rh.orca().done},
-		{"cindy", &rh.cindy().mu, &rh.cindy().cancel, &rh.cindy().done},
-		{"t3code", &rh.t3code().mu, &rh.t3code().cancel, &rh.t3code().done},
-	} {
-		b.mu.Lock()
-		active := *b.cancel != nil
-		ch := *b.done
-		b.mu.Unlock()
-		if active {
-			t.Fatalf("%s: %s bridge still marked active", where, b.name)
-		}
-		if ch != nil {
-			select {
-			case <-ch:
-			default:
-				t.Fatalf("%s: %s bridge done channel still open", where, b.name)
-			}
-		}
+	if !rh.EnginesStopped() {
+		t.Fatalf("%s: engine loop still active or done channel open", where)
 	}
 }
-
-func setEngineBridgesForTest(rh *RuntimeHost, on bool) {
-	for _, d := range bridgeDrivers {
-		if d.engine != "" {
-			d.enable(rh, on)
-		}
-	}
+func setEngineBridgesForTest(rh *runtimehost.Host, on bool) {
+	rh.ConfigureEngines(func(string) bool { return on })
 }
-
 func TestAttachStopsEngineBridgesOnShutdown(t *testing.T) {
 	home := shortHome(t)
 	if err := os.MkdirAll(filepath.Join(home, ".persona"), 0o700); err != nil {
@@ -107,7 +78,7 @@ func TestAttachStopsEngineBridgesOnShutdown(t *testing.T) {
 		cancel()
 		<-attachDone
 		setEngineBridgesForTest(rh, false)
-		rh.waitDone()
+		rh.WaitDone()
 	})
 
 	go func() {
@@ -203,7 +174,7 @@ func TestNodeServeStopsEngineBridgesOnEOF(t *testing.T) {
 		<-serveDone
 		if n.runtimeHost != nil {
 			setEngineBridgesForTest(n.runtimeHost, false)
-			n.runtimeHost.waitDone()
+			n.runtimeHost.WaitDone()
 		}
 	})
 
@@ -223,7 +194,7 @@ func TestNodeServeStopsEngineBridgesOnEOF(t *testing.T) {
 
 	rh := n.runtimeHost
 	if rh == nil {
-		t.Fatal("expected standalone RuntimeHost")
+		t.Fatal("expected standalone runtimehost.Host")
 	}
 	setEngineBridgesForTest(rh, true)
 

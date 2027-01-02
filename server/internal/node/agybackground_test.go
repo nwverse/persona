@@ -150,7 +150,7 @@ func TestAgyBackgroundSessionListMerge(t *testing.T) {
 		t.Helper()
 		raw := fmt.Sprintf(`{"sessions":[{"session_id":%q,"cwd":%q,"model":"gemini-test","status":%q,%q:[{"id":%q,"kind":"monitor","output_file":"/unrelated.log"}],"background_ended":[{"id":%q,"kind":"workflow","status":"completed","ended_at":%q,"output_file":"/unrelated.log"}]}]}`,
 			sid, home, status, backgroundField, agyTestID+"/task-1", agyTestID+"/task-2", stamp)
-		runtimeHost.event(h, "runtime.sessions", json.RawMessage(raw))
+		runtimeHost.Event(h, "runtime.sessions", json.RawMessage(raw))
 	}
 	setRuntimeRow(proto.StatusIdle, "background")
 	rows := listed(t, n)

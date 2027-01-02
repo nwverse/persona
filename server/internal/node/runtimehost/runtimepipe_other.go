@@ -1,8 +1,8 @@
 //go:build !windows
 
-package node
+package runtimehost
 
 import "context"
 
 // listenPipe: runtimes dial the Unix socket here (runtimepipe_windows.go).
-func (rh *RuntimeHost) listenPipe(context.Context) {}
+func (rh *Host) listenPipe(context.Context) {}

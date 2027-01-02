@@ -3,8 +3,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"encoding/json"
 	"errors"
 	"strings"
@@ -13,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -139,7 +138,7 @@ func TestRuntimeAwaySessionIsRefusedNotResumed(t *testing.T) {
 		nowMu.Lock()
 		now = time.Now()
 		nowMu.Unlock()
-		n.runtimeHost.autoCompanions = true // set after Listen: no real companion is started
+		n.runtimeHost.EnableAutoCompanions() // set after Listen: no real companion is started
 		host := dialRuntime(t, n, c.hello)
 		const id = "0a000000-0000-4000-8000-0000000000a1"
 		_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": id, "status": "done"}}})

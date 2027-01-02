@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/netproxy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 )
@@ -98,7 +99,7 @@ func readShellProxy(ctx context.Context) shellProxy {
 	if cmd == nil {
 		return shellProxy{}
 	}
-	if home := userHome(); home != "" {
+	if home := light.Home(); home != "" {
 		if st, err := os.Stat(home); err == nil && st.IsDir() {
 			cmd.Dir = home
 		}

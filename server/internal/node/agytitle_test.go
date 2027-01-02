@@ -242,7 +242,7 @@ func TestAgyPaneRenameViaCompanion(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		cancel()
-		rh.waitDone()
+		rh.WaitDone()
 	})
 
 	var prompted []map[string]any

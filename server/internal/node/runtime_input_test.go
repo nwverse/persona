@@ -363,7 +363,7 @@ func TestRuntimeCommandInputRelayedPeerNeedsStartProof(t *testing.T) {
 	// A byte relay can speak the local runtime protocol and repeat the hello
 	// and row. Neither the transport nor the reported instance is a grant.
 	nodeSide, relaySide := net.Pipe()
-	go n.runtimeHost.serveConn(t.Context(), nodeSide, "")
+	n.runtimeHost.Accept(t.Context(), nodeSide)
 	relay := &inputDriver{fakeRuntime: runtimeOn(t, relaySide, map[string]any{
 		"runtime": "toy", "instance": "toy-instance", "caps": map[string]bool{"input": true},
 	})}

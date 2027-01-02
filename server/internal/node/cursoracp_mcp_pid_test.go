@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -218,7 +219,7 @@ func TestCursorACPRealLiveMCPAndToolAttribution(t *testing.T) {
 		t.Skipf("cursor-agent not installed: %v", err)
 	}
 
-	realHome := userHome()
+	realHome := light.Home()
 	t.Setenv("PERSONA_CURSOR_HOME", filepath.Join(realHome, ".cursor"))
 	storeDir := filepath.Join(realHome, ".cursor", "chats")
 	before := map[string]struct{}{}
@@ -277,7 +278,7 @@ func TestCursorACPRealLiveMCPAndToolAttribution(t *testing.T) {
 	runtimeSock := filepath.Join(n.dir, "runtime.sock")
 	n.logger = log.New(io.Discard, "", 0)
 	n.setCursorHistory(false)
-	n.cursorStarts.SetACP(true, n.runtimePeer())
+	n.cursorStarts.SetACP(true, n.peer)
 
 	type recordedCall struct {
 		Method    string
@@ -367,17 +368,17 @@ func TestCursorACPRealLiveMCPAndToolAttribution(t *testing.T) {
 		_ = ln.Close()
 		t.Fatalf("listenNodeTestRuntime: %v", err)
 	}
-	n.runtimes = rh.reg
+	n.runtimes = rh.Directory()
 	n.runtimeHost = rh
-	rh.setCursorACPBridge(true)
+	rh.EnableBridge(cursor.ECursorACPRuntimeID, true)
 
 	t.Cleanup(func() {
-		rh.stopBridges()
+		rh.Stop()
 		cancel()
 		_ = ln.Close()
 		_ = nodeEnd.Close()
 		_ = hubEnd.Close()
-		rh.waitDone()
+		rh.WaitDone()
 	})
 
 	pollCursorACPCondition(t, 5*time.Second, 15*time.Millisecond, func() bool {

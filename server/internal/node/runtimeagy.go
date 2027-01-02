@@ -192,7 +192,7 @@ func (agyRuntime) localPromptFiles(n *Node, h *runtimeowner.Conn) bool {
 		at := h.Facts()
 		inst := at.Hello().Instance
 		peer := at.PID()
-		status := n.runtimeHost.companions.AgyStatus()
+		status := n.runtimeHost.Companions().AgyStatus()
 		cur := status.Instance()
 		if cur == "" || cur != inst {
 			return false

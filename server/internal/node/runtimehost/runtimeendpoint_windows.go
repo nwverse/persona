@@ -1,6 +1,6 @@
 //go:build windows
 
-package node
+package runtimehost
 
 import (
 	"errors"
@@ -9,12 +9,11 @@ import (
 	"os"
 	"path/filepath"
 
-	"golang.org/x/sys/windows"
-
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"golang.org/x/sys/windows"
 )
 
 func publishRuntimePipe(path, name string) error {

@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
@@ -1038,7 +1039,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeowner.Conn, method s
 			}
 			return n.messages().SendOwned(scopeKey, h.Serial(), expectGen, p.SessionID, string(opts.ClientMsgID), p.Text, len(p.Images), after, p.MessageSource, retry, sendFn)
 		})
-		if runtimeextras.RPCCode(err) == runtimeHandover && ctx.Value(handingOver{}) == nil {
+		if runtimeextras.RPCCode(err) == runtimehost.Handover && ctx.Value(handingOver{}) == nil {
 			if explicit {
 				return nil, agyCompactFailed(ctx, "the local worker no longer owns the session"), true
 			}
@@ -1392,10 +1393,6 @@ func (n *Node) runtimeStatus(h *runtimeowner.Conn, id string) string {
 	return runtimeextras.SessionStatus(h.SessionsCopy(), id)
 }
 
-// runtimeHandover is the code of a send a runtime hands over instead of taking (it lists the session from disk, and
-// has asked the program that runs it to start): handOver delivers it to the runtime that takes the session.
-const runtimeHandover = "handover"
-
 // runtimeHandoverWait bounds the wait for the runtime that takes a handed-over session.
 
 // handingOver marks the context of a send handOver forwards: the runtime it reaches cannot hand it over again.
@@ -1495,16 +1492,20 @@ func (n *Node) invalidateRuntimeReadFlights(sessionID string) {
 	n.runtimeUserInputsFlights.invalidate(sessionID)
 }
 
-func (n *Node) invalidateRuntimeConnFlights(conn *runtimeowner.Conn) {
+func (port runtimeFlights) Invalidate(conn *runtimeowner.Conn) {
+	n := port.n
+
 	if n == nil || conn == nil {
 		return
 	}
 	n.runtimeItemsFlights.invalidateConn(conn)
 	n.runtimeUserInputsFlights.invalidateConn(conn)
-	n.purgeRuntimeTrackers(conn, conn.CurrentProfileGen())
+	port.Purge(conn, conn.CurrentProfileGen())
 }
 
-func (n *Node) purgeRuntimeTrackers(conn *runtimeowner.Conn, minGen uint64) {
+func (port runtimeFlights) Purge(conn *runtimeowner.Conn, minGen uint64) {
+	n := port.n
+
 	if n == nil || conn == nil || conn.Serial() <= 0 {
 		return
 	}

@@ -335,11 +335,11 @@ func TestAgyConversationRespectsAssistantAndDaemonBoundaries(t *testing.T) {
 		t.Fatalf("daemon hello features leaked agy_conversation: %v", f)
 	}
 
-	agyRT := dialRuntimeAt(t, rh.path, map[string]any{
+	agyRT := dialRuntimeAt(t, rh.Path(), map[string]any{
 		"runtime": agyRuntimeID, "agent": agyAgent, "name": "Antigravity",
 		"caps": map[string]any{"send": true, "start": true, "assistant": true},
 	})
-	paseoRT := dialRuntimeAt(t, rh.path, paseoHello())
+	paseoRT := dialRuntimeAt(t, rh.Path(), paseoHello())
 
 	_ = agyRT.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
 		{"session_id": agyID, "title": "Local AGy", "cwd": "/w/app", "status": "idle", "agy_native": true, "agy_acp_active": false},

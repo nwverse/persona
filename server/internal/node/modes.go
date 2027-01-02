@@ -3,6 +3,7 @@ package node
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -715,7 +716,8 @@ func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeowner.Conn, st rec
 
 func (n *Node) callSessionModes(ctx context.Context, h *runtimeowner.Conn, params map[string]any) (reply, enforced string, err error) {
 	id, mode := params["session_id"].(string), params["permission_mode"].(string)
-	wire := rawMap(rawJSON(params))
+	encoded, _ := json.Marshal(params)
+	wire := rawMap(encoded)
 	enforce, _ := wire["enforce_readonly"].(bool)
 	sandbox, _ := wire["readonly_sandbox"].([]any)
 	_, enforce, st, err := n.readonlyCallGate(ctx, h, id, record.View{}, 0, 0, enforce || len(sandbox) > 0, mode, true, true)

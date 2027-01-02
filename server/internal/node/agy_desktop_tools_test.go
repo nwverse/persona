@@ -79,7 +79,7 @@ func TestAgyDesktopCallerAuthorizationMatrix(t *testing.T) {
 			"resolve_call":   true,
 		},
 	}
-	rt, err := helloAt(t, n.runtimeHost.path, withInstance(hello, "desktop-matrix"))
+	rt, err := helloAt(t, n.runtimeHost.Path(), withInstance(hello, "desktop-matrix"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -566,7 +566,7 @@ func TestAgyDesktopWebPublishEndToEnd(t *testing.T) {
 	}
 
 	// Connect fake Antigravity Desktop companion reporting the real desktop-host PID (no manual owner binding).
-	rt, err := helloAt(t, n.runtimeHost.path, withInstance(map[string]any{
+	rt, err := helloAt(t, n.runtimeHost.Path(), withInstance(map[string]any{
 		"runtime":   agyDesktopRuntimeID,
 		"agent":     agyDesktopRuntimeID,
 		"name":      "Antigravity Desktop",

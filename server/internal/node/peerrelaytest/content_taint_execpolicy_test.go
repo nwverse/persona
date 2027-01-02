@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -74,7 +75,7 @@ func startTaintNode(t *testing.T, home string, stored map[string]json.RawMessage
 		cancel()
 		t.Fatal(err)
 	}
-	runtimes := node.NewRuntimeHost("test", cfg.DataDir, cfg.RuntimePath)
+	runtimes := runtimehost.New("test", cfg.RuntimePath, node.RuntimeConfig(cfg.DataDir))
 	extra := make(chan net.Conn, 1)
 	attachDone := make(chan error, 1)
 	go func() {

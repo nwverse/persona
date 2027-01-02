@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
@@ -183,7 +184,7 @@ func (r *listedPane) readTranscript() {
 	if m.Tail().AgentIntroduced {
 		s.SetAgentIntroduced(true)
 	}
-	n.orcaHeads.note(id, m.Tail().First, p) // a worker Orca dispatched (orcaworkers.go)
+	n.orcaHeads.Note(id, m.Tail().First, p, func(path string) (string, bool) { return runtimereg.ForkedFrom(path, validID) }) // a worker Orca dispatched (orcaworkers.go)
 }
 
 func (n *Node) claudeTranscriptOpen(id, path string, pass *listRound) bool {

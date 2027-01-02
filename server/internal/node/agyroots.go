@@ -52,13 +52,15 @@ func (n *Node) agyRootForRuntime(h *runtimeowner.Conn, conversation string) stri
 		return n.agyDataRoot()
 	}
 	if dir := h.AgyDataDir(); dir != "" && agy.HasConversation(dir, conversation) {
-		n.rememberAgyRoot(dir)
+		runtimeLocal{n}.RememberAgyRoot(dir)
 		return dir
 	}
 	return n.agyRootFor(conversation)
 }
 
-func (n *Node) rememberAgyRoot(dir string) {
+func (port runtimeLocal) RememberAgyRoot(dir string) {
+	n := port.n
+
 	agy.RememberRoot(&n.agyRoots.mu, &n.agyRoots.extra, n.agyDataRoot(), dir)
 }
 

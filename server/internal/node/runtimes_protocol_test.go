@@ -37,7 +37,7 @@ func TestRuntimeSessionPublishesCoalesce(t *testing.T) {
 		defer close(done)
 		for i := range 20 {
 			raw := json.RawMessage(fmt.Sprintf(`{"sessions":[{"session_id":"coalesce","title":"title-%d"}]}`, i))
-			n.runtimeHost.event(h, "runtime.sessions", raw)
+			n.runtimeHost.Event(h, "runtime.sessions", raw)
 		}
 	}()
 	returned := false
@@ -86,7 +86,7 @@ func TestRuntimeSessionPublishWaitsForBotmuxConfig(t *testing.T) {
 		t.Fatalf("published %d incomplete lists before botmux configuration", got)
 	}
 	configureNode(t, n, map[string]any{"botmux": false})
-	n.runtimeHost.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"configured","title":"ready"}]}`))
+	n.runtimeHost.Event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"configured","title":"ready"}]}`))
 	waitFor(t, "configured runtime list", func() bool { return len(w.changed()) > 0 })
 	waitFor(t, "configured build finished", func() bool {
 		return !n.listPush.Building()
@@ -101,7 +101,7 @@ func TestRuntimeSessionPublishUsesRevs(t *testing.T) {
 		return n.listPush.Pushed() > 0 && !n.listPush.Building()
 	})
 	before := len(w.changed())
-	n.runtimeHost.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"revision","rev":5}]}`))
+	n.runtimeHost.Event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"revision","rev":5}]}`))
 	waitFor(t, "revision build finished", func() bool {
 		return !n.listPush.Building()
 	})
@@ -137,7 +137,7 @@ func TestRuntimePublishSharesNotifyQueue(t *testing.T) {
 	before := len(w.changed())
 	sessionlist.CachedScan().Lock()
 	n.publishSessionsSoon()
-	n.runtimeHost.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"mixed","rev":5}]}`))
+	n.runtimeHost.Event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"mixed","rev":5}]}`))
 	n.notifySessionsSoon()
 	done := n.publishSessionsSoon()
 	sessionlist.CachedScan().Unlock()
@@ -261,7 +261,7 @@ func TestRuntimeDeltaWaitsForPendingDelta(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		n.runtimeEvent(h, "session.delta", json.RawMessage(`{"session_id":"delta","text":"current"}`))
+		(runtimeLists{runtimeReports{n}, switchConnection{n}, livePort{n}}).Event(h, "session.delta", json.RawMessage(`{"session_id":"delta","text":"current"}`))
 	}()
 	early := false
 	select {

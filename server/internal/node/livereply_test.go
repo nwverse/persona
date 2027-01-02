@@ -764,7 +764,7 @@ func TestAgyACPDeltaHonorsSwitchAndWatch(t *testing.T) {
 	waitFor(t, "listed", func() bool { _, ok := listed(t, n)[acp]; return ok })
 	conn := n.runtimes.OwnerOf(acp)
 	send := func(text string) {
-		n.runtimeEvent(conn, "session.delta", json.RawMessage(`{"session_id":"`+acp+`","text":"`+text+`"}`))
+		(runtimeLists{runtimeReports{n}, switchConnection{n}, livePort{n}}).Event(conn, "session.delta", json.RawMessage(`{"session_id":"`+acp+`","text":"`+text+`"}`))
 	}
 	texts := func() []string {
 		hub.mu.Lock()

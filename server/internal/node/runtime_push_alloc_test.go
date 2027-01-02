@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"reflect"
 	"slices"
 	"strings"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -27,13 +27,13 @@ const runtimePushBudget = 646_000
 // runtimePush is a runtime.sessions push of rows sessions as the runtime SDK sends them (the fleet soak's machines: a
 // title, a directory, a status, the last 200 characters said, a model), and a host with that runtime connected and no
 // hub: what the push costs on its own.
-func runtimePush(tb testing.TB, rows int) (*RuntimeHost, *runtimeowner.Conn, json.RawMessage) {
+func runtimePush(tb testing.TB, rows int) (*runtimehost.Host, *runtimeowner.Conn, json.RawMessage) {
 	tb.Helper()
 	rh := testRuntimeHost(tb, "test", "")
-	rh.logger = log.New(io.Discard, "", 0)
+	rh.Logger().SetOutput(io.Discard)
 	hello := runtimewire.Hello{Runtime: "load", Name: "Load"}
 	hello.Caps.Send = true
-	h := linkRuntime(tb, rh.reg, nil, 0, hello)
+	h := linkRuntime(tb, rh.Directory(), nil, 0, hello)
 	text := strings.Repeat("the quick brown fox jumps over the lazy dog. ", 5)[:200]
 	list := make([]map[string]any, rows)
 	for i := range list {
@@ -53,13 +53,13 @@ func BenchmarkRuntimeSessionsPush(b *testing.B) {
 	for _, rows := range []int{50, 300} {
 		b.Run(fmt.Sprint(rows), func(b *testing.B) {
 			rh, h, params := runtimePush(b, rows)
-			rh.event(h, "runtime.sessions", params)
-			if got := len(rh.reg.AppendSessions(nil)); got != rows {
+			rh.Event(h, "runtime.sessions", params)
+			if got := len(rh.Directory().AppendSessions(nil)); got != rows {
 				b.Fatalf("kept %d sessions, want %d", got, rows)
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				rh.event(h, "runtime.sessions", params)
+				rh.Event(h, "runtime.sessions", params)
 			}
 		})
 	}
@@ -70,11 +70,11 @@ func BenchmarkRuntimeSessionsPush(b *testing.B) {
 // cost measured with the change, plus 3%.
 func TestRuntimeSessionsPushAllocatesOneList(t *testing.T) {
 	rh, h, params := runtimePush(t, 300)
-	rh.event(h, "runtime.sessions", params)
+	rh.Event(h, "runtime.sessions", params)
 	if raceEnabled {
 		t.Skip("race instrumentation allocates")
 	}
-	if per := bytesPerRun(20, func() { rh.event(h, "runtime.sessions", params) }); per > runtimePushBudget {
+	if per := bytesPerRun(20, func() { rh.Event(h, "runtime.sessions", params) }); per > runtimePushBudget {
 		t.Errorf("a push of 300 sessions allocates %.0f bytes, want at most %d", per, runtimePushBudget)
 	}
 }
@@ -83,10 +83,10 @@ func TestRuntimeSessionsPushAllocatesOneList(t *testing.T) {
 // it (appendSessions, row) are never written under their reader.
 func TestRuntimeSessionsPushKeepsTheLastList(t *testing.T) {
 	rh, h, params := runtimePush(t, 3)
-	rh.event(h, "runtime.sessions", params)
+	rh.Event(h, "runtime.sessions", params)
 	last := h.Rows()
 	want := slices.Clone(last)
-	rh.event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"other-1","title":"x"},{"session_id":"bad id"}]}`))
+	rh.Event(h, "runtime.sessions", json.RawMessage(`{"sessions":[{"session_id":"other-1","title":"x"},{"session_id":"bad id"}]}`))
 	if !reflect.DeepEqual(last, want) {
 		t.Errorf("the list replaced was written over: %+v", last[0])
 	}
@@ -95,10 +95,10 @@ func TestRuntimeSessionsPushKeepsTheLastList(t *testing.T) {
 		t.Errorf("kept %d sessions (capacity %d), want other-1 alone", len(cur), cap(cur))
 	}
 	// Concurrent noteRuntimeWorking and markClosed must copy-on-write so callers reading list after takeSessionList never race.
-	n := &Node{runtimes: rh.reg}
-	for _, mutate := range []func(){func() { n.noteRuntimeWorking(h, "s-1", nil) }, func() { rh.reg.MarkClosed(h, "s-1") }} {
+	n := &Node{runtimes: rh.Directory()}
+	for _, mutate := range []func(){func() { n.noteRuntimeWorking(h, "s-1", nil) }, func() { rh.Directory().MarkClosed(h, "s-1") }} {
 		list := []proto.Session{{SessionID: "s-1", Status: proto.StatusDone}, {SessionID: "s-2", Status: proto.StatusIdle}}
-		rh.reg.TakeSessionList(h, runtimeowner.NewListPush(list), nil)
+		rh.Directory().TakeSessionList(h, runtimeowner.NewListPush(list), nil)
 		var wg sync.WaitGroup
 		wg.Go(mutate)
 		wg.Go(func() {

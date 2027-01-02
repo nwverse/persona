@@ -50,10 +50,12 @@ func endUnheldBackground(s *proto.Session, held []string, at time.Time) {
 // earlierOf is the Claude sessions the conversation of session id ran in before its transcript, newest first, as the
 // runtime answering for it lists it, or as a runtime that left listed it last (runtimeaway.go); nil for any other.
 
-// foundTranscripts keeps the transcripts this machine has. One not written yet (a session's first turn just started,
+// FoundTranscripts keeps the transcripts this machine has. One not written yet (a session's first turn just started,
 // or a config directory the node does not know) leaves the session's content with the runtime until it is there; the
 // next list that names it then moves the session to it (transcriptMoved).
-func (n *Node) foundTranscripts(m map[string]string) map[string]string {
+func (port runtimeReports) FoundTranscripts(m map[string]string) map[string]string {
+	n := port.n
+
 	for id, t := range m {
 		if n.TranscriptPath(t) == "" {
 			delete(m, id)

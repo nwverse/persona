@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -309,7 +310,7 @@ func TestBackendWorkspaceLaunchAndRepositoryRouting(t *testing.T) {
 			}
 			hello := paseoEngineHello()
 			hello["caps"].(map[string]any)["backend_workspace_root"] = !tc.local
-			rt := dialRuntimeAt(t, runtimeHost.path, hello)
+			rt := dialRuntimeAt(t, runtimeHost.Path(), hello)
 			rt.mu.Lock()
 			rt.answer = func(method string, raw json.RawMessage) (any, error) {
 				if method == "session.start" {
@@ -513,7 +514,7 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 			"launchers": []map[string]any{{"name": "agy", "agent": "agy"}},
 			"caps":      map[string]any{"start": true, "backend_workspace_root": true},
 		}
-		rt := dialRuntimeAt(t, runtimeHost.path, hello)
+		rt := dialRuntimeAt(t, runtimeHost.Path(), hello)
 		t.Cleanup(func() { _ = rt.conn.Close() })
 		rt.mu.Lock()
 		rt.answer = func(method string, _ json.RawMessage) (any, error) {
@@ -660,7 +661,7 @@ func TestBackendWorkspaceCodexStartupFailureRecoveryAndFailClosed(t *testing.T) 
 }
 
 func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
-	setupWorkspace := func(t *testing.T, wsID, opID, useID string) (*Node, *fakeHerdr, *RuntimeHost, taskworkspace.Request) {
+	setupWorkspace := func(t *testing.T, wsID, opID, useID string) (*Node, *fakeHerdr, *runtimehost.Host, taskworkspace.Request) {
 		t.Helper()
 		n, f, home, rh := piHerdrNode(t)
 		home = moveHome(t, n, home)
@@ -745,7 +746,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			"version": "test",
 			"caps":    map[string]any{"start": true, "send": true, "interrupt": true, "close": true},
 		}
-		rt := dialRuntimeAt(t, rh.path, hello)
+		rt := dialRuntimeAt(t, rh.Path(), hello)
 		probeResult := error(&rpc.Error{Code: codeNotFound, Message: "session not found"})
 		setRuntimeAnswer(rt, func(method string, _ json.RawMessage) (any, error) {
 			if method == "session.items" {
@@ -795,7 +796,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 			const sid = "paseo-session-01"
 			writeLaunch(t, n, req, &taskworkspace.Launch{UseID: req.UseID, SessionID: sid, TaskDispatch: true})
-			rt := dialRuntimeAt(t, rh.path, paseoEngineHello())
+			rt := dialRuntimeAt(t, rh.Path(), paseoEngineHello())
 			setRuntimeAnswer(rt, func(method string, _ json.RawMessage) (any, error) {
 				if method == "session.items" && (reply == "missing" || reply == "evicted") {
 					return nil, &rpc.Error{Code: codeNotFound, Message: "not found"}
@@ -946,7 +947,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		writeLaunch(t, n, req, &taskworkspace.Launch{UseID: req.UseID, SessionID: sid, TaskDispatch: true})
 		recordtest.Put(n.state, sid, recordtest.Row{Launcher: "agy-c", Cwd: req.Plan.RootPath, StartedAt: time.Now().Add(-10 * time.Minute).UTC()})
 
-		rt := dialRuntimeAt(t, rh.path, map[string]any{
+		rt := dialRuntimeAt(t, rh.Path(), map[string]any{
 			"runtime": "agy-c",
 			"name":    "Antigravity C",
 			"agent":   "agy",
@@ -1059,7 +1060,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		writeLaunch(t, n, req, &taskworkspace.Launch{UseID: req.UseID, SessionID: sid, TaskDispatch: true})
 
 		// Both agy (prefix of agy-c-) and agy-c connect after restart with empty listed sessions.
-		rtBase := dialRuntimeAt(t, rh.path, map[string]any{
+		rtBase := dialRuntimeAt(t, rh.Path(), map[string]any{
 			"runtime": "agy",
 			"name":    "Antigravity",
 			"agent":   "agy",
@@ -1078,7 +1079,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		rtC := dialRuntimeAt(t, rh.path, map[string]any{
+		rtC := dialRuntimeAt(t, rh.Path(), map[string]any{
 			"runtime": "agy-c",
 			"name":    "Antigravity C",
 			"agent":   "agy",
@@ -1124,7 +1125,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		prevProbe := agyPresenceLockProbe
 		agyPresenceLockProbe = func(string) agyLockState { return agyLockHeld }
 		t.Cleanup(func() { agyPresenceLockProbe = prevProbe })
-		rtLock := dialRuntimeAt(t, rh2.path, map[string]any{
+		rtLock := dialRuntimeAt(t, rh2.Path(), map[string]any{
 			"runtime": "agy",
 			"name":    "Antigravity",
 			"agent":   "agy",
@@ -1153,7 +1154,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 		writeLaunch(t, n, req, &taskworkspace.Launch{UseID: req.UseID, TaskDispatch: true})
 
-		rt := dialRuntimeAt(t, rh.path, map[string]any{
+		rt := dialRuntimeAt(t, rh.Path(), map[string]any{
 			"runtime": "agy",
 			"name":    "Antigravity",
 			"agent":   "agy",
@@ -1196,7 +1197,7 @@ func TestBackendWorkspaceLaunchStoppedRecoveryAndFailClosed(t *testing.T) {
 		n, f, rh, req := setupWorkspace(t, "ws_occ_reason", "op_occ_reason", "launch_occ_reason")
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 
-		rt := dialRuntimeAt(t, rh.path, map[string]any{
+		rt := dialRuntimeAt(t, rh.Path(), map[string]any{
 			"runtime": "agy",
 			"name":    "Antigravity",
 			"agent":   "agy",

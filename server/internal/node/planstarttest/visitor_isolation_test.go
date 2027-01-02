@@ -23,6 +23,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -260,7 +261,7 @@ func newVisitorNodeHarnessOn(t *testing.T, existingHome string, initialStates ma
 		}
 		h.conns = make(chan net.Conn)
 		go func() {
-			h.serveErr <- node.AttachWithTransport(ctx, newNode, h.conns, node.NewRuntimeHost("0.15.0-test", cfg.DataDir, cfg.RuntimePath), transport)
+			h.serveErr <- node.AttachWithTransport(ctx, newNode, h.conns, runtimehost.New("0.15.0-test", cfg.RuntimePath, node.RuntimeConfig(cfg.DataDir)), transport)
 			transport.Close()
 		}()
 	} else {

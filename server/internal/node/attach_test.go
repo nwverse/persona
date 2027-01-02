@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/link"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/testhome"
 )
 
@@ -235,12 +236,12 @@ func TestAttachSocketPathIsolateFromPersonaHome(t *testing.T) {
 	}
 }
 
-func attachTestResident(ctx context.Context, newNode func() (*Node, error), extra <-chan net.Conn, rh *RuntimeHost) error {
+func attachTestResident(ctx context.Context, newNode func() (*Node, error), extra <-chan net.Conn, rh *runtimehost.Host) error {
 	config := DefaultLocalConfig()
 	if rh == nil {
-		rh = NewRuntimeHost("test", config.DataDir, config.RuntimePath)
+		rh = runtimehost.New("test", config.RuntimePath, RuntimeConfig(config.DataDir))
 	} else {
-		config.RuntimePath = rh.path
+		config.RuntimePath = rh.Path()
 	}
 	t, err := OpenResidentTransport(ctx, config)
 	if err != nil {

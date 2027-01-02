@@ -408,7 +408,7 @@ Limits: the socket path still cannot exceed 108 bytes (a very deep `%USERPROFILE
 reach an AF_UNIX socket (`connect EACCES`), so the built-in Antigravity, opencode and Paseo companions never connected to
 `runtime.sock`: agy stayed the plain CLI launcher, which can start Agents but not the main chat. The node therefore also
 listens on `\\.\pipe\persona-runtime-<random>` and passes that path to the companions it starts (`--socket` and
-`PERSONA_RUNTIME_SOCKET`; `server/internal/node/runtimepipe_windows.go`). The name is random on every fresh start and handed only
+`PERSONA_RUNTIME_SOCKET`; `server/internal/node/runtimehost/runtimepipe_windows.go`). The name is random on every fresh start and handed only
 to processes the node starts, after the node owns the pipe, so nobody can create it first. Across a Windows Spawn handover, the
 outgoing node saves its active pipe name inside the protected `run\handover` directory and waits for its pipe listener to close
 before exiting with code `75`; the replacement node reclaims that exact pipe exclusively (`FILE_FLAG_FIRST_PIPE_INSTANCE`, retrying

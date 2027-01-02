@@ -575,13 +575,12 @@ func TestAgyInboxDualLayerSecretDenyAndCommandGate(t *testing.T) {
 					Cwd:       cwd,
 				},
 			})
-			resAny, err := n.runtimeAsk(context.Background(), conn, params)
+			res, err := (runtimeCalls{n}).Ask(context.Background(), conn, params)
 			if err != nil {
 				t.Fatalf("runtimeAsk %s error: %v", tc.name, err)
 			}
-			res, ok := resAny.(proto.Resolution)
-			if !ok || res.Allow == nil || *res.Allow || res.Reason != "inbox_secret_deny" {
-				t.Fatalf("runtimeAsk %s = %#v, want Allow=false Reason=inbox_secret_deny", tc.name, resAny)
+			if res.Allow == nil || *res.Allow || res.Reason != "inbox_secret_deny" {
+				t.Fatalf("runtimeAsk %s = %#v, want Allow=false Reason=inbox_secret_deny", tc.name, res)
 			}
 		})
 	}
@@ -596,12 +595,12 @@ func TestAgyInboxDualLayerSecretDenyAndCommandGate(t *testing.T) {
 			Cwd:       cwd,
 		},
 	})
-	qResAny, err := n.runtimeAsk(context.Background(), conn, qParams)
+	qRes, err := (runtimeCalls{n}).Ask(context.Background(), conn, qParams)
 	if err != nil {
 		t.Fatalf("runtimeAsk question error: %v", err)
 	}
-	if qRes, ok := qResAny.(proto.Resolution); !ok || !qRes.Dismiss {
-		t.Fatalf("runtimeAsk question = %#v, want Dismiss=true", qResAny)
+	if !qRes.Dismiss {
+		t.Fatalf("runtimeAsk question = %#v, want Dismiss=true", qRes)
 	}
 
 	hub.mu.Lock()
@@ -742,13 +741,9 @@ func TestAgyInboxSecretPathAdversarialBypasses(t *testing.T) {
 				Cwd:       ixCwd,
 			},
 		})
-		resAny, err := n.runtimeAsk(context.Background(), conn, params)
+		res, err := (runtimeCalls{n}).Ask(context.Background(), conn, params)
 		if err != nil {
 			t.Fatalf("runtimeAsk(%s) error: %v", tool, err)
-		}
-		res, ok := resAny.(proto.Resolution)
-		if !ok {
-			t.Fatalf("runtimeAsk(%s) returned %T", tool, resAny)
 		}
 		return res
 	}
@@ -1301,11 +1296,11 @@ func TestAgyInboxAdversarialLifecycleAndMajorInvariants(t *testing.T) {
 		}
 
 		// GO-MINOR-3: runtimeSupportsInbox rejects built-in agy when recorded agy.pid mismatches conn.pid
-		stageAgy(t, n.runtimeHost, n.runtimeHost.companions.AgyStatus().Instance(), os.Getpid()+999999, "")
+		stageAgy(t, n.runtimeHost, n.runtimeHost.Companions().AgyStatus().Instance(), os.Getpid()+999999, "")
 		if n.runtimeSupportsInbox(conn) {
 			t.Fatal("runtimeSupportsInbox accepted conn whose PID mismatched recorded builtin agy PID")
 		}
-		stageAgy(t, n.runtimeHost, n.runtimeHost.companions.AgyStatus().Instance(), os.Getpid(), "")
+		stageAgy(t, n.runtimeHost, n.runtimeHost.Companions().AgyStatus().Instance(), os.Getpid(), "")
 		if !n.runtimeSupportsInbox(conn) {
 			t.Fatal("runtimeSupportsInbox rejected conn with matching recorded builtin agy PID")
 		}

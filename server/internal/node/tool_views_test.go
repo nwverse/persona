@@ -158,7 +158,7 @@ func TestToolViewsStrippedBeforeModelRuntimeAcrossAllCallPaths(t *testing.T) {
 	}
 
 	// 3. scopedA2AMCP: ToolViews zeroed while tracked for session.
-	provider, err := helloAt(t, n.runtimeHost.path, withInstance(dshHello(), "tv-provider"))
+	provider, err := helloAt(t, n.runtimeHost.Path(), withInstance(dshHello(), "tv-provider"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestToolViewsStrippedBeforeModelRuntimeAcrossAllCallPaths(t *testing.T) {
 		t.Fatalf("scopedA2AMCP did not record pending views under %q", rtAgent)
 	}
 
-	// 4. RuntimeHost.request mcp.call: raw JSON sent to runtime has no "tool_views".
+	// 4. runtimehost.Host.request mcp.call: raw JSON sent to runtime has no "tool_views".
 	const rhSess = "rt-mcp-sess"
 	if err := provider.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": rtAgent, "status": "idle"}, {"session_id": rhSess, "status": "idle"}}}); err != nil {
 		t.Fatal(err)
@@ -192,10 +192,10 @@ func TestToolViewsStrippedBeforeModelRuntimeAcrossAllCallPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(rawOut), `"tool_views"`) {
-		t.Fatalf("RuntimeHost mcp.call leaked tool_views: %s", rawOut)
+		t.Fatalf("runtimehost.Host mcp.call leaked tool_views: %s", rawOut)
 	}
 	if !n.toolViews.hasSession(rhSess) {
-		t.Fatalf("RuntimeHost mcp.call did not record pending views under %q", rhSess)
+		t.Fatalf("runtimehost.Host mcp.call did not record pending views under %q", rhSess)
 	}
 
 	// Nil receiver / empty session still strips raw tool_views defensively (Super Rule 2).
@@ -413,7 +413,7 @@ func TestToolViewsWatchPushSplitBatchesAndSizeAccounting(t *testing.T) {
 
 func TestToolViewsRuntimeEventsCallsAndAgyPane(t *testing.T) {
 	n, hub := runtimeNode(t)
-	rt, err := helloAt(t, n.runtimeHost.path, dshHello())
+	rt, err := helloAt(t, n.runtimeHost.Path(), dshHello())
 	if err != nil {
 		t.Fatal(err)
 	}

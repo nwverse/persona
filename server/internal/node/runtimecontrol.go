@@ -15,13 +15,12 @@ import (
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
-	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -84,28 +83,6 @@ type runtimeStartParams struct {
 
 // AssistantFor: on the runtime's assistant launcher, the Agent launcher it runs the assistant for
 // (proto.Launcher.AssistantFor).
-
-// Bounds on a runtime's launchers. A display name is as long as a provider's may be (the manager's maxDisplayName).
-const (
-	maxRuntimeLaunchers    = 64
-	maxLauncherModels      = 200
-	maxLauncherText        = 200
-	maxLauncherDisplayName = 64
-)
-
-// cleanLaunchers keeps unique runtime launchers with shell or runtime-id names, valid agents, clipped text and bounded
-// lists. Permission modes are Persona's once read (proto.PermissionModeSet).
-func cleanLaunchers(list []runtimewire.Launcher) []runtimewire.Launcher {
-	return runtimeextras.FilterLaunchers(list, maxRuntimeLaunchers, shellcmd.NameRe.MatchString, runtimeowner.ValidID, func(l runtimewire.Launcher) (string, string) { return l.Name, l.Agent },
-		func(l *runtimewire.Launcher) {
-			l.Model = runtimeextras.ClipText(l.Model, maxLauncherText)
-			l.DisplayName = runtimeextras.ClipText(l.DisplayName, maxLauncherDisplayName)
-			if !shellcmd.NameRe.MatchString(l.AssistantFor) { // a launcher's name, or none
-				l.AssistantFor = ""
-			}
-			l.Models = runtimeextras.CleanLauncherModels(l.Models, maxLauncherModels, maxLauncherText, runtimeextras.ClipText, validModes)
-		})
-}
 
 // launcherList is every launcher h offers: hello's launcher, then its launchers.
 
@@ -384,7 +361,7 @@ func (n *Node) liveRuntimeModels(ctx context.Context, h *runtimeowner.Conn, name
 		return proto.LauncherModels{}, err
 	}
 	// Apply the same bounds as runtime.launchers before exposing a native response.
-	out.Agent, out.Models = fallback.Agent, runtimeextras.CleanLauncherModels(out.Models, maxLauncherModels, maxLauncherText, runtimeextras.ClipText, validModes)
+	out.Agent, out.Models = fallback.Agent, runtimeextras.CleanLauncherModels(out.Models, runtimehost.MaxLauncherModels, runtimehost.MaxLauncherText, runtimeextras.ClipText, validModes)
 	out.SupportsStartModel = false // only the node's native omp start can advertise this.
 	if out.Models == nil {
 		out.Models = []proto.AgentModel{}

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -28,6 +29,7 @@ const maxRuntimeKeepSessions = 512
 // is one too: its rows are bounded by the same keep (agy_desktop_pids.go, agy_idle_compact.go) and forwarded to
 // connected runtimes so their recent-session caps do not evict active conversations.
 func (n *Node) setKept(ids []string) bool {
+	binding := n.runtimeLink.Load()
 	m := map[string]bool{}
 	for _, id := range ids {
 		if validID(id) || runtimeowner.SessionID(id) {
@@ -35,10 +37,9 @@ func (n *Node) setKept(ids []string) bool {
 		}
 	}
 	changed := n.listPolicy.ReplaceKeep(m)
-	rh := n.runtimeHost
 	sessionlist.ForgetOfflineScan()
-	if changed && rh != nil {
-		rh.setKeepSessions(n.listPolicy.KeepSessionIDs())
+	if changed && binding != nil {
+		binding.SetKeep(n.listPolicy.KeepSessionIDs())
 	}
 	return changed
 }
@@ -232,7 +233,7 @@ func (n *Node) scanOffline() []proto.Session {
 		if m.Tail().AgentIntroduced {
 			s.SetAgentIntroduced(true)
 		}
-		n.orcaHeads.note(id, m.Tail().First, c.path) // a worker Orca dispatched (orcaworkers.go)
+		n.orcaHeads.Note(id, m.Tail().First, c.path, func(path string) (string, bool) { return runtimereg.ForkedFrom(path, validID) }) // a worker Orca dispatched (orcaworkers.go)
 		n.desktopWorkspace().DecorateSession(&s, desktop, desktopProjects)
 		out = append(out, s)
 		shown[id] = true

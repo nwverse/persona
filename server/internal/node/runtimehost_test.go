@@ -6,14 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"reflect"
 	"slices"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/bridgehub"
-	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -22,7 +18,7 @@ import (
 // hear the hub come and go.
 func TestRuntimeStaysAcrossHubConnections(t *testing.T) {
 	rh := sharedHost(t)
-	rt := dialRuntimeAt(t, rh.path, dshHello()) // no hub yet
+	rt := dialRuntimeAt(t, rh.Path(), dshHello()) // no hub yet
 	if hub, _ := rt.helloR["hub"].(bool); hub {
 		t.Fatal("hello said a hub is connected before one was")
 	}
@@ -30,7 +26,7 @@ func TestRuntimeStaysAcrossHubConnections(t *testing.T) {
 		t.Fatalf("features %s", f)
 	}
 	_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "session-1", "status": "done"}}})
-	waitFor(t, "the list kept without a hub", func() bool { return len(rh.reg.AppendSessions(nil)) == 1 })
+	waitFor(t, "the list kept without a hub", func() bool { return len(rh.Directory().AppendSessions(nil)) == 1 })
 
 	a, _ := runtimeNodeOn(t, rh)
 	if _, ok := listed(t, a)["session-1"]; !ok {
@@ -41,7 +37,7 @@ func TestRuntimeStaysAcrossHubConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	detachTestHub(rh, a) // that connection ends
+	a.runtimeLink.Load().Detach() // that connection ends
 	waitFor(t, "told the hub left", func() bool { return slices.Equal(rt.hubStates(), []bool{true, false}) })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -55,7 +51,7 @@ func TestRuntimeStaysAcrossHubConnections(t *testing.T) {
 	if _, ok := listed(t, b)["session-1"]; !ok {
 		t.Fatal("the next connection does not list the runtime's session")
 	}
-	if _, watched := rh.reg.Book().Watched("session-1"); watched {
+	if _, watched := rh.Directory().Book().Watched("session-1"); watched {
 		t.Fatal("the last connection's watches carried over (the hub watches afresh)")
 	}
 	if _, err := nodeCall(t, b, "session.send", map[string]any{"session_id": "session-1", "text": "back", "client_msg_id": "m-1"}); err != nil {
@@ -67,10 +63,10 @@ func TestRuntimeStaysAcrossHubConnections(t *testing.T) {
 	waitFor(t, "told a hub is here again", func() bool { return slices.Equal(rt.hubStates(), []bool{true, false, true}) })
 
 	// A late end of the old connection (after the new one attached) changes nothing.
-	detachTestHub(rh, a)
+	a.runtimeLink.Load().Detach()
 	time.Sleep(50 * time.Millisecond)
-	if rh.current() != b || len(rt.hubStates()) != 3 {
-		t.Fatalf("a stale detach took over: current %p, hub pushes %v", rh.current(), rt.hubStates())
+	if b.runtimeLink.Load().Watches() != rh.Directory().Book() || len(rt.hubStates()) != 3 {
+		t.Fatalf("a stale detach took over: current %p, hub pushes %v", b.runtimeLink.Load().Watches(), rt.hubStates())
 	}
 
 	// Neither does what the old connection still runs: its unwatch and its push leave the new one's watch alone.
@@ -78,9 +74,9 @@ func TestRuntimeStaysAcrossHubConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = nodeCall(t, a, "session.unwatch", map[string]any{"session_id": "session-1"})
-	h := rh.reg.OwnerOf("session-1")
-	a.runtimeEvent(h, "session.items", json.RawMessage(`{"session_id":"session-1","to_seq":99,"items":[]}`))
-	if book := rh.reg.Book(); err == nil || !book.On(h.Serial(), "session-1") || book.Cursor("session-1") != 5 || len(rt.got("session.unwatch")) != 0 {
+	h := rh.Directory().OwnerOf("session-1")
+	(runtimeLists{runtimeReports{a}, switchConnection{a}, livePort{a}}).Event(h, "session.items", json.RawMessage(`{"session_id":"session-1","to_seq":99,"items":[]}`))
+	if book := rh.Directory().Book(); err == nil || !book.On(h.Serial(), "session-1") || book.Cursor("session-1") != 5 || len(rt.got("session.unwatch")) != 0 {
 		t.Fatalf("the replaced hub connection changed its successor's watch: cursor %d, unwatch: %v", book.Cursor("session-1"), err)
 	}
 }
@@ -88,74 +84,11 @@ func TestRuntimeStaysAcrossHubConnections(t *testing.T) {
 // A node serving its one connection itself (no resident node) still opens and closes its own runtime socket with it.
 func TestRuntimeOwnSocketWithoutResidentNode(t *testing.T) {
 	n, _ := runtimeNode(t)
-	if n.runtimeHost == nil || n.runtimeHost.reg != n.runtimes || n.runtimeHost.current() != n {
+	if n.runtimeHost == nil || n.runtimeHost.Directory() != n.runtimes || n.runtimeLink.Load().Watches() != n.runtimes.Book() {
 		t.Fatal("no host of its own")
 	}
 	rt := dialRuntime(t, n, dshHello())
 	if hub, _ := rt.helloR["hub"].(bool); !hub {
 		t.Fatal("hello on a node serving a hub said no hub")
-	}
-}
-
-func TestRuntimeBindingReplacedOnSameEndpoint(t *testing.T) {
-	n, _ := testNode(t)
-	rh := newNodeTestRuntime(n, "")
-	detach := rh.attach(n)
-	first := rh.hub.Snapshot()
-	disconnect := rh.attach(n)
-	detach()
-	if first.Current() || rh.current() != n {
-		t.Fatal("obsolete detach removed the replacement")
-	}
-	disconnect()
-	if rh.current() != nil {
-		t.Fatal("stale connection after detach")
-	}
-}
-
-// The stop traversal covers every driver in registration order.
-func TestRuntimeHostBridgeRegistryWiring(t *testing.T) {
-	rh := testRuntimeHost(t, "test", "runtime.sock")
-	want := []string{cursor.ECursorACPRuntimeID, agyDesktopRuntimeID, kiroRuntimeID, opencodeRuntimeID, agyRuntimeID, proto.EnginePaseo, proto.EngineOrca, proto.EngineCindy, proto.EngineT3Code}
-	var got []string
-	rh.bridges.Range(func(e *bridgehub.Entry) bool {
-		got = append(got, e.Driver())
-		if e.State() == nil || !e.HooksBound() || rh.bridges.MustResolve(bridgehub.LocalKey(e.Driver())) != e {
-			t.Fatalf("incomplete registration for %s", e.Driver())
-		}
-		e.Enable(false)
-		e.Stop("wiring test")
-		return true
-	})
-	if !slices.Equal(got, want) {
-		t.Fatalf("bridge shutdown order = %v, want %v", got, want)
-	}
-	for id, state := range map[string]any{cursor.ECursorACPRuntimeID: rh.cursorACP(), proto.EnginePaseo: rh.paseo(), proto.EngineOrca: rh.orca(), proto.EngineCindy: rh.cindy(), proto.EngineT3Code: rh.t3code()} {
-		if rh.bridges.MustResolve(bridgehub.LocalKey(id)).State() != state {
-			t.Fatalf("two states for %s", id)
-		}
-	}
-	if _, err := rh.bridges.Resolve(bridgehub.LocalKey("missing")); !errors.Is(err, bridgehub.ErrNotFound) {
-		t.Fatalf("missing key error=%v, want bridgehub.ErrNotFound", err)
-	}
-}
-
-// TestRuntimeHostBridgeShapeIsOneRegistry pins W5-7: one bridgehub.Registry and
-// no per-driver bridge fields, so a ninth driver is a table row, not a struct field.
-func TestRuntimeHostBridgeShapeIsOneRegistry(t *testing.T) {
-	rt := reflect.TypeOf(RuntimeHost{})
-	legacy := map[string]bool{"paseo": true, "orca": true, "cindy": true, "t3code": true, "agy": true, "agyDesktop": true, "opencode": true, "kiro": true, "cursorACP": true}
-	registry, old := 0, 0
-	for i := 0; i < rt.NumField(); i++ {
-		f := rt.Field(i)
-		if f.Type == reflect.TypeOf(bridgehub.Registry{}) {
-			registry++
-		}
-		if legacy[f.Name] {
-			old++
-		}
-	}
-	if registry != 1 || old != 0 {
-		t.Fatalf("bridge fields registry=%d legacy=%d, want 1/0", registry, old)
 	}
 }

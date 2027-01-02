@@ -263,10 +263,10 @@ var nodeIDMints = map[string]string{
 	"Node.runtimeStartOn": "a runtime's new session when none is given: session.start on a runtime (agents.start_params; KeepStart; a visitor's start runs on none)",
 	"codexdaemon.Registry.PrepareEffort": "a Codex thread the node starts for a new Codex Agent: session.start (agents.start_params; KeepStart), panes.agent and " +
 		"session.clear (carry), and an engine switch to Codex (codexCLI.startLeg's)",
-	"codexdesktop.seedWithSettings": "a thread Codex's app starts for a new Agent in it: session.start with its launcher (agents.start_params; a visitor's start runs on none)",
-	"Node.newDesktopSession":        "a session Claude's desktop app starts: session.start with its launcher (agents.start_params; a visitor's start runs on none)",
-	"orcaLocal.NewID":               "a session the Orca engine starts: session.start in it (agents.start_params; KeepStart; a visitor's start runs in no runtime engine)",
-	"orcaBridgeLocal.StartID":       "an Orca chat's session for a start that names no usable id: session.start in that engine (agents.start_params; KeepStart)",
+	"codexdesktop.seedWithSettings":       "a thread Codex's app starts for a new Agent in it: session.start with its launcher (agents.start_params; a visitor's start runs on none)",
+	"Node.newDesktopSession":              "a session Claude's desktop app starts: session.start with its launcher (agents.start_params; a visitor's start runs on none)",
+	"orcaLocal.NewID":                     "a session the Orca engine starts: session.start in it (agents.start_params; KeepStart; a visitor's start runs in no runtime engine)",
+	"runtimehost.orcaBridgeLocal.StartID": "an Orca chat's session for a start that names no usable id: session.start in that engine (agents.start_params; KeepStart)",
 	"Node.forkWith": "a branch or side chat of a Claude Code session: session.fork (the hub: carry, which asks agents.forks and reports the " +
 		"start's end), assistant.aside when the manager gave no id (the manager's own: KeepStart)",
 	"Node.forkRuntime": "a branch of a runtime's Claude conversation: session.fork (carry)",
@@ -285,10 +285,10 @@ var nodeIDMints = map[string]string{
 	"ccplugin.Delivery.Settings":                 "a message to Claude Code's channel plugin",
 	"Node.prepareClaudeTakeover":                 "a takeover's token (the takeover resumes the session's own id)",
 	"codexhandoff.Driver.Prepare":                "a takeover's token (the takeover resumes the session's own id)",
-	"Node.runtimeAsk":                            "a runtime's question's key",
+	"runtimeCalls.Ask":                           "a runtime's question's key",
 	"Node.sourceClaudeSettingsFor":               "a settings file's name",
 	"Node.startClaude":                           "an interactive bridge launch that owns stdin inputs, not a session",
-	"RuntimeHost.runOrcaBridge":                  "an Orca bridge connection's instance",
+	"runtimehost.Host.runOrcaBridge":             "an Orca bridge connection's instance",
 	"channelStartBook.call":                      "a channel start's lease",
 	"codexdaemon.Registry.ensureRemote":          "a remote Codex connection's generation",
 	"codexdaemon.Registry.sendInput":             "a queued message's client id",
@@ -309,6 +309,7 @@ var nodeIDMints = map[string]string{
 // subpackage entries in nodeIDMints.
 var nodeIDMintDirs = []struct{ dir, prefix string }{
 	{filepath.Join("..", "node"), ""},
+	{filepath.Join("..", "node", "runtimehost"), "runtimehost."},
 	{filepath.Join("..", "node", "agentexec", "claude", "ccplugin"), "ccplugin."},
 	{filepath.Join("..", "node", "hooks"), "hooks."},
 	{filepath.Join("..", "node", "agentexec", "codex", "codexdaemon"), "codexdaemon."},
@@ -341,7 +342,7 @@ func TestEveryIDTheNodeMakesIsListed(t *testing.T) {
 }
 
 // nodeIDMakers are the functions (a method as Type.name; a package-level variable as var name) of the package in dir that
-// call newUUID or uuid.NewString, or name "thread/start".
+// call newUUID, agentutil.NewUUID or uuid.NewString, or name "thread/start".
 func nodeIDMakers(t *testing.T, dir string) []string {
 	t.Helper()
 	var out []string
@@ -351,9 +352,9 @@ func nodeIDMakers(t *testing.T, dir string) []string {
 			case *ast.CallExpr:
 				id, ok := c.Fun.(*ast.Ident)
 				found = found || ok && id.Name == "newUUID"
-				if fn, ok := c.Fun.(*ast.SelectorExpr); ok && fn.Sel.Name == "NewString" {
+				if fn, ok := c.Fun.(*ast.SelectorExpr); ok && (fn.Sel.Name == "NewString" || fn.Sel.Name == "NewUUID") {
 					pkg, ok := fn.X.(*ast.Ident)
-					found = found || ok && pkg.Name == "uuid"
+					found = found || ok && (pkg.Name == "uuid" && fn.Sel.Name == "NewString" || pkg.Name == "agentutil" && fn.Sel.Name == "NewUUID")
 				}
 			case *ast.BasicLit:
 				s, _ := strconv.Unquote(c.Value)

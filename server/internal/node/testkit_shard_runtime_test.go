@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -126,7 +127,7 @@ func runtimeRepoNode(t *testing.T) *runtimeRepo {
 
 func dialRuntime(t *testing.T, n *Node, hello map[string]any) *fakeRuntime {
 	t.Helper()
-	return dialRuntimeAt(t, n.runtimeHost.path, hello)
+	return dialRuntimeAt(t, n.runtimeHost.Path(), hello)
 }
 
 // dialRuntimeAt connects a fake runtime to the runtime socket at path and says hello.
@@ -267,50 +268,38 @@ func (ls listedLaunchers) names() []string {
 	return out
 }
 
-func detachTestHub(rh *RuntimeHost, n *Node) {
-	if b := rh.hub.Snapshot(); b.Value() == n {
-		rh.detach(b)
-	}
-}
-
-func listenNodeTestRuntime(ctx context.Context, n *Node, path string) (*RuntimeHost, error) {
-	rh := newNodeTestRuntime(n, path)
+func listenNodeTestRuntime(ctx context.Context, n *Node, path string, options ...func(runtimehost.Config) runtimehost.Config) (*runtimehost.Host, error) {
+	rh := newNodeTestRuntime(n, path, options...)
 	if err := listenTestRuntime(ctx, rh); err != nil {
 		return nil, err
 	}
-	rh.attach(n)
+	n.attachRuntime(rh)
 	return rh, nil
 }
 
 // listenTestRuntime isolates the runtime protocol fixtures from the manager
 // and hook endpoints. Production starts runtime acceptance with its owner.
-func listenTestRuntime(ctx context.Context, rh *RuntimeHost) error {
-	owner := newSocketOwner(filepath.Join(filepath.Dir(rh.path), "test-node.run"), nil, rh.path)
-	if err := owner.check(ctx, rh.path, false, socketLockWait); err != nil {
+func listenTestRuntime(ctx context.Context, rh *runtimehost.Host) error {
+	owner := newSocketOwner(filepath.Join(filepath.Dir(rh.Path()), "test-node.run"), nil, rh.Path())
+	if err := owner.check(ctx, rh.Path(), false, socketLockWait); err != nil {
 		return err
 	}
-	rh.start(ctx, nil)
-	rh.startAutoCompanions()
-	rh.bgWG.Go(func() {
+	rh.Start(ctx, nil)
+	rh.StartAutoCompanions()
+	rh.Listen(func(accept func(net.Conn)) {
 		defer owner.close(nil)
-		defer rh.stop()
-		owner.serve(ctx, rh.path, rh.logger.Printf, nil, func(c net.Conn, _ *socketBinding) {
-			rh.bgWG.Go(func() { rh.serve(ctx, c) })
-		})
+		defer rh.Stop()
+		owner.serve(ctx, rh.Path(), rh.Logger().Printf, nil, func(c net.Conn, _ *socketBinding) { accept(c) })
 	})
 	return nil
 }
 
 // sharedHost is a resident node's runtime host on a short temp socket, listening until the test ends.
-func sharedHost(t *testing.T) *RuntimeHost {
+func sharedHost(t *testing.T) *runtimehost.Host {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "jrh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	dir := shortTempDir(t)
 	rh := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
-	rh.logger = log.New(io.Discard, "", 0)
+	rh.Logger().SetOutput(io.Discard)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	if err := listenTestRuntime(ctx, rh); err != nil {
@@ -321,15 +310,15 @@ func sharedHost(t *testing.T) *RuntimeHost {
 
 // testRuntimeHost keeps the fixture's data beside its endpoint, as in the default
 // installation. Hosted runner tests with separate directories pass both explicitly.
-func testRuntimeHost(t testing.TB, version, path string) *RuntimeHost {
+func testRuntimeHost(t testing.TB, version, path string) *runtimehost.Host {
 	t.Helper()
 	switch path {
 	case "":
 		path = RuntimeSocketPath()
 	case "runtime.sock":
-		return NewRuntimeHost(version, shortTempDir(t), path)
+		return runtimehost.New(version, path, RuntimeConfig(shortTempDir(t)))
 	}
-	return NewRuntimeHost(version, filepath.Dir(path), path)
+	return runtimehost.New(version, path, RuntimeConfig(filepath.Dir(path)))
 }
 
 func (f *fakeRuntime) hubStates() []bool {
@@ -436,9 +425,13 @@ func (f *fakeRuntime) drivenSessions() []string {
 	return slices.Clone(f.driven)
 }
 
-func newNodeTestRuntime(n *Node, path string) *RuntimeHost {
-	rh := &RuntimeHost{version: n.Version, dataDir: n.dir, path: path, logger: n.logger, reg: n.runtimes, autoCompanions: n.autoCompanions}
-	rh.initBridges(companionEnv{}, companions.AgySettings{})
+func newNodeTestRuntime(n *Node, path string, options ...func(runtimehost.Config) runtimehost.Config) *runtimehost.Host {
+	cfg := runtimeConfig(n.dir, n.logger, n.runtimes, companionEnv{}, companions.AgySettings{})
+	for _, configure := range options {
+		cfg = configure(cfg)
+	}
+	rh := runtimehost.New(n.Version, path, cfg)
+	rh.ConfigureLocal(n.autoCompanions, nil)
 	return rh
 }
 
@@ -501,7 +494,7 @@ func runtimeOn(t *testing.T, c net.Conn, hello map[string]any) *fakeRuntime {
 	if err := f.peer.Call(cctx, "runtime.hello", hello, &res); err != nil {
 		t.Fatal(err)
 	}
-	if p, _ := res["protocol"].(float64); int(p) != RuntimeProtocol {
+	if p, _ := res["protocol"].(float64); int(p) != runtimehost.Protocol {
 		t.Fatalf("protocol %v", res["protocol"])
 	}
 	f.helloR = res

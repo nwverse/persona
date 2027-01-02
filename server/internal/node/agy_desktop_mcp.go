@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -175,12 +175,14 @@ func (n *Node) ensureAgyDesktopMCP() {
 	if !n.agyDesktopPresent() {
 		return
 	}
-	n.ensureAgyDesktopMCPForRuntime()
+	runtimeLocal{n}.EnsureDesktopMCP()
 }
 
-// ensureAgyDesktopMCPForRuntime reconciles the "persona-desktop" MCP entry once an antigravity-desktop runtime
+// EnsureDesktopMCP reconciles the "persona-desktop" MCP entry once an antigravity-desktop runtime
 // connects or Desktop is present, respecting opt-out and scoped/unconfigured node guards.
-func (n *Node) ensureAgyDesktopMCPForRuntime() {
+func (port runtimeLocal) EnsureDesktopMCP() {
+	n := port.n
+
 	if n == nil || n.sessionScope != nil || n.home == "" || n.dir == "" || n.bin == "" || n.agyDesktopMCPOptedOut() {
 		return
 	}

@@ -9,6 +9,8 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 )
 
 // Desktop seeds run with structured arguments. A Windows npm shim is never passed to cmd.exe.
@@ -20,8 +22,8 @@ var desktopClaudeCLI = func() (string, error) {
 		}
 	}
 	for _, path := range []string{
-		filepath.Join(userHome(), ".local", "bin", "claude.exe"),
-		filepath.Join(userHome(), ".claude", "local", "claude.exe"),
+		filepath.Join(light.Home(), ".local", "bin", "claude.exe"),
+		filepath.Join(light.Home(), ".claude", "local", "claude.exe"),
 	} {
 		if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() {
 			return path, nil

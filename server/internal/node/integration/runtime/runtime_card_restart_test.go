@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -81,7 +82,7 @@ func (c *cardNode) start() {
 		c.t.Fatal(err)
 	}
 	hubs, ended := make(chan net.Conn, 2), make(chan struct{})
-	rh := node.NewRuntimeHost("test", c.cfg.DataDir, c.cfg.RuntimePath)
+	rh := runtimehost.New("test", c.cfg.RuntimePath, node.RuntimeConfig(c.cfg.DataDir))
 	go func() {
 		defer close(ended)
 		_ = node.AttachWithTransport(ctx, func() (*node.Node, error) { return node.New("test") }, hubs, rh, transport)

@@ -164,8 +164,8 @@ func TestOrcaBotsLive(t *testing.T) {
 	hub.mu.Lock()
 	hub.resolve = func(proto.Interaction) proto.Resolution { <-release; return proto.Resolution{Dismiss: true} }
 	hub.mu.Unlock()
-	bn.runtimeHost.setOrcaBridge(true)
-	t.Cleanup(func() { close(release); bn.runtimeHost.setOrcaBridge(false) })
+	bn.runtimeHost.EnableBridge(proto.EngineOrca, true)
+	t.Cleanup(func() { close(release); bn.runtimeHost.EnableBridge(proto.EngineOrca, false) })
 	want := 0
 	for _, b := range roster.Bots {
 		want += b.NeedsYou
@@ -180,12 +180,12 @@ func TestOrcaBotsLive(t *testing.T) {
 			}
 		}
 		hub.mu.Unlock()
-		if got >= want && bn.orcaBotHomes() != nil {
+		if got >= want && bn.runtimeHost.OrcaBotHomes() != nil {
 			break
 		}
 		time.Sleep(200 * time.Millisecond) // sleep-ok: a live wait on the user's Orca, bounded by the deadline above
 	}
-	if h := bn.orcaBotHomes(); h != nil {
+	if h := bn.runtimeHost.OrcaBotHomes(); h != nil {
 		for session, folder := range h.All {
 			t.Logf("folds under Home Chat session %s: sessions in %s", session, filepath.Base(folder))
 		}

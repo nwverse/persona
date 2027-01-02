@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/terminaldetectors"
 	machinelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
@@ -300,7 +301,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	if err := agentexec.RegisterBuiltins(driverRegistry); err != nil {
 		return fmt.Errorf("register builtin driver descriptors: %w", err)
 	}
-	runtimeHost := node.NewRuntimeHost(b.Version, dataDir, local.RuntimePath)
+	runtimeHost := runtimehost.New(b.Version, local.RuntimePath, node.RuntimeConfig(dataDir))
 	// Share the process registry so hello'd extension runtimes bridge into the
 	// same dynamic tables the Node and model.run resolve (W7-2c).
 	runtimeHost.SetDriverRegistry(driverRegistry)

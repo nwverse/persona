@@ -487,7 +487,7 @@ func TestAgyCompanionPlanStartNeedsReadonly(t *testing.T) {
 			// another test can replace that clock.
 			t.Cleanup(func() {
 				cancel()
-				rh.waitDone()
+				rh.WaitDone()
 			})
 			hello := assistantRuntimeHello()
 			hello["runtime"], hello["agent"], hello["launcher"] = agyAgent, agyAgent, agyAgent

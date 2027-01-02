@@ -13,13 +13,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -27,55 +28,18 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// runtimeEndpoint lists the operations that require a live manager connection.
-// Local sockets, registrations and companion processes stay with RuntimeHost.
-type runtimeEndpoint interface {
-	useRuntimeHost(*RuntimeHost)
-	runtimePeer() *rpc.Peer
-	runtimePaths() (home, bin, dir string)
-	gateReleaser() func([]string)
-	engineHostOff(string) bool
-	pushLive(string, *proto.SessionLive)
-	notifySessions()
-	notifySessionsSoon() <-chan struct{}
-	ensureAgyDesktopMCPForRuntime()
-	releaseClaimedCodex()
-	cursorDefaultPermissionMode() string
-	cursorBridgeBindings() *cursor.AssistantBridgeBindings
-	runtimeAsk(context.Context, *runtimeowner.Conn, json.RawMessage) (any, error)
-	runtimeTools(context.Context, *runtimeowner.Directory, *runtimeowner.Conn, json.RawMessage) (any, error)
-	callRuntimeTool(context.Context, *runtimeowner.Directory, *runtimeowner.Conn, runtimeToolCall) (any, error)
-	attestSessionOrigin(*runtimeowner.Directory, *runtimeowner.Conn, json.RawMessage) (any, error)
-	attestSessionGuest(*runtimeowner.Directory, *runtimeowner.Conn, json.RawMessage) (any, error)
-	allowRuntimeToken(*runtimeowner.Conn, string) error
-	visitorCommandSource(context.Context) (string, func(string) bool, error)
-	RecordsLoaded() bool
-	assistantCallers() toolgate.Assistants[runtimeowner.Conn]
-	foundTranscripts(map[string]string) map[string]string
-	normalizeRuntimeSessionsWithForkDenied(*runtimeowner.Conn, []proto.Session, map[string]bool) ([]proto.Session, runtimeowner.RowNotes)
-	publishRuntimeList(*runtimeowner.Conn, json.RawMessage, []proto.Session, []string, map[string]runtimereg.Attempt, []string)
-	runtimeEvent(*runtimeowner.Conn, string, json.RawMessage)
-}
+func (port runtimeProofs) GateReleaser() func([]string) {
+	n := port.n
 
-func (n *Node) useRuntimeHost(rh *RuntimeHost) {
-	if n.runtimes != rh.reg {
-		n.runtimes = rh.reg
-	}
-	if n.runtimeHost != rh {
-		n.runtimeHost = rh
-	}
-	rh.reg.NoteCodexHomes(n.codexPool.KnownExternalHomes()...)
-}
-func (n *Node) runtimePeer() *rpc.Peer                 { return n.peer }
-func (n *Node) runtimePaths() (string, string, string) { return n.home, n.bin, n.dir }
-func (n *Node) gateReleaser() func([]string) {
 	if gp := n.commands.Proxies().Existing(); gp != nil {
 		return gp.ReleaseSessions
 	}
 	return nil
 }
 
-func (n *Node) runtimeTools(ctx context.Context, reg *runtimeowner.Directory, h *runtimeowner.Conn, params json.RawMessage) (any, error) {
+func (port runtimeCalls) Tools(ctx context.Context, reg *runtimeowner.Directory, h *runtimeowner.Conn, params json.RawMessage) ([]proto.Tool, error) {
+	n := port.n
+
 	// The assistant's tools (ask_user, schedule_followup…) only for a runtime that runs the assistant, with the
 	// command gates' tools among them (assistant_runtime.go).
 	var p struct {
@@ -85,11 +49,11 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeowner.Directory, h 
 	}
 	_ = json.Unmarshal(params, &p)
 	if p.SessionID != "" && !reg.Owns(h, p.SessionID) || h.IsDaemon() && p.SessionID == "" || !n.runtimeMayAsk(ctx, h, p.SessionID, true) {
-		return map[string]any{"tools": []proto.Tool{}}, nil
+		return []proto.Tool{}, nil
 	}
 	isDesktop := h.IsAgyDesktopRuntime()
 	if isDesktop && p.SessionID != "" && !reg.LiveOwner(h, p.SessionID) {
-		return map[string]any{"tools": []proto.Tool{}}, nil
+		return []proto.Tool{}, nil
 	}
 	assistant := p.Assistant && h.Assistant() && !isDesktop
 	var isGuest bool
@@ -97,12 +61,12 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeowner.Directory, h 
 	var guestTools []string
 	if p.SessionID != "" {
 		if err := n.awaitStateLoaded(ctx); err != nil {
-			return map[string]any{"tools": []proto.Tool{}}, nil
+			return []proto.Tool{}, nil
 		}
 		isGuest, _, guestKind, guestTools, _ = n.guests(nil).Resolve(p.SessionID, "")
 	}
 	if isGuest && (!runtimeowner.SessionID(p.SessionID) || !n.runtimeSupportsGuest(h) || sessionassistant.CheckGuestToolsForKind(guestKind, guestTools) != nil) {
-		return map[string]any{"tools": []proto.Tool{}}, nil
+		return []proto.Tool{}, nil
 	}
 	mcpSID := p.SessionID
 	if isGuest {
@@ -160,131 +124,127 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeowner.Directory, h 
 	if res.Tools == nil {
 		res.Tools = []proto.Tool{}
 	}
-	return struct {
-		Tools []proto.Tool `json:"tools"`
-	}{res.Tools}, nil
+	return res.Tools, nil
 }
 
-type runtimeToolCall struct {
-	Name      string          `json:"name"`
-	Args      json.RawMessage `json:"args"`
-	SessionID string          `json:"session_id"`
-	Assistant bool            `json:"assistant"`
-	OpID      string          `json:"op_id"` // the caller's; one is made when it sends none
-}
+func (port runtimeCalls) Call(ctx context.Context, reg *runtimeowner.Directory, h *runtimeowner.Conn, p runtimewire.ToolCall) (json.RawMessage, error) {
+	n := port.n
 
-func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeowner.Directory, h *runtimeowner.Conn, p runtimeToolCall) (any, error) {
-	p.OpID = runtimereg.MCPOpID(p.OpID)
+	args := json.RawMessage(p.Args)
+	sessionID := string(p.SessionID)
+	opID := runtimereg.MCPOpID(string(p.OpID))
 	p.Name = compat.MCPToolIdentity(p.Name)
 	if h.IsAgyDesktopRuntime() {
 		if !isDesktopAllowedTool(p.Name) {
-			n.logDesktopToolDecision(p.SessionID, p.Name, "runtime_rpc", "", "tool_not_allowed")
-			return proto.TextResult(desktopDisallowedToolMsg(p.Name), true), nil
+			n.logDesktopToolDecision(sessionID, p.Name, "runtime_rpc", "", "tool_not_allowed")
+			return json.Marshal(proto.TextResult(desktopDisallowedToolMsg(p.Name), true))
 		}
-		if p.SessionID == "" || !reg.LiveOwner(h, p.SessionID) {
-			n.logDesktopToolDecision(p.SessionID, p.Name, "runtime_rpc", "", "session_inactive_or_ambiguous")
-			return proto.TextResult(desktopSessionUnavailableMsg(p.Name), true), nil
+		if sessionID == "" || !reg.LiveOwner(h, sessionID) {
+			n.logDesktopToolDecision(sessionID, p.Name, "runtime_rpc", "", "session_inactive_or_ambiguous")
+			return json.Marshal(proto.TextResult(desktopSessionUnavailableMsg(p.Name), true))
 		}
 		p.Assistant = false
 	}
 	if h.IsDaemon() && !assistantwire.IsA2ATool(p.Name) && p.Name != assistantwire.ExpandEventTool {
-		return nil, errUnsupportedForDaemons("non-A2A tools")
+		return nil, runtimehost.UnsupportedForDaemons("non-A2A tools")
 	}
-	if !n.runtimeMayAsk(ctx, h, p.SessionID, true) {
-		return toolgate.Denied(), nil
+	if !n.runtimeMayAsk(ctx, h, sessionID, true) {
+		return json.Marshal(toolgate.Denied())
 	}
 	// As the assistant only for one of the assistant's conversations that this runtime runs.
-	mcpGen, owned := reg.OwnsGen(h, p.SessionID)
-	if (p.Name == assistantwire.ExpandEventTool || assistantwire.IsResourceLaneTool(p.Name)) && (!owned || p.SessionID == "") {
-		return proto.TextResult(runtimeextras.VerifiedSessionRequiredMsg(p.Name), true), nil
+	mcpGen, owned := reg.OwnsGen(h, sessionID)
+	if (p.Name == assistantwire.ExpandEventTool || assistantwire.IsResourceLaneTool(p.Name)) && (!owned || sessionID == "") {
+		return json.Marshal(proto.TextResult(runtimeextras.VerifiedSessionRequiredMsg(p.Name), true))
 	}
 	var isGuest bool
 	var guestKind string
 	var guestTools []string
-	if p.SessionID != "" {
+	if sessionID != "" {
 		if err := n.awaitStateLoaded(ctx); err != nil {
-			return toolgate.Denied(), nil
+			return json.Marshal(toolgate.Denied())
 		}
-		isGuest, _, guestKind, guestTools, _ = n.guests(nil).Resolve(p.SessionID, "")
+		isGuest, _, guestKind, guestTools, _ = n.guests(nil).Resolve(sessionID, "")
 	}
-	assistant := p.Assistant && h.Assistant() && owned && n.isAssistantSession(p.SessionID)
-	if isGuest && (!runtimeowner.SessionID(p.SessionID) || !owned || !n.runtimeSupportsGuest(h) || !assistantguest.ToolAllowed(guestKind, guestTools, p.Name)) ||
-		!isGuest && !owned && p.SessionID != "" && (n.sessionFlags().Router(p.SessionID) || h.Agent() == piAgent && n.sessionFlags().Visitor(p.SessionID)) {
-		return toolgate.Denied(), nil
+	assistant := p.Assistant && h.Assistant() && owned && n.isAssistantSession(sessionID)
+	if isGuest && (!runtimeowner.SessionID(sessionID) || !owned || !n.runtimeSupportsGuest(h) || !assistantguest.ToolAllowed(guestKind, guestTools, p.Name)) ||
+		!isGuest && !owned && sessionID != "" && (n.sessionFlags().Router(sessionID) || h.Agent() == piAgent && n.sessionFlags().Visitor(sessionID)) {
+		return json.Marshal(toolgate.Denied())
 	}
 	if !assistant && slices.Contains(callerTools, p.Name) && !owned {
-		return proto.TextResult("Persona Agent tool requires a session owned by this runtime", true), nil
+		return json.Marshal(proto.TextResult("Persona Agent tool requires a session owned by this runtime", true))
 	}
 	if p.Name == toolMailSaveAttachment { // writes on this machine (mailattachment.go)
-		if !owned && p.SessionID != "" && !n.catalog().Visible(ctx, "", p.Name) {
-			return toolgate.Denied(), nil
+		if !owned && sessionID != "" && !n.catalog().Visible(ctx, "", p.Name) {
+			return json.Marshal(toolgate.Denied())
 		}
 		saveSID := ""
 		if owned {
-			saveSID = p.SessionID
+			saveSID = sessionID
 		}
-		return n.saveMailAttachment(ctx, p.Args, saveSID, assistant, isGuest), nil
+		return json.Marshal(n.saveMailAttachment(ctx, args, saveSID, assistant, isGuest))
 	}
-	isVisitor := !isGuest && p.SessionID != "" && n.sessionFlags().Visitor(p.SessionID)
+	isVisitor := !isGuest && sessionID != "" && n.sessionFlags().Visitor(sessionID)
 	if g := nodeassistant.GateTool(gateCatalogDeps{n}, p.Name); assistant && g != nil {
 		if isGuest || isVisitor {
-			return toolgate.Denied(), nil
+			return json.Marshal(toolgate.Denied())
 		}
-		if !n.catalog().Visible(ctx, p.SessionID, p.Name) {
-			return toolgate.Denied(), nil
+		if !n.catalog().Visible(ctx, sessionID, p.Name) {
+			return json.Marshal(toolgate.Denied())
 		}
 		if h.RemoteAgent() {
-			reg.MarkRemote(p.SessionID)
-			n.commandLink().Proxy().MarkRemote(p.SessionID)
+			reg.MarkRemote(sessionID)
+			n.commandLink().Proxy().MarkRemote(sessionID)
 		}
-		return nodeassistant.AssistantGateTool(ctx, gateExecDeps{gateCatalogDeps{n}}, g, p.SessionID, p.Args), nil
+		return json.Marshal(nodeassistant.AssistantGateTool(ctx, gateExecDeps{gateCatalogDeps{n}}, g, sessionID, args))
 	}
 	if nodeassistant.IsMemoryTool(p.Name) {
 		if !h.RemoteAgent() || !assistant || isGuest {
-			return proto.TextResult("Memory tools require a remote assistant session", true), nil
+			return json.Marshal(proto.TextResult("Memory tools require a remote assistant session", true))
 		}
-		if !n.catalog().Visible(ctx, p.SessionID, p.Name) {
-			return toolgate.Denied(), nil
+		if !n.catalog().Visible(ctx, sessionID, p.Name) {
+			return json.Marshal(toolgate.Denied())
 		}
-		return nodeassistant.AssistantMemoryTool(memoryToolsDeps{n}, p.Name, p.SessionID, p.Args), nil
+		return json.Marshal(nodeassistant.AssistantMemoryTool(memoryToolsDeps{n}, p.Name, sessionID, args))
 	}
 	var res json.RawMessage
 	mcpSID := ""
 	if owned {
-		mcpSID = p.SessionID
+		mcpSID = sessionID
 		if isGuest {
-			mcpSID = n.guests(nil).MCPSessionID(p.SessionID)
+			mcpSID = n.guests(nil).MCPSessionID(sessionID)
 		}
 	}
-	params := map[string]any{"name": p.Name, "args": p.Args, "session_id": mcpSID, "assistant": assistant, "guest": isGuest,
-		"op_id": p.OpID}
+	params := map[string]any{"name": p.Name, "args": args, "session_id": mcpSID, "assistant": assistant, "guest": isGuest,
+		"op_id": opID}
 	if assistantwire.IsResourceLaneTool(p.Name) {
 		params["verified_lane_caller"] = true
 	}
 	if p.Name == assistantwire.ExpandEventTool {
 		params["verified_event_caller"] = true
 	}
-	if p.SessionID != "" && !owned {
+	if sessionID != "" && !owned {
 		params["visibility_unattributed"] = true
 	}
 	if owned {
-		if origin := n.assistantOrigin(p.SessionID); origin != "" {
+		if origin := n.assistantOrigin(sessionID); origin != "" {
 			params["origin"] = origin
 		}
 	}
-	n.sessionFlags().RouterMCPAttestation(p.SessionID).ApplyCallParams(params, owned && !isGuest)
+	n.sessionFlags().RouterMCPAttestation(sessionID).ApplyCallParams(params, owned && !isGuest)
 	err := n.resident.HandoverHold().CallAfterConnHold(ctx, &n.mgrEpoch, func() error { return n.peer.Call(ctx, "mcp.call", params, &res) })
 	if err == nil {
 		tvKey, serial, gen := "", 0, uint64(0)
-		if owned && reg.OwnsAtGen(h, p.SessionID, mcpGen) {
-			tvKey, serial, gen = n.runtimeTrackKey(h, mcpGen, p.SessionID), h.Serial(), mcpGen
+		if owned && reg.OwnsAtGen(h, sessionID, mcpGen) {
+			tvKey, serial, gen = n.runtimeTrackKey(h, mcpGen, sessionID), h.Serial(), mcpGen
 		}
 		res = n.toolViews.stripRawOwned(tvKey, serial, gen, p.Name, res)
 	}
 	return res, err
 }
 
-func (n *Node) publishRuntimeList(h *runtimeowner.Conn, params json.RawMessage, list []proto.Session, moved []string, rewatch map[string]runtimereg.Attempt, live []string) {
+func (port runtimeLists) Publish(h *runtimeowner.Conn, params json.RawMessage, list []proto.Session, moved []string, rewatch map[string]runtimereg.Attempt, live []string) {
+	n := port.runtimeReports.n
+
 	if n.peer != nil {
 		observedModes := runtimeextras.ObservedModes(params)
 		for _, s := range list {
@@ -329,23 +289,19 @@ func (n *Node) publishRuntimeList(h *runtimeowner.Conn, params json.RawMessage, 
 	}
 	n.publishSessionsSoon()
 }
-func runtimeRows(n runtimeEndpoint, h *runtimeowner.Conn, list []proto.Session, denied map[string]bool) ([]proto.Session, runtimeowner.RowNotes) {
-	if n == nil {
-		return (*Node)(nil).normalizeRuntimeSessionsWithForkDenied(h, list, denied)
-	}
-	return n.normalizeRuntimeSessionsWithForkDenied(h, list, denied)
-}
 
-// attestSessionOrigin handles session.attest_origin from the verified built-in Antigravity companion before it loads
+// AttestOrigin handles session.attest_origin from the verified built-in Antigravity companion before it loads
 // MCP servers into a new or restarted origin:inbox worker. It atomically consumes the single-use origin_token, verifies
 // OS process-tree ancestry when peer PID is available, persists Origin=inbox in node state, and binds the worker PID
 // before replying so the first MCP or permission callback sees the attested Inbox boundary with zero startup window.
-func (n *Node) attestSessionOrigin(reg *runtimeowner.Directory, h *runtimeowner.Conn, params json.RawMessage) (any, error) {
+func (port runtimeProofs) AttestOrigin(reg *runtimeowner.Directory, h *runtimeowner.Conn, params json.RawMessage) error {
+	n := port.n
+
 	if n.state != nil && !n.RecordsLoaded() {
-		return nil, &rpc.Error{Code: "state_loading", Message: "session state is temporarily unavailable"}
+		return &rpc.Error{Code: "state_loading", Message: "session state is temporarily unavailable"}
 	}
 	if !n.runtimeSupportsInbox(h) {
-		return nil, &rpc.Error{
+		return &rpc.Error{
 			Code:    proto.CodeLauncherIncompatible,
 			Message: "runtime does not support inbox origin attestation",
 			Data:    json.RawMessage(`{"retryable":false}`),
@@ -358,59 +314,59 @@ func (n *Node) attestSessionOrigin(reg *runtimeowner.Directory, h *runtimeowner.
 		WorkerPID   int    `json:"worker_pid"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
-		return nil, fmt.Errorf("bad session.attest_origin: %w", err)
+		return fmt.Errorf("bad session.attest_origin: %w", err)
 	}
 	p.SessionID = strings.TrimSpace(p.SessionID)
 	p.Origin = strings.TrimSpace(p.Origin)
 	p.OriginToken = strings.TrimSpace(p.OriginToken)
 	if p.Origin != originInbox {
-		return nil, &rpc.Error{Code: "invalid_origin", Message: "session.attest_origin only supports origin inbox"}
+		return &rpc.Error{Code: "invalid_origin", Message: "session.attest_origin only supports origin inbox"}
 	}
 	if !runtimeowner.SessionID(p.SessionID) {
-		return nil, &rpc.Error{Code: "invalid_session_id", Message: "invalid runtime session_id"}
+		return &rpc.Error{Code: "invalid_session_id", Message: "invalid runtime session_id"}
 	}
 	if p.WorkerPID <= 0 {
-		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: "worker_pid must be a positive integer"}
+		return &rpc.Error{Code: "invalid_worker_pid", Message: "worker_pid must be a positive integer"}
 	}
 	runtimePID := h.Facts().PID()
 	if runtimePID <= 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
-		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: "runtime peer PID is required for inbox origin attestation"}
+		return &rpc.Error{Code: "invalid_worker_pid", Message: "runtime peer PID is required for inbox origin attestation"}
 	}
 	if runtimePID > 0 && !toolgate.StrictDescendant(p.WorkerPID, runtimePID, parentPID) {
-		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: "worker_pid is not a descendant of this runtime"}
+		return &rpc.Error{Code: "invalid_worker_pid", Message: "worker_pid is not a descendant of this runtime"}
 	}
 	rec, err := reg.ConsumeOriginStart(h, p.OriginToken, p.Origin, p.SessionID)
 	if err != nil {
-		return nil, &rpc.Error{Code: "invalid_origin_token", Message: err.Error()}
+		return &rpc.Error{Code: "invalid_origin_token", Message: err.Error()}
 	}
 	requireFresh := rec.ExpectedSession() == ""
 	if n.state != nil {
 		if _, revoked := n.state.RevokedGuestKind(p.SessionID); revoked {
 			if requireFresh {
-				return nil, &rpc.Error{Code: "session_conflict", Message: "session_id was revoked"}
+				return &rpc.Error{Code: "session_conflict", Message: "session_id was revoked"}
 			}
-			return nil, &rpc.Error{Code: "invalid_origin_token", Message: "guest session was revoked"}
+			return &rpc.Error{Code: "invalid_origin_token", Message: "guest session was revoked"}
 		}
 		if requireFresh {
 			if _, exists := n.state.Get(p.SessionID); exists {
-				return nil, &rpc.Error{Code: "session_conflict", Message: "session_id already exists in session state"}
+				return &rpc.Error{Code: "session_conflict", Message: "session_id already exists in session state"}
 			}
 		}
 	}
 	if isGuest, _, _, _, _ := n.guests(nil).Resolve(p.SessionID, rec.Cwd()); isGuest {
-		return nil, &rpc.Error{Code: "invalid_origin_token", Message: "guest session cannot attest inbox origin"}
+		return &rpc.Error{Code: "invalid_origin_token", Message: "guest session cannot attest inbox origin"}
 	}
 	if !requireFresh && !rec.AllowTransition() && n.assistantOrigin(p.SessionID) != originInbox {
-		return nil, &rpc.Error{Code: "invalid_origin_token", Message: "session is no longer origin inbox"}
+		return &rpc.Error{Code: "invalid_origin_token", Message: "session is no longer origin inbox"}
 	}
 	if err := reg.BindAttestedAssistantWorkerChecked(h, p.SessionID, p.WorkerPID, requireFresh, true, rec.Epoch(), rec.AbortFlag()); err != nil {
 		if errors.Is(err, runtimeowner.ErrAttestedSessionConflict) {
-			return nil, &rpc.Error{Code: "session_conflict", Message: err.Error()}
+			return &rpc.Error{Code: "session_conflict", Message: err.Error()}
 		}
 		if errors.Is(err, runtimeowner.ErrOriginTokenRevoked) {
-			return nil, &rpc.Error{Code: "invalid_origin_token", Message: err.Error()}
+			return &rpc.Error{Code: "invalid_origin_token", Message: err.Error()}
 		}
-		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: err.Error()}
+		return &rpc.Error{Code: "invalid_worker_pid", Message: err.Error()}
 	}
 	if n.state != nil {
 		launcher, cwd := rec.Launcher(), rec.Cwd()
@@ -419,13 +375,13 @@ func (n *Node) attestSessionOrigin(reg *runtimeowner.Directory, h *runtimeowner.
 			found, valid := n.state.AttestInbox(p.SessionID, launcher, cwd, false, room, n.guestPaths(nil).Extension)
 			if !found || !valid || !reg.OriginEpochMatches(p.SessionID, rec.Epoch()) {
 				reg.ClearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
-				return nil, &rpc.Error{Code: "invalid_origin_token", Message: "session is no longer origin inbox"}
+				return &rpc.Error{Code: "invalid_origin_token", Message: "session is no longer origin inbox"}
 			}
 		} else if !requireFresh && rec.AllowTransition() {
 			found, valid := n.state.AttestInbox(p.SessionID, launcher, cwd, true, room, n.guestPaths(nil).Extension)
 			if (found && !valid) || !reg.OriginEpochMatches(p.SessionID, rec.Epoch()) {
 				reg.ClearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
-				return nil, &rpc.Error{Code: "invalid_origin_token", Message: "session cannot attest inbox origin"}
+				return &rpc.Error{Code: "invalid_origin_token", Message: "session cannot attest inbox origin"}
 			}
 			if !found {
 				n.state.StartInbox(p.SessionID, launcher, cwd)
@@ -433,7 +389,7 @@ func (n *Node) attestSessionOrigin(reg *runtimeowner.Directory, h *runtimeowner.
 				_, stored := n.state.Get(p.SessionID)
 				if revoked || !stored || !reg.OriginEpochMatches(p.SessionID, rec.Epoch()) {
 					reg.ClearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
-					return nil, &rpc.Error{Code: "invalid_origin_token", Message: "session cannot attest inbox origin"}
+					return &rpc.Error{Code: "invalid_origin_token", Message: "session cannot attest inbox origin"}
 				}
 			}
 		} else {
@@ -442,28 +398,30 @@ func (n *Node) attestSessionOrigin(reg *runtimeowner.Directory, h *runtimeowner.
 			_, stored := n.state.Get(p.SessionID)
 			if revoked || !stored || !reg.OriginEpochMatches(p.SessionID, rec.Epoch()) {
 				reg.ClearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
-				return nil, &rpc.Error{Code: "invalid_origin_token", Message: "origin attestation token was revoked"}
+				return &rpc.Error{Code: "invalid_origin_token", Message: "origin attestation token was revoked"}
 			}
 		}
 	}
 	if !reg.RecordOriginAttested(rec, p.SessionID) {
 		reg.ClearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
-		return nil, &rpc.Error{Code: "invalid_origin_token", Message: "origin attestation token was aborted"}
+		return &rpc.Error{Code: "invalid_origin_token", Message: "origin attestation token was aborted"}
 	}
-	return map[string]any{"ok": true}, nil
+	return nil
 }
 
-// attestSessionGuest handles session.attest_guest from a verified runtime advertising caps.guest_isolation before it
+// AttestGuest handles session.attest_guest from a verified runtime advertising caps.guest_isolation before it
 // loads MCP servers or runs turns for a guest/meeting.room conversation (#20011). It atomically consumes the
 // single-use guest_token, verifies OS process-tree ancestry when peer PID is available, persists Guest/GuestKind/
 // GuestRoomID in node state, and binds the worker PID before replying so the first MCP callback sees the attested
 // guest boundary with zero startup window.
-func (n *Node) attestSessionGuest(reg *runtimeowner.Directory, h *runtimeowner.Conn, params json.RawMessage) (any, error) {
+func (port runtimeProofs) AttestGuest(reg *runtimeowner.Directory, h *runtimeowner.Conn, params json.RawMessage) error {
+	n := port.n
+
 	if n.state != nil && !n.RecordsLoaded() {
-		return nil, &rpc.Error{Code: "state_loading", Message: "session state is temporarily unavailable"}
+		return &rpc.Error{Code: "state_loading", Message: "session state is temporarily unavailable"}
 	}
 	if !n.runtimeSupportsGuest(h) {
-		return nil, &rpc.Error{
+		return &rpc.Error{
 			Code:    proto.CodeLauncherIncompatible,
 			Message: "runtime does not support guest isolation attestation",
 			Data:    json.RawMessage(`{"retryable":false}`),
@@ -474,43 +432,43 @@ func (n *Node) attestSessionGuest(reg *runtimeowner.Directory, h *runtimeowner.C
 		return toolgate.StrictDescendant(child, anc, parentPID)
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	rec, err := reg.ConsumeGuestStart(h, token, kind, tools, sid)
 	if err != nil {
-		return nil, &rpc.Error{Code: "invalid_guest_token", Message: err.Error()}
+		return &rpc.Error{Code: "invalid_guest_token", Message: err.Error()}
 	}
 	requireFresh := rec.ExpectedSession() == ""
 	if n.state != nil {
 		if _, revoked := n.state.RevokedGuestKind(sid); revoked {
 			if requireFresh {
-				return nil, &rpc.Error{Code: "session_conflict", Message: "session_id was revoked"}
+				return &rpc.Error{Code: "session_conflict", Message: "session_id was revoked"}
 			}
-			return nil, &rpc.Error{Code: "invalid_guest_token", Message: "guest session was revoked"}
+			return &rpc.Error{Code: "invalid_guest_token", Message: "guest session was revoked"}
 		}
 		if requireFresh {
 			if _, exists := n.state.Get(sid); exists {
-				return nil, &rpc.Error{Code: "session_conflict", Message: "session_id already exists in session state"}
+				return &rpc.Error{Code: "session_conflict", Message: "session_id already exists in session state"}
 			}
 			if rec.KnownBefore(sid) {
-				return nil, &rpc.Error{Code: "session_conflict", Message: "session_id already existed before start"}
+				return &rpc.Error{Code: "session_conflict", Message: "session_id already existed before start"}
 			}
 		}
 	}
 	if err := reg.BindAttestedAssistantWorkerChecked(h, sid, workerPID, requireFresh, true, rec.Epoch(), rec.AbortFlag()); err != nil {
 		if errors.Is(err, runtimeowner.ErrOriginTokenRevoked) {
-			return nil, &rpc.Error{Code: "invalid_guest_token", Message: "guest attestation token was revoked"}
+			return &rpc.Error{Code: "invalid_guest_token", Message: "guest attestation token was revoked"}
 		}
 		if errors.Is(err, runtimeowner.ErrAttestedSessionConflict) {
-			return nil, &rpc.Error{Code: "session_conflict", Message: err.Error()}
+			return &rpc.Error{Code: "session_conflict", Message: err.Error()}
 		}
-		return nil, &rpc.Error{Code: "invalid_worker_pid", Message: err.Error()}
+		return &rpc.Error{Code: "invalid_worker_pid", Message: err.Error()}
 	}
 	// The companion waits for this answer before loading MCP. No registry
 	// lock is held while the manager checks and records the new session.
 	if err := rec.ConfirmVisitor(sid); err != nil {
 		reg.ClearAttestedWorkerPID(h, sid, workerPID)
-		return nil, err
+		return err
 	}
 	if n.state != nil {
 		launcher, cwd := rec.Launcher(), rec.Cwd()
@@ -525,13 +483,13 @@ func (n *Node) attestSessionGuest(reg *runtimeowner.Directory, h *runtimeowner.C
 			}
 			if !found || !valid || !reg.OriginEpochMatches(sid, rec.Epoch()) {
 				reg.ClearAttestedWorkerPID(h, sid, workerPID)
-				return nil, &rpc.Error{Code: "invalid_guest_token", Message: "guest session was revoked or removed"}
+				return &rpc.Error{Code: "invalid_guest_token", Message: "guest session was revoked or removed"}
 			}
 		} else {
 			if proofKind == sessionassistant.GuestVisitor {
 				if n.state.AttestVisitor(sid, launcher, cwd, proofRoom != assistantguest.VisitorAgentRoom) {
 					reg.ClearAttestedWorkerPID(h, sid, workerPID)
-					return nil, nodekit.ErrVisitorMismatch
+					return nodekit.ErrVisitorMismatch
 				}
 			} else {
 				n.state.StartGuest(sid, launcher, cwd, proofKind, proofTools)
@@ -552,7 +510,7 @@ func (n *Node) attestSessionGuest(reg *runtimeowner.Directory, h *runtimeowner.C
 					n.state.DiscardGuestRoom(sid)
 				}
 				reg.ClearAttestedWorkerPID(h, sid, workerPID)
-				return nil, &rpc.Error{Code: "invalid_guest_token", Message: "guest session was revoked"}
+				return &rpc.Error{Code: "invalid_guest_token", Message: "guest session was revoked"}
 			}
 		}
 	}
@@ -561,7 +519,7 @@ func (n *Node) attestSessionGuest(reg *runtimeowner.Directory, h *runtimeowner.C
 			n.state.RevokeGuest(sid, rec.Kind(), "")
 		}
 		reg.ClearAttestedWorkerPID(h, sid, workerPID)
-		return nil, &rpc.Error{Code: "invalid_guest_token", Message: "guest attestation token was aborted"}
+		return &rpc.Error{Code: "invalid_guest_token", Message: "guest attestation token was aborted"}
 	}
-	return map[string]any{"ok": true}, nil
+	return nil
 }

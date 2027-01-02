@@ -1,6 +1,6 @@
-//go:build windows && (!node_shard || node_runtime)
+//go:build windows
 
-package node
+package runtimehost
 
 import (
 	"context"
@@ -13,11 +13,10 @@ import (
 	"sync"
 	"testing"
 
-	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
-	"golang.org/x/sys/windows"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
+	"golang.org/x/sys/windows"
 )
 
 func TestRuntimeEndpointNameValidation(t *testing.T) {
@@ -202,7 +201,7 @@ func TestRuntimeEndpointListenerLifecycle(t *testing.T) {
 }
 
 func testRuntimeEndpointListenerLifecycle(t *testing.T, dir string) {
-	rh := NewRuntimeHost("test", dir, filepath.Join(dir, "runtime.sock"))
+	rh := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
 	rh.logger = log.New(io.Discard, "", 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -217,7 +216,7 @@ func testRuntimeEndpointListenerLifecycle(t *testing.T, dir string) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("shutdown left endpoint: %v", err)
 	}
-	next := NewRuntimeHost("test", dir, filepath.Join(dir, "runtime.sock"))
+	next := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
 	next.logger = rh.logger
 	next.SetHandoverPipe(rh.PipeName())
 	nextCtx, nextCancel := context.WithCancel(context.Background())

@@ -106,7 +106,7 @@ func TestT3CodeEndsTheBackgroundWorkItNoLongerHolds(t *testing.T) {
 	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EngineT3Code}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { n.runtimeHost.setT3CodeBridge(false) })
+	t.Cleanup(func() { n.runtimeHost.EnableBridge(proto.EngineT3Code, false) })
 
 	waitFor(t, "the threads listed with their transcripts' background commands", func() bool {
 		got := listed(t, n)

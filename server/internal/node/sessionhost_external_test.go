@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 
@@ -65,10 +66,10 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 		}
 	}()
 	waitFor(t, "the companion started", func() bool { return slices.Equal(starts(marks), []string{"start"}) })
-	instance := host.companions.AgyStatus().Instance()
+	instance := host.Companions().AgyStatus().Instance()
 	var conv string
 	waitFor(t, "the companion supervised", func() bool {
-		pid := host.companions.AgyStatus().PID()
+		pid := host.Companions().AgyStatus().PID()
 		hosted.Range(func(k string, c *hosted.Companion) bool {
 			if c.Runner().Runtime() == agy.CompanionRuntime && c.Runner().Meta().ChildPID == pid && pid > 0 {
 				conv = k
@@ -100,7 +101,7 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.Instance != instance || state.Socket != host.dialPath() || state.AgyBin != "/opt/agent/bin/agy" {
+	if state.Instance != instance || state.Socket != host.DialPath() || state.AgyBin != "/opt/agent/bin/agy" {
 		t.Fatalf("companion state %+v", state)
 	}
 	enableAgy(host, false)
@@ -113,24 +114,15 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	}
 
 	// The next node process takes over the generation that lists it.
-	runnerHandover.Lock()
-	savedPending, savedAdopting := runnerHandover.pending, runnerHandover.adopting
-	runnerHandover.pending = &runnerPending{snap: sessionhost.Snapshot{Companions: entries}}
-	runnerHandover.adopting = true
-	runnerHandover.Unlock()
-	t.Cleanup(func() {
-		runnerHandover.Lock()
-		runnerHandover.pending, runnerHandover.adopting = savedPending, savedAdopting
-		runnerHandover.Unlock()
-	})
+	stagePendingCompanions(t, entries)
 	next := prog.host("test", data, filepath.Join(dir, "runtime.sock"))
-	next.autoCompanions = true
+	next.EnableAutoCompanions()
 	wake := make(chan struct{}, 1)
-	next.ctx, next.socketCheck = t.Context(), wake
+	next.Start(t.Context(), wake)
 	enableAgy(next, true)
 	defer enableAgy(next, false)
-	expected, expectedInstance, expectedPID := next.companions.AgyStatus().Expected(), next.companions.AgyStatus().Instance(), next.companions.AgyStatus().PID()
-	if expected != conv || expectedInstance != instance || expectedPID != e.ChildPID || !next.companions.ReconnectingAgy([]int{e.ChildPID}) {
+	expected, expectedInstance, expectedPID := next.Companions().AgyStatus().Expected(), next.Companions().AgyStatus().Instance(), next.Companions().AgyStatus().PID()
+	if expected != conv || expectedInstance != instance || expectedPID != e.ChildPID || !next.Companions().ReconnectingAgy([]int{e.ChildPID}) {
 		t.Fatalf("expected companion %q %q %d", expected, expectedInstance, expectedPID)
 	}
 	time.Sleep(10 * testProbe) // sleep-ok: proves no launch happens while the generation is being taken over
@@ -142,8 +134,7 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{runtimeHost: next}
-	if err := n.runtimeHost.RestoreAgyCompanion(t.Context(), e, hosted.NewStream(client, meta)); err != nil {
+	if err := next.RestoreAgyCompanion(t.Context(), e, hosted.NewStream(client, meta)); err != nil {
 		t.Fatal(err)
 	}
 	runnerHandover.Lock()
@@ -153,7 +144,7 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 		_, ok := hosted.Live(conv)
 		return ok
 	})
-	gotInstance, gotPID, gotExpected := next.companions.AgyStatus().Instance(), next.companions.AgyStatus().PID(), next.companions.AgyStatus().Expected()
+	gotInstance, gotPID, gotExpected := next.Companions().AgyStatus().Instance(), next.Companions().AgyStatus().PID(), next.Companions().AgyStatus().Expected()
 	if gotInstance != instance || gotPID != e.ChildPID || gotExpected != "" {
 		t.Fatalf("supervising %q pid %d expected %q", gotInstance, gotPID, gotExpected)
 	}
@@ -181,11 +172,11 @@ func TestRestoreAgyCompanionWithoutABridgeFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := sessionhost.Hosted{Conv: "agyc-00000000", Runtime: agy.CompanionRuntime, Companion: true, AdapterBlob: blob}
-	if err := (*RuntimeHost)(nil).RestoreAgyCompanion(t.Context(), e, nil); err == nil {
+	if err := (*runtimehost.Host)(nil).RestoreAgyCompanion(t.Context(), e, nil); err == nil {
 		t.Fatal("restored without a runtime host")
 	}
 	host := testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
-	host.autoCompanions = true
+	host.EnableAutoCompanions()
 	if err := host.RestoreAgyCompanion(t.Context(), e, &hosted.Stream{}); err == nil || err.Error() != "the Antigravity bridge is not running" {
 		t.Fatalf("restore without a running bridge: %v", err)
 	}

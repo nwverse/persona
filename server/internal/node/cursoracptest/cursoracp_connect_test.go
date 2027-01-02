@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -39,7 +40,7 @@ func TestCursorACPConnectionAnnouncesTheLaunchers(t *testing.T) {
 	attached := make(chan error, 1)
 	go func() {
 		attached <- node.AttachWithTransport(ctx, func() (*node.Node, error) { return node.New("test") },
-			conns, node.NewRuntimeHost("test", cfg.DataDir, cfg.RuntimePath), transport)
+			conns, runtimehost.New("test", cfg.RuntimePath, node.RuntimeConfig(cfg.DataDir)), transport)
 	}()
 
 	device, manager := net.Pipe()

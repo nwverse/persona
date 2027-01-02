@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -268,7 +269,7 @@ func (n *Node) claudeSessions(procs []claudeProc, rows []proto.Session, seen, li
 		}
 		if read {
 			n.setSessionContext(&s, m)
-			n.orcaHeads.note(id, m.Tail().First, p) // a worker Orca dispatched
+			n.orcaHeads.Note(id, m.Tail().First, p, func(path string) (string, bool) { return runtimereg.ForkedFrom(path, validID) }) // a worker Orca dispatched
 		}
 		if m.Tail().AgentIntroduced || index.Scheduled[id] || transcript.ClaudeOneShot(c.Entrypoint) && source != proto.SourceClaudeDesktop {
 			s.SetAgentIntroduced(true)

@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
@@ -50,10 +49,10 @@ func TestAgyProfileRuntimeScopeSurvivesUpdatesHistoryAndReconnect(t *testing.T) 
 	offline := normalizeRuntimeSessions(host, []proto.Session{row})[0]
 	recordtest.Load(node.state, map[string]recordtest.Row{row.SessionID: {Launcher: "agy@work"}})
 	node.decorateState(&offline, false)
-	live := firstRow(node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil))
+	live := firstRow(runtimeReports{node}.Normalize(host, []proto.Session{row}, nil))
 	history := firstRow(node.NormalizeRuntimeRowsWithForkDenied(host, []proto.Session{row}, func(_, text string) string { return text }, nil))
 	row.Launcher, row.TurnErrorKind = "", ""
-	recovered := firstRow(node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil))
+	recovered := firstRow(runtimeReports{node}.Normalize(host, []proto.Session{row}, nil))
 	for _, session := range []proto.Session{offline, live, history, recovered} {
 		if session.Launcher != "agy@work" || session.QuotaScope() != "agy-profile:work" {
 			t.Fatalf("launcher %q, scope %q", session.Launcher, session.QuotaScope())

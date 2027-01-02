@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -615,7 +616,7 @@ func TestCursorACPRealLive(t *testing.T) {
 	if os.Getenv("PERSONA_REAL_CURSOR_ACP") != "1" {
 		t.Skip("set PERSONA_REAL_CURSOR_ACP=1 to run live cursor-agent acp verification")
 	}
-	realHome := userHome()
+	realHome := light.Home()
 	t.Setenv("PERSONA_CURSOR_HOME", filepath.Join(realHome, ".cursor"))
 	home := t.TempDir()
 	workDir := t.TempDir()
@@ -1156,11 +1157,11 @@ func TestCursorACPRealLiveModelEffortAndStreaming(t *testing.T) {
 	if os.Getenv("PERSONA_REAL_CURSOR_ACP") != "1" {
 		t.Skip("set PERSONA_REAL_CURSOR_ACP=1 to run live cursor-agent acp model/effort/streaming verification")
 	}
-	realHome := userHome()
+	realHome := light.Home()
 	t.Setenv("PERSONA_CURSOR_HOME", filepath.Join(realHome, ".cursor"))
 	home := t.TempDir()
 	n, _, _, getNotifies, _ := setupCursorACPTestNodeWithEvents(t, home, nil)
-	n.cursorStarts.SetACP(true, n.runtimePeer())
+	n.cursorStarts.SetACP(true, n.peer)
 	workDir := t.TempDir()
 
 	liveCall := func(method string, params any) (json.RawMessage, error) {
@@ -1322,7 +1323,7 @@ func TestCursorACPRealLiveReadonlyPlanMode(t *testing.T) {
 	if os.Getenv("PERSONA_REAL_CURSOR_ACP") != "1" {
 		t.Skip("set PERSONA_REAL_CURSOR_ACP=1 to run live cursor-agent acp readonly plan verification")
 	}
-	realHome := userHome()
+	realHome := light.Home()
 	t.Setenv("PERSONA_CURSOR_HOME", filepath.Join(realHome, ".cursor"))
 	home := t.TempDir()
 	cards := 0
@@ -1333,7 +1334,7 @@ func TestCursorACPRealLiveReadonlyPlanMode(t *testing.T) {
 		cardMu.Unlock()
 		return proto.Resolution{Approve: new(false), Feedback: "read-only test rejected card"}
 	})
-	n.cursorStarts.SetACP(true, n.runtimePeer())
+	n.cursorStarts.SetACP(true, n.peer)
 	workDir := t.TempDir()
 	const token = "READONLY_LIVE_TOKEN_9876"
 	if err := os.WriteFile(filepath.Join(workDir, "target.txt"), []byte(token+"\n"), 0o600); err != nil {
@@ -1382,9 +1383,7 @@ func TestCursorACPRealLiveReadonlyPlanMode(t *testing.T) {
 	if startRes.Session.PermissionMode != proto.ModePlan {
 		t.Fatalf("live start permission_mode = %q, want plan", startRes.Session.PermissionMode)
 	}
-	rh.cursorACP().mu.Lock()
-	bridge := rh.cursorACP().active
-	rh.cursorACP().mu.Unlock()
+	bridge := rh.ActiveCursorACPBridge()
 	if s, err := bridge.GetOrDiscoverSessionForTest(sid); err == nil {
 		s.MuLockForTest()
 		acpMode := s.ACPModeForTest()

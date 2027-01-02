@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"iter"
 	"net"
 	"slices"
@@ -11,6 +10,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
@@ -201,9 +201,4 @@ func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeowner.Conn, session 
 		return false
 	}
 	return n.visitorOrigins().MayAsk(pid, unnamed, func() bool { return n.runtimes.Owns(h, session) })
-}
-
-func (n *Node) visitorCommandSource(ctx context.Context) (string, func(string) bool, error) {
-	loaded := n.awaitStateLoaded(ctx)
-	return n.bin, n.sessionFlags().Visitor, loaded
 }

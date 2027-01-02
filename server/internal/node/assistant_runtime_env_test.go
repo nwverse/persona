@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log"
 	"maps"
 	"net/http"
 	"os"
@@ -20,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgate/approval"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
@@ -129,8 +129,7 @@ func TestRuntimeAssistantEnvironmentCapable(t *testing.T) {
 
 func TestRuntimeAssistantEnvironmentWithholdsProxyCredentials(t *testing.T) {
 	api := newFakeAPI(t)
-	n, hub := runtimeNode(t)
-	n.runtimeHost.leaseDisconnectGrace = 40 * time.Millisecond
+	n, hub := runtimeNode(t, func(cfg runtimehost.Config) runtimehost.Config { return cfg.WithLeaseGrace(40 * time.Millisecond) })
 	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	cwd := prepareRuntimeAssistantEnvironment(t, n, true)
@@ -229,8 +228,7 @@ func TestRuntimeAssistantEnvironmentWithholdsProxyCredentials(t *testing.T) {
 }
 
 func TestRuntimeAssistantEnvironmentRelaySocketEnvProxy(t *testing.T) {
-	n, hub := runtimeNode(t)
-	n.runtimeHost.leaseDisconnectGrace = 40 * time.Millisecond
+	n, hub := runtimeNode(t, func(cfg runtimehost.Config) runtimehost.Config { return cfg.WithLeaseGrace(40 * time.Millisecond) })
 	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	cwd := prepareRuntimeAssistantEnvironment(t, n, false)
@@ -327,8 +325,7 @@ func TestRuntimeAssistantEnvironmentRelaySocketEnvProxy(t *testing.T) {
 func TestRuntimeAssistantEnvironmentSessionAndCommandIsolationAndCleanup(t *testing.T) {
 	api1 := newFakeAPI(t)
 	api2 := newFakeAPI(t)
-	n, hub := runtimeNode(t)
-	n.runtimeHost.leaseDisconnectGrace = 40 * time.Millisecond
+	n, hub := runtimeNode(t, func(cfg runtimehost.Config) runtimehost.Config { return cfg.WithLeaseGrace(40 * time.Millisecond) })
 	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	cwd := prepareRuntimeAssistantEnvironment(t, n, true)
@@ -543,8 +540,7 @@ func TestRuntimeAssistantEnvironmentSessionAndCommandIsolationAndCleanup(t *test
 // non-overlapping same-instance socket reconnects must keep the worker's proxy URLs valid so resumed turns do not 404.
 func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T) {
 	api := newFakeAPI(t)
-	n, hub := runtimeNode(t)
-	n.runtimeHost.leaseDisconnectGrace = 120 * time.Millisecond
+	n, hub := runtimeNode(t, func(cfg runtimehost.Config) runtimehost.Config { return cfg.WithLeaseGrace(120 * time.Millisecond) })
 	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 
@@ -747,12 +743,7 @@ func TestRuntimeAssistantEnvironmentPersistentWorkerCloseAndResume(t *testing.T)
 		return ok
 	})
 	// Confirm the deferred release entry was cleared on same-instance reconnect and stays live past 2x grace.
-	n.runtimeHost.mu.Lock()
-	_, stillPending := n.runtimeHost.pendingReleases[agyRuntimeID]
-	n.runtimeHost.mu.Unlock()
-	if stillPending {
-		t.Fatalf("pending disconnect release for %q was not cancelled on same-instance reconnect", agyRuntimeID)
-	}
+	// The pending-entry assertion is in runtimehost.TestLeaseReleaseCancelledBySameInstance.
 	graceWait := time.NewTimer(260 * time.Millisecond)
 	<-graceWait.C
 	assertWorkerLive("past grace after same-instance reconnect")
@@ -840,9 +831,8 @@ func TestRuntimeAssistantEnvironmentDisconnectBetweenHubConnectionsReleasesKeepe
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	shared := testRuntimeHost(t, "test", filepath.Join(sockDir, "rt.sock"))
-	shared.logger = log.New(io.Discard, "", 0)
-	shared.leaseDisconnectGrace = 40 * time.Millisecond
+	shared := runtimehost.New("test", filepath.Join(sockDir, "rt.sock"), RuntimeConfig(sockDir).WithLeaseGrace(40*time.Millisecond))
+	shared.Logger().SetOutput(io.Discard)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	if err := listenTestRuntime(ctx, shared); err != nil {
@@ -872,7 +862,7 @@ func TestRuntimeAssistantEnvironmentDisconnectBetweenHubConnectionsReleasesKeepe
 	}
 
 	// Detach simulates the gap between two hub connections on a resident node.
-	detachTestHub(shared, n)
+	n.runtimeLink.Load().Detach()
 	_ = host.conn.Close()
 	waitFor(t, "keeper leases released while hub detached", func() bool {
 		gp := keeper.gates.Existing()
@@ -885,8 +875,7 @@ func TestRuntimeAssistantEnvironmentDisconnectBetweenHubConnectionsReleasesKeepe
 
 func TestRuntimeAssistantEnvironmentInSpaceSemantics(t *testing.T) {
 	api := newFakeAPI(t)
-	n, hub := runtimeNode(t)
-	n.runtimeHost.leaseDisconnectGrace = 40 * time.Millisecond
+	n, hub := runtimeNode(t, func(cfg runtimehost.Config) runtimehost.Config { return cfg.WithLeaseGrace(40 * time.Millisecond) })
 	t.Cleanup(func() { n.commandLink().Proxy().Close() })
 	assistantHub(hub)
 	hub.mu.Lock()

@@ -76,7 +76,7 @@ func (n *Node) agyBridgeLastError() string {
 	if n == nil || n.runtimeHost == nil {
 		return ""
 	}
-	return n.runtimeHost.companions.AgyFailure()
+	return n.runtimeHost.Companions().AgyFailure()
 }
 
 // startRuntimeIn is startRuntime for a start in ctx: the start host's exclusive engine runtime for a name it offers,

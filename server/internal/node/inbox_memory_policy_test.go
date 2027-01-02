@@ -548,13 +548,12 @@ func TestInboxBuiltinAgyDeniesSharedMemoryWithoutApprovalCard(t *testing.T) {
 				Cwd:       cwd,
 			},
 		})
-		resAny, err := n.runtimeAsk(context.Background(), h, rawReq)
+		res, err := (runtimeCalls{n}).Ask(context.Background(), h, rawReq)
 		if err != nil {
 			t.Fatalf("runtimeAsk %s: %v", tool.name, err)
 		}
-		res, ok := resAny.(proto.Resolution)
-		if !ok || res.Allow == nil || *res.Allow {
-			t.Fatalf("runtimeAsk %s = %#v, want synchronous Allow=false", tool.name, resAny)
+		if res.Allow == nil || *res.Allow {
+			t.Fatalf("runtimeAsk %s = %#v, want synchronous Allow=false", tool.name, res)
 		}
 		if !strings.Contains(res.Message, "kb_update") {
 			t.Errorf("runtimeAsk %s message = %q, want kb_update guidance", tool.name, res.Message)

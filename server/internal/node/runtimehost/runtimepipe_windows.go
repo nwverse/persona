@@ -1,6 +1,6 @@
 //go:build windows
 
-package node
+package runtimehost
 
 import (
 	"cmp"
@@ -11,14 +11,12 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
-	"sync"
 	"time"
-
-	"github.com/tailscale/go-winio"
-	"golang.org/x/sys/windows"
 
 	"github.com/nwverse/persona/server/internal/acceptloop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/tailscale/go-winio"
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -26,35 +24,30 @@ const (
 	runtimePipeCloseTimeout = 5 * time.Second
 )
 
-var (
+const (
 	runtimePipeHandoverRetryWindow   = 3 * time.Second
 	runtimePipeHandoverRetryInterval = 50 * time.Millisecond
-
-	runtimePipeHandovers = struct {
-		mu sync.Mutex
-		by map[*RuntimeHost]string
-	}{by: map[*RuntimeHost]string{}}
 )
 
-// PipeName returns the Windows named pipe path this RuntimeHost listens on, or "" when inactive.
-func (rh *RuntimeHost) PipeName() string {
+// PipeName returns the Windows named pipe path this Host listens on, or "" when inactive.
+func (rh *Host) PipeName() string {
 	if rh == nil {
 		return ""
 	}
 	return rh.pipe
 }
 
-// WaitClosed blocks until all RuntimeHost background listener goroutines (including the Windows
+// WaitClosed blocks until all Host background listener goroutines (including the Windows
 // named pipe listener and active pipe handlers) have exited after ctx cancellation, bounded by
 // runtimePipeCloseTimeout so a stuck companion pipe client can never hang a Spawn exit (code 75).
-func (rh *RuntimeHost) WaitClosed() {
+func (rh *Host) WaitClosed() {
 	if rh == nil {
 		return
 	}
 	wait := cmp.Or(rh.closeWait, runtimePipeCloseTimeout)
 	done := make(chan struct{})
 	go func() {
-		rh.waitDone()
+		rh.WaitDone()
 		close(done)
 	}()
 	timer := time.NewTimer(wait)
@@ -70,23 +63,20 @@ func (rh *RuntimeHost) WaitClosed() {
 
 // SetHandoverPipe configures a one-shot handed-over named pipe path for rh to reclaim when the host
 // starts after a Windows Spawn handover. Invalid names are ignored so fresh random naming is used.
-func (rh *RuntimeHost) SetHandoverPipe(name string) {
+func (rh *Host) SetHandoverPipe(name string) {
 	if rh == nil || !agy.ValidRuntimePipeName(name) {
 		return
 	}
-	runtimePipeHandovers.mu.Lock()
-	runtimePipeHandovers.by[rh] = name
-	runtimePipeHandovers.mu.Unlock()
+	rh.mu.Lock()
+	rh.handoverPipe = name
+	rh.mu.Unlock()
 }
 
-func takeHostHandoverPipe(rh *RuntimeHost) string {
-	if rh == nil {
-		return ""
-	}
-	runtimePipeHandovers.mu.Lock()
-	name := runtimePipeHandovers.by[rh]
-	delete(runtimePipeHandovers.by, rh)
-	runtimePipeHandovers.mu.Unlock()
+func (rh *Host) takeHandoverPipe() string {
+	rh.mu.Lock()
+	defer rh.mu.Unlock()
+	name := rh.handoverPipe
+	rh.handoverPipe = ""
 	return name
 }
 
@@ -101,7 +91,7 @@ func takeHostHandoverPipe(rh *RuntimeHost) string {
 // this account may open it or add an instance, remote clients are refused (go-winio sets PIPE_REJECT_REMOTE_CLIENTS),
 // and the handles are not inheritable, so no process the node starts keeps a connection open (#7765). The other end's
 // process is identified by peerPID (GetNamedPipeClientProcessId). Without the pipe, runtimes are told the socket.
-func (rh *RuntimeHost) listenPipe(ctx context.Context) {
+func (rh *Host) listenPipe(ctx context.Context) {
 	sd, err := currentUserOnlySDDL()
 	if err != nil {
 		rh.logger.Printf("runtime pipe: %v; runtimes on Node.js cannot connect", err)
@@ -111,7 +101,7 @@ func (rh *RuntimeHost) listenPipe(ctx context.Context) {
 		name string
 		ln   net.Listener
 	)
-	if handed := takeHostHandoverPipe(rh); agy.ValidRuntimePipeName(handed) {
+	if handed := rh.takeHandoverPipe(); agy.ValidRuntimePipeName(handed) {
 		ln, err = listenPipeWithRetry(ctx, handed, sd, runtimePipeHandoverRetryWindow, runtimePipeHandoverRetryInterval)
 		if err == nil {
 			name = handed
@@ -150,11 +140,7 @@ func (rh *RuntimeHost) listenPipe(ctx context.Context) {
 	go func() {
 		defer rh.bgWG.Done()
 		acceptloop.Run(ctx, ln, rh.logger.Printf, func(c net.Conn) {
-			rh.bgWG.Add(1)
-			go func() {
-				defer rh.bgWG.Done()
-				rh.serve(ctx, c)
-			}()
+			rh.Accept(ctx, c)
 		})
 	}()
 }

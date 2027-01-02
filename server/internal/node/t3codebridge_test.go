@@ -26,7 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// fakeT3Code is a compact T3 Code server MCP/CLI stand-in for the *Node / RuntimeHost integration tests retained in
+// fakeT3Code is a compact T3 Code server MCP/CLI stand-in for the *Node / runtimehost.Host integration tests retained in
 // package node. Pure bridge protocol, queue, title, picture, question and steer unit tests live in agentexec/t3code.
 type fakeT3Code struct {
 	t     *testing.T
@@ -527,7 +527,7 @@ func useT3CodeEngine(t *testing.T, n *Node) {
 	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EngineT3Code}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { n.runtimeHost.setT3CodeBridge(false) })
+	t.Cleanup(func() { n.runtimeHost.EnableBridge(proto.EngineT3Code, false) })
 }
 
 // startT3CodeNode runs a node on f with T3 Code as its engine, its threads listed.
@@ -575,7 +575,7 @@ func TestT3CodeBridgeSessionsAndOperations(t *testing.T) {
 	if _, err := nodeCall(t, n, "engine.use", map[string]any{"engine": proto.EngineT3Code}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { n.runtimeHost.setT3CodeBridge(false) })
+	t.Cleanup(func() { n.runtimeHost.EnableBridge(proto.EngineT3Code, false) })
 
 	waitFor(t, "T3 Code threads listed", func() bool {
 		m := listed(t, n)
@@ -664,7 +664,7 @@ func TestT3CodeBridgeSessionsAndOperations(t *testing.T) {
 	}
 	f.mu.Unlock()
 
-	n.runtimeHost.setT3CodeBridge(false)
+	n.runtimeHost.EnableBridge(proto.EngineT3Code, false)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if !slices.Equal(f.revoked, []string{"sess-full-1", "sess-1"}) { // the stop's session, then the bridge's

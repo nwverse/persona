@@ -7302,7 +7302,7 @@ trade-offs in `docs/integrations/herdr-core.md` ("herdr-core host")).
   herdr + Herdr App); per-pane operations (read screen, send, keys, close) are routed by the host kind of the pane id, and each host's panes are limited
   only by that host's capabilities. A session live in two hosts is listed once, in the host that owns it, and every per-pane operation goes there
   (`docs/integrations/engines.md` "Host sets").
-- **`paseo` (display name "Paseo", `docs/integrations/paseo.md`) is not a terminal host**: the node registers no host and runs the Paseo bridge itself (`node/paseobridge.go`).
+- **`paseo` (display name "Paseo", `docs/integrations/paseo.md`) is not a terminal host**: the node registers no host and runs the Paseo bridge itself (`node/runtimehost/paseobridge.go`).
   The bridge is a runtime with runtime id `paseo` ("Runtime ↔ node" below), and its sessions are this machine's sessions.
   - **New session**: all handed to it. A launcher Paseo does not have (the login shell's, one kept in Persona, plain
     `claude`) goes with the kind of agent it starts (`agent_type`): Paseo runs one of its providers of that kind and says
@@ -8291,7 +8291,7 @@ the SDK and the acceptance checklist are in `docs/integrations/runtimes.md`; thi
 
 The runtime connects to the node's `~/.persona/runtime.sock` (0600, so it must be the same system user as the node) over one long-lived connection; the frame format is exactly the same as hub ↔ node (`internal/rpc`:
 one JSON per line, request / response / one-way events, both sides can send requests). The hub and App don't know runtimes exist: they see ordinary sessions, items and interaction cards.
-**Who owns the socket**: a resident node (`personad node --attach`) opens `runtime.sock` as soon as it starts, shared by every hub connection (`node/runtimehost.go`):
+**Who owns the socket**: a resident node (`personad node --attach`) opens `runtime.sock` as soon as it starts, shared by every hub connection (`node/runtimehost/host.go`):
 the runtime doesn't have to wait for the hub, the connection doesn't drop while the hub reconnects, and the first session list on the next connection already includes its sessions. Without a resident node, when `--stdio` serves by itself, the socket
 exists only for the duration of that hub connection, as before.
 
@@ -8450,7 +8450,7 @@ Legs:
 
 History rows are only read: they never enter the live list, never make anything unread and never wake supervision. Their content is read through the usual routes (`/api/v1/sessions/{mid}/{sid}/items`): for a session a runtime does not list, the node asks the connected runtimes and routes the call to the one that has it (`send` / `watch` are the runtime's to refuse with `not_found`). An extension or scoped token may read a history row it was given for 24 hours after it was last given, though the live list does not have it (the hub remembers it in memory only; after a hub restart, list the window again).
 
-**daemon** (`docs/integrations/daemons.md`, `server/internal/node/daemons.go`): a runtime that is itself a resident service and can't reach the local socket; the node connects to it.
+**daemon** (`docs/integrations/daemons.md`, `server/internal/node/runtimehost/daemons.go`): a runtime that is itself a resident service and can't reach the local socket; the node connects to it.
 
 - **How it connects**:
   - The node connects to the daemon's WebSocket endpoint per `daemons.json` next to `runtime.sock`; the request carries `Authorization: Bearer <token>` and the subprotocol `persona-runtime.v1`, and the daemon must answer with this subprotocol.

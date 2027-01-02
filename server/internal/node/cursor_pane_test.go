@@ -418,7 +418,7 @@ func TestStartFollowsTheSessionAScanFinds(t *testing.T) {
 					rt := ompExtensionIdle(t, rh, "omp-late")
 					name = func() {
 						_ = rt.peer.Notify("runtime.sessions", map[string]any{"sessions": []any{map[string]any{"session_id": real, "status": "idle", "pane_id": a.PaneID, "cwd": cwd}}})
-						waitFor(t, "the extension's list", func() bool { return rh.reg.OwnerOf(real) != nil })
+						waitFor(t, "the extension's list", func() bool { return rh.Directory().OwnerOf(real) != nil })
 					}
 				}
 				f.reply("session.snapshot", snapshot(nil, nil, nil, nil))

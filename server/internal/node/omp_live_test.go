@@ -3,8 +3,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
-
 	"context"
 	"io"
 	"log"
@@ -14,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -43,12 +42,12 @@ func TestOmpLiveAttachesToHerdrAndRuntime(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	rh := testRuntimeHost(t, "omplive", runtimeSocket)
-	rh.logger = log.New(io.Discard, "", 0)
+	rh.Logger().SetOutput(io.Discard)
 	if err := listenTestRuntime(ctx, rh); err != nil {
 		t.Fatalf("listen on PERSONA_RUNTIME_SOCKET: %v", err)
 	}
-	rh.attach(n)
-	t.Cleanup(func() { detachTestHub(rh, n) })
+	n.attachRuntime(rh)
+	t.Cleanup(func() { n.runtimeLink.Load().Detach() })
 
 	// Do not use waitWithin here: live polling is bounded by ctx and driven only by a ticker/channel, never a fixed sleep.
 	ticker := time.NewTicker(250 * time.Millisecond)

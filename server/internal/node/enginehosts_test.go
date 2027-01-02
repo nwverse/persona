@@ -162,7 +162,7 @@ func TestEngineUsePreservesLegacyRuntime(t *testing.T) {
 	t.Cleanup(n.engLists.Wait)
 	registry := newRuntimeDir()
 	n.runtimes = registry
-	registry.SetHostOff(n.engineHostOff)
+	registry.SetHostOff(runtimeLocal{n}.EngineHostOff)
 	connect := func(id string) *runtimeowner.Conn {
 		hello := runtimewire.Hello{Runtime: id, Launcher: "shared"}
 		hello.Caps.Start = true

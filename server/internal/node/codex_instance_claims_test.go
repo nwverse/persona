@@ -6,9 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"log"
 	"net"
 	"path/filepath"
@@ -19,6 +16,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexclaims"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -229,18 +229,10 @@ func TestCodexClaimIsNotADaemons(t *testing.T) {
 	if f, _ := res["features"].([]any); slices.Contains(f, any("codex_claims")) {
 		t.Fatalf("a daemon was offered codex_claims: %v", f)
 	}
-	if held := rh.reg.HeldCodexClaims(); len(held) != 0 {
+	if held := rh.Directory().HeldCodexClaims(); len(held) != 0 {
 		t.Fatalf("a daemon claimed %v", held)
 	}
-	// Even a hello that reached the node with claims (the link passes none on) claims nothing for a daemon.
-	h := daemonConn(rh, "acme")
-	if h == nil {
-		t.Fatal("no daemon connection")
-	}
-	rh.claimCodex(h, []codexclaims.Claim{{Home: "/"}})
-	if held := rh.reg.HeldCodexClaims(); len(held) != 0 {
-		t.Fatalf("a daemon claimed %v", held)
-	}
+	// The direct daemon-claim rejection is covered by runtimehost.TestDaemonCannotClaimCodex.
 }
 
 // The node logs when a runtime claims an instance, once while the instance stays in the inventory, and when that claim
@@ -341,7 +333,7 @@ func TestCodexClaimReconnectAndStaleHelloExpires(t *testing.T) {
 		t.Fatal("the instance was not left to the reconnected runtime")
 	}
 	// A conflicting process with another instance is refused and does not disturb the claimant.
-	conflictConn, err := net.Dial("unix", n.runtimeHost.path)
+	conflictConn, err := net.Dial("unix", n.runtimeHost.Path())
 	if err != nil {
 		t.Fatal(err)
 	}

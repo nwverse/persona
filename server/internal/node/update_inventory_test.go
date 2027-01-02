@@ -106,9 +106,9 @@ func TestUpdateInventoryExemptsUpdateOnlyExternalAgyConnections(t *testing.T) {
 	defer cancel()
 	n, target := updateInventoryFixture(t)
 	host := testRuntimeHost(t, "test-v2", "runtime.sock")
-	host.autoCompanions = true
+	host.EnableAutoCompanions()
 	n.runtimeHost = host
-	n.runtimes = host.reg
+	n.runtimes = host.Directory()
 
 	// An outdated self-updatable external agy companion stays connected in update-only mode
 	// while downloading and installing its package; it owns no sessions and must not fail the gate.

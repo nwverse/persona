@@ -162,31 +162,30 @@ func TestRuntimeSocketWakeRepairsPathWithoutDroppingStreams(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	rh := testRuntimeHost(t, "test", "")
 	recoveries := &socketRecoveryCount{}
-	rh.logger = log.New(recoveries, "", 0)
-	_, stop := tr.sockets.startLocal(ctx, tr.config, rh, newStandby(nil, t.Logf), rh.logger.Printf)
+	_, stop := tr.sockets.startLocal(ctx, tr.config, rh, newStandby(nil, t.Logf), log.New(recoveries, "", 0).Printf)
 	t.Cleanup(func() {
 		cancel()
 		stop()
-		rh.waitDone()
+		rh.WaitDone()
 		if got := recoveries.count.Load(); got != 2 {
 			t.Errorf("concurrent wakeups produced %d runtime binds, want initial bind and one repair", got)
 		}
 	})
 	hello := withInstance(agyTestHello("agy"), "repair-agy")
-	old := dialRuntimeAt(t, rh.path, hello)
+	old := dialRuntimeAt(t, rh.Path(), hello)
 	began := time.Now()
-	if err := os.Rename(rh.path, rh.path+".old"); err != nil {
+	if err := os.Rename(rh.Path(), rh.Path()+".old"); err != nil {
 		t.Fatal(err)
 	}
-	_ = fixtureSocket(t, rh.path).Close()
-	holdSocketEntry(t, rh.path)
-	stale := socketFile(t, rh.path)
+	_ = fixtureSocket(t, rh.Path()).Close()
+	holdSocketEntry(t, rh.Path())
+	stale := socketFile(t, rh.Path())
 
 	if err := old.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "old-stream", "status": "done"}}}); err != nil {
 		t.Fatalf("the runtime lost its stream when the path was replaced: %v", err)
 	}
 	waitFor(t, "session from the original stream while the path is stale", func() bool {
-		return len(rh.reg.AppendSessions(nil)) == 1
+		return len(rh.Directory().AppendSessions(nil)) == 1
 	})
 	var calls sync.WaitGroup
 	for range 40 {
@@ -194,11 +193,11 @@ func TestRuntimeSocketWakeRepairsPathWithoutDroppingStreams(t *testing.T) {
 	}
 	calls.Wait()
 	waitWithin(t, socketCheckEvery+socketProbeWait+time.Second, "dead runtime path to be repaired", func() bool {
-		fi, err := os.Lstat(rh.path)
+		fi, err := os.Lstat(rh.Path())
 		return err == nil && !os.SameFile(stale, fi)
 	})
 	repaired := time.Since(began)
-	next := dialRuntimeAt(t, rh.path, hello)
+	next := dialRuntimeAt(t, rh.Path(), hello)
 	registered := time.Since(began)
 
 	next.mu.Lock()
@@ -212,7 +211,7 @@ func TestRuntimeSocketWakeRepairsPathWithoutDroppingStreams(t *testing.T) {
 	callCtx, end := context.WithTimeout(ctx, 3*time.Second)
 	defer end()
 	var models map[string]string
-	if err := rh.reg.Runtime("agy").Peer().Call(callCtx, "launchers.models", nil, &models); err != nil || models["model"] != "fixture-model" {
+	if err := rh.Directory().Runtime("agy").Peer().Call(callCtx, "launchers.models", nil, &models); err != nil || models["model"] != "fixture-model" {
 		t.Fatalf("first business request on the new stream: %v, %v", models, err)
 	}
 	t.Logf("runtime path repaired at %v, agy hello at %v, first model request at %v", repaired, registered, time.Since(began))
@@ -353,7 +352,7 @@ func TestResidentRetainsRuntimeHostAfterInitialBindFails(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Error(err)
 		}
-		rh.waitDone()
+		rh.WaitDone()
 	})
 	manager, err := net.DialTimeout("unix", AttachSocketPath(), time.Second)
 	if err != nil {
@@ -367,17 +366,17 @@ func TestResidentRetainsRuntimeHostAfterInitialBindFails(t *testing.T) {
 	if err := peer.Call(callCtx, "node.info", nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if rh.current() != n || !os.SameFile(before, socketFile(t, rh.path)) {
-		t.Fatal("manager connection replaced the resident RuntimeHost or the live socket")
+	if n.runtimeLink.Load().Watches() != rh.Directory().Book() || !os.SameFile(before, socketFile(t, rh.Path())) {
+		t.Fatal("manager connection replaced the resident runtimehost.Host or the live socket")
 	}
 
 	_ = foreign.Close()
 	rh.RequestSocketCheck()
 	waitFor(t, "resident to repair its startup conflict", func() bool {
-		fi, err := os.Lstat(rh.path)
+		fi, err := os.Lstat(rh.Path())
 		return err == nil && !os.SameFile(before, fi)
 	})
-	rt := dialRuntimeAt(t, rh.path, dshHello())
+	rt := dialRuntimeAt(t, rh.Path(), dshHello())
 	if hub, _ := rt.helloR["hub"].(bool); !hub {
 		t.Fatal("the recovered runtime socket lost the current manager")
 	}

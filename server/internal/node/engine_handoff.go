@@ -100,7 +100,7 @@ func (c agyCLI) stretch(sp modelswitch.HandoffSpan) (items []proto.Item, session
 
 func (n *Node) AgyHandoffConversation(id string) string {
 	if h := n.runtimes.OwnerOf(id); localAgyCompactionRuntime(h) {
-		n.rememberAgyRoot(h.AgyDataDir())
+		runtimeLocal{n}.RememberAgyRoot(h.AgyDataDir())
 		if conv, _, ok := n.agyRuntimeConversation(h, id); ok {
 			return conv
 		}

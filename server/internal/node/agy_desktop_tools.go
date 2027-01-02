@@ -81,7 +81,7 @@ func (n *Node) canonicalDesktopSessionCandidate(h *runtimeowner.Conn, rawOrID st
 	return runtimeextras.CanonicalDesktopSessionCandidate(rawOrID, sessionassistant.UUIDPattern.MatchString, runtimeowner.SessionID, uniqueLive)
 }
 
-// desktopToolConn adapts a root runtimeConn to the agy connection port.
+// desktopToolConn adapts a registered runtime connection to the agy connection port.
 type desktopToolConn struct {
 	c *runtimeowner.Conn
 }

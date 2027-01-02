@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -684,7 +685,7 @@ func TestRuntimeLauncherPromptOptionalPreservedOnHelloLauncher(t *testing.T) {
 }
 
 func TestCleanLaunchersDropsEmptyEfforts(t *testing.T) {
-	got := cleanLaunchers([]runtimewire.Launcher{{
+	got := runtimehost.CleanLaunchers([]runtimewire.Launcher{{
 		Name:  "paseo-claude",
 		Agent: "claude",
 		Models: []proto.AgentModel{{

@@ -47,8 +47,8 @@ func TestAgyBridgeProxyRestartWaitsForIdle(t *testing.T) {
 			}
 			host := prog.at(t, filepath.Join(t.TempDir(), "runtime.sock"))
 			logs := &syncBuffer{}
-			host.logger.SetOutput(logs)
-			host.ctx = ctx
+			host.Logger().SetOutput(logs)
+			host.Start(ctx, nil)
 			enableAgy(host, true)
 			defer enableAgy(host, false)
 			next := func() chan string {
@@ -65,13 +65,13 @@ func TestAgyBridgeProxyRestartWaitsForIdle(t *testing.T) {
 			probe := next()
 			var builtin *runtimeowner.Conn
 			if busy {
-				client, hello := startAgyHello(t, ctx, host, host.companions.AgyStatus().Instance())
+				client, hello := startAgyHello(t, ctx, host, host.Companions().AgyStatus().Instance())
 				defer client.Close()
 				if err := <-hello; err != nil {
 					t.Fatal(err)
 				}
-				waitFor(t, "companion registered", func() bool { builtin = agyPeer(host, host.companions.AgyStatus().Instance()); return builtin != nil })
-				host.reg.SetSessions(builtin, []proto.Session{{SessionID: "s1", Status: proto.StatusWorking}})
+				waitFor(t, "companion registered", func() bool { builtin = agyPeer(host, host.Companions().AgyStatus().Instance()); return builtin != nil })
+				host.Directory().SetSessions(builtin, []proto.Session{{SessionID: "s1", Status: proto.StatusWorking}})
 			}
 			probe <- "proxy-b"
 			probe = next() // One changed probe cannot restart the child.
@@ -84,11 +84,11 @@ func TestAgyBridgeProxyRestartWaitsForIdle(t *testing.T) {
 					probe <- "proxy-b"
 					probe = next() // Busy turns survive even beyond the binary drain limit.
 				}
-				host.reg.SetSessions(builtin, []proto.Session{{SessionID: "s1", Status: proto.StatusIdle}})
+				host.Directory().SetSessions(builtin, []proto.Session{{SessionID: "s1", Status: proto.StatusIdle}})
 			}
 			probe <- "proxy-b"
 			waitFor(t, "proxy restart after idle", func() bool {
-				return strings.Contains(logs.String(), "agy runtime: system proxy changed; restarting") && host.companions.AgyStatus().PID() == 0
+				return strings.Contains(logs.String(), "agy runtime: system proxy changed; restarting") && host.Companions().AgyStatus().PID() == 0
 			})
 		})
 	}

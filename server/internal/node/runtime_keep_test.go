@@ -63,7 +63,7 @@ func TestRuntimeKeepHelloAndLiveConfigurePush(t *testing.T) {
 	n, _ := runtimeNodeOn(t, rh)
 
 	// Connect runtime before keep_sessions is configured.
-	_, hello1, keeps1 := dialKeepRuntime(t, rh.path, map[string]any{"runtime": "agy", "agent": "agy", "version": "1"})
+	_, hello1, keeps1 := dialKeepRuntime(t, rh.Path(), map[string]any{"runtime": "agy", "agent": "agy", "version": "1"})
 	if _, has := hello1["keep_sessions"]; has {
 		t.Fatalf("hello before keep_sessions configured should omit keep_sessions, got %v", hello1["keep_sessions"])
 	}
@@ -82,7 +82,7 @@ func TestRuntimeKeepHelloAndLiveConfigurePush(t *testing.T) {
 	})
 
 	// A runtime connecting after keep_sessions is configured receives it atomically in runtime.hello.
-	_, hello2, keeps2 := dialKeepRuntime(t, rh.path, map[string]any{"runtime": "agy-desktop", "agent": "agy", "version": "1"})
+	_, hello2, keeps2 := dialKeepRuntime(t, rh.Path(), map[string]any{"runtime": "agy-desktop", "agent": "agy", "version": "1"})
 	rawKeep, _ := json.Marshal(hello2["keep_sessions"])
 	wantKeep, _ := json.Marshal([]string{mainSeg, leadSeg})
 	if string(rawKeep) != string(wantKeep) {

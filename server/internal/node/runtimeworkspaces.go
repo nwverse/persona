@@ -1,17 +1,5 @@
 package node
 
-// The workspaces of a runtime that is one of the machine's engines (docs/integrations/runtimes.md "Workspaces",
-// docs/protocol/protocol.md "Runtime ↔ node"; Paseo: docs/integrations/paseo.md "Spaces and workspaces"). A runtime that keeps
-// workspaces of its own (Paseo's checkouts, worktrees and folders) says so with caps.workspaces: it pushes them
-// (runtime.workspaces) and makes worktrees as workspaces of its own (workspace.prepare, workspace.create). While the
-// machine enables it as an engine its workspaces are the catalog's (workspaces.go), with or without sessions in them, its
-// sessions name theirs (workspace_id, runtimes_events.go), and the worktrees Persona makes there ("New worktree…", a new
-// agent's own worktree, #6115, an assistant task's) are made by it, in its own folder, so that it knows them.
-// What Persona promises of a new worktree stays the node's to check with git, as for a terminal host (worktree.go): an
-// existing branch is checked out as it is and never one checked out elsewhere, a new branch starts at the source
-// checkout's HEAD, a folder that holds something is refused, nothing is forced. Only where the folder goes is the
-// runtime's.
-
 import (
 	"context"
 	"crypto/rand"
@@ -28,22 +16,29 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// The workspaces of a runtime that is one of the machine's engines (docs/integrations/runtimes.md "Workspaces",
+// docs/protocol/protocol.md "Runtime ↔ node"; Paseo: docs/integrations/paseo.md "Spaces and workspaces"). A runtime that keeps
+// workspaces of its own (Paseo's checkouts, worktrees and folders) says so with caps.workspaces: it pushes them
+// (runtime.workspaces) and makes worktrees as workspaces of its own (workspace.prepare, workspace.create). While the
+// machine enables it as an engine its workspaces are the catalog's (workspaces.go), with or without sessions in them, its
+// sessions name theirs (workspace_id, runtimes_events.go), and the worktrees Persona makes there ("New worktree…", a new
+// agent's own worktree, #6115, an assistant task's) are made by it, in its own folder, so that it knows them.
+// What Persona promises of a new worktree stays the node's to check with git, as for a terminal host (worktree.go): an
+// existing branch is checked out as it is and never one checked out elsewhere, a new branch starts at the source
+// checkout's HEAD, a folder that holds something is refused, nothing is forced. Only where the folder goes is the
+// runtime's.
 
 // The kinds of a runtime's workspace.
 
 // a repository's main checkout
 // a linked worktree of a repository checked out elsewhere
 // a folder in no repository
-
-// Bounds on what a runtime's workspace list may carry.
-const (
-	maxRuntimeWorkspaces = 2000
-	maxWorkspacePath     = 4096
-)
 
 // Deadlines of what the node asks a runtime engine about worktrees, each inside what the hub gives the call
 // (server/internal/hub/panes.go nodeActions), so the user hears how it went, or that it ran out of time, rather than the
@@ -72,53 +67,6 @@ var (
 // Owned: the runtime made this checkout, a worktree of its own, and removes it with the workspace.
 
 // PinnedAt is a native workspace pin, not a project or session preference in Persona.
-
-// cleanWorkspaces keeps the workspaces a runtime may list: valid ids, once each, absolute folders, a kind the node
-// knows (anything else is a folder), text clipped, the list bounded.
-func cleanWorkspaces(list []runtimeowner.Workspace) []runtimeowner.Workspace {
-	clip := func(s string, max int) string {
-		if r := []rune(strings.TrimSpace(s)); len(r) > max {
-			return string(r[:max])
-		}
-		return strings.TrimSpace(s)
-	}
-	dir := func(p string) string {
-		if p = strings.TrimSpace(p); !filepath.IsAbs(p) || len(p) > maxWorkspacePath {
-			return ""
-		}
-		return filepath.Clean(p)
-	}
-	out := make([]runtimeowner.Workspace, 0, min(len(list), maxRuntimeWorkspaces))
-	seen := map[string]bool{}
-	for _, w := range list {
-		if len(out) == maxRuntimeWorkspaces {
-			break
-		}
-		cwd := dir(w.Cwd())
-		if !runtimeowner.ValidID(w.ID()) || seen[w.ID()] || cwd == "" {
-			continue
-		}
-		seen[w.ID()] = true
-		pinned := ""
-		if at, err := time.Parse(time.RFC3339Nano, w.PinnedAt()); err == nil && !at.IsZero() {
-			pinned = at.UTC().Format(time.RFC3339Nano)
-		}
-		kind := w.Kind()
-		switch kind {
-		case runtimeowner.WorkspaceCheckout, runtimeowner.WorkspaceWorktree:
-		default:
-			kind = runtimeowner.WorkspaceFolder
-		}
-		out = append(out, runtimeowner.NewWorkspace(w.ID(), cwd, kind).
-			WithTitle(clip(w.Title(), maxLauncherText)).
-			WithBranch(clip(w.Branch(), localws.MaxBranch)).
-			WithSpace(clip(w.SpaceID(), maxLauncherText), clip(w.SpaceName(), maxLauncherText)).
-			WithRepoRoot(dir(w.RepoRoot())).
-			WithOwned(w.Owned()).
-			WithPinnedAt(pinned))
-	}
-	return out
-}
 
 // makesWorkspaces: the runtime keeps workspaces of its own (caps.workspaces) and is on this machine's socket (a
 // daemon's workspaces are another machine's).
@@ -468,7 +416,7 @@ func (n *Node) runtimeNewWorktree(ctx context.Context, h *runtimeowner.Conn, src
 		}
 		return runtimeowner.Workspace{}, runtimeErr(h, err)
 	}
-	made := cleanWorkspaces([]runtimeowner.Workspace{res.Workspace})
+	made := runtimehost.CleanWorkspaces([]runtimeowner.Workspace{res.Workspace})
 	if len(made) == 0 {
 		return runtimeowner.Workspace{}, composerError(ctx, "runtime_unconfirmed", i18n.Args{"engine": h.Label()})
 	}

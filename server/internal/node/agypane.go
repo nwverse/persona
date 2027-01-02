@@ -525,7 +525,7 @@ func (c agyCLI) runtimeRow(s *proto.Session, rows []proto.Session, remote, assis
 	h := n.runtimes.OwnerOf(s.SessionID)
 	localAgy := localAgyCompactionRuntime(h)
 	if localAgy {
-		n.rememberAgyRoot(h.AgyDataDir())
+		runtimeLocal{n}.RememberAgyRoot(h.AgyDataDir())
 	}
 	if !s.IsSubagent {
 		n.refreshAgyCompactions(s.SessionID, assistant, facts)

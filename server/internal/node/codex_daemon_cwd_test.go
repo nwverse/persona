@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
@@ -69,7 +70,7 @@ mv "$CODEX_HOME/fixture.sock" "$CODEX_HOME/app-server-control/app-server-control
 			return nil, false
 		}
 		dir, err := os.ReadFile(daemonCwd)
-		if err != nil || !dirExists(strings.TrimSuffix(string(dir), "\n")) {
+		if err != nil || !light.DirExists(strings.TrimSuffix(string(dir), "\n")) {
 			return &nodekit.CodexError{Code: -32603, Message: "provider auth cwd must resolve"}, true
 		}
 		id := remoteRaw

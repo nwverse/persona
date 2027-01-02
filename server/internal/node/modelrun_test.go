@@ -830,6 +830,7 @@ printf '\n'
 
 		n, _ := runtimeNode(t)
 		n.home = home
+		n.attachRuntime(n.runtimeHost)
 		const builtinInst = "builtin-agy-test-1"
 		stageAgy(t, n.runtimeHost, builtinInst, 0, fakeAgyBin)
 
@@ -858,6 +859,7 @@ printf '\n'
 
 		n, _ := runtimeNode(t)
 		n.home = home
+		n.attachRuntime(n.runtimeHost)
 		dialRuntime(t, n, map[string]any{
 			"runtime":  "agy",
 			"name":     "External Agy",
@@ -884,6 +886,7 @@ printf '\n'
 		withShellLaunchers(t)
 		n, _ := runtimeNode(t)
 		n.home = home
+		n.attachRuntime(n.runtimeHost)
 		dialRuntime(t, n, map[string]any{
 			"runtime": "other-rt",
 			"name":    "Other Runtime",
@@ -966,6 +969,7 @@ printf '\n'
 				tkSetDiscoveryList([]proto.Launcher{{Name: "agy", Source: "zshrc", Agent: "agy", RuntimeFallback: true}})
 				n, _ := runtimeNode(t)
 				n.home = home
+				n.attachRuntime(n.runtimeHost)
 				hello := map[string]any{
 					"runtime": "agy", "agent": "agy", "instance": "external-agy", "launcher": "agy",
 					"companion_source": "external", "companion_hash": pkg.Hash, "data_dir": agyDir,

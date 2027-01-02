@@ -292,7 +292,7 @@ func t3codeCallerNode(t *testing.T, mode string) (n *Node, ask func(map[string]a
 	}
 	writeClaudeProc(t, n.home, os.Getpid(), fields)
 	hostEnd, bridgeEnd := net.Pipe() // in-process, as the bridge connects
-	go n.runtimeHost.serveConn(context.Background(), hostEnd, "")
+	n.runtimeHost.Accept(context.Background(), hostEnd)
 	bridge := runtimeOn(t, bridgeEnd, map[string]any{"runtime": t3code.RuntimeID, "name": "T3 Code", "agent": "codex", "version": "test",
 		"caps": map[string]any{"send": true, "start": true}})
 	_ = bridge.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{
@@ -409,7 +409,7 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 	fixtureSource(n.codexPool, CodexThread, codexdaemon.NewSource("/codex", CodexThread, ""))
 	fixtureSource(n.codexPool, otherThread, codexdaemon.NewSource("/codex", otherThread, ""))
 	hostEnd, bridgeEnd := net.Pipe()
-	go n.runtimeHost.serveConn(context.Background(), hostEnd, "")
+	n.runtimeHost.Accept(context.Background(), hostEnd)
 	bridge := runtimeOn(t, bridgeEnd, map[string]any{"runtime": t3code.RuntimeID, "name": "T3 Code", "agent": "codex", "instance": "t3-bridge", "version": "test", "caps": map[string]any{"send": true, "start": true}})
 	_ = bridge.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": t3Thread, "codex_thread": CodexThread, "agent": "codex", "cwd": "/w/app", "status": "working"}}})
 	waitFor(t, "T3 Codex thread claimed", func() bool { row, _ := n.t3codeCodexRowOf(CodexThread); return row == t3Thread })

@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -56,7 +57,7 @@ func startResidentNode(t *testing.T, state map[string]any) *residentNode {
 		cancel()
 		t.Fatal(err)
 	}
-	runtimes := node.NewRuntimeHost("test", cfg.DataDir, cfg.RuntimePath)
+	runtimes := runtimehost.New("test", cfg.RuntimePath, node.RuntimeConfig(cfg.DataDir))
 	r := &residentNode{ctx: ctx, conns: make(chan net.Conn, 1), state: state}
 	done := make(chan error, 1)
 	go func() {

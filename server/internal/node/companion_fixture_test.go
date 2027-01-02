@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
-	"github.com/nwverse/persona/server/internal/node/agentexec/bridgehub"
-	"github.com/nwverse/persona/server/internal/node/resident/hosted"
+	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
@@ -47,13 +47,11 @@ func (p testAgyProgram) SystemProxy(ctx context.Context, env []string) []string 
 func (p testAgyProgram) settings() companions.AgySettings {
 	return companions.NewAgySettings(p, p.probe, p.drain, p.grace, p.watch)
 }
-func (p testAgyProgram) host(version, data, path string) *RuntimeHost {
-	rh := &RuntimeHost{version: version, dataDir: data, path: path}
-	rh.initBridges(p, p.settings())
-	return rh
+func (p testAgyProgram) host(version, data, path string) *runtimehost.Host {
+	return runtimehost.New(version, path, runtimeConfig(data, nil, nil, p, p.settings()))
 }
 
-func (p testAgyProgram) at(t testing.TB, path string) *RuntimeHost {
+func (p testAgyProgram) at(t testing.TB, path string) *runtimehost.Host {
 	dir := filepath.Dir(path)
 	if path == "runtime.sock" {
 		dir = shortTempDir(t)
@@ -69,74 +67,80 @@ func (p testAgyProgram) node(t *testing.T) (*Node, *runtimeHub) {
 		cancel()
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cancel(); rh.waitDone() })
+	t.Cleanup(func() { cancel(); rh.WaitDone() })
 	return runtimeNodeOn(t, rh)
 }
 
-func testProgram(rh *RuntimeHost) companions.AgyProgram {
-	return companions.NewAgyProgram(companions.NewConfig(rh.dataDir, ownProgram(), userHome(), distroNodeDir, agentSystemDirs, rh.logger), companionEnv{})
+func testProgram(rh *runtimehost.Host) companions.AgyProgram {
+	return companions.NewAgyProgram(companions.NewConfig(rh.DataDir(), ownProgram(), light.Home(), distroNodeDir, agentSystemDirs, rh.Logger()), companionEnv{})
 }
 
-func enableBridge(rh *RuntimeHost, name string, on bool) {
-	rh.bridges.MustResolve(bridgehub.LocalKey(name)).Enable(on)
+func enableBridge(rh *runtimehost.Host, name string, on bool) {
+	rh.EnableBridge(name, on)
 }
-func enableAgy(rh *RuntimeHost, on bool) { enableBridge(rh, agyRuntimeID, on) }
+func enableAgy(rh *runtimehost.Host, on bool) { enableBridge(rh, agyRuntimeID, on) }
+
+// Both expectation and the asynchronous adoption loop read the pending generation.
+// Keep it visible until the test stops its bridge.
+func stagePendingCompanions(t testing.TB, entries []sessionhost.Hosted) {
+	t.Helper()
+	runnerHandover.Lock()
+	savedPending, savedAdopting := runnerHandover.pending, runnerHandover.adopting
+	runnerHandover.pending = &runnerPending{snap: sessionhost.Snapshot{Companions: entries}}
+	runnerHandover.adopting = true
+	runnerHandover.Unlock()
+	t.Cleanup(func() {
+		runnerHandover.Lock()
+		runnerHandover.pending, runnerHandover.adopting = savedPending, savedAdopting
+		runnerHandover.Unlock()
+	})
+}
 
 // Stage an inherited process through the same pending snapshot and expectation
 // path used before the new host takes the runner stream.
-type pendingAgy struct {
-	companionRunners
-	entry sessionhost.Hosted
-}
-
-func (p pendingAgy) Pending() ([]sessionhost.Hosted, bool) {
-	return []sessionhost.Hosted{p.entry}, true
-}
-func stageAgy(t testing.TB, rh *RuntimeHost, instance string, pid int, bin string) {
+func stageAgy(t testing.TB, rh *runtimehost.Host, instance string, pid int, bin string) {
 	stageProcess(t, rh, instance, pid, bin, "")
 }
 
-func stageProcess(t testing.TB, rh *RuntimeHost, instance string, pid int, bin, start string) {
+func stageProcess(t testing.TB, rh *runtimehost.Host, instance string, pid int, bin, start string) {
 	t.Helper()
 	enableAgy(rh, false)
 	if instance == "" {
 		return
 	}
-	raw, err := (agy.CompanionState{Instance: instance, Socket: rh.path, AgyBin: bin}).Encode()
+	raw, err := (agy.CompanionState{Instance: instance, Socket: rh.Path(), AgyBin: bin}).Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	rh.mu.Lock()
-	rh.runners = pendingAgy{companionRunners{hosted.NewRunners(rh.dataDir, runnerHandoverPossible)}, sessionhost.Hosted{Conv: "agyc-fixture", Runtime: agy.CompanionRuntime, AdapterBlob: raw, ChildPID: pid, ChildStart: start}}
-	rh.mu.Unlock()
+	stagePendingCompanions(t, []sessionhost.Hosted{{Conv: "agyc-fixture", Runtime: agy.CompanionRuntime, AdapterBlob: raw, ChildPID: pid, ChildStart: start}})
 	enableAgy(rh, true)
 	t.Cleanup(func() { enableAgy(rh, false) })
-	if got := rh.companions.AgyStatus().Instance(); got != instance {
+	if got := rh.Companions().AgyStatus().Instance(); got != instance {
 		t.Fatalf("expected inherited %q, got %q", instance, got)
 	}
 }
 
 // agySupervised: the bridge has launched its companion and supervises it, so a stop now sends it a TERM. Its start
 // mark comes earlier, mid-launch; a stop then abandons the launch, and the runner kills the companion outright.
-func agySupervised(rh *RuntimeHost) bool {
-	return rh.companions.AgyStatus().PID() > 0
+func agySupervised(rh *runtimehost.Host) bool {
+	return rh.Companions().AgyStatus().PID() > 0
 }
 
-func agyPeer(rh *RuntimeHost, instance string) *runtimeowner.Conn {
-	if h := rh.reg.Runtime(agyRuntimeID); h != nil && h.Facts().Hello().Instance == instance {
+func agyPeer(rh *runtimehost.Host, instance string) *runtimeowner.Conn {
+	if h := rh.Directory().Runtime(agyRuntimeID); h != nil && h.Facts().Hello().Instance == instance {
 		return h
 	}
 	return nil
 }
 
-func failedAgy(t *testing.T, reason string) *RuntimeHost {
+func failedAgy(t *testing.T, reason string) *runtimehost.Host {
 	p := testAgyProgram{find: func() string { return "agy" }, command: func(context.Context, companions.Run, string, string) (*exec.Cmd, error) {
 		return nil, errors.New(reason)
 	}}
 	rh := p.at(t, filepath.Join(t.TempDir(), "runtime.sock"))
 	enableAgy(rh, true)
 	t.Cleanup(func() { enableAgy(rh, false) })
-	waitFor(t, "bridge launch failure", func() bool { return rh.companions.AgyFailure() != "" })
+	waitFor(t, "bridge launch failure", func() bool { return rh.Companions().AgyFailure() != "" })
 	return rh
 }
 
@@ -165,18 +169,18 @@ func TestAgyDesktopBridgeEnableAutoCompanionsSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	rh := testAgyProgram{find: func() string { return "" }}.at(t, "runtime.sock")
-	rh.startAutoCompanions()
-	if rh.companions.DesktopStarting() {
+	rh.StartAutoCompanions()
+	if rh.Companions().DesktopStarting() {
 		t.Fatal("Desktop started without automatic companions")
 	}
 	rh.EnableAutoCompanions()
-	rh.startAutoCompanions()
-	defer rh.stopBridges()
-	if !rh.companions.DesktopStarting() {
+	rh.StartAutoCompanions()
+	defer rh.Stop()
+	if !rh.Companions().DesktopStarting() {
 		t.Fatal("Desktop ignored the auto switch")
 	}
-	rh.stopBridges()
-	if rh.companions.DesktopStarting() {
+	rh.Stop()
+	if rh.Companions().DesktopStarting() {
 		t.Fatal("Desktop survived shutdown")
 	}
 }

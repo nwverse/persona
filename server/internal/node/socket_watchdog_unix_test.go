@@ -68,7 +68,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Error(err)
 		}
-		rh.waitDone()
+		rh.WaitDone()
 	})
 
 	// Establish an active manager connection on node-attach.sock and a live runtime stream on runtime.sock.
@@ -100,7 +100,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 		t.Fatalf("live runtime stream broke when runtime.sock was replaced: %v", err)
 	}
 	waitFor(t, "session from original runtime stream", func() bool {
-		return len(rh.reg.AppendSessions(nil)) == 1
+		return len(rh.Directory().AppendSessions(nil)) == 1
 	})
 	waitFor(t, "dead runtime.sock repaired by watchdog", func() bool {
 		fi, err := os.Lstat(config.RuntimePath)
@@ -183,7 +183,7 @@ func TestSocketWatchdogRepairsAllResidentListeners(t *testing.T) {
 	nextClient.mu.Unlock()
 	rpcCtx, rpcCancel := context.WithTimeout(ctx, 3*time.Second)
 	var models map[string]string
-	err = rh.reg.Runtime("agy").Peer().Call(rpcCtx, "launchers.models", nil, &models)
+	err = rh.Directory().Runtime("agy").Peer().Call(rpcCtx, "launchers.models", nil, &models)
 	rpcCancel()
 	if err != nil || models["model"] != "rebound-ok" {
 		t.Fatalf("RPC on reconnected runtime client: %v, %v", models, err)
@@ -308,7 +308,7 @@ func TestSocketWatchdogLogsRepairAndPersistentFailureOnce(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		stop()
-		rh.waitDone()
+		rh.WaitDone()
 	})
 
 	// 1. Dead replacement on runtime.sock: repaired and logged once.
@@ -402,7 +402,7 @@ func TestSocketWatchdogRealRuntimeSDKReconnects(t *testing.T) {
 	t.Cleanup(func() {
 		cancel()
 		stop()
-		rh.waitDone()
+		rh.WaitDone()
 	})
 
 	// Replace runtime.sock with a dead socket BEFORE starting the SDK companion, reproducing the
@@ -439,7 +439,7 @@ setInterval(() => {}, 1 << 30);
 	})
 
 	waitWithin(t, 10*time.Second, "runtime SDK to register after runtime.sock self-heal", func() bool {
-		return rh.reg.Runtime("agy") != nil
+		return rh.Directory().Runtime("agy") != nil
 	})
 	if os.SameFile(deadRuntime, socketFile(t, config.RuntimePath)) {
 		t.Fatal("runtime.sock was not replaced by a new listener inode")
@@ -453,7 +453,7 @@ setInterval(() => {}, 1 << 30);
 			ID string `json:"id"`
 		} `json:"models"`
 	}
-	if err := rh.reg.Runtime("agy").Peer().Call(rpcCtx, "launchers.models", map[string]any{}, &res); err != nil {
+	if err := rh.Directory().Runtime("agy").Peer().Call(rpcCtx, "launchers.models", map[string]any{}, &res); err != nil {
 		t.Fatalf("launchers.models after runtime.sock repair failed: %v\nsdk stderr:\n%s", err, sdkStderr.String())
 	}
 	if len(res.Models) != 1 || res.Models[0].ID != "reconnected-model" {

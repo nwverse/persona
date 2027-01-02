@@ -8,12 +8,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
 )
 
 // daemonReady waits until the daemon id said hello through its link.
-func daemonReady(t *testing.T, rh *RuntimeHost, id string) *runtimeowner.Conn {
+func daemonReady(t *testing.T, rh *runtimehost.Host, id string) *runtimeowner.Conn {
 	t.Helper()
 	var h *runtimeowner.Conn
 	waitFor(t, "the daemon's hello", func() bool {

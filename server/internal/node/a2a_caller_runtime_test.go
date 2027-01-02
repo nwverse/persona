@@ -13,15 +13,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
-
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
@@ -433,7 +432,7 @@ func TestServeSockAgyAndCodexOnePasswordAndSecretStore(t *testing.T) {
 		sessA    = "agy-" + rawA
 		sessAsst = "agy-" + rawAsst
 	)
-	agyRt, err := helloAt(t, n.runtimeHost.path, withInstance(agyTestHello(agyRuntimeID), "agy-sock"))
+	agyRt, err := helloAt(t, n.runtimeHost.Path(), withInstance(agyTestHello(agyRuntimeID), "agy-sock"))
 	if err != nil {
 		t.Fatal(err)
 	}

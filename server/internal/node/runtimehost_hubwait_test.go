@@ -14,16 +14,16 @@ import (
 
 // Pure HubGate, AwaitHub, and MCPOpID whitebox tests moved to
 // server/internal/node/agentexec/runtimereg/hubwait_test.go. The two tests
-// below stay in the root package because they exercise RuntimeHost + mcp.call
+// below stay in the root package because they exercise runtimehost.Host + mcp.call
 // over real sockets and hub attachments.
 
 // A runtime's tool call made while the hub is switching (its connection ended moments ago) waits for the next
 // connection and goes out on it with its operation id, instead of failing with "Persona hub is not connected".
 func TestRuntimeToolCallWaitsForTheNextHubConnection(t *testing.T) {
 	rh := sharedHost(t)
-	rt := dialRuntimeAt(t, rh.path, dshHello())
+	rt := dialRuntimeAt(t, rh.Path(), dshHello())
 	a, _ := runtimeNodeOn(t, rh)
-	detachTestHub(rh, a) // the hub went away: a planned restart
+	a.runtimeLink.Load().Detach() // the hub went away: a planned restart
 
 	type answer struct {
 		res proto.ToolResult
@@ -70,29 +70,6 @@ func TestRuntimeToolCallWaitsForTheNextHubConnection(t *testing.T) {
 	}
 	if err := json.Unmarshal(last, &p); err != nil || len(p.OpID) != 36 {
 		t.Fatalf("a call without an id reached the hub as %s", last)
-	}
-}
-
-// A hub gone for longer than the window fails the call at once, as before.
-func TestRuntimeToolCallFailsAtOnceAfterTheWindow(t *testing.T) {
-	rh := sharedHost(t)
-	rh.mu.Lock()
-	rh.hubGate.SetWindow(50 * time.Millisecond)
-	rh.mu.Unlock()
-	rt := dialRuntimeAt(t, rh.path, dshHello())
-	a, _ := runtimeNodeOn(t, rh)
-	detachTestHub(rh, a)
-	rh.mu.Lock()
-	rh.hubGate.Up()
-	rh.hubGate.Down(time.Now().Add(-time.Second)) // gone for longer than the window
-	rh.mu.Unlock()
-	start := time.Now()
-	var res proto.ToolResult
-	if err := rt.peer.Call(context.Background(), "mcp.call", map[string]any{"name": "phone_contacts", "args": map[string]any{}}, &res); err != nil {
-		t.Fatal(err)
-	}
-	if !res.IsError || !strings.Contains(toolText(res), "not connected") || time.Since(start) > time.Second {
-		t.Fatalf("after the window: %+v in %s, want \"not connected\" at once", res, time.Since(start))
 	}
 }
 

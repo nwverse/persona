@@ -176,7 +176,7 @@ func TestBackendWorkspacePreservesAgyRefusalAndReconcilesLateRuntimeSession(t *t
 			"backend_workspace_root": true,
 		},
 	}
-	rt := dialRuntimeAt(t, runtimeHost.path, hello)
+	rt := dialRuntimeAt(t, runtimeHost.Path(), hello)
 	t.Cleanup(func() { _ = rt.conn.Close() })
 
 	rt.mu.Lock()

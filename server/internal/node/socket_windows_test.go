@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
@@ -117,7 +118,7 @@ func TestResidentUsesIsolatedWindowsSocketWithProtectedDACL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tr.Close()
-	rh := NewRuntimeHost("test", config.DataDir, config.RuntimePath)
+	rh := runtimehost.New("test", config.RuntimePath, RuntimeConfig(config.DataDir))
 	_, stop := tr.sockets.startLocal(ctx, config, rh, newStandby(nil, t.Logf), t.Logf)
 	defer stop()
 	if tr.sockets.Binding(wantSock) == nil {

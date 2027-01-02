@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
@@ -35,10 +36,10 @@ func TestOpencodeSlowHelloLeavesChildAndHealthySocketInPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer transport.Close()
-	rh := NewRuntimeHost("test", config.DataDir, config.RuntimePath)
+	rh := runtimehost.New("test", config.RuntimePath, RuntimeConfig(config.DataDir))
 	_, stop := transport.sockets.startLocal(t.Context(), config, rh, newStandby(nil, t.Logf), t.Logf)
 	defer stop()
-	before, err := os.Lstat(rh.path)
+	before, err := os.Lstat(rh.Path())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,12 +58,12 @@ func TestOpencodeSlowHelloLeavesChildAndHealthySocketInPlace(t *testing.T) {
 		t.Fatal("slow child stopped")
 	case <-time.After(5500 * time.Millisecond):
 	}
-	rt := dialRuntimeAt(t, rh.path, map[string]any{"runtime": opencodeRuntimeID, "instance": instance})
+	rt := dialRuntimeAt(t, rh.Path(), map[string]any{"runtime": opencodeRuntimeID, "instance": instance})
 	defer rt.conn.Close()
-	if active, ok := rh.reg.ActiveInstance(opencodeRuntimeID); !ok || active != instance {
+	if active, ok := rh.Directory().ActiveInstance(opencodeRuntimeID); !ok || active != instance {
 		t.Fatalf("the late hello did not register %q (active %q)", instance, active)
 	}
-	after, err := os.Lstat(rh.path)
+	after, err := os.Lstat(rh.Path())
 	if err != nil || !os.SameFile(before, after) {
 		t.Fatalf("health check changed the healthy endpoint: %v", err)
 	}
@@ -152,7 +153,7 @@ func TestAttachStopsOpencodeBridgeOnShutdown(t *testing.T) {
 		cancel()
 		<-attachDone
 		enableBridge(rh, opencodeRuntimeID, false)
-		rh.waitDone()
+		rh.WaitDone()
 	})
 
 	go func() {
@@ -222,7 +223,7 @@ func TestNodeServeStopsOpencodeBridgeOnShutdown(t *testing.T) {
 		<-serveDone
 		if n.runtimeHost != nil {
 			enableBridge(n.runtimeHost, opencodeRuntimeID, false)
-			n.runtimeHost.waitDone()
+			n.runtimeHost.WaitDone()
 		}
 	})
 
@@ -262,7 +263,7 @@ func TestNodeServeStopsOpencodeBridgeOnShutdown(t *testing.T) {
 
 	rh := n.runtimeHost
 	if rh == nil {
-		t.Fatal("expected standalone RuntimeHost")
+		t.Fatal("expected standalone runtimehost.Host")
 	}
 }
 

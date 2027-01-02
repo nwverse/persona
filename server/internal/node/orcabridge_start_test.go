@@ -62,7 +62,7 @@ func TestOrcaBridgeOffersChatLaunchers(t *testing.T) {
 	waitFor(t, "the launchers", func() bool { return len(orcaLaunchersOf(t, n)) == 2 })
 	ls := orcaLaunchersOf(t, n)
 	claude, codex := ls["orca-claude"], ls["orca-codex"]
-	if claude.DisplayName != "Orca chat · Claude Code" || claude.Agent != "" || claude.PermissionModes != 0 || claude.Source != orcaRuntimeID {
+	if claude.DisplayName != "Orca chat · Claude Code" || claude.Agent != "" || claude.PermissionModes != 0 || claude.Source != proto.EngineOrca {
 		t.Fatalf("claude launcher %+v", claude)
 	}
 	if codex.DisplayName != "Orca chat · Codex" || codex.Agent != "codex" ||

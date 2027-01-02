@@ -30,6 +30,7 @@ import (
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -785,6 +786,9 @@ func TestMCPAssistantNotFromARelay(t *testing.T) {
 	n, hub := runtimeNode(t)
 	ask := mcpRelay(t, n, hub)
 	dialRuntime(t, n, assistantRuntimeHello()) // from this test: the node's process
+	if h := n.runtimes.Runtime("dsh"); h == nil || h.Facts().PID() != 0 {
+		t.Fatal("a relay acquired the node's process identity")
+	}
 	if got := ask(mcpTools(true, "session-a")); got["assistant"] != false {
 		t.Fatalf("relayed %v", got)
 	}
@@ -798,7 +802,7 @@ func TestMCPAssistantRetainedAgy(t *testing.T) {
 	_, pids := assistantPeerTree(t)
 	const session = "agy-11111111-1111-4111-8111-111111111111"
 	recordtest.Put(n.state, session, recordtest.Row{RuntimeAssistant: true})
-	n.runtimeHost = NewRuntimeHost("test", n.dir, "")
+	n.runtimeHost = runtimehost.New("test", "", RuntimeConfig(n.dir))
 	pid := pids["runtime"]
 	stageProcess(t, n.runtimeHost, "inherited", pid, "agy", procStartMarkOf(pid))
 	check := func(role, id string, want bool) {

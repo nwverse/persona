@@ -3,7 +3,6 @@ package node
 import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexclaims"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
-	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,33 +25,6 @@ import (
 // and the newest connection serial that updated it.
 
 // heldCodexClaim is a claim that holds now, and the runtime that made it.
-
-// claimCodex records what h's runtime claims with the hello it just said (none: it claims nothing from now on), and has
-// the Node serving the hub leave the instances it claims before the hello is answered. A daemon claims nothing.
-func runtimewireCodexClaims(claims []runtimewire.CodexClaim) []codexclaims.Claim {
-	if len(claims) == 0 {
-		return nil
-	}
-	out := make([]codexclaims.Claim, len(claims))
-	for i, c := range claims {
-		out[i] = codexclaims.Claim{Home: c.Home, Endpoint: c.Endpoint}
-	}
-	return out
-}
-
-func (rh *RuntimeHost) claimCodex(h *runtimeowner.Conn, claims []codexclaims.Claim) {
-	if h.IsDaemon() {
-		claims = nil
-	}
-	claims = codexclaims.Clean(claims)
-	if !rh.reg.SetCodexClaims(h, claims) || len(claims) == 0 {
-		return
-	}
-	rh.logger.Printf("runtime %s #%d claims %d Codex app-server instance(s) it serves", h.ID(), h.Serial(), len(claims))
-	if n := rh.current(); n != nil {
-		n.releaseClaimedCodex()
-	}
-}
 
 // codexConnLiveLocked reports whether h is still registered, has not been superseded as stale by a newer hello, and
 // whose peer has not closed yet. Callers hold b.mu.
@@ -115,5 +87,8 @@ func (n *Node) CodexClaims() func(proto.CodexServer) string {
 	return func(s proto.CodexServer) string { return n.codexClaimant(s, claims) }
 }
 
-// releaseClaimedCodex is the runtime hello barrier. Claims are read inside the pool's attachment lock.
-func (n *Node) releaseClaimedCodex() { n.codexPool.ReleaseClaimed() }
+// ReleaseClaimedCodex is the runtime hello barrier. Claims are read inside the pool's attachment lock.
+func (port runtimeLocal) ReleaseClaimedCodex() {
+	n := port.n
+	n.codexPool.ReleaseClaimed()
+}

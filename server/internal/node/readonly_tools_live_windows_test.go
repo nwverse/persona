@@ -5,8 +5,6 @@ package node
 import (
 	"bytes"
 	"context"
-	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
-	"github.com/nwverse/persona/server/internal/proto"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,10 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/proto"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // This test runs the real Codex Windows sandbox and the candidate personad CLI
@@ -66,7 +65,7 @@ func TestLiveReadonlyCodexTaskToolsAndProjectDenial(t *testing.T) {
 	t.Cleanup(tr.Close)
 	config := tr.config
 	standby := newStandby(nil, t.Logf)
-	rh := NewRuntimeHost("test", config.DataDir, config.RuntimePath)
+	rh := runtimehost.New("test", config.RuntimePath, RuntimeConfig(config.DataDir))
 	local, stop := tr.sockets.startLocal(ctx, config, rh, standby, t.Logf)
 	t.Cleanup(stop)
 	sessionCtx, stopSession := context.WithCancel(ctx)

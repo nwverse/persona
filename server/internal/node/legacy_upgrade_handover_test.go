@@ -148,11 +148,11 @@ func TestLegacyUpgradeReclaimsUnrecordedCompanionAndStartsFresh(t *testing.T) {
 				t.Fatalf("predecessor companion runner pid %d still running after reclaim", oldMeta.PID)
 			}
 
-			// New RuntimeHost starts a fresh companion runner and writes its companion record so
+			// New runtimehost.Host starts a fresh companion runner and writes its companion record so
 			// subsequent session_host_v1 updates preserve it.
 			nextHost := prog.host("v2", data, socket)
 			nextLogs := &syncBuffer{}
-			nextHost.logger.SetOutput(nextLogs)
+			nextHost.Logger().SetOutput(nextLogs)
 			nextHost.EnableAutoCompanions()
 			enableAgy(nextHost, true)
 			t.Cleanup(func() { enableAgy(nextHost, false) })

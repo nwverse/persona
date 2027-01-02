@@ -43,7 +43,7 @@ func TestSessionInfoReportsSavedStopCause(t *testing.T) {
 
 func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome string, archived bool) codexapptest.StopVetoEnv {
 	if n.runtimes == nil {
-		n.useRuntimeHost(&RuntimeHost{reg: newRuntimeDir()})
+		n.attachRuntime(testRuntimeHost(t, "test", "runtime.sock"))
 	}
 	var rt *runtimeowner.Conn
 	return codexapptest.StopVetoEnv{
@@ -84,7 +84,7 @@ func stopVetoEnv(t *testing.T, n *Node, id, extHome, runtimeThread, serverHome s
 				return
 			}
 			saved := n.runtimes.RetainedCodexHomes()
-			n.useRuntimeHost(&RuntimeHost{reg: newRuntimeDir()})
+			n.attachRuntime(testRuntimeHost(t, "test", "runtime.sock"))
 			n.runtimes.NoteCodexHomes(saved...)
 		},
 		RuntimeLive: func(on bool) {
@@ -173,10 +173,10 @@ func TestSessionInfoChecksUnlistedAppServerThreads(t *testing.T) {
 
 func TestSessionInfoCheckStoppedUnregisteredOpaqueCodex(t *testing.T) {
 	codexapptest.CheckOpaqueSuite(t, func(t *testing.T, saved bool) codexapptest.StopVetoEnv {
-		rh := &RuntimeHost{reg: newRuntimeDir()}
+		rh := testRuntimeHost(t, "test", "runtime.sock")
 		newNode := func(cfg proto.CodexConfig, extHome, opaqueID string) (codexapptest.StopVetoEnv, string, string) {
 			n, f, _ := codexHistoryNode(t)
-			n.useRuntimeHost(rh)
+			n.attachRuntime(rh)
 			if extHome == "" {
 				extHome = canonicalCodexHome(mkdir(t, filepath.Join(t.TempDir(), ".codex-ext")), n.home)
 				cfg.Homes = []string{extHome}

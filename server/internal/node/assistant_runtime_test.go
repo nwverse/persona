@@ -589,12 +589,12 @@ func TestAssistantRuntimePIDReportsOnTheSocket(t *testing.T) {
 	}
 	t.Run("hub reconnect", func(t *testing.T) {
 		report(t, host, map[string]int{chat: pid})
-		detachTestHub(rh, n)
-		if workers := rh.reg.AssistantWorkers(); len(workers) != 0 {
+		n.runtimeLink.Load().Detach()
+		if workers := rh.Directory().AssistantWorkers(); len(workers) != 0 {
 			t.Fatalf("hub detach kept assistant workers: %v", workers)
 		}
 		report(t, host, map[string]int{chat: pid})
-		if workers := rh.reg.AssistantWorkers(); len(workers) != 0 {
+		if workers := rh.Directory().AssistantWorkers(); len(workers) != 0 {
 			t.Fatalf("accepted PIDs without a hub: %v", workers)
 		}
 		report(t, host, map[string]int{})

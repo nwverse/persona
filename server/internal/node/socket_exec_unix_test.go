@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"os"
 	"strconv"
@@ -44,8 +43,8 @@ func TestSocketExecChild(t *testing.T) {
 	hook := takeSocket(t, tr.sockets, nodeclient.SocketPath())
 	rt := takeSocket(t, tr.sockets, RuntimeSocketPath())
 	rh := testRuntimeHost(t, version, "")
-	rh.logger = log.New(io.Discard, "", 0)
-	n := &Node{Version: version, logger: rh.logger, runtimes: rh.reg}
+	rh.Logger().SetOutput(io.Discard)
+	n := &Node{Version: version, logger: rh.Logger(), runtimes: rh.Directory()}
 	fmt.Printf("ready %s %d\n", version, os.Getpid())
 
 	var files *ResidentFiles
@@ -80,7 +79,7 @@ func TestSocketExecChild(t *testing.T) {
 			case "hook":
 				serveQueued(t, hook.ln, count, nil, func(c net.Conn) { n.serveHookConn(t.Context(), c, hook) })
 			case "runtime":
-				serveQueued(t, rt.ln, count, nil, func(c net.Conn) { rh.serve(t.Context(), c) })
+				serveQueued(t, rt.ln, count, nil, func(c net.Conn) { rh.Accept(t.Context(), c) })
 			case "attach":
 				serveQueued(t, tr.sockets.Binding(tr.config.AttachPath).ln, count, isQueuedAttachClient, func(c net.Conn) {
 					_, _ = fmt.Fprintln(c, version)

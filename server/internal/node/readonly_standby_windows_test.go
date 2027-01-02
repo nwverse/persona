@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"golang.org/x/sys/windows"
 )
@@ -100,7 +101,7 @@ func TestReadonlyStandbyRetainedSocketDeniesRestrictedToken(t *testing.T) {
 	t.Cleanup(tr.Close)
 	config := tr.config
 	s := newStandby(nil, t.Logf)
-	rh := NewRuntimeHost("test", config.DataDir, config.RuntimePath)
+	rh := runtimehost.New("test", config.RuntimePath, RuntimeConfig(config.DataDir))
 	_, stop := tr.sockets.startLocal(ctx, config, rh, s, t.Logf)
 	t.Cleanup(stop)
 	path := nodeclient.SocketPath()

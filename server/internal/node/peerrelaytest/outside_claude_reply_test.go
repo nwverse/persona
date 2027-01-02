@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -223,7 +224,7 @@ func startAttachedNode(t *testing.T) *nodeHarness {
 		cancel()
 		t.Fatal(err)
 	}
-	runtimes := node.NewRuntimeHost("test", cfg.DataDir, cfg.RuntimePath)
+	runtimes := runtimehost.New("test", cfg.RuntimePath, node.RuntimeConfig(cfg.DataDir))
 	extra := make(chan net.Conn, 1)
 	attachDone := make(chan error, 1)
 	go func() {

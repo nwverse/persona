@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/resident/ownerlines"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
@@ -140,7 +141,7 @@ func SetResident(program, version string) {
 
 // AttachWithTransport runs the resident's three protocols. A new manager
 // connection replaces only the session that answers local requests.
-func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), extra <-chan net.Conn, runtimes *RuntimeHost, transport *ResidentTransport) error {
+func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), extra <-chan net.Conn, runtimes *runtimehost.Host, transport *ResidentTransport) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	config := transport.config

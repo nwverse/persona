@@ -23,6 +23,11 @@ var movedClusters = []struct {
 	filePrefixes   []string
 	names          []string
 }{
+	// Only wiring to the resident host belongs in the manager package.
+	{"node", "node/runtimehost", []string{"runtimehost", "runtimeendpoint", "runtimepipe", "orcabridge", "orcaworkers", "paseobridge", "t3codebridge", "cindybridge", "cursoracp_bridge_wire", "daemons"}, []string{
+		"RuntimeHost", "NewRuntimeHost", "runtimeEndpoint", "daemonRun", "daemonLink", "daemonConfig", "wsStream",
+		"cursorACPBridgeState", "orcaBridgeState", "paseoBridge", "t3codeBridgeState", "cindyBridgeState", "pendingLeaseRelease",
+	}},
 	{"node", "node/runtimehost/companions", []string{"kirobridge", "opencodebridge", "agybridge", "agydesktopbridge"}, []string{"companionHello", "companionAdmission", "kiroBridge", "opencodeBridge", "agyBridge", "agyDesktopBridge", "replacesInstance"}},
 	{"node", "node/clipshare", []string{"clipshare"}, nil},
 	{"node", "modules/phone-extra/nodeiphone", []string{"iphone"}, nil}, // moved on into the phone-extra module (#14258)
@@ -36,10 +41,8 @@ var movedClusters = []struct {
 	// the exported names that left, not the shared stems. The package-count ratchet
 	// TestNodeFlatMicroPackagesOnlyShrink caps the total number of children so no further flat micro-package grows.
 	// The AdapterKey-indexed driver bridge registry (W5-7, #34702): the per-driver bridge fields RuntimeHost used to
-	// carry converged into bridgehub.Registry, Entry and the Key/StateAs helpers. runtimehost.go stays as the root side
-	// (the RuntimeHost struct, the bridges field, registerBridges and the typed paseo/orca/cindy/t3code/agy accessors)
-	// and runtimehost_hubwait.go keeps the hub-wait wiring; neither declares a bridgehub export again. W8-2c (#33387)
-	// folded the flat node/bridgehub micro-package into the agentexec domain as node/agentexec/bridgehub; the cluster
+	// carry converged into bridgehub.Registry. The resident runtimehost package
+	// assembles the entries. The node/agentexec/bridgehub cluster
 	// stays out of the node root and the guard now pins its coarse-domain home.
 	{"node", "node/agentexec/bridgehub", nil, nil},
 	// The resident kernel and the session authority/owner routing (#34753): Resident, Router, Sessions, Owner and the
@@ -65,7 +68,7 @@ var movedClusters = []struct {
 	// by their own rows where the root no longer declares their exports.
 	{"node", "node/agentexec", nil, nil},
 	// The flat remote-driver bridge over the runtime relay (W7-2b #34718/#34738): Conn, Driver, Cap* capability
-	// descriptors and the wire/error types. runtimehost.go is the root caller; the package's New collides with the node
+	// descriptors and the wire/error types. runtimehost owns the resident bridge; the package's New collides with the node
 	// constructor and is the exempt component name, so the automatic export check covers the rest.
 	{"node", "node/agentexec/remotedriver", nil, nil},
 	// The terminal detector SPI and the built-in Claude/Codex/AGY family claimers plus the arbitrator (W7-1g #34705).
@@ -231,7 +234,7 @@ var movedClusters = []struct {
 	// itself (claude_switch.go, codex_switch.go, agy_model_switch.go).
 	{"node", "node/sessionexec/switchflow", []string{"engine_switch", "launcher_switch", "mode_restart", "switch_share"}, nil},
 	// Hub watch stdio-silence / transcript rendering (#30709); stdio_stop.go and node.go stay root.
-	{"node", "node/hubwatch", nil, nil},
+	{"node", "node/runtimehost/hubwatch", nil, nil},
 	// Checkpoint rewind (#32176), with the captures and their state (#33387), extracted from checkpoint.go, which stays
 	// as the port and the RPC entries.
 	{"node", "node/checkpointrewind", nil, nil},

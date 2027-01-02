@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/runtimehost"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -278,7 +279,7 @@ func TestResidentRefusedHandoverRollsBackWithoutSIGKILL(t *testing.T) {
 						n.SetResidentReload(reload)
 					}
 					return n, err
-				}, nil, node.NewRuntimeHost("old", node.DefaultLocalConfig().DataDir, node.RuntimeSocketPath()), transport)
+				}, nil, runtimehost.New("old", node.RuntimeSocketPath(), node.RuntimeConfig(node.DefaultLocalConfig().DataDir)), transport)
 			}()
 			t.Cleanup(func() {
 				cancel()
@@ -500,7 +501,7 @@ func TestUnmanagedResidentManualReloadPreflightAndHandover(t *testing.T) {
 				n.SetResidentReload(reload)
 			}
 			return n, err
-		}, nil, node.NewRuntimeHost("old", node.DefaultLocalConfig().DataDir, node.RuntimeSocketPath()), transport)
+		}, nil, runtimehost.New("old", node.RuntimeSocketPath(), node.RuntimeConfig(node.DefaultLocalConfig().DataDir)), transport)
 	}()
 	t.Cleanup(func() {
 		cancel()

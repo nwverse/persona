@@ -2,11 +2,13 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
@@ -150,4 +152,36 @@ func currentOrca(ctx context.Context) proto.Engine { return orcaEngine(ctx, orca
 func orcaMissing(err error) error {
 	found, _ := orcaInstalled()
 	return orca.EngineMissingError(err, orca.EngineMissingReason(err, found))
+}
+
+// orcaBotCall answers a call about the computer's bots or whose chats are theirs, and refuses one about a chat of a bot in a blocked folder, whoever has it.
+func (n *Node) orcaBotCall(ctx context.Context, method string, raw json.RawMessage) (_ any, _ error, done bool) {
+	dirs := n.claudeDirsOwner()
+	if !strings.HasPrefix(method, "agentbot.") {
+		return orca.AboutChats(ctx, method, raw, orca.NewChats(orcaBookPath, n.codexPool.Inventory, codexhome.SourceID), n.runtimeHost.OrcaBotHomes(), n.sessionFolder, dirs)
+	}
+	answer, err := n.runtimeHost.OrcaBotCall(ctx, method, raw, orcaClient, orca.KeptBotQuestions(orcaBookPath()), n.inventory.Probe, n.notifySessionsSoon,
+		orcahost.BlocksChats(n.Blocked, n.sessionCwd, dirs.BlocksAgents))
+	return answer, err, true
+}
+
+// orcaDispatchedRow reports a row whose agent was dispatched by Orca by its first prompt: a Claude or Codex transcript
+// the node read (orcaWorkerHeads), or an Antigravity conversation its runtime lists is_subagent (the runtime reads the
+// preamble; agyRuntime maps an agy pane's session to its runtime row's id).
+func (n *Node) orcaDispatchedRow(s *proto.Session, agyRuntime map[string]string) (string, bool) {
+	if coordinator, ok := n.orcaHeads.Of(s.SessionID); ok {
+		return coordinator, true
+	}
+	if s.Agent != agyAgent {
+		return "", false
+	}
+	if s.IsSubagent && (s.SourceInstanceID == agyRuntimeID || localAgyCompactionRuntime(n.runtimes.OwnerOf(s.SessionID))) {
+		return "", true
+	}
+	if id := agyRuntime[s.SessionID]; id != "" {
+		if row, _, ok := n.runtimes.AgyPaneRuntimeRow(id); ok && row.IsSubagent {
+			return "", true
+		}
+	}
+	return "", false
 }

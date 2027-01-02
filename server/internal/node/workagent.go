@@ -834,7 +834,7 @@ func (o cursorWorkAgentStartOwner) prepare(ctx context.Context, launcher, model,
 	if err != nil {
 		return workAgentStartSettings{}, err
 	}
-	mode = cmp.Or(mode, o.n.cursorDefaultPermissionMode())
+	mode = cmp.Or(mode, runtimeLocal{o.n}.CursorDefaultPermissionMode())
 	o.n.cursor.EnsureHooksForLaunch(o.n.cursorHookSettings(), o.n.logf) // the pane reports its conversation from the first event
 	// The concrete model names the effort, so none is recorded beside it.
 	return workAgentStartSettings{model: resolved, mode: mode}, nil
