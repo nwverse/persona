@@ -94,6 +94,9 @@ func directRuleProvenanceWith(r *LedgerRule, st *store.State, batch *exportBatch
 		}
 	}
 	for _, root := range roots {
+		if next := resolveMergedLiveEntry(st, root); next != nil {
+			root = next
+		}
 		if root == nil || (UsesV07Provenance(r) && root.Grain == entry.Abstract) || (root.Grain == entry.Class && !root.Live()) {
 			continue
 		}
@@ -175,13 +178,24 @@ func directRuleProvenanceFor(r *LedgerRule, st *store.State, batch *exportBatchC
 func decisionRuleProvenanceWith(r *LedgerRule, st *store.State, batch *exportBatchCtx) RuleProvenance {
 	p := collectRuleProvenanceWith(r, st, batch)
 	if st == nil {
+		if r != nil && UsesV07Provenance(r) {
+			p.NonS6UserQuotes = 0
+			if r.PromotionBasis != nil {
+				p.NonS6UserQuotes = len(r.PromotionBasis.QuoteIDs)
+			}
+		}
 		return p
 	}
 	d := directRuleProvenanceFor(r, st, batch)
 	p.UserWeeks, p.SceneTypes, p.QuoteIDs = d.weeks, d.scenes, d.quoteIDs
-	p.NonS6UserQuotes = d.quotes
-	if r != nil {
-		p.HighStart = r.ViolationCount > 0 || r.LastViolationAt != "" || entry.IsExplicitCorrectionText(r.Text) || d.highStart
+	p.NonS6UserQuotes, p.StableBackingCount, p.DedupEventCount = d.quotes, d.leaves, d.quotes
+	if r == nil {
+		p.LatestActivityDay = d.latestDay
+		return p
 	}
+	if !IsUserOrSeedConfirmed(r) || d.latestDay != "" {
+		p.LatestActivityDay = max(d.latestDay, dayPrefix(r.LastViolationAt))
+	}
+	p.HighStart = r.ViolationCount > 0 || r.LastViolationAt != "" || entry.IsExplicitCorrectionText(r.Text) || d.highStart
 	return p
 }

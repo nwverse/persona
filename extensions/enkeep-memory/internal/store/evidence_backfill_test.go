@@ -144,3 +144,54 @@ func TestEvidenceBackfillMissingRowAndInputValidation(t *testing.T) {
 		t.Fatalf("unknown field accepted: %v", err)
 	}
 }
+
+func TestEvidenceBackfillNonOwnerClearsUnverifiedSpeaker(t *testing.T) {
+	ev := entry.Evidence{
+		Source: entry.SrcAssistant, Ref: "chats/orchard-sync", Day: "2026-12-20", N: 1, QuoteRef: "qr-unv-to-nonowner",
+		Speaker: norm.UnverifiedSpeaker,
+	}
+	e := &entry.Entry{
+		ID: "e-unverified-to-nonowner", Facet: entry.Interaction, Status: entry.Stable,
+		Text:     "Always confirm nursery tray counts before loading.",
+		Evidence: []entry.Evidence{ev},
+	}
+	st := &State{Entries: map[string]*entry.Entry{e.ID: e}}
+	if st.EntryAllDefiniteAI(e) {
+		t.Fatal("unverified speaker row must not be treated as definite AI before backfill")
+	}
+
+	rows := []EvidenceBackfillRow{backfillRowFor(ev, e.ID, EvidenceNonOwner)}
+	plan, err := PlanEvidenceBackfill(st, rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.AllExpected || plan.AllTarget || len(plan.Changes) != 1 {
+		t.Fatalf("unexpected plan: %+v", plan)
+	}
+	s := &Store{S: st}
+	if n, err := ApplyEvidenceBackfill(s, plan); err != nil || n != 1 {
+		t.Fatalf("apply n=%d err=%v", n, err)
+	}
+	got := st.Entries[e.ID].Evidence[0]
+	if got.Speaker != "" {
+		t.Fatalf("non_owner backfill did not clear unverified speaker: %q", got.Speaker)
+	}
+	if got.Who != "" || got.Role != "other" || got.Authority != entry.AuthAutomatedDispatch {
+		t.Fatalf("non_owner backfill attribution = %+v", got)
+	}
+	prov := entry.ResolveEvidenceSessionProvenance(got, entry.SessionQuoteHint{})
+	if prov.Unverified || !prov.Managed {
+		t.Fatalf("post-backfill provenance = %+v, want Managed=true Unverified=false", prov)
+	}
+	if !st.EntryAllDefiniteAI(st.Entries[e.ID]) {
+		t.Fatal("entry backed only by non_owner backfilled row must be blocked by EntryAllDefiniteAI")
+	}
+
+	plan2, err := PlanEvidenceBackfill(st, rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan2.AllTarget || len(plan2.Changes) != 0 {
+		t.Fatalf("rerun not idempotent after clearing unverified speaker: %+v", plan2)
+	}
+}

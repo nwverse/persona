@@ -3285,7 +3285,7 @@ func standingForbiddenReason(st *store.State, e *entry.Entry, allowOps bool) str
 	if entry.IsOpsRunbookEntry(e) && !allowOps {
 		return entry.ExitReasonOpsRunbookRecallOnly
 	}
-	if entry.IsAssistantNote(e.Origin) || entry.IsAssistantReportingScript(e) {
+	if entry.IsAssistantNote(e.Origin) || entry.IsAssistantReportingScript(e) || st.EntryAllDefiniteAI(e) {
 		return entry.ExitReasonUntrustedAgentOnly
 	}
 	if entry.IsEphemeral(e) || entry.IsAdhocIncidentShell(e) {

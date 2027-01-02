@@ -994,7 +994,7 @@ func buildRecallIndexWithDerivedCtx(ctx context.Context, in RecallProjectionInpu
 				return nil
 			}
 			scanned++
-			if e == nil || derived.excluded.matchEntry(e) {
+			if e == nil || derived.excluded.matchEntry(e) || in.State.EntryAllDefiniteAI(e) {
 				continue
 			}
 			// Preserve people-card privacy line: only objective facts and
@@ -1028,9 +1028,9 @@ func collectRecallSidecarSources(in RecallProjectionInputs, entityNames map[stri
 	if in.State != nil {
 		out = append(out, recallSourcesFromContactsAndGraph(in.State, entityNames, excluded, in.Tombstones)...)
 	}
-	out = append(out, recallSourcesFromOverviewWithSpaces(in.Overview, in.Tombstones, in.SpaceDomains)...)
+	out = append(out, recallSourcesFromOverviewWithSpaces(in.State, in.Overview, in.Tombstones, in.SpaceDomains)...)
 	out = append(out, recallSourcesFromPortraitWithSpaces(in.Portrait, in.Tombstones, in.SpaceDomains)...)
-	out = append(out, recallSourcesFromLedgerWithSpaces(in.Ledger, in.Tombstones, in.SpaceDomains)...)
+	out = append(out, recallSourcesFromLedgerWithSpaces(in.State, in.Ledger, in.Tombstones, in.SpaceDomains)...)
 	out = append(out, recallSourcesFromStancesWithSpaces(in.Stances, in.Tombstones, in.SpaceDomains)...)
 	return out
 }
@@ -1267,7 +1267,7 @@ func recallSourceFromEntryWithLookupSpaces(st *store.State, e *entry.Entry, enti
 		src.ActiveDays = mergedDays
 	}
 	src.SpeakerUser = userEvidence
-	src.AssistantOnly = hasAgentEvidence && !userEvidence && e.User == nil
+	src.AssistantOnly = (hasAgentEvidence && !userEvidence && e.User == nil) || st.EntryAllDefiniteAI(e)
 	src.HasOrdinaryUserEvidence = ordinaryUserCount >= 1 && ordinaryUserCount >= s3Count
 	// Preserve evidence session classes so Gate 3 blocks noise-only entries
 	// when direct owner evidence does not meet or exceed S3 evidence count.
@@ -1759,10 +1759,10 @@ func recallSourcesFromContactsAndGraph(st *store.State, entityNames map[string][
 }
 
 func recallSourcesFromOverview(ov *overview.State, tombstones []entry.LineageTombstone) []memsrc.RecallSource {
-	return recallSourcesFromOverviewWithSpaces(ov, tombstones, nil)
+	return recallSourcesFromOverviewWithSpaces(nil, ov, tombstones, nil)
 }
 
-func recallSourcesFromOverviewWithSpaces(ov *overview.State, tombstones []entry.LineageTombstone, spaceDomains map[string]string) []memsrc.RecallSource {
+func recallSourcesFromOverviewWithSpaces(st *store.State, ov *overview.State, tombstones []entry.LineageTombstone, spaceDomains map[string]string) []memsrc.RecallSource {
 	if ov == nil || len(ov.Patterns) == 0 {
 		return nil
 	}
@@ -1775,7 +1775,7 @@ func recallSourcesFromOverviewWithSpaces(ov *overview.State, tombstones []entry.
 	out := make([]memsrc.RecallSource, 0, len(ids))
 	for _, id := range ids {
 		p := ov.Patterns[id]
-		if p == nil || !p.Used() || p.Withdrawn != "" {
+		if p == nil || !p.Used() || p.Withdrawn != "" || (st != nil && overview.ExitClass(st, p) == overview.ExitClassUntrusted) {
 			continue
 		}
 		text := overviewPatternText(p)
@@ -1901,10 +1901,10 @@ func recallSourcesFromPortraitWithSpaces(pt *portrait.Portrait, tombstones []ent
 }
 
 func recallSourcesFromLedger(led *ledger.State, tombstones []entry.LineageTombstone) []memsrc.RecallSource {
-	return recallSourcesFromLedgerWithSpaces(led, tombstones, nil)
+	return recallSourcesFromLedgerWithSpaces(nil, led, tombstones, nil)
 }
 
-func recallSourcesFromLedgerWithSpaces(led *ledger.State, tombstones []entry.LineageTombstone, spaceDomains map[string]string) []memsrc.RecallSource {
+func recallSourcesFromLedgerWithSpaces(st *store.State, led *ledger.State, tombstones []entry.LineageTombstone, spaceDomains map[string]string) []memsrc.RecallSource {
 	if led == nil || len(led.Rules) == 0 {
 		return nil
 	}
@@ -1917,7 +1917,7 @@ func recallSourcesFromLedgerWithSpaces(led *ledger.State, tombstones []entry.Lin
 	out := make([]memsrc.RecallSource, 0, len(ids))
 	for _, id := range ids {
 		r := led.Rules[id]
-		if r == nil || r.MergedInto != "" || !r.Status.StandingEligible() {
+		if r == nil || r.MergedInto != "" || !r.Status.StandingEligible() || (st != nil && !led.ClassifyVisibility(r, st, "", ledger.DefaultPolicy()).RecallEligible) {
 			continue
 		}
 		text := r.EffectiveText()
@@ -2295,7 +2295,7 @@ func liveEligibleEntryClass(st *store.State, e *entry.Entry, entityNames map[str
 }
 
 func liveEligibleEntryClassWithSpaces(st *store.State, e *entry.Entry, entityNames map[string][]string, excluded excludedContactSet, spaceDomains map[string]string, allowLife bool) (memsrc.RecallPrivacyClass, bool) {
-	if e == nil || !e.Live() || excluded.matchEntry(e) {
+	if e == nil || !e.Live() || excluded.matchEntry(e) || st.EntryAllDefiniteAI(e) {
 		return memsrc.RecallPrivacyBlock, false
 	}
 	if e.Facet == entry.People && e.User == nil &&

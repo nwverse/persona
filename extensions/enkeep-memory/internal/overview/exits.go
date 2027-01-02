@@ -317,17 +317,21 @@ func patternIsUntrustedAgentOnly(st *store.State, p *Pattern) bool {
 	if st == nil || p == nil || len(p.EvidenceIDs) == 0 {
 		return false
 	}
-	if p.Facet != string(entry.Persona) && !p.IsProfileCore() {
+	personaOnly := p.Facet == string(entry.Persona) || p.IsProfileCore()
+	sourceGated := p.Facet != string(entry.World) && p.Facet != string(entry.People)
+	if !personaOnly && !sourceGated {
 		return false
 	}
-	liveBacked := 0
+	liveBacked, allUntrusted, allDefiniteAI := 0, personaOnly, sourceGated
 	for _, id := range p.EvidenceIDs {
 		e := st.Entries[id]
 		if e == nil || !e.Live() {
 			continue
 		}
 		liveBacked++
-		if !st.EntryIsUntrustedAgentOnly(e) {
+		allUntrusted = allUntrusted && st.EntryIsUntrustedAgentOnly(e)
+		allDefiniteAI = allDefiniteAI && st.EntryAllDefiniteAI(e)
+		if !allUntrusted && !allDefiniteAI {
 			return false
 		}
 	}

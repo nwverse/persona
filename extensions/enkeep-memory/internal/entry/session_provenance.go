@@ -342,3 +342,14 @@ func ResolveEvidenceSessionProvenance(ev Evidence, hint SessionQuoteHint) Eviden
 	}
 	return EvidenceSessionProvenance{Class: cls}
 }
+
+// IsDefiniteAIOrPlatformEvidence reports whether ev is definitely AI- or platform-authored;
+// tool logs, non-impersonating agent tool notes, and unverified/unproven rows return false.
+func IsDefiniteAIOrPlatformEvidence(facet Facet, ev Evidence, hint SessionQuoteHint) bool {
+	if ev.Source == SrcTools || strings.EqualFold(strings.TrimSpace(ev.Role), "tool") ||
+		(facet == Tools && strings.EqualFold(strings.TrimSpace(ev.Role), "agent") && ev.Who != WhoSelf && ev.Authority != AuthAutomatedDispatch) {
+		return false
+	}
+	p := ResolveEvidenceSessionProvenance(ev, hint)
+	return !p.Unverified && p.Managed
+}

@@ -175,6 +175,9 @@ func targetAttribution(row EvidenceBackfillRow, before EvidenceAttribution) Evid
 		return EvidenceAttribution{Speaker: norm.UnverifiedSpeaker}
 	case EvidenceNonOwner:
 		after := before
+		if strings.TrimSpace(after.Speaker) == norm.UnverifiedSpeaker {
+			after.Speaker = ""
+		}
 		after.Who = ""
 		after.Role = "other"
 		after.Authority = string(entry.AuthAutomatedDispatch)
