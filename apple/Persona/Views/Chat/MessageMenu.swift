@@ -1168,10 +1168,11 @@ private struct MessagePinnedActions: View {
                         action.perform()
                     } label: {
                         ThemedIcon(action.symbol)
-                            .font(Theme.Font.secondary)
+                            .font(Theme.MessageActionIcon.font)
+                            .imageScale(Theme.MessageActionIcon.scale)
                             .foregroundStyle(action.tint.map { AnyShapeStyle($0) }
                                 ?? AnyShapeStyle(action.dimmed ? HierarchicalShapeStyle.tertiary : .secondary))
-                            .tapTargetFrame()
+                            .tapTargetFrame(drawn: Theme.MessageActionIcon.tapTarget)
                             .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
