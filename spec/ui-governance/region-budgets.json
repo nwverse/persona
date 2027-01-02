@@ -936,8 +936,8 @@
       "region": "core/usage.popover",
       "tier": "core-high-density",
       "pinned_budget": {
-        "web:compact": 7,
-        "web:regular": 7,
+        "web:compact": 6,
+        "web:regular": 6,
         "ios:compact": 0,
         "ios:regular": 0,
         "android:compact": 0,

@@ -758,7 +758,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         titleKey: "settings-ui-layout.item_usage_hide_accounts",
         descKey: "settings-ui-layout.item_usage_hide_accounts_desc",
         icon: "eye-off",
-        defaultVisibility: "pinned",
+        defaultVisibility: "hidden",
       },
       {
         id: "core/usage.view-toggle",

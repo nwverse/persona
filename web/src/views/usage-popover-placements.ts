@@ -19,7 +19,7 @@ export const usagePopoverPlacementBinding = {
   region: USAGE_POPOVER_REGION,
   entries: {
     [USAGE_REFRESH]: { defaultVisibility: "pinned" as UIPlacementVisibility },
-    [USAGE_HIDE_ACCOUNTS]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [USAGE_HIDE_ACCOUNTS]: { defaultVisibility: "hidden" as UIPlacementVisibility },
     [USAGE_VIEW_TOGGLE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [USAGE_SCALE_TOGGLE]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [USAGE_PINNED_BAR]: { defaultVisibility: "pinned" as UIPlacementVisibility },
@@ -55,15 +55,21 @@ export interface ProjectedUsagePopover {
   headerActionOrder: readonly UsageHeaderActionEntryID[];
 }
 
+const DEFAULT_HEADER_ORDER: readonly UsageHeaderActionEntryID[] = [
+  USAGE_REFRESH,
+  USAGE_SCALE_TOGGLE,
+  USAGE_VIEW_TOGGLE,
+];
+
 export const DEFAULT_USAGE_POPOVER: ProjectedUsagePopover = {
   showRefresh: true,
-  showHideAccounts: true,
+  showHideAccounts: false,
   showViewToggle: true,
   showScaleToggle: true,
   showPinnedBar: true,
   showResetTimeline: true,
   showUnconnected: true,
-  headerActionOrder: BUNDLED_HEADER_ORDER,
+  headerActionOrder: DEFAULT_HEADER_ORDER,
 };
 
 export function projectUsagePopover(
@@ -102,7 +108,7 @@ export function projectUsagePopover(
       }
     } else if (!emitted.has(id)) {
       emitted.add(id);
-      headerActionOrder.push(id);
+      if (id !== USAGE_HIDE_ACCOUNTS) headerActionOrder.push(id);
     }
   }
   for (const nextId of presentHeader) {
@@ -114,7 +120,7 @@ export function projectUsagePopover(
 
   return {
     showRefresh: visById.get(USAGE_REFRESH) !== "hidden",
-    showHideAccounts: visById.get(USAGE_HIDE_ACCOUNTS) !== "hidden",
+    showHideAccounts: visById.get(USAGE_HIDE_ACCOUNTS) === "pinned",
     showViewToggle: visById.get(USAGE_VIEW_TOGGLE) !== "hidden",
     showScaleToggle: visById.get(USAGE_SCALE_TOGGLE) !== "hidden",
     showPinnedBar: visById.get(USAGE_PINNED_BAR) !== "hidden",

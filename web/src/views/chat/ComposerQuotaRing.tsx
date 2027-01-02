@@ -210,6 +210,7 @@ function AccountList({ accounts, target: { account: active, window: selected, se
           window={w}
           alertAt={alertAt}
           active={account.id === active.id && w === selected}
+          accountsHidden={accountsHidden}
         />
       ))}
       {account.id === active.id && seat && <SeatStatus seat={seat} />}
@@ -246,7 +247,7 @@ function PoolSeats({ pool, alertAt, accountsHidden }: { pool: Extract<ComposerQu
             <div className="break-words font-medium">
               <UsageAccountText text={seat.account.name} hidden={accountsHidden} /> {seat.account.account_label && <UsageAccountText text={seat.account.account_label} hidden={accountsHidden} />}
             </div>
-            {seat.window && <WindowRow window={seat.window} alertAt={alertAt} seat={seat} schedulable={pool.reported} />}
+            {seat.window && <WindowRow window={seat.window} alertAt={alertAt} seat={seat} schedulable={pool.reported} accountsHidden={accountsHidden} />}
             <SeatStatus seat={seat} />
           </li>
         ))}
@@ -318,14 +319,15 @@ function StaleReadings({ stale: { accounts, sampledAt, refresh }, machineId, lau
 }
 
 /** A pool's `seat` draws what its average is made of, `schedulable` or simply left, so that the rows add up to it. */
-function WindowRow({ window: w, alertAt, active = false, seat, schedulable = false }: { window: UsageWindow; alertAt: number; active?: boolean; seat?: QuotaSeat; schedulable?: boolean }) {
+function WindowRow({ window: w, alertAt, active = false, seat, schedulable = false, accountsHidden = false }: { window: UsageWindow; alertAt: number; active?: boolean; seat?: QuotaSeat; schedulable?: boolean; accountsHidden?: boolean }) {
   const reading = windowReading(w, alertAt);
   const remaining = (schedulable ? seat?.headroom : undefined) ?? reading.remaining;
   const tone = seat?.state === "cooling" ? "red" : reading.tone;
   const color = seat && !inPlay(seat) ? undefined : TONE_TEXT[tone];
+  const labelText = w.title || [w.model, w.label].filter(Boolean).join(" ");
   return (
     <div data-active-window={active || undefined} className="flex items-center gap-2 text-submeta text-ink-2">
-      <span className={cx("w-1/4 break-words", active && "font-medium text-ink")}>{w.title || [w.model, w.label].filter(Boolean).join(" ")}</span>
+      <span className={cx("w-1/4 break-words", active && "font-medium text-ink")}><UsageAccountText text={labelText} hidden={accountsHidden} /></span>
       <span className="h-1.5 flex-1 rounded-full bg-hover">
         <span className={cx("block h-full rounded-full bg-current", color)} style={{ width: `${remaining}%` }} />
       </span>

@@ -12453,12 +12453,12 @@
             "count_rule": "none",
             "order": [
               "core/usage.refresh",
-              "core/usage.hide-accounts",
               "core/usage.scale-toggle",
               "core/usage.view-toggle",
               "core/usage.pinned-bar",
               "core/usage.reset-timeline",
-              "core/usage.unconnected"
+              "core/usage.unconnected",
+              "core/usage.hide-accounts"
             ]
           },
           "recommended": {
@@ -12479,12 +12479,12 @@
             "count_rule": "none",
             "order": [
               "core/usage.refresh",
-              "core/usage.hide-accounts",
               "core/usage.scale-toggle",
               "core/usage.view-toggle",
               "core/usage.pinned-bar",
               "core/usage.reset-timeline",
-              "core/usage.unconnected"
+              "core/usage.unconnected",
+              "core/usage.hide-accounts"
             ]
           },
           "recommended": {
@@ -12528,18 +12528,18 @@
           "scopes": {
             "web:compact": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             },
             "web:regular": {
               "released": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               },
               "recommended": {
-                "visibility": "pinned"
+                "visibility": "hidden"
               }
             }
           }

@@ -2331,7 +2331,7 @@ select:not([multiple], [size], .appearance-none) {
 /* Fixed-length mosaic block replacing masked subscription account emails (UsageAccountText). */
 .usage-account-mosaic {
   display: inline-block;
-  width: 4.75em;
+  width: 3.25em;
   height: 0.78em;
   vertical-align: -0.08em;
   border-radius: 2px;

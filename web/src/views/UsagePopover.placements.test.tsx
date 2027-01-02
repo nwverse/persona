@@ -88,7 +88,7 @@ const defaultUsageBucket: UIPlacementBucket = {
   region_id: uIPlacementRegionID(USAGE_POPOVER_REGION),
   entries: [
     webEntry(USAGE_REFRESH, "pinned"),
-    webEntry(USAGE_HIDE_ACCOUNTS, "pinned"),
+    webEntry(USAGE_HIDE_ACCOUNTS, "hidden"),
     webEntry(USAGE_VIEW_TOGGLE, "pinned"),
     webEntry(USAGE_SCALE_TOGGLE, "pinned"),
     webEntry(USAGE_PINNED_BAR, "pinned"),
@@ -162,26 +162,26 @@ describe("core/usage.popover placements", () => {
     await initI18n("zh-Hans");
   });
 
-  it("falls back to all 7 pinned when unadopted and honors per-scope visibility and header ordering", () => {
+  it("falls back to 6 pinned and hide-accounts hidden when unadopted, and honors per-scope visibility and header ordering", () => {
     const unadopted = projectUsagePopover(makeUsageSnapshot([], false), "regular");
     expect(unadopted).toEqual({
       showRefresh: true,
-      showHideAccounts: true,
+      showHideAccounts: false,
       showViewToggle: true,
       showScaleToggle: true,
       showPinnedBar: true,
       showResetTimeline: true,
       showUnconnected: true,
-      headerActionOrder: [USAGE_REFRESH, USAGE_HIDE_ACCOUNTS, USAGE_SCALE_TOGGLE, USAGE_VIEW_TOGGLE],
+      headerActionOrder: [USAGE_REFRESH, USAGE_SCALE_TOGGLE, USAGE_VIEW_TOGGLE],
     });
 
     const scoped = makeUsageSnapshot([
       {
         scope: uIPlacementScope("web:regular"),
         region_id: uIPlacementRegionID(USAGE_POPOVER_REGION),
-        order: [uIPlacementID(USAGE_VIEW_TOGGLE), uIPlacementID(USAGE_REFRESH)],
+        order: [uIPlacementID(USAGE_VIEW_TOGGLE), uIPlacementID(USAGE_HIDE_ACCOUNTS), uIPlacementID(USAGE_REFRESH)],
         entries: [
-          { id: uIPlacementID(USAGE_HIDE_ACCOUNTS), visibility: "hidden" },
+          { id: uIPlacementID(USAGE_HIDE_ACCOUNTS), visibility: "pinned" },
           { id: uIPlacementID(USAGE_SCALE_TOGGLE), visibility: "hidden" },
           { id: uIPlacementID(USAGE_PINNED_BAR), visibility: "hidden" },
           { id: uIPlacementID(USAGE_RESET_TIMELINE), visibility: "hidden" },
@@ -192,24 +192,24 @@ describe("core/usage.popover placements", () => {
 
     const reg = projectUsagePopover(scoped, "regular");
     expect(reg.showRefresh).toBe(true);
-    expect(reg.showHideAccounts).toBe(false);
+    expect(reg.showHideAccounts).toBe(true);
     expect(reg.showViewToggle).toBe(true);
     expect(reg.showScaleToggle).toBe(false);
     expect(reg.showPinnedBar).toBe(false);
     expect(reg.showResetTimeline).toBe(false);
     expect(reg.showUnconnected).toBe(false);
-    expect(reg.headerActionOrder).toEqual([USAGE_VIEW_TOGGLE, USAGE_REFRESH]);
+    expect(reg.headerActionOrder).toEqual([USAGE_VIEW_TOGGLE, USAGE_HIDE_ACCOUNTS, USAGE_REFRESH]);
 
     const cmp = projectUsagePopover(scoped, "compact");
-    expect(cmp.showHideAccounts).toBe(true);
+    expect(cmp.showHideAccounts).toBe(false);
     expect(cmp.showScaleToggle).toBe(true);
     expect(cmp.showPinnedBar).toBe(true);
     expect(cmp.showResetTimeline).toBe(true);
     expect(cmp.showUnconnected).toBe(true);
   });
 
-  it("wires all 7 controls in UsagePopover and UsagePanel with zero disturbance when unadopted", () => {
-    // 1. Unadopted UsagePopover renders all 7 controls.
+  it("wires all 6 default-pinned controls and opt-in hide-accounts in UsagePopover and UsagePanel with zero disturbance when unadopted", () => {
+    // 1. Unadopted UsagePopover renders the 6 default-pinned controls and keeps hide-accounts hidden.
     usagePlacementsState.value = makeUsageSnapshot([], false);
     act(() => {
       root.render(
@@ -223,21 +223,21 @@ describe("core/usage.popover placements", () => {
       );
     });
     expect(host.querySelector(`[data-ui-placement="${USAGE_REFRESH}"]`)).not.toBeNull();
-    expect(host.querySelector(`[data-ui-placement="${USAGE_HIDE_ACCOUNTS}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${USAGE_HIDE_ACCOUNTS}"]`)).toBeNull();
     expect(host.querySelector(`[data-ui-placement="${USAGE_VIEW_TOGGLE}"]`)).not.toBeNull();
     expect(host.querySelector(`[data-ui-placement="${USAGE_SCALE_TOGGLE}"]`)).not.toBeNull();
     expect(host.querySelector(`[data-ui-placement="${USAGE_PINNED_BAR}"]`)).not.toBeNull();
     expect(host.querySelector(`[data-ui-placement="${USAGE_RESET_TIMELINE}"]`)).not.toBeNull();
     expect(host.querySelector(`[data-ui-placement="${USAGE_UNCONNECTED}"]`)).not.toBeNull();
 
-    // 2. Reorder view toggle before refresh and hide hide-accounts, scale, pinned bar, timeline, unconnected.
+    // 2. Pin hide-accounts, reorder view toggle before refresh, and hide scale, pinned bar, timeline, unconnected.
     usagePlacementsState.value = makeUsageSnapshot([
       {
         scope: uIPlacementScope("web:regular"),
         region_id: uIPlacementRegionID(USAGE_POPOVER_REGION),
-        order: [uIPlacementID(USAGE_VIEW_TOGGLE), uIPlacementID(USAGE_REFRESH)],
+        order: [uIPlacementID(USAGE_VIEW_TOGGLE), uIPlacementID(USAGE_HIDE_ACCOUNTS), uIPlacementID(USAGE_REFRESH)],
         entries: [
-          { id: uIPlacementID(USAGE_HIDE_ACCOUNTS), visibility: "hidden" },
+          { id: uIPlacementID(USAGE_HIDE_ACCOUNTS), visibility: "pinned" },
           { id: uIPlacementID(USAGE_SCALE_TOGGLE), visibility: "hidden" },
           { id: uIPlacementID(USAGE_PINNED_BAR), visibility: "hidden" },
           { id: uIPlacementID(USAGE_RESET_TIMELINE), visibility: "hidden" },
@@ -259,8 +259,8 @@ describe("core/usage.popover placements", () => {
     const headerIds = [
       ...host.querySelectorAll<HTMLElement>("[data-usage-header] [data-ui-placement]"),
     ].map((el) => el.dataset.uiPlacement);
-    expect(headerIds).toEqual([USAGE_VIEW_TOGGLE, USAGE_REFRESH]);
-    expect(host.querySelector(`[data-ui-placement="${USAGE_HIDE_ACCOUNTS}"]`)).toBeNull();
+    expect(headerIds).toEqual([USAGE_VIEW_TOGGLE, USAGE_HIDE_ACCOUNTS, USAGE_REFRESH]);
+    expect(host.querySelector(`[data-ui-placement="${USAGE_HIDE_ACCOUNTS}"]`)).not.toBeNull();
     expect(host.querySelector(`[data-ui-placement="${USAGE_SCALE_TOGGLE}"]`)).toBeNull();
     expect(host.querySelector(`[data-ui-placement="${USAGE_PINNED_BAR}"]`)).toBeNull();
     expect(host.querySelector(`[data-ui-placement="${USAGE_RESET_TIMELINE}"]`)).toBeNull();
@@ -303,7 +303,7 @@ describe("core/usage.popover placements", () => {
     expect(host.querySelector(`[data-ui-placement="${USAGE_UNCONNECTED}"]`)).toBeNull();
   });
 
-  it("keeps all seven sidebar placements and the complete action order in the compact toolbar", () => {
+  it("keeps all seven sidebar placements and the complete action order in the compact toolbar when hide-accounts is opted in", () => {
     const headerOrder = [USAGE_VIEW_TOGGLE, USAGE_HIDE_ACCOUNTS, USAGE_SCALE_TOGGLE, USAGE_REFRESH];
     usagePlacementsState.narrow = true;
     usagePlacementsState.value = makeUsageSnapshot([
@@ -311,6 +311,7 @@ describe("core/usage.popover placements", () => {
         scope: uIPlacementScope("web:compact"),
         region_id: uIPlacementRegionID(USAGE_POPOVER_REGION),
         order: headerOrder.map(uIPlacementID),
+        entries: [{ id: uIPlacementID(USAGE_HIDE_ACCOUNTS), visibility: "pinned" }],
       },
     ]);
     act(() => root.render(<UsagePopover fitAnchor accounts={sampleAccounts} unconnected={sampleUnconnected} now={NOW} refreshable />));

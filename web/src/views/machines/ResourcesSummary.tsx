@@ -514,18 +514,19 @@ function quotaGroups(accounts: UsageAccount[]): { provider: string; accounts: Us
 /** One window's row: its span with the model pool's mark (the pool's whole name on hover), the bar left in its tone,
  *  the percentage; a reset time under it only when it runs low. A window an extension titled, or a pool with no mark,
  *  keeps its name in words. */
-function QuotaWindow({ w, okAt, now }: { w: UsageWindow; okAt: number; now: number }) {
+function QuotaWindow({ w, okAt, now, accountsHidden }: { w: UsageWindow; okAt: number; now: number; accountsHidden: boolean }) {
   const left = remainingPercent(w.used_percent);
   const tone = remainingTone(left, protectReserve(w.protect_percent) ?? 0, okAt);
   const mark = w.title ? undefined : poolMark(w.model);
   const full = windowName(w);
+  const visibleName = mark ? windowName({ ...w, model: undefined }) : full;
   return (
     <>
-      <div className="rs-window" data-rs-tone={tone} title={mark ? full : undefined}>
+      <div className="rs-window" data-rs-tone={tone} title={mark ? maskUsageAccountText(full, accountsHidden) : undefined}>
         <span className="rs-window-name">
           {mark && <AgentMark agent={mark} size={12} decorative />}
-          <span className="truncate">{mark ? windowName({ ...w, model: undefined }) : full}</span>
-          {mark && <span className="sr-only">{w.model}</span>}
+          <span className="truncate"><UsageAccountText text={visibleName} hidden={accountsHidden} /></span>
+          {mark && <span className="sr-only">{maskUsageAccountText(w.model ?? "", accountsHidden)}</span>}
         </span>
         <span className="rs-bar"><i style={{ width: `${left}%`, background: TONE[tone] }} /></span>
         <span className="rs-window-value" style={tone !== "green" ? { color: TONE[tone] } : undefined}>{`${Math.round(left)}%`}</span>
@@ -596,7 +597,7 @@ function QuotaCard({ accounts, onSection }: { accounts: UsageAccount[]; onSectio
                     </div>
                   )}
                   {sortedWindows(a).map((w) => (
-                    <QuotaWindow key={`${w.label}-${w.model ?? ""}-${w.title ?? ""}`} w={w} okAt={okAt} now={now} />
+                    <QuotaWindow key={`${w.label}-${w.model ?? ""}-${w.title ?? ""}`} w={w} okAt={okAt} now={now} accountsHidden={accountsHidden} />
                   ))}
                 </div>
               ))}

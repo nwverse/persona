@@ -202,7 +202,7 @@ export function UsageBars({ accounts, unread, unconnected = EMPTY_UNCONNECTED, n
       item.key,
       <span
         data-usage-item={item.kind === "pool" ? "pool" : "quota"}
-        data-usage-window={item.kind === "window" ? (accountsHidden ? usageWindowPinId(maskUsageAccountText(item.account.id, true), item.window) : item.key) : undefined}
+        data-usage-window={item.kind === "window" ? (accountsHidden ? maskUsageAccountText(usageWindowPinId(maskUsageAccountText(item.account.id, true), item.window), true) : item.key) : undefined}
         className={cx(
           "flex max-w-full items-center overflow-hidden",
           compact ? "gap-0.5" : "gap-1",
@@ -296,7 +296,7 @@ export function UsageBars({ accounts, unread, unconnected = EMPTY_UNCONNECTED, n
         const ring = { value: view.value, tone, stale: view.stale, label: view.ringLabel, valueText: view.seats, agent, markLabel: view.safeName };
         triggerLabel = [tr("usage.title"), view.words, view.stale ? tr("usage.stale_title") : ""].filter(Boolean).join(" · ");
         compactBody = (
-          <span data-usage-item={primary.kind === "pool" ? "pool" : "quota"} data-usage-window={primary.kind === "window" ? (accountsHidden ? usageWindowPinId(maskUsageAccountText(primary.account.id, true), primary.window) : primary.key) : undefined} className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+          <span data-usage-item={primary.kind === "pool" ? "pool" : "quota"} data-usage-window={primary.kind === "window" ? (accountsHidden ? maskUsageAccountText(usageWindowPinId(maskUsageAccountText(primary.account.id, true), primary.window), true) : primary.key) : undefined} className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
             <StripRing {...ring} compact />
             {view.windowLabel && <span className="shrink-0 whitespace-nowrap text-submeta text-ink-3">{view.windowLabel}</span>}
             <span className={cx(ITEM_VALUE, "font-medium", view.stale || !tone ? "text-ink-2" : TONE_TEXT[tone])}>{view.text}</span>

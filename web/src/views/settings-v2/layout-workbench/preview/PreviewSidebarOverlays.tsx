@@ -162,7 +162,6 @@ export function PreviewSidebarOverlays({
     const usageHeaderEntries = usagePopoverRegion.items.filter(
       (e) =>
         (e.item.id === "core/usage.refresh" ||
-          e.item.id === "core/usage.hide-accounts" ||
           e.item.id === "core/usage.scale-toggle" ||
           e.item.id === "core/usage.view-toggle") &&
         shown(e),
@@ -193,20 +192,18 @@ export function PreviewSidebarOverlays({
               {usageHeaderEntries.map((entry) => {
                 const ghost = showHidden && entry.visibility === "hidden";
                 const focused = focusedItemId === entry.item.id;
-                if (entry.item.id === "core/usage.refresh" || entry.item.id === "core/usage.hide-accounts") {
-                  const isHide = entry.item.id === "core/usage.hide-accounts";
+                if (entry.item.id === "core/usage.refresh") {
                   return (
                     <div
                       key={entry.item.id}
-                      data-usage-refresh={isHide ? undefined : ""}
-                      data-usage-hide-accounts={isHide ? "" : undefined}
+                      data-usage-refresh=""
                       data-ui-placement={entry.item.id}
                       data-ui-focused={focused ? "true" : undefined}
                       data-ui-ghost={ghost ? "true" : undefined}
                       className="shrink-0"
                       onClick={pickItem("core/usage.popover", entry.item.id)}
                     >
-                      <IconButton icon={isHide ? "eye" : "retry"} size={24} iconSize={13} label={t(isHide ? "usage.hide_accounts" : "usage.refresh_now")} onClick={() => {}} />
+                      <IconButton icon="retry" size={24} iconSize={13} label={t("usage.refresh_now")} onClick={() => {}} />
                     </div>
                   );
                 }
