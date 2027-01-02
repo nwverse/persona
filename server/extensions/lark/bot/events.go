@@ -82,9 +82,6 @@ func (s *Service) handlePayload(ctx context.Context, payload []byte) ([]byte, er
 	if m.MessageID == "" || m.ChatID == "" {
 		return nil, nil
 	}
-	if m.MessageType != "text" && m.MessageType != "post" {
-		return nil, nil // images, files, merged forwards and other types are not text triggers yet
-	}
 
 	who, err := s.cfg.identity(ctx, "")
 	if err != nil {
@@ -117,27 +114,10 @@ func (s *Service) handlePayload(ctx context.Context, payload []byte) ([]byte, er
 		return nil, nil
 	}
 
-	text, err := extractText(m.MessageType, m.Content, m.Mentions)
-	if m.ChatType == "group" {
-		text = strings.TrimSpace(text)
-		for _, mention := range m.Mentions {
-			if name := strings.TrimSpace(mention.Name); name != "" && strings.HasPrefix(text, "@"+name) {
-				rest := strings.TrimPrefix(text, "@"+name)
-				if rest == "" || strings.TrimSpace(rest) != rest {
-					text = strings.TrimSpace(rest)
-				}
-			}
-		}
-	}
-	if err != nil || strings.TrimSpace(text) == "" {
-		return nil, nil
-	}
-
 	isOwner := m.ChatType == "p2p" || sender == ownerID
 	owner := isOwner
 	msg := wire.ChannelMessage{
 		ID:        m.MessageID,
-		Text:      text,
 		ChatID:    m.ChatID,
 		ChatKind:  chatKind,
 		TopicID:   topicID,
@@ -145,7 +125,21 @@ func (s *Service) handlePayload(ctx context.Context, payload []byte) ([]byte, er
 		ReplyTo:   m.ParentID,
 		Owner:     &owner,
 	}
+
 	if !isOwner {
+		// Visitors in enabled groups are restricted to text/post mentions without resource fetches.
+		if m.MessageType != "text" && m.MessageType != "post" {
+			return nil, nil
+		}
+		text, err := extractText(m.MessageType, m.Content, m.Mentions)
+		if err != nil {
+			return nil, nil
+		}
+		text = stripGroupLeadingMentions(text, m.Mentions)
+		if strings.TrimSpace(text) == "" {
+			return nil, nil
+		}
+		msg.Text = text
 		// Explicit false plus the guest descriptor is what old hosts still reject safely (blueprint 5.4, T7).
 		msg.Guest = &wire.ChannelGuestIdentity{
 			Version:   2,
@@ -157,12 +151,125 @@ func (s *Service) handlePayload(ctx context.Context, payload []byte) ([]byte, er
 		if err := s.keepVisitor(ctx, who, msg); err != nil {
 			return nil, err
 		}
+		if err := s.receive(ctx, msg); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+
+	var media []inboundMedia
+	switch m.MessageType {
+	case "text":
+		text, err := extractText("text", m.Content, m.Mentions)
+		if err != nil {
+			return nil, nil
+		}
+		if m.ChatType == "group" {
+			text = stripGroupLeadingMentions(text, m.Mentions)
+		}
+		msg.Text = text
+	case "post":
+		text, postMedia, hasVideo, err := extractPost(m.MessageID, m.Content, m.Mentions)
+		if err != nil {
+			return nil, nil
+		}
+		if m.ChatType == "group" {
+			text = stripGroupLeadingMentions(text, m.Mentions)
+		}
+		msg.Text = text
+		media = append(media, postMedia...)
+		if hasVideo {
+			msg.Unsupported = append(msg.Unsupported, s.message("unsupported_video"))
+		}
+	case "image":
+		var body struct {
+			ImageKey string `json:"image_key"`
+		}
+		if json.Unmarshal([]byte(m.Content), &body) == nil && strings.TrimSpace(body.ImageKey) != "" {
+			media = append(media, inboundMedia{messageID: m.MessageID, kind: "image", key: strings.TrimSpace(body.ImageKey)})
+		} else {
+			msg.Unsupported = append(msg.Unsupported, s.message("unsupported_image_failed"))
+		}
+	case "file":
+		var body struct {
+			FileKey  string `json:"file_key"`
+			FileName string `json:"file_name"`
+		}
+		if json.Unmarshal([]byte(m.Content), &body) == nil && strings.TrimSpace(body.FileKey) != "" {
+			media = append(media, inboundMedia{
+				messageID: m.MessageID,
+				kind:      "file",
+				key:       strings.TrimSpace(body.FileKey),
+				name:      strings.TrimSpace(body.FileName),
+			})
+		} else {
+			msg.Unsupported = append(msg.Unsupported, fmt.Sprintf(s.message("unsupported_file_failed"), safeUploadFileName(body.FileName)))
+		}
+	case "merge_forward":
+		fwd, ferr := s.expandMergeForward(ctx, m.MessageID, nil)
+		if ferr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			s.cfg.logf("lark bot: expand merge_forward: %v", ferr)
+			msg.Unsupported = append(msg.Unsupported, s.message("unsupported_forward"))
+		} else {
+			msg.Forward = fwd
+		}
+	case "audio":
+		msg.Unsupported = append(msg.Unsupported, s.message("unsupported_audio"))
+	case "media":
+		msg.Unsupported = append(msg.Unsupported, s.message("unsupported_video"))
+	case "sticker":
+		msg.Unsupported = append(msg.Unsupported, s.message("unsupported_sticker"))
+	default:
+		msg.Unsupported = append(msg.Unsupported, fmt.Sprintf(s.message("unsupported_type"), sanitizeMsgType(m.MessageType)))
+	}
+
+	if m.ParentID != "" {
+		quotedMedia, qerr := s.resolveQuote(ctx, m.ParentID, &msg)
+		if qerr != nil {
+			return nil, qerr
+		}
+		media = append(media, quotedMedia...)
+	}
+
+	if len(media) > 0 {
+		if err := s.attachMedia(ctx, &msg, media); err != nil {
+			return nil, err
+		}
+	}
+	msg.Unsupported = dedupeStrings(msg.Unsupported)
+	if isEmptyMessage(msg) {
+		return nil, nil
 	}
 
 	if err := s.receive(ctx, msg); err != nil {
 		return nil, err
 	}
 	return nil, nil
+}
+
+func stripGroupLeadingMentions(text string, mentions []mention) string {
+	text = strings.TrimSpace(text)
+	for _, m := range mentions {
+		if name := strings.TrimSpace(m.Name); name != "" && strings.HasPrefix(text, "@"+name) {
+			rest := strings.TrimPrefix(text, "@"+name)
+			if rest == "" || strings.TrimSpace(rest) != rest {
+				text = strings.TrimSpace(rest)
+			}
+		}
+	}
+	return text
+}
+
+func isEmptyMessage(m wire.ChannelMessage) bool {
+	return strings.TrimSpace(m.Text) == "" &&
+		len(m.Images) == 0 &&
+		len(m.Files) == 0 &&
+		strings.TrimSpace(m.Quote) == "" &&
+		strings.TrimSpace(m.Forward) == "" &&
+		len(m.Unsupported) == 0
 }
 
 func routeChat(chatType, threadID, rootID, messageID string) (kind, topicID, topicRoot string) {
@@ -303,6 +410,12 @@ func replacePlaceholders(text string, mentions []mention) string {
 // and code_block nodes in order. Placeholders are resolved per text-bearing node so already-resolved
 // display names on at nodes are never re-scanned.
 func extractPostText(content string, mentions []mention) (string, error) {
+	text, _, _, err := extractPost("", content, mentions)
+	return text, err
+}
+
+// extractPost extracts text and embedded media from the same selected post edition.
+func extractPost(messageID, content string, mentions []mention) (string, []inboundMedia, bool, error) {
 	var raw struct {
 		Title   string       `json:"title"`
 		Content [][]postNode `json:"content"`
@@ -312,7 +425,7 @@ func extractPostText(content string, mentions []mention) (string, error) {
 		Default *postBody    `json:"default"`
 	}
 	if err := json.Unmarshal([]byte(content), &raw); err != nil {
-		return "", err
+		return "", nil, false, err
 	}
 	body := firstNonNil(raw.ZhCN, raw.EnUS, raw.JaJP, raw.Default)
 	if body == nil && (raw.Title != "" || raw.Content != nil) {
@@ -323,9 +436,11 @@ func extractPostText(content string, mentions []mention) (string, error) {
 	}
 	if body == nil {
 		// Unknown shape: keep every text-bearing node in deterministic order.
-		return extractAnyText(content, mentions), nil
+		return extractAnyText(content, mentions), nil, false, nil
 	}
 	var parts []string
+	var media []inboundMedia
+	hasVideo := false
 	if title := resolvePlaceholders(body.Title, mentions); title != "" {
 		parts = append(parts, title)
 	}
@@ -354,11 +469,19 @@ func extractPostText(content string, mentions []mention) (string, error) {
 					flushLine()
 					parts = append(parts, block)
 				}
+			case "img":
+				if key := strings.TrimSpace(node.ImageKey); key != "" {
+					media = append(media, inboundMedia{messageID: messageID, kind: "image", key: key})
+				}
+			case "media":
+				if strings.TrimSpace(node.FileKey) != "" {
+					hasVideo = true
+				}
 			}
 		}
 		flushLine()
 	}
-	return strings.TrimSpace(strings.Join(parts, "\n")), nil
+	return strings.TrimSpace(strings.Join(parts, "\n")), media, hasVideo, nil
 }
 
 type postBody struct {
@@ -373,6 +496,8 @@ type postNode struct {
 	UserName string `json:"user_name"`
 	UserID   string `json:"user_id"`
 	Language string `json:"language"`
+	ImageKey string `json:"image_key"`
+	FileKey  string `json:"file_key"`
 }
 
 func firstNonNil(bodies ...*postBody) *postBody {

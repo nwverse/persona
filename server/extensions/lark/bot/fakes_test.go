@@ -185,6 +185,30 @@ type feishuFake struct {
 	uploadFail    bool
 	// messageReads counts GET /im/v1/messages/:id. The default app has send scopes only, so reads are denied.
 	messageReads int
+	// resourceCalls counts GET /im/v1/messages/:id/resources/:key.
+	resourceCalls int
+	// resources holds static mock responses keyed by "<message_id>/<kind>/<key>".
+	resources map[string]fakeResource
+	// resourceScripts holds FIFO scripted responses keyed by "<message_id>/<kind>/<key>".
+	resourceScripts map[string][]fakeResource
+	// messageItems holds static data payloads ({"items":[...]}) keyed by "<message_id>" or "<message_id>:card".
+	messageItems map[string]string
+	// messageScripts holds FIFO scripted GET responses keyed by "<message_id>" or "<message_id>:card".
+	messageScripts map[string][]scriptedGetReply
+}
+
+type fakeResource struct {
+	status        int
+	contentType   string
+	contentLength int64
+	body          []byte
+	headers       http.Header
+}
+
+type scriptedGetReply struct {
+	status  int
+	body    string
+	headers http.Header
 }
 
 type sendCallRecord struct {
@@ -209,7 +233,15 @@ type updateCallRecord struct {
 
 func newFeishuFake(t *testing.T) *feishuFake {
 	t.Helper()
-	f := &feishuFake{t: t, sendMode: "ok", uuidSeen: map[string]string{}}
+	f := &feishuFake{
+		t:               t,
+		sendMode:        "ok",
+		uuidSeen:        map[string]string{},
+		resources:       map[string]fakeResource{},
+		resourceScripts: map[string][]fakeResource{},
+		messageItems:    map[string]string{},
+		messageScripts:  map[string][]scriptedGetReply{},
+	}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/open-apis/auth/v3/tenant_access_token/internal", func(w http.ResponseWriter, r *http.Request) {
@@ -310,14 +342,7 @@ func newFeishuFake(t *testing.T) *feishuFake {
 	mux.HandleFunc("/open-apis/im/v1/messages", handleSend)
 	mux.HandleFunc("/open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
-			f.mu.Lock()
-			f.messageReads++
-			f.mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			// The paired app is granted send scopes only (im:message:send_as_bot); reading a message
-			// needs im:message:readonly and must never be required to reply.
-			w.WriteHeader(http.StatusForbidden)
-			_, _ = io.WriteString(w, `{"code":99991672,"msg":"no permission to read message"}`)
+			f.serveMessageGet(w, r)
 			return
 		}
 		if r.Method == http.MethodPatch || r.Method == http.MethodPut {
@@ -402,6 +427,120 @@ func (f *feishuFake) messageReadCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.messageReads
+}
+
+func (f *feishuFake) serveMessageGet(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/")
+	if msgID, resKey, isRes := strings.Cut(rest, "/resources/"); isRes {
+		lookup := msgID + "/" + r.URL.Query().Get("type") + "/" + resKey
+		f.mu.Lock()
+		f.resourceCalls++
+		res, found := f.resources[lookup]
+		if q := f.resourceScripts[lookup]; len(q) > 0 {
+			res, f.resourceScripts[lookup], found = q[0], q[1:], true
+		}
+		f.mu.Unlock()
+		if !found {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"code":234003,"msg":"resource not found"}`)
+			return
+		}
+		for k, vs := range res.headers {
+			w.Header()[k] = append([]string(nil), vs...)
+		}
+		if res.contentType != "" {
+			w.Header().Set("Content-Type", res.contentType)
+		}
+		if res.contentLength > 0 {
+			w.Header().Set("Content-Length", strconv.FormatInt(res.contentLength, 10))
+		}
+		status := res.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(res.body)
+		return
+	}
+
+	key := rest
+	if r.URL.Query().Get("card_msg_content_type") == "user_card_content" {
+		key = rest + ":card"
+	}
+	f.mu.Lock()
+	f.messageReads++
+	var scripted *scriptedGetReply
+	for _, k := range []string{key, rest} {
+		if q := f.messageScripts[k]; len(q) > 0 {
+			rep := q[0]
+			f.messageScripts[k], scripted = q[1:], &rep
+			break
+		}
+	}
+	dataJSON, hasData := f.messageItems[key]
+	if !hasData && key != rest {
+		dataJSON, hasData = f.messageItems[rest]
+	}
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	if scripted != nil {
+		for k, vs := range scripted.headers {
+			w.Header()[k] = append([]string(nil), vs...)
+		}
+		if scripted.status > 0 {
+			w.WriteHeader(scripted.status)
+		}
+		_, _ = io.WriteString(w, scripted.body)
+		return
+	}
+	if hasData {
+		_, _ = io.WriteString(w, `{"code":0,"data":`+dataJSON+`}`)
+		return
+	}
+	// The paired app is granted send scopes only (im:message:send_as_bot); reading a message
+	// needs im:message:readonly and must never be required to reply.
+	w.WriteHeader(http.StatusForbidden)
+	_, _ = io.WriteString(w, `{"code":99991672,"msg":"no permission to read message"}`)
+}
+
+func (f *feishuFake) resourceCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.resourceCalls
+}
+
+func (f *feishuFake) setResource(msgID, kind, key string, res fakeResource) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resources[msgID+"/"+kind+"/"+key] = res
+}
+
+func (f *feishuFake) queueResource(msgID, kind, key string, replies ...fakeResource) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	lookup := msgID + "/" + kind + "/" + key
+	f.resourceScripts[lookup] = append(f.resourceScripts[lookup], replies...)
+}
+
+func (f *feishuFake) setMessageData(msgID string, userCard bool, dataJSON string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := msgID
+	if userCard {
+		key += ":card"
+	}
+	f.messageItems[key] = dataJSON
+}
+
+func (f *feishuFake) queueMessageGet(msgID string, userCard bool, replies ...scriptedGetReply) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := msgID
+	if userCard {
+		key += ":card"
+	}
+	f.messageScripts[key] = append(f.messageScripts[key], replies...)
 }
 
 func (f *feishuFake) dedupCount() int {

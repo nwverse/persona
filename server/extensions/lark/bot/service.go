@@ -45,10 +45,11 @@ type config struct {
 	host     Host
 	identity func(context.Context, string) (policy, error)
 
-	now            func() time.Time
-	wait           func(ctx context.Context, d time.Duration) error
-	receiveTimeout time.Duration
-	pressTimeout   time.Duration
+	now             func() time.Time
+	wait            func(ctx context.Context, d time.Duration) error
+	receiveTimeout  time.Duration
+	pressTimeout    time.Duration
+	resourceTimeout time.Duration
 	// cardReadTimeout bounds the receipt lookup that rebuilds an over card.
 	cardReadTimeout time.Duration
 	pingInterval    time.Duration
@@ -96,6 +97,11 @@ func WithLogf(logf func(format string, args ...any)) Option {
 // WithPressTimeout bounds one channel.press host call so a stuck host cannot block later events.
 func WithPressTimeout(d time.Duration) Option {
 	return func(c *config) { c.pressTimeout = d }
+}
+
+// WithResourceTimeout bounds one inbound resource download or message read call.
+func WithResourceTimeout(d time.Duration) Option {
+	return func(c *config) { c.resourceTimeout = d }
 }
 
 // WithLanguage sets the language of plugin-generated toasts.
@@ -173,6 +179,9 @@ func newService(cfg config) *Service {
 	// it, so the receipt read gets a short remaining budget.
 	if cfg.cardReadTimeout <= 0 {
 		cfg.cardReadTimeout = 500 * time.Millisecond
+	}
+	if cfg.resourceTimeout <= 0 {
+		cfg.resourceTimeout = defaultResourceTimeout
 	}
 	if cfg.now == nil {
 		cfg.now = time.Now
