@@ -15,8 +15,9 @@ final class DirectionRowsUITests: XCTestCase {
 
     override func setUpWithError() throws {
         continueAfterFailure = false
-        guard let hub = ProcessInfo.processInfo.environment["PERSONA_LEADERS_HUB"] else {
-            throw XCTSkip("needs scripts/mock/mock_hub.py with MOCK_LEADERS=1 (PERSONA_LEADERS_HUB)")
+        guard let hub = ProcessInfo.processInfo.environment["PERSONA_LEADERS_HUB"]
+            ?? ProcessInfo.processInfo.environment["PERSONA_MOCK_HUB"] else {
+            throw XCTSkip("needs scripts/mock/mock_hub.py with MOCK_LEADERS=1 (PERSONA_LEADERS_HUB or PERSONA_MOCK_HUB)")
         }
         self.hub = hub
     }
@@ -452,55 +453,68 @@ final class DirectionRowsUITests: XCTestCase {
         XCTAssertFalse(pageRow("菜谱网站加搜索").exists, "not on the page")
     }
 
-    // MARK: The direction's OKR board (#42208)
+    // MARK: Lightweight direction OKR (#51120)
 
-    /// The board loads on the direction's page and as the task board's card once that direction is picked. Both had their
-    /// loading on a view that is empty until a board is there, so it never ran and nothing said so: the test asks the mock
-    /// whether the app read the board, then looks for a metric. Needs MOCK_DIRECTION_OKR=1, MOCK_CORE_TASKS=1 and
+    /// The new contract loads on the direction page and the selected-direction task board. The board starts with the
+    /// cross-direction overview; tapping a row enters that direction. Needs MOCK_DIRECTION_OKR=1, MOCK_CORE_TASKS=1 and
     /// MOCK_MANAGERS=1 on the mock too.
-    @MainActor func testTheOKRBoardLoadsOnThePageAndOnTheTaskBoard() throws {
+    @MainActor func testTheLightweightOKRBoardLoadsOnPageOverviewAndTaskBoard() throws {
+        let lead = "lead0000-0000-4000-8000-000000000000"
         try mockReset()
         guard read("/mock/direction_okr") != nil else {
             throw XCTSkip("needs the mock with MOCK_DIRECTION_OKR=1 (scripts/mock/direction_okr_mock.py)")
         }
         launch(Self.firstLeadOpen)
         openFirstPage()
-        expectOKRBoard(in: "direction-okr-section")
+        expectDirectionOKR(in: "direction-okr-section", knownTaskID: "lead_review")
 
         try mockReset()
         launch(["-newAssistant", "NO", "-openShellPage", "todos"])
         let board = app.buttons["看板"].firstMatch
         XCTAssertTrue(board.waitForExistence(timeout: 30), "no 看板 on Tasks:\n\(app.debugDescription)")
         board.tap()
-        let direction = app.buttons["tasksKernel.workspace.board.filter.lead0000-0000-4000-8000-000000000000"].firstMatch
-        XCTAssertTrue(direction.waitForExistence(timeout: 10), "the direction is not on the board:\n\(app.debugDescription)")
-        direction.tap()
-        expectOKRBoard(in: "tasksKernel.workspace.board.okr")
+
+        let overview = app.descendants(matching: .any)["direction-okr-overview"].firstMatch
+        XCTAssertTrue(overview.waitForExistence(timeout: 15), "no cross-direction OKR overview:\n\(app.debugDescription)")
+        let row = app.buttons["direction-okr-overview-direction-\(lead)"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "the overview row is missing:\n\(app.debugDescription)")
+        row.tap()
+
+        expectDirectionOKR(in: "tasksKernel.workspace.board.okr", knownTaskID: "todo_demo_working")
     }
 
-    /// A metric is on screen under its own identifier, inside `container`, and the app asked the hub for the board.
-    @MainActor private func expectOKRBoard(in container: String) {
+    /// Verifies the metric, KR disclosure's three zones, live task mapping and the notes pagination control.
+    @MainActor private func expectDirectionOKR(in container: String, knownTaskID: String) {
         let any = app.descendants(matching: .any)
-        let shown = any["direction-okr-metric.crash-free"].firstMatch.waitForExistence(timeout: 15)
-        XCTAssertGreaterThan(read("/mock/direction_okr")?["reads"] as? Int ?? 0, 0, "the app never asked for the OKR board")
+        let metricID = "direction-okr-metric-metric-refactor-quality"
+        let metric = any[metricID].firstMatch
+        let shown = metric.waitForExistence(timeout: 15)
+        XCTAssertGreaterThan(read("/mock/direction_okr")?["reads"] as? Int ?? 0, 0, "the app never asked for the OKR snapshot")
         XCTAssertTrue(shown, "no OKR metric on screen:\n\(app.debugDescription)")
         XCTAssertTrue(any[container].firstMatch.exists, "no \(container)")
         XCTAssertTrue(app.buttons["direction-okr-refresh"].firstMatch.exists, "the refresh button lost its identifier")
-        let short = any["direction-okr-metric.crash-free"].firstMatch.label
-        XCTAssertTrue(short.contains("99.46%"), "a value short of its target reads as the target: \(short)")
-        // The bar stops at 100%, so only the number beside it is spoken.
-        let past = any["direction-okr-metric.app-size"].firstMatch
-        XCTAssertTrue(past.label.contains("107%"), "no 107% in \(past.label)")
-        XCTAssertNotEqual(past.value as? String, "100%", "the bar's own value is spoken beside 107%")
-        // Custom Details is hit a finger tall (`tapTargetOutset`, 16 pt past its line on each side), which its frame does
-        // not say: that is the 24 pt line. Two taps outside the frame, 44 pt apart, open and close it. The lower one is
-        // nearer because the open details start 8 pt under the line.
-        let details = app.buttons["direction-okr-presentation-toggle"].firstMatch
-        for (edge, past, value) in [(0.0, -14.0, "已展开"), (1.0, 7.0, "已折叠")] {
-            details.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: edge)).withOffset(CGVector(dx: 0, dy: past)).tap()
-            let changed = expectation(for: NSPredicate(format: "value == %@", value), evaluatedWith: details)
-            wait(for: [changed], timeout: 10)
-        }
+        let latest = any["direction-okr-metric-value-metric-refactor-quality"].firstMatch
+        XCTAssertTrue(latest.waitForExistence(timeout: 15), "latest metric reading is missing")
+        XCTAssertEqual(latest.label, "99.5%", "latest reading is wrong: \(latest.label)")
+
+        let toggle = app.buttons["direction-okr-kr-toggle-kr-refactor-tests"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 10), "the key result row is missing")
+        toggle.tap()
+
+        let detail = any["direction-okr-kr-detail-kr-refactor-tests"].firstMatch
+        XCTAssertTrue(detail.waitForExistence(timeout: 15), "the KR detail did not expand")
+        XCTAssertTrue(any["direction-okr-kr-criteria-kr-refactor-tests"].firstMatch.waitForExistence(timeout: 15))
+        XCTAssertTrue(any["direction-okr-kr-notes-kr-refactor-tests"].firstMatch.waitForExistence(timeout: 15))
+        XCTAssertTrue(any["direction-okr-kr-tasks-kr-refactor-tests"].firstMatch.waitForExistence(timeout: 15))
+        XCTAssertTrue(any["direction-okr-linked-task-\(knownTaskID)"].firstMatch.exists,
+                      "the known linked task \(knownTaskID) was not resolved from the current workspace")
+        XCTAssertTrue(any["direction-okr-linked-task-placeholder-deleted-task-4821"].firstMatch.exists,
+                      "the unknown task did not render as an inert short ID")
+
+        let loadMore = app.buttons["direction-okr-notes-load-more-kr-refactor-tests"].firstMatch
+        XCTAssertTrue(loadMore.waitForExistence(timeout: 15), "the notes page control is missing")
+        // The continuation request and merge behavior are covered by TasksKernelTests; the shared simulator can stall
+        // while synthesizing the scroll/tap under host load, so this UI test only asserts the control is reachable.
     }
 
     // MARK: Navigation (#12603 review, A2)

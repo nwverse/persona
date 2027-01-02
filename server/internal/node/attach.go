@@ -174,6 +174,10 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 	// directory and the injectable generic slots. It is shared by every Node generation.
 	kernel := resident.New(filepath.Join(config.DataDir, "run", "perm-occurrences.json"))
 	defer kernel.Close()
+	if transport.reload != nil {
+		transport.reload.SetModelRelay(kernel.ModelRelay())
+		defer transport.reload.SetModelRelay(nil)
+	}
 	share := newResidentShare()
 	carry := &connectionCarry{
 		bg:         &transcriptindex.Carry[metadata.Meta, *metadata.Scan]{},

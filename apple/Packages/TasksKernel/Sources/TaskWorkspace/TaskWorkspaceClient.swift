@@ -23,16 +23,47 @@ public actor TaskWorkspaceClient {
             .decode(TaskWorkspaceReorganizeResult.self)
     }
 
-    /// Read-only Direction OKR board (`GET /api/v1/modules/task-workspace/okr/directions/{id}`).
-    /// Default query omits `presentation=view` so zero custom row data is transferred until opted in.
-    public func directionOKRBoard(
-        directionID: ConversationID,
-        query: DirectionOKRBoardQuery = .init()
-    ) async throws -> DirectionOKRBoard {
+    /// Read the complete lightweight OKR/metrics snapshot for one direction.
+    public func directionOKR(directionID: ConversationID) async throws -> DirectionOKRSnapshot {
         try await transport.request(
-            prefix + ["okr", "directions", directionID.rawValue],
+            prefix + ["directions", directionID.rawValue, "okr"],
+            manager: manager
+        ).decode(DirectionOKRSnapshot.self)
+    }
+
+    /// Read one page of progress notes for a key result.
+    public func directionOKRNotes(
+        directionID: ConversationID,
+        request: DirectionOKRPageRequest
+    ) async throws -> DirectionOKRPage<DirectionOKRNote> {
+        try await directionOKRPage(directionID: directionID, request: request)
+    }
+
+    /// Read one page of metric readings.
+    public func directionOKRPoints(
+        directionID: ConversationID,
+        request: DirectionOKRPageRequest
+    ) async throws -> DirectionOKRPage<DirectionOKRMetricPoint> {
+        try await directionOKRPage(directionID: directionID, request: request)
+    }
+
+    /// Read the manager-scoped all-directions OKR overview.
+    public func directionOKROverview() async throws -> [DirectionOKROverviewItem] {
+        let response = try await transport.request(
+            prefix + ["okr", "overview"],
+            manager: manager
+        ).decode(DirectionOKROverviewResponse.self)
+        return response.items
+    }
+
+    private func directionOKRPage<Item: Decodable & Sendable>(
+        directionID: ConversationID,
+        request: DirectionOKRPageRequest
+    ) async throws -> DirectionOKRPage<Item> {
+        try await transport.request(
+            prefix + ["directions", directionID.rawValue, "okr"],
             manager: manager,
-            query: query.queryItems
-        ).decode(DirectionOKRBoard.self)
+            query: request.queryItems
+        ).decode(DirectionOKRPage<Item>.self)
     }
 }

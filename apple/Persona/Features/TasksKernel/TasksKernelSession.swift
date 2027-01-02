@@ -49,6 +49,12 @@ final class TasksKernelSession {
     private(set) var personalStore: PersonalTodosStore? = nil
     private(set) var workspaceStore: TaskWorkspaceStore? = nil
     private(set) var workspaceTaskSummaries: [TaskID: TaskSummary] = [:]
+    /// Monotonic revision of `workspaceTaskSummaries`; views use it to rebuild derived indexes only when the
+    /// task projection changes (P4: no collection mapping in `body`).
+    private(set) var workspaceTaskRevision = 0
+    /// Bumped whenever `coreStore.list` changes (rows, phase, pagination, filter/search) even when the Hub omits
+    /// `X-Persona-Tasks-Revision`; the board's task-info index keys off this plus the workspace revision.
+    private(set) var coreListRevision = 0
 
     private(set) var coreTimeline: TaskLoadState<CoreTaskTimeline> = .idle
     private(set) var personalCalendar: TaskLoadState<PersonalTodoCalendar> = .idle
@@ -292,11 +298,11 @@ final class TasksKernelSession {
         if nextCoreAccess.canRead {
             if coreStore == nil || coreStore?.scope != scopeKey.scope {
                 await coreStore?.send(.reset)
-                coreStore = CoreTasksStore(client: client, scope: scopeKey.scope, filter: TasksKernelFormat.rememberedTaskFilter)
+                setCoreStore(CoreTasksStore(client: client, scope: scopeKey.scope, filter: TasksKernelFormat.rememberedTaskFilter))
             }
         } else if coreStore != nil {
             await coreStore?.send(.reset)
-            coreStore = nil
+            setCoreStore(nil)
         }
 
         for side in side == .personal ? [TasksKernelSurface.personal, .core] : [.core, .personal] {
@@ -312,14 +318,14 @@ final class TasksKernelSession {
                 await existing.send(.setDiscovery(nextDiscovery))
             } else {
                 await workspaceStore?.send(.reset)
-                workspaceTaskSummaries = [:]
+                setWorkspaceTaskSummaries([:])
                 let wClient = TaskWorkspaceClient(transport: transport, manager: manager)
                 workspaceStore = TaskWorkspaceStore(client: wClient, discovery: nextDiscovery)
             }
         } else if workspaceStore != nil {
             await workspaceStore?.send(.reset)
             workspaceStore = nil
-            workspaceTaskSummaries = [:]
+            setWorkspaceTaskSummaries([:])
         }
     }
 
@@ -382,9 +388,9 @@ final class TasksKernelSession {
         )
         personalStore = nil
         personalClient = nil
-        coreStore = nil
+        setCoreStore(nil)
         workspaceStore = nil
-        workspaceTaskSummaries = [:]
+        setWorkspaceTaskSummaries([:])
         coreTimeline = .idle
         personalCalendar = .idle
         calendarGeneration &+= 1
@@ -410,9 +416,9 @@ final class TasksKernelSession {
         workspaceHydrateGeneration &+= 1
         let core = coreStore
         let workspace = workspaceStore
-        coreStore = nil
+        setCoreStore(nil)
         workspaceStore = nil
-        workspaceTaskSummaries = [:]
+        setWorkspaceTaskSummaries([:])
         coreTimeline = .idle
         await core?.send(.reset)
         await workspace?.send(.reset)
@@ -460,6 +466,39 @@ final class TasksKernelSession {
         return TaskWorkspaceClient(transport: transport, manager: manager)
     }
 
+    /// Shares the session's Core Tasks client (same transport) for on-demand task detail reads such as OKR linked tasks.
+    func makeCoreTasksClient() -> CoreTasksClient? {
+        guard let transport else { return nil }
+        return ensureCoreClient(transport: transport)
+    }
+
+    /// Replaces the hydrated task summaries and advances their projection revision. Views derive indexes from
+    /// `workspaceTaskSummaries` once per revision instead of mapping the dictionary in `body` (P4).
+    func setWorkspaceTaskSummaries(_ summaries: [TaskID: TaskSummary]) {
+        workspaceTaskSummaries = summaries
+        workspaceTaskRevision &+= 1
+    }
+
+    /// Single write path for `coreStore`: bumps the list revision on replacement/removal and observes list
+    /// mutations (including in-place title/phase updates when the Hub sends no revision header).
+    func setCoreStore(_ store: CoreTasksStore?) {
+        coreStore = store
+        coreListRevision &+= 1
+        if let store { observeCoreList(store) }
+    }
+
+    private func observeCoreList(_ store: CoreTasksStore) {
+        withObservationTracking {
+            _ = store.list
+        } onChange: { [weak self, weak store] in
+            Task { @MainActor [weak self, weak store] in
+                guard let self, let store, self.coreStore === store else { return }
+                self.coreListRevision &+= 1
+                self.observeCoreList(store)
+            }
+        }
+    }
+
     /// Hydrates open Core `TaskSummary` rows for tasks referenced by the Task Workspace board when the active
     /// `CoreTasksStore` window does not already include them (for example when the list is filtered to Closed).
     func hydrateWorkspaceTasksIfNeeded(for board: TodoBoardProjection, manager: TaskManagerID) async {
@@ -485,7 +524,7 @@ final class TasksKernelSession {
                 for task in page.tasks where task.manager == manager {
                     merged[task.id] = task
                 }
-                workspaceTaskSummaries = merged
+                setWorkspaceTaskSummaries(merged)
             }
         } catch {
             // Board cards remain navigable and degrade cleanly if hydration is cancelled or unavailable.
