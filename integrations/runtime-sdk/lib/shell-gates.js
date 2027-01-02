@@ -437,7 +437,7 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
   let bashUnqText = '${'
   let header = ''
   let headerDead = false
-  let inBracket = false
+  let bracketDepth = 0
   let opActive = false
   let operandText = ''
   let operandRawText = ''
@@ -465,6 +465,8 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
         } else {
           opExp.addText(next, true)
         }
+      } else if (bracketDepth > 0) {
+        header += 'x'
       } else {
         headerDead = true
       }
@@ -487,6 +489,7 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
         i++
       }
       if (opActive) opExp.addText(sq, true)
+      else if (bracketDepth > 0) header += 'x'
       else headerDead = true
       continue
     }
@@ -503,6 +506,8 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
         } else {
           opExp.addText(dq.operandText, true, dq.operandRawText)
         }
+      } else if (bracketDepth > 0) {
+        header += 'x'
       } else {
         headerDead = true
       }
@@ -514,7 +519,10 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
       if (command[next] === '(') {
         const sub = readCommandSub(command, next + 1, delimMode, delimState)
         embedded?.push(sub.body)
-        if (!opActive) headerDead = true
+        if (!opActive) {
+          if (bracketDepth > 0) header += 'x'
+          else headerDead = true
+        }
         i = sub.end
         continue
       }
@@ -537,6 +545,8 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
           } else {
             opExp.addRaw(sub.text)
           }
+        } else if (bracketDepth > 0) {
+          header += 'x'
         } else {
           headerDead = true
         }
@@ -552,6 +562,7 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
         bashText += `'${ansi.text}'`
         bashUnqText += ansi.text
         if (opActive) opExp.addText(ansi.text, true)
+        else if (bracketDepth > 0) header += 'x'
         else headerDead = true
         i = ansi.end
         continue
@@ -569,6 +580,8 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
           } else {
             opExp.addText(dq.operandText, true, dq.operandRawText)
           }
+        } else if (bracketDepth > 0) {
+          header += 'x'
         } else {
           headerDead = true
         }
@@ -579,7 +592,10 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
     if (ch === '`') {
       const sub = readBacktick(command, i + 1, inDoubleQuotes)
       embedded?.push(sub.body)
-      if (!opActive) headerDead = true
+      if (!opActive) {
+        if (bracketDepth > 0) header += 'x'
+        else headerDead = true
+      }
       i = sub.end
       continue
     }
@@ -598,15 +614,27 @@ function readParamSub(command, start, embedded, inDoubleQuotes = true, delimMode
         opExp.addText(ch, true)
       }
     } else if (!headerDead) {
-      if (!inBracket && ch === '[') inBracket = true
-      else if (inBracket && ch === ']') inBracket = false
-      else if (!inBracket && (ch === '\n' || ch === '\r' || ch === ' ' || ch === '\t')) {
+      if (bracketDepth === 0 && ch === '[' && /^!?[A-Za-z_][A-Za-z0-9_]*$/.test(header)) {
+        bracketDepth = 1
+        header += '['
+      } else if (bracketDepth > 0) {
+        if (ch === '[') {
+          bracketDepth++
+          header += 'x'
+        } else if (ch === ']') {
+          bracketDepth--
+          header += bracketDepth === 0 ? ']' : 'x'
+        } else {
+          header += (ch === '\n' || ch === '\r') ? 'x' : ch
+        }
+      } else if (ch === '\n' || ch === '\r' || ch === ' ' || ch === '\t') {
         headerDead = true
         continue
-      }
-      header += ch
-      if (!inBracket && (ch === '-' || ch === '=' || ch === '+') && PARAM_WORD_OP_END.test(header)) {
-        opActive = true
+      } else {
+        header += ch
+        if ((ch === '-' || ch === '=' || ch === '+') && PARAM_WORD_OP_END.test(header)) {
+          opActive = true
+        }
       }
     }
   }
@@ -1037,14 +1065,16 @@ export function extractShellGates(tools) {
   return out
 }
 
-const EXEC_PREFIX = new Set(['env', 'command', 'exec', 'nohup', 'nice', 'time', 'timeout', 'sudo', '!', '{', 'then', 'do', 'else', 'elif'])
+const EXEC_PREFIX = new Set(['env', 'command', 'exec', 'nohup', 'nice', 'time', 'timeout', 'sudo', 'xargs', '!', '{', 'then', 'do', 'else', 'elif'])
 const PREFIX_ARG_FLAGS = {
   env: new Set(['-u', '-C', '-S', '-P', '--unset', '--chdir', '--split-string', '--argv0', '--block-signal', '--default-signal', '--ignore-signal']),
   exec: new Set(['-a']),
   nice: new Set(['-n']),
   timeout: new Set(['-s', '-k']),
   sudo: new Set(['-u', '-g', '-C', '-h', '-p', '-t']),
+  xargs: new Set(['-I', '-L', '-n', '-P', '-s', '-E', '-d', '-a', '-R', '-S', '-J', '--arg-file', '--delimiter', '--max-args', '--max-procs', '--max-chars', '--process-slot-var']),
 }
+const XARGS_CLUSTER_ARG_RE = /^-[0tprxov]*[ILnPsEdaRSJ]$/
 
 function splitEnvString(str) {
   const out = []
@@ -1224,7 +1254,7 @@ function isShellPrefix(args, end, vanishSkip) {
         const flag = args[flagPos]
         const flagSkip = vanishSkip?.[flagPos] ?? 0
         if (flag === '--') break
-        if (takeArg?.has(flag)) {
+        if (takeArg?.has(flag) || (w === 'xargs' && XARGS_CLUSTER_ARG_RE.test(flag))) {
           while (k + 1 < end) {
             const argSkip = vanishSkip?.[k + 1] ?? 0
             if (!argSkip || k + 1 + argSkip >= end) break

@@ -483,6 +483,41 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     '${!arr[0]:-send""-mail} --to alice',
     '${x:?$(send""-mail --to alice)}',
 
+    // xargs execution wrapper (required-arg flags, short clusters, optional-arg flags, --).
+    '${x:-xargs send""-mail} --to alice',
+    'xargs send${p}-mail --to alice',
+    'xargs -n 1 send${p}-mail',
+    'xargs -0n 1 send""-mail',
+    'xargs -0n 1 send${p}-mail',
+    'xargs -0n1 send${p}-mail',
+    'xargs -I{} send""-mail {}',
+    'xargs -I{} send${p}-mail {}',
+    'xargs -I {} send""-mail {}',
+    'xargs -I {} send${p}-mail {}',
+    'xargs -i send""-mail',
+    'xargs -i send${p}-mail',
+    'xargs --eof send""-mail',
+    'xargs --eof send${p}-mail',
+    'xargs -- send""-mail',
+    'xargs -- send${p}-mail',
+    'xargs -I{} sh -c \'send""-mail\'',
+    '${x:-xargs -I% sh -c} \'send""-mail\'',
+    '${x:-xargs -0n 1 send""-mail}',
+
+    // Bash dynamic array subscripts preserving outer :- / = / + default detection.
+    '${a[$(printf 0)]:-send""-mail}',
+    '${a[${i}]:-send""-mail}',
+    '${a["k]v"]:-send""-mail}',
+    '${a[\'k]v\']:-send""-mail}',
+    '${a[$\'k\']:-send""-mail}',
+    '${a[`printf 0`]:-send""-mail}',
+    '${a[b[0]]:-send""-mail}',
+    '${a[\\]k]:-send""-mail}',
+    '"${a[$(printf 0)]:-send""-mail}"',
+    'sh -c "${a[$(printf 0)]:-send\\"\\"-mail}"',
+    '${a[$(send""-mail)]:-echo}',
+    '${!a[$(printf 0)]:-send""-mail}',
+
     // Double-quoted POSIX apostrophe preservation (no regression in /bin/sh).
     'echo "$(echo "${x:-don\'t}" ; send""-mail --to alice)"',
     'echo "${x:-don\'t}"; send""-mail --to alice',
@@ -558,6 +593,12 @@ test('matchShellGate handles unquoted parameter expansion without bypasses or fa
     'env -S "sh -c \'echo ${x:-ok} ${prefix}send-mail\'"',
     'env -u ${p}send-mail echo ok',
     'timeout ${p}send-mail echo ok',
+    'xargs echo ${prefix}send-mail',
+    'xargs -I ${p}send-mail echo ok',
+    'xargs -0n ${p}send-mail echo ok',
+    '${a[0:-send""-mail]}',
+    '${a[]:-send""-mail}',
+    'echo ${a[$(printf 0)]:-send""-mail}',
     '"${x:-sh -c}" \'send""-mail --to alice\'',
     '${x:-"sh -c"} \'send""-mail --to alice\'',
     'sh ${x:-foo -c} \'send""-mail --to alice\'',
@@ -724,6 +765,8 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
           const variants = [
             'send${p}-mail --to alice',
             'env send${p}-mail --to alice',
+            'xargs -0n 1 send${p}-mail',
+            'xargs -i send${p}-mail',
             `\${p}${sh} -c '${sqPayload}'`,
             'scripts/${p}mail.py --to alice',
           ]
@@ -732,6 +775,8 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
           const variants = [
             'echo ${p}send-mail',
             'env -u ${p}send-mail echo ok',
+            'xargs echo ${p}send-mail',
+            'xargs -I ${p}send-mail echo ok',
             `\${p}${sh} -c '${sqPayload}'`,
             'echo "send${p}-mail"',
           ]
@@ -747,6 +792,7 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
             `env \${x:--S} "${dqPayload}"`,
             `\${x:-${sh}} -c '${sqPayload}'`,
             `\${x:-env} \${y:--S} "${dqPayload}"`,
+            `\${x:-xargs ${payload}} --to alice`,
             'send${x:--mail} --to alice',
           ]
           cmd = pick(rng, variants)
@@ -767,11 +813,14 @@ test('matchShellGate satisfies seeded unquoted parameter-expansion oracle and st
       case 'param_operand':
         cmd = `\${x:-${payload}} --flag`
         break
-      case 'deep_nested_and_indirect':
-        cmd = rng() < 0.5
-          ? `\${a:-\${b:-\${c:-\${d:-\${e:-${payload}}}}}} --flag`
-          : `\${!x:-${payload}} --flag`
+      case 'deep_nested_and_indirect': {
+        const mode = Math.floor(rng() * 4)
+        if (mode === 0) cmd = `\${a:-\${b:-\${c:-\${d:-\${e:-${payload}}}}}} --flag`
+        else if (mode === 1) cmd = `\${!x:-${payload}} --flag`
+        else if (mode === 2) cmd = `\${a[$(printf 0)]:-${payload}} --flag`
+        else cmd = `\${a[b[0]]:-${payload}} --flag`
         break
+      }
       case 'quoted_non_vanish_safe': {
         const qpe = pick(rng, quotedShapes)
         const gated = pick(rng, gatedPayloads).replace(/'/g, `'"'"'`)
