@@ -31,6 +31,19 @@ fn check_undo(input: &Value, result: &Value) {
     assert_eq!(result["verify_undo_roundtrip"], true);
 }
 
+// The contracts compare JSON numbers by value (e.g. 2.0 vs 2), never with a tolerance
+// or by coercing strings and booleans. Other fields, including Markdown, must be exact.
+fn same_json(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(v, w)| same_json(v, w)),
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same_json(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
 #[test]
 fn fifty_complete_results_in_manifest_order() {
     let manifest: Value =
@@ -53,7 +66,7 @@ fn fifty_complete_results_in_manifest_order() {
                 row["input"].clone()
             };
             let got = project(read, &input);
-            assert_eq!(got, row["expected"], "{suite}/{}", row["name"]);
+            assert!(same_json(&got, &row["expected"]), "{suite}/{}: {got}", row["name"]);
             if got["verify_undo_roundtrip"] == true {
                 check_undo(&row["input"], &got);
             }
@@ -148,6 +161,78 @@ fn only_sure_canonical_supporters_displace_the_main_who() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn invalid_stored_rosters_are_not_edit_refusals() {
+    let mut input = json!({"kind":"edit", "input":{"next":4, "stats":{}, "people":[], "ops":[{"op":"clear"}]}});
+    for people in [
+        json!([{"id":"s1"},{"id":"s1"}]),
+        json!([{"id":"s4"}]),
+        json!([{"id":"s1","merged_into":"s1"}]),
+        json!([{"id":"s1","merged_into":"s2"}]),
+        json!([{"id":"s1","merged_into":"s2"},{"id":"s2","merged_into":"s3"},{"id":"s3"}]),
+        json!([{"id":"s1"},{"id":"s2","merged_into":"s1","me":true}]),
+        json!([{"id":"s1"},{"id":"s2","merged_into":"s1","minor":true}]),
+        json!([{"id":"s1"},{"id":"s2","merged_into":"s1","name":"A"}]),
+    ] {
+        input["input"]["people"] = people;
+        assert!(speakers_names::project_json(&input.to_string()).is_err());
+    }
+    input["input"]["people"] = json!([]);
+    input["input"]["next"] = json!(0);
+    let empty = project(speakers_names::project_json, &input);
+    input["input"]["next"] = json!(1);
+    assert_eq!(project(speakers_names::project_json, &input), empty);
+    for bad in [json!([-1, 0]), json!([0, -1]), json!([false, 0])] {
+        input["input"]["stats"]["s1"] = bad;
+        assert!(speakers_names::project_json(&input.to_string()).is_err());
+    }
+}
+
+#[test]
+fn lossy_cards_keep_the_client_view_but_never_fabricate_markdown() {
+    let input = json!({"minutes":{"title":"Sync","when":"now","start":"2026-01-01T00:00:00Z","language":"en",
+        "overview":{"headline":"Ready","conclusions":[{"text":"C","at":0}],"groups":[{"title":"","topics":[
+            {"title":"T","icon":"progress","bullets":[{"text":"A","at":30,"strong":["A"],"decision":true,"who":"B"}]}]}]}}});
+    assert!(project(minutes_overview::project_json, &input)["markdown"].is_string());
+    for (path, wrong) in [
+        ("/headline", json!(7)),
+        ("/conclusions", json!("bad")),
+        ("/groups/0/title", json!(5)),
+        ("/groups/0/topics/0/icon", json!({"design":null})),
+        ("/groups/0/topics/0/bullets/0/strong", json!("A")),
+        ("/groups/0/topics/0/bullets/0/strong", json!([1, "A"])),
+        ("/groups/0/topics/0/bullets/0/who", json!(5)),
+        ("/groups/0/topics/0/bullets/0/decision", json!("true")),
+        ("/groups/0/topics/0/bullets/0/at", json!(-1)),
+    ] {
+        let mut request = input.clone();
+        *request["minutes"]["overview"].pointer_mut(path).unwrap() = wrong;
+        let result = project(minutes_overview::project_json, &request);
+        assert_eq!(result["layout"], "overview");
+        assert_eq!(
+            result["overview"]["groups"][0]["topics"][0]["bullets"][0]["segments"][0]["text"],
+            "A"
+        );
+        assert_eq!(result["markdown"], Value::Null, "{path}");
+        assert_eq!(
+            project(minutes_debates::project_json, &request)["markdown"],
+            Value::Null
+        );
+    }
+    for at in [Value::Null, json!("0"), json!(-1), json!(true)] {
+        let mut request = input.clone();
+        request["minutes"]["debates"] = json!([{"question":"Q", "at":0, "positions":[
+            {"stance":"A","at":at}, {"stance":"B","at":2}]}]);
+        let result = project(minutes_debates::project_json, &request);
+        assert_eq!(result["debates"][0]["positions"][0]["at"], Value::Null);
+        assert_eq!(result["markdown"], Value::Null);
+    }
+    assert!(same_json(&json!({"a":[2.0,312]}), &json!({"a":[2,312.0]})));
+    for wrong in [json!(true), json!("2"), json!(2.0000000001)] {
+        assert!(!same_json(&json!(2), &wrong));
     }
 }
 
@@ -278,6 +363,11 @@ fn runs_reconstruct_input_without_normalization_or_empty_neighbors() {
                 parts.iter().map(|p| p["text"].as_str().unwrap()).collect::<String>(),
                 text
             );
+            if strong.as_array().unwrap().iter().any(|entry| !entry.is_string()) {
+                assert_eq!(view["markdown"], Value::Null);
+                assert_eq!(parts.iter().filter(|s| s["bold"] == true).count(), 2);
+                continue;
+            }
             let md = view["markdown"].as_str().unwrap();
             assert!(md.contains("[00:00:00] ") && md.contains("\\*"));
             if strong[0] == "é" {

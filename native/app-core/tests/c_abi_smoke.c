@@ -4160,27 +4160,31 @@ static void check_rewind_edit(const char *fixtures, const char *manifest_path) {
     expect_empty(project, "rewind_edit", "wrong shape", "{\"operation\":\"eligibility\",\"input\":[]}");
 }
 
-/* JSON has one number type. Compare all fields, allowing e.g. 2 vs 2.0 in slot coordinates
- * and the binary64 rounding of a dollar difference. Other suites keep exact spelling. */
-static int projection_close(const JValue *got, const JValue *want) {
+/* The minutes contracts accept 2 and 2.0, but never a different timestamp or link.
+ * Only the layout and price suites allow a nonzero binary64 rounding tolerance. */
+static int projection_matches(const JValue *got, const JValue *want, double tolerance) {
     if (!got || !want || got->kind != want->kind || jcount(got) != jcount(want)) return 0;
     if (want->kind == J_NUMBER) {
         double a = strtod(got->u.number.text, NULL), b = strtod(want->u.number.text, NULL);
-        return isfinite(a) && isfinite(b) && fabs(a - b) <= 1e-9;
+        return isfinite(a) && isfinite(b) && fabs(a - b) <= tolerance;
     }
     if (want->kind == J_OBJECT) {
         for (size_t i = 0; i < jcount(want); ++i) {
             const JMember *member = &want->u.object.members[i];
-            if (!projection_close(jget(got, member->key), member->value)) return 0;
+            if (!projection_matches(jget(got, member->key), member->value, tolerance)) return 0;
         }
         return 1;
     }
     if (want->kind == J_ARRAY) {
         for (size_t i = 0; i < jcount(want); ++i)
-            if (!projection_close(jat(got, i), jat(want, i))) return 0;
+            if (!projection_matches(jat(got, i), jat(want, i), tolerance)) return 0;
         return 1;
     }
     return jequal(got, want);
+}
+
+static int projection_close(const JValue *got, const JValue *want) {
+    return projection_matches(got, want, 1e-9);
 }
 
 static JValue *pick_fields(const JValue *source, const char *const keys[]) {
@@ -4532,9 +4536,22 @@ static void check_meeting_projections(const char *fixtures, const char *manifest
             const JValue *row = jat(cases, i), *want = jget(row, "expected");
             const char *name = jstr(jat(names, i));
             JValue *input = speakers ? pick_fields(row, speaker_fields) : jclone(jget(row, "input"));
+            if (i == 0 && input) {
+                Buffer over = {0};
+                write_json(&over, input, 0);
+                while (!over.failed && over.length < 512 * 1024 + 1) buf_char(&over, ' ');
+                if (over.failed) fail(kind, "overflow", "cannot pad valid request");
+                else expect_empty(project, kind, "overflow", over.data);
+                buf_free(&over);
+                Buffer answer = {0};
+                write_json(&answer, row, 0);
+                if (answer.failed) fail(kind, "envelope", "cannot encode fixture row");
+                else expect_empty(project, kind, "envelope", answer.data);
+                buf_free(&answer);
+            }
             JValue *actual = project_case(project, input);
             int verify = 0;
-            if (!actual || !want || !jequal(actual, want)) {
+            if (!projection_matches(actual, want, 0.0)) {
                 fail(kind, name, "complete projection differs");
             } else if (speakers && jbool(jget(want, "verify_undo_roundtrip"), &verify) && verify &&
                        !speaker_roundtrip(input, actual)) {
@@ -4544,7 +4561,7 @@ static void check_meeting_projections(const char *fixtures, const char *manifest
                 const char *control = !speakers ? "markdown" : jget(want, "displays") ? "displays" :
                                       jget(want, "error_code") ? "error_code" : "undo";
                 JValue *wrong = jclone(want);
-                if (!jset(wrong, control, jnumber(-1)) || jequal(actual, wrong))
+                if (!jset(wrong, control, jnumber(-1)) || projection_matches(actual, wrong, 0.0))
                     fail(kind, name, "changed expectation not detected");
                 jfree(wrong);
             }

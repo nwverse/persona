@@ -3,6 +3,8 @@ package persona.core.rustcore
 import java.io.File
 import java.lang.management.ManagementFactory
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -27,6 +29,13 @@ class MeetingProjectionsBindingFixtureTest {
             put("input", row.getValue("input"))
         }
     } else row.getValue("input").jsonObject
+
+    // Compare numbers by value, preserving JSON types, field presence, list order and exact strings.
+    private fun comparable(value: JsonElement): Any = when (value) {
+        is JsonObject -> value.mapValues { comparable(it.value) }
+        is JsonArray -> value.map(::comparable)
+        is JsonPrimitive -> if (value.isString) value else value.content.toBigDecimalOrNull()?.stripTrailingZeros() ?: value
+    }
 
     private fun checkInverse(row: JsonObject, result: JsonObject) {
         val input = row.getValue("input").jsonObject
@@ -53,6 +62,9 @@ class MeetingProjectionsBindingFixtureTest {
         assertEquals(count, names.size)
         assertEquals(count, names.distinct().size)
         assertEquals(names, manifest.getValue(suite).jsonArray.map { it.jsonPrimitive.content })
+        assertEquals(comparable(JsonPrimitive(2)), comparable(JsonPrimitive(2.0)))
+        assertNotEquals(comparable(JsonPrimitive(2)), comparable(JsonPrimitive("2")))
+        assertNotEquals(comparable(JsonPrimitive(2)), comparable(JsonPrimitive(2.0000000001)))
         val bridge = NativeBridge::class.java.getDeclaredMethod(method, String::class.java)
         for (bad in listOf(null, "", "[", "{}", "[]", "null", "\uD800", "{\"minutes\":[]}", " ".repeat(512 * 1024 + 1))) {
             assertEquals(method, "", bridge.invoke(null, bad))
@@ -61,8 +73,9 @@ class MeetingProjectionsBindingFixtureTest {
             val name = row.getValue("name").jsonPrimitive.content
             assertEquals(name, "", project(row.toString()))
             val result = Json.parseToJsonElement(project(request(row).toString())).jsonObject
-            assertEquals(name, row.getValue("expected"), result)
-            assertNotEquals(name, row.getValue("expected"), JsonObject(result - result.keys.first()))
+            val expected = comparable(row.getValue("expected"))
+            assertEquals(name, expected, comparable(result))
+            assertNotEquals(name, expected, comparable(JsonObject(result - result.keys.first())))
             if (result["verify_undo_roundtrip"]?.jsonPrimitive?.booleanOrNull == true) checkInverse(row, result)
         }
     }

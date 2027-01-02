@@ -125,6 +125,10 @@ fn line<'a>(row: &'a Value, renderable: &mut bool) -> Option<CitedLine<'a>> {
     let words = text(&row["text"])?;
     let photo = photo(row);
     *renderable &= row["photo"].is_null() || photo.is_some();
+    *renderable &= row["strong"].is_null()
+        || row["strong"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string));
     Some(CitedLine {
         segments: split(words, &row["strong"]),
         at: time(&row["at"]),
@@ -137,11 +141,17 @@ pub(super) fn clean(raw: &Value) -> (Option<Card<'_>>, bool) {
     if source.is_empty() {
         return (None, true);
     }
-    let mut renderable = true;
+    // Optional members can be absent. A wrong type can still yield a useful client
+    // view but the writer cannot have produced this card. Do not render that lossy view.
+    let optional_string = |v: &Value| v.is_null() || v.is_string();
+    let mut renderable =
+        optional_string(&raw["headline"]) && (raw["conclusions"].is_null() || raw["conclusions"].is_array());
     let mut groups = Vec::new();
     for g in source {
+        renderable &= optional_string(&g["title"]);
         let mut topics = Vec::new();
         for t in array(&g["topics"]) {
+            renderable &= optional_string(&t["icon"]);
             let Some(title) = text(&t["title"]) else {
                 renderable = false;
                 continue;
@@ -149,6 +159,8 @@ pub(super) fn clean(raw: &Value) -> (Option<Card<'_>>, bool) {
             let mut bullets = Vec::new();
             for row in array(&t["bullets"]) {
                 if let Some(line) = line(row, &mut renderable) {
+                    renderable &=
+                        optional_string(&row["who"]) && (row["decision"].is_null() || row["decision"].is_boolean());
                     bullets.push(Bullet {
                         line,
                         who: text(&row["who"]),

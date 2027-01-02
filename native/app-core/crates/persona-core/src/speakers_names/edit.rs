@@ -218,7 +218,14 @@ impl<'a> Roster<'a> {
                 return None;
             }
         }
-        if input.next < 0 || input.stats.values().any(|&(seconds, lines)| seconds < 0.0 || lines < 0) {
+        // As on restore in the hub, zero is shorthand for one on an empty roster only.
+        // A preview does not allocate IDs, so the next number is not part of the result.
+        if input.next < 0
+            || input
+                .stats
+                .values()
+                .any(|&(seconds, lines)| !seconds.is_finite() || seconds < 0.0 || lines < 0)
+        {
             return None;
         }
         Some(Self {
