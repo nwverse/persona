@@ -241,3 +241,61 @@ func TestQuotaConcurrencyProperty(t *testing.T) {
 		}
 	})
 }
+
+func TestQuotaConcurrencyMatchesCanonicalProviderAliases(t *testing.T) {
+	const pool = `{"id":"shared","provider":"agy","pool_kind":"metered","launchers":["agy"],"max_concurrency":2}`
+	c, _, _ := quotaRoutingService(t, quotaDoc("source", "antigravity", pool))
+	group := LauncherGroup{
+		Name:      "agy-pool",
+		Launchers: []string{"agy"},
+		Cap:       5,
+		QuotaPool: &GatewayQuotaPool{Source: "source", Provider: "antigravity"},
+	}
+	view := assistantwire.AdmissionView{
+		Settings: assistantwire.AdmissionSettings{LauncherGroups: []LauncherGroup{group}},
+		Machines: []assistantwire.AdmissionMachineView{{ID: "server"}},
+	}
+	got := c.QuotaConcurrency(t.Context(), view, time.Now(), func(LauncherGroup) int { return 3 })
+	if len(got) != 1 || got[0].SuggestedCap != 2 || !got[0].OverLimit {
+		t.Fatalf("canonical provider alias match = %+v, want SuggestedCap 2 OverLimit true", got)
+	}
+}
+
+func TestQuotaConcurrencySkipsComputersKnownToLackLauncher(t *testing.T) {
+	const pool = `{"id":"shared","provider":"codex","pool_kind":"metered","launchers":["gw-codex"],"max_concurrency":2}`
+	c, d, f := quotaRoutingService(t, quotaDoc("gw-src", "", pool))
+	d.gatewayURLs = map[string]string{"gw-src": "https://gw.example.com/v1"}
+	f.devices = []assistantwire.Device{
+		{ID: "m1", Name: "m1", Online: true, Reachable: true},
+		{ID: "m2", Name: "m2", Online: true, Reachable: true},
+	}
+	f.zshrc = map[string][]proto.Launcher{
+		"m1": {{Name: "gw-codex", BaseURL: "https://gw.example.com/v1", Source: "zshrc"}},
+		"m2": {{Name: "claude", Source: "path"}},
+	}
+	if err := c.PutSetting(t.Context(), LaunchersZshrcKey, f.zshrc); err != nil {
+		t.Fatal(err)
+	}
+	group := LauncherGroup{Name: "gw-team", Launchers: []string{"gw-codex"}, Cap: 4}
+	view := assistantwire.AdmissionView{
+		Settings: assistantwire.AdmissionSettings{LauncherGroups: []LauncherGroup{group}},
+		Machines: []assistantwire.AdmissionMachineView{{ID: "m1"}, {ID: "m2"}},
+	}
+	// m2 has a complete stored launcher inventory without gw-codex, so m1's gateway binding stands.
+	got := c.QuotaConcurrency(t.Context(), view, time.Now(), func(LauncherGroup) int { return 1 })
+	if len(got) != 1 || got[0].SuggestedCap != 2 || got[0].OverLimit {
+		t.Fatalf("fleet with absent launcher on m2 = %+v, want SuggestedCap 2 OverLimit false", got)
+	}
+
+	// Fail-closed: if m2 lacks a stored inventory at all, do not assume gw-codex is absent there.
+	view.Machines = append(view.Machines, assistantwire.AdmissionMachineView{ID: "m3"})
+	if got := c.QuotaConcurrency(t.Context(), view, time.Now(), func(LauncherGroup) int { return 1 }); len(got) != 0 {
+		t.Fatalf("fleet with unknown m3 inventory = %+v, want omitted", got)
+	}
+
+	// Fail-closed: if no computer in the view has gw-codex at all, omit the diagnostic.
+	view.Machines = []assistantwire.AdmissionMachineView{{ID: "m2"}}
+	if got := c.QuotaConcurrency(t.Context(), view, time.Now(), func(LauncherGroup) int { return 1 }); len(got) != 0 {
+		t.Fatalf("fleet with launcher absent everywhere = %+v, want omitted", got)
+	}
+}

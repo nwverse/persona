@@ -69,8 +69,15 @@ func (c *Component) groupConcurrency(ctx context.Context, g LauncherGroup, machi
 // As in quotaPoolFor, the source must read this launcher or be its gateway.
 // A direct name cannot override a conflicting gateway binding on any computer.
 func (c *Component) groupSourceMatches(ctx context.Context, g LauncherGroup, machines []assistantwire.AdmissionMachineView, launcher string, snap quotaSnapshot, provider string) bool {
+	wantProvider := canonicalHeadroomProvider(provider)
 	matches := func(p GatewayQuotaPool) bool {
-		return p.Source == snap.source && (p.Provider == "auto" || p.Provider == provider)
+		if p.Source != snap.source {
+			return false
+		}
+		if p.Provider == "auto" {
+			return true
+		}
+		return p.Provider == provider || (wantProvider != "" && canonicalHeadroomProvider(p.Provider) == wantProvider)
 	}
 	if g.QuotaPool != nil {
 		return matches(*g.QuotaPool)
@@ -79,6 +86,36 @@ func (c *Component) groupSourceMatches(ctx context.Context, g LauncherGroup, mac
 	if len(machines) == 0 {
 		return false
 	}
+	var (
+		invLoaded bool
+		managed   bool
+		seen      []ZshrcLaunchers
+		seenKnown bool
+	)
+	machineLacksLauncher := func(machine string) bool {
+		if !invLoaded {
+			invLoaded = true
+			view, _ := c.managedLaunchersView(ctx)
+			managed = slices.ContainsFunc(view.list, func(l StoredLauncher) bool { return l.Name == launcher })
+			if !managed {
+				seen, seenKnown = c.ZshrcLaunchersLastSeen(ctx)
+			}
+		}
+		if managed || !seenKnown {
+			return false
+		}
+		for _, entry := range seen {
+			if entry.MachineID == machine {
+				if entry.Partial || len(entry.Launchers) == 0 {
+					return false
+				}
+				_, present := launcherNamed(entry.Launchers, launcher)
+				return !present
+			}
+		}
+		return false
+	}
+	matchedAny := false
 	for _, m := range machines {
 		bound, ok, conflict := c.resolveGatewayPoolFor(ctx, string(m.ID), launcher)
 		if conflict {
@@ -88,9 +125,12 @@ func (c *Component) groupSourceMatches(ctx context.Context, g LauncherGroup, mac
 			if !matches(bound) {
 				return false
 			}
-		} else if snap.launcher != launcher {
+			matchedAny = true
+		} else if snap.launcher == launcher {
+			matchedAny = true
+		} else if !machineLacksLauncher(string(m.ID)) {
 			return false
 		}
 	}
-	return true
+	return matchedAny
 }
