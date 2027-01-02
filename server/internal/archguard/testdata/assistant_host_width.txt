@@ -56,7 +56,7 @@ readiness             4    # embeds platform.Base, platform.Routes
 healthtell            6    # embeds platform.Base
 durablehistory        9    # embeds platform.Base, platform.Routes
 pageroutine           9    # embeds platform.Base
-secretfill            9    # embeds platform.Base
+secretfill            0    # embeds platform.Base
 task/taskfiles        9    # embeds nothing
 infoaccess            9    # embeds nothing
 kbtools               8    # embeds nothing

@@ -121,6 +121,15 @@ func (h *fakeHost) OwnerCardMaxWait() time.Duration { return h.ownerWait }
 
 func (h *fakeHost) HandoffCardWait() time.Duration { return h.cardWait }
 
+func (h *fakeHost) component() *Component {
+	return New(h,
+		WithNodes(h.PhysicalNodes, h.KnowsMachine),
+		WithSecrets(h.FillSecrets),
+		WithApproval(h.HandoffUserTurn, h.AskSecretForm, h.TakeHandoffClaim, h.TakeHandoffPush),
+		WithCardWaits(h.OwnerCardMaxWait, h.HandoffCardWait),
+	)
+}
+
 var _ Host = (*fakeHost)(nil)
 
 const (
@@ -189,7 +198,7 @@ func TestReadyNeedsTheGateTheComputerAndItsNode(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h := newFakeHost(t)
 			c.set(h)
-			err := New(h).Ready(context.Background(), "box")
+			err := h.component().Ready(context.Background(), "box")
 			if got := errText(err); got != c.want {
 				t.Fatalf("Ready = %q\nwant    %q", got, c.want)
 			}
@@ -200,7 +209,7 @@ func TestReadyNeedsTheGateTheComputerAndItsNode(t *testing.T) {
 func TestNodeMissingSaysWhatIsNotDone(t *testing.T) {
 	h := newFakeHost(t)
 	nodes := fakeNodes{"box": {nodeproto.NodeResume: true}}
-	err := New(h).NodeMissing(context.Background(), "box", nodes, "handed to an Agent")
+	err := h.component().NodeMissing(context.Background(), "box", nodes, "handed to an Agent")
 	want := "Box runs a Persona Link older than this, so no secret can be handed to an Agent there: update Persona on it " +
 		"(the Machines page offers the update), then try again"
 	if errText(err) != want {
@@ -208,7 +217,7 @@ func TestNodeMissingSaysWhatIsNotDone(t *testing.T) {
 	}
 	// The nodes it is handed are the ones it asks, not the Host's.
 	h.nodes = nil
-	if err := New(h).NodeMissing(context.Background(), "box", fakeNodes{"box": {nodeproto.ResidentPending: true}}, "filled"); !strings.Contains(errText(err), "has not reached yet") {
+	if err := h.component().NodeMissing(context.Background(), "box", fakeNodes{"box": {nodeproto.ResidentPending: true}}, "filled"); !strings.Contains(errText(err), "has not reached yet") {
 		t.Fatalf("NodeMissing with the nodes handed in = %v", err)
 	}
 }
@@ -230,7 +239,7 @@ func TestLocalComputerIsPointedToItsOwnResidentNode(t *testing.T) {
 			d := assistantwire.Device{ID: "box", Name: "Box", Kind: "local", Online: true, Reachable: true}
 			h.SetDevices(d)
 			for _, done := range []string{"filled", "handed to an Agent"} {
-				got := errText(New(h).NodeMissing(context.Background(), "box", nodes, done))
+				got := errText(h.component().NodeMissing(context.Background(), "box", nodes, done))
 				if !strings.Contains(got, c.want) || !strings.Contains(got, "no secret can be "+done+" there") {
 					t.Errorf("NodeMissing = %q, want %q", got, c.want)
 				}
@@ -238,10 +247,10 @@ func TestLocalComputerIsPointedToItsOwnResidentNode(t *testing.T) {
 					t.Errorf("a local computer is told about ssh or Persona Link: %q", got)
 				}
 			}
-			if got, want := errText(New(h).Ready(context.Background(), "box")), errText(New(h).NodeMissing(context.Background(), "box", nodes, "filled")); got != want {
+			if got, want := errText(h.component().Ready(context.Background(), "box")), errText(h.component().NodeMissing(context.Background(), "box", nodes, "filled")); got != want {
 				t.Errorf("Ready = %q, want %q", got, want)
 			}
-			if got, want := New(h).Fact(d), placement.ExplainedFact(false, c.fact); !reflect.DeepEqual(got, want) {
+			if got, want := h.component().Fact(d), placement.ExplainedFact(false, c.fact); !reflect.DeepEqual(got, want) {
 				t.Errorf("Fact = %+v, want %+v", got, want)
 			}
 		})
@@ -269,10 +278,10 @@ func TestOtherComputersKeepTheirWordsAndReasons(t *testing.T) {
 			h.nodes = nodes
 			d := assistantwire.Device{ID: "box", Name: "Box", Kind: kind, Online: true, Reachable: true}
 			h.SetDevices(d)
-			if got := errText(New(h).NodeMissing(context.Background(), "box", nodes, "filled")); got != c.want {
+			if got := errText(h.component().NodeMissing(context.Background(), "box", nodes, "filled")); got != c.want {
 				t.Errorf("kind %q: NodeMissing = %q, want %q", kind, got, c.want)
 			}
-			if got, want := New(h).Fact(d), placement.ExplainedFact(false, c.fact); !reflect.DeepEqual(got, want) {
+			if got, want := h.component().Fact(d), placement.ExplainedFact(false, c.fact); !reflect.DeepEqual(got, want) {
 				t.Errorf("kind %q: Fact = %+v, want %+v", kind, got, want)
 			}
 		}
@@ -298,7 +307,7 @@ func TestFactSaysWhyAComputerCannotTakeAFill(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h := newFakeHost(t)
 			c.set(h)
-			if got := New(h).Fact(c.d); !reflect.DeepEqual(got, c.want) {
+			if got := h.component().Fact(c.d); !reflect.DeepEqual(got, c.want) {
 				t.Fatalf("Fact = %+v, want %+v", got, c.want)
 			}
 		})
@@ -319,7 +328,7 @@ func TestApproveNeedsProvidersItemsAndVariables(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h := newFakeHost(t)
 			c.set(h)
-			by, answer, err := New(h).Approve(context.Background(), "server", "s1", "box", testSite, c.items, c.card())
+			by, answer, err := h.component().Approve(context.Background(), "server", "s1", "box", testSite, c.items, c.card())
 			if by != "" || answer != "" || errText(err) != "this manager has no secret providers" || len(h.calls) != 0 {
 				t.Fatalf("Approve = %q, %q, %v; calls %q", by, answer, err, h.calls)
 			}
@@ -334,7 +343,7 @@ func TestApproveByAlwaysRulesOnlyInATurnTheUserSent(t *testing.T) {
 		h.userTurn = true
 		fs := h.secrets.(*fakeSecrets)
 		fs.covered = map[[3]string]bool{{testItem, testSite, "box"}: true, {other, testSite, "box"}: true}
-		by, answer, err := New(h).Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem, other}, testCard())
+		by, answer, err := h.component().Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem, other}, testCard())
 		if by != "rule" || answer != "" || err != nil {
 			t.Fatalf("Approve = %q, %q, %v", by, answer, err)
 		}
@@ -347,7 +356,7 @@ func TestApproveByAlwaysRulesOnlyInATurnTheUserSent(t *testing.T) {
 		h.userTurn = true
 		fs := h.secrets.(*fakeSecrets)
 		fs.covered = map[[3]string]bool{{testItem, testSite, "box"}: true}
-		New(h).Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem, other}, testCard())
+		h.component().Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem, other}, testCard())
 		if len(h.asked) != 1 {
 			t.Fatalf("a fill one rule does not cover asked %d cards", len(h.asked))
 		}
@@ -356,7 +365,7 @@ func TestApproveByAlwaysRulesOnlyInATurnTheUserSent(t *testing.T) {
 		h := newFakeHost(t)
 		fs := h.secrets.(*fakeSecrets)
 		fs.covered = map[[3]string]bool{{testItem, testSite, "box"}: true}
-		New(h).Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem}, testCard())
+		h.component().Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem}, testCard())
 		if len(h.asked) != 1 || len(fs.asked) != 0 {
 			t.Fatalf("outside a user's turn: %d cards, rules asked %q", len(h.asked), fs.asked)
 		}
@@ -385,7 +394,7 @@ func TestApproveAsksOnTheFillCard(t *testing.T) {
 			h.ownerWait, h.cardWait = 3*time.Hour, 90*time.Second+time.Millisecond
 			h.answer = proto.Resolution{Allow: new(bool)}
 			before := time.Now().UTC()
-			New(h).Approve(context.Background(), "server", "s1", "box", c.site, []string{testItem}, c.card)
+			h.component().Approve(context.Background(), "server", "s1", "box", c.site, []string{testItem}, c.card)
 			if len(h.asked) != 1 {
 				t.Fatalf("%d cards", len(h.asked))
 			}
@@ -424,7 +433,7 @@ func TestApproveByAVouchedDevice(t *testing.T) {
 		defer cancel()
 		h.onAsk = cancel // the caller is gone by the time the rules are kept: they are kept anyway
 		h.answer, h.claim = proto.Resolution{Allow: ptr(true), Always: true}, fakeClaim{"phone-1", true, true}
-		by, answer, err := New(h).Approve(ctx, "server", "s1", "box", testSite, []string{testItem, unknownItem}, testCard())
+		by, answer, err := h.component().Approve(ctx, "server", "s1", "box", testSite, []string{testItem, unknownItem}, testCard())
 		if by != "device:phone-1" || answer != "" || err != nil {
 			t.Fatalf("Approve = %q, %q, %v", by, answer, err)
 		}
@@ -445,7 +454,7 @@ func TestApproveByAVouchedDevice(t *testing.T) {
 		h := newFakeHost(t)
 		// The claim is what counts: an Always on the answer the card's ask returned keeps no rule.
 		h.answer, h.claim = proto.Resolution{Allow: ptr(true), Always: true}, fakeClaim{"phone-1", false, true}
-		by, _, _ := New(h).Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem}, testCard())
+		by, _, _ := h.component().Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem}, testCard())
 		if by != "device:phone-1" || len(h.secrets.(*fakeSecrets).added) != 0 {
 			t.Fatalf("Approve = %q, rules %+v", by, h.secrets.(*fakeSecrets).added)
 		}
@@ -454,7 +463,7 @@ func TestApproveByAVouchedDevice(t *testing.T) {
 		h := newFakeHost(t)
 		h.secrets.(*fakeSecrets).addErr = errors.New("disk full")
 		h.claim = fakeClaim{"phone-1", true, true}
-		by, answer, err := New(h).Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem}, testCard())
+		by, answer, err := h.component().Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem}, testCard())
 		want := []string{"assistant: fill card " + h.asked[0].ID + ": its Always was not kept: disk full"}
 		if by != "device:phone-1" || answer != "" || err != nil || !slices.Equal(h.Logs(), want) {
 			t.Fatalf("Approve = %q, %q, %v; logged %q", by, answer, err, h.Logs())
@@ -484,7 +493,7 @@ func TestApproveRefusesWhatNoVouchedDeviceApproved(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h := newFakeHost(t)
 			h.answer, h.ownerWait = c.answer, c.ownerWait
-			by, answer, err := New(h).Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem}, testCard())
+			by, answer, err := h.component().Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem}, testCard())
 			if by != "" || answer != c.want || err != nil {
 				t.Fatalf("Approve = %q, %q, %v\nwant answer %q", by, answer, err, c.want)
 			}
@@ -505,7 +514,7 @@ func TestApproveTakesTheClaimAndThePushWhenTheAskFails(t *testing.T) {
 	h := newFakeHost(t)
 	h.askErr = errors.New("the hub is gone")
 	h.claim = fakeClaim{"phone-1", true, true}
-	by, answer, err := New(h).Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem}, testCard())
+	by, answer, err := h.component().Approve(context.Background(), "server", "s1", "box", testSite, []string{testItem}, testCard())
 	if by != "" || answer != "" || errText(err) != "the hub is gone" {
 		t.Fatalf("Approve = %q, %q, %v", by, answer, err)
 	}
