@@ -217,10 +217,10 @@ struct PinnedReactionPicker: View {
                 .font(Theme.MessageActionIcon.font)
                 .imageScale(Theme.MessageActionIcon.scale)
                 .foregroundStyle(.secondary)
-                .tapTargetFrame(drawn: Theme.MessageActionIcon.tapTarget)
-                .contentShape(.rect)
+                .messageActionButtonLabel()
         }
         .buttonStyle(.plain)
+        .messageActionButtonLayoutCompensation()
         .accessibilityLabel("React to Message")
         .accessibilityShowsLargeContentViewer { ThemedIcon(Theme.Icon.react); Text("React to Message") }
         .accessibilityIdentifier("message-shortcut-" + MessageFooterPlacement.react.rawValue)
