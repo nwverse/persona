@@ -212,6 +212,7 @@ func (h *Manager) findBundleChoice(id string, requirements []bundleRequirement, 
 		return bundleChoice{}, i18n.Err("hub-extension_model.not_in_markets")
 	}
 	var last error
+	var sawVersionMismatch bool
 	for _, mid := range order {
 		rec, entry, err := h.marketEntry(mid, id)
 		if err == nil {
@@ -231,6 +232,13 @@ func (h *Manager) findBundleChoice(id string, requirements []bundleRequirement, 
 		if allowed {
 			return bundleChoice{manifest: entry.Parsed, market: rec, entry: entry}, nil
 		}
+		sawVersionMismatch = true
+	}
+	if !sawVersionMismatch || len(ranges) == 0 {
+		if last != nil {
+			return bundleChoice{}, last
+		}
+		return bundleChoice{}, i18n.Err("hub-extension_model.not_in_markets")
 	}
 	return bundleChoice{}, errors.Join(i18n.Err("hub-extension_model.all_version_constraints", i18n.Args{"ranges": strings.Join(ranges, " / ")}), last)
 }

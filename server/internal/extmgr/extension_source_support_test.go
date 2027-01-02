@@ -99,3 +99,85 @@ func TestSourcePreviewRefusedBeforeDownload(t *testing.T) {
 		t.Fatalf("ordinary preview: %d %v", code, out)
 	}
 }
+
+// Previewing a pack whose member fails cantRunHere (or is missing from all markets) reports the actual reason
+// without prepending a bogus empty "no version satisfies " constraint error.
+func TestBundlePreviewIncompatibleMemberOmitsBogusVersionConstraint(t *testing.T) {
+	h, phone, _ := marketHub(t)
+	was := sourceRuntimeOS
+	sourceRuntimeOS = "linux"
+	t.Cleanup(func() { sourceRuntimeOS = was })
+
+	uiDir := uiPackage(t)
+	uiPkg := tarDir(t, uiDir)
+	sourceManifest := json.RawMessage(`{"manifest_version": 1, "id": "example-source", "name": "Example Source", "version": "1.0.0", "engines": {"extension_protocol": 1}, "contributes": {"connectors": [{"id": "examplesource", "name": "Example Source", "capabilities": ["status", "tools"]}]},
+		"runtime": {"mode": "deno", "source": {"entry": "src/main.ts", "bundle": "bundle/main.mjs", "sha256": "` + strings.Repeat("0", 64) + `"}}}`)
+	packNoRange := declarativePackage(t, `{"manifest_version":1,"id":"pack-unconstrained","name":"Pack","version":"1.0.0","extension_pack":[{"id":"example-ui"},{"id":"example-source"}]}`)
+	packWithRange := declarativePackage(t, `{"manifest_version":1,"id":"pack-constrained","name":"Pack Ranged","version":"1.0.0","extension_pack":[{"id":"example-ui"},{"id":"example-source","version":">=1.0.0"}]}`)
+	packMissing := declarativePackage(t, `{"manifest_version":1,"id":"pack-missing","name":"Pack Missing","version":"1.0.0","extension_pack":[{"id":"missing-ext"}]}`)
+
+	assets := map[string][]byte{
+		"ui.tar.gz":              uiPkg,
+		"source.tar.gz":          uiPkg,
+		"pack-unconstrained.tgz": tarDir(t, packNoRange),
+		"pack-constrained.tgz":   tarDir(t, packWithRange),
+		"pack-missing.tgz":       tarDir(t, packMissing),
+	}
+	var ix []byte
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if b := assets[strings.TrimPrefix(r.URL.Path, "/")]; b != nil {
+			_, _ = w.Write(b)
+			return
+		}
+		_, _ = w.Write(ix)
+	}))
+	t.Cleanup(srv.Close)
+	ix = marketIndex(t, "Example",
+		marketEntry(t, uiDir, srv.URL+"/ui.tar.gz", uiPkg),
+		map[string]any{"manifest": sourceManifest, "packages": []any{map[string]any{"url": srv.URL + "/source.tar.gz", "sha256": sum(uiPkg), "size": len(uiPkg)}}},
+		marketEntry(t, packNoRange, srv.URL+"/pack-unconstrained.tgz", assets["pack-unconstrained.tgz"]),
+		marketEntry(t, packWithRange, srv.URL+"/pack-constrained.tgz", assets["pack-constrained.tgz"]),
+		marketEntry(t, packMissing, srv.URL+"/pack-missing.tgz", assets["pack-missing.tgz"]),
+	)
+	h.extensions.markets.client = srv.Client()
+	code, mk := call(t, h.routes(), "POST", "/api/v1/extensions/-/markets", phone, `{"spec": "`+srv.URL+`/persona-extensions.json"}`)
+	if code != 200 {
+		t.Fatalf("add market: %d %v", code, mk)
+	}
+	mid := mk["id"].(string)
+
+	for _, tc := range []struct {
+		ext      string
+		wantSub  string
+		forbid   string
+	}{
+		{"pack-unconstrained", "extension_runtime", "没有同时满足"},
+		{"pack-constrained", "extension_runtime", "没有同时满足"},
+		{"pack-missing", "missing-ext", "没有同时满足"},
+	} {
+		t.Run(tc.ext, func(t *testing.T) {
+			code, out := call(t, h.routes(), "POST", "/api/v1/extensions/-/catalog/preview", phone, `{"market":"`+mid+`","extension":"`+tc.ext+`"}`)
+			if code != 200 {
+				t.Fatalf("preview %s: %d %v", tc.ext, code, out)
+			}
+			got := strings.Join(unresolvedStrings(out["unresolved"]), " | ")
+			if !strings.Contains(got, tc.wantSub) {
+				t.Fatalf("unresolved missing %q: %q", tc.wantSub, got)
+			}
+			if strings.Contains(got, tc.forbid) || strings.Contains(got, "satisfies") {
+				t.Fatalf("unresolved carried bogus version constraint error: %q", got)
+			}
+		})
+	}
+}
+
+func unresolvedStrings(v any) []string {
+	xs, _ := v.([]any)
+	out := make([]string, 0, len(xs))
+	for _, x := range xs {
+		if s, ok := x.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
