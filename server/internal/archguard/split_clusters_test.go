@@ -574,6 +574,16 @@ var movedClusters = []struct {
 		"CreateArtifactProvenanceStaged", "GetArtifactProvenanceStaged", "ListArtifactProvenanceStaged",
 		"DecideArtifactProvenanceStaged", "ApproveAndAppendArtifactProvenanceStaged",
 	}},
+	// Overview direction question outline persistence (#34788, #53267): extracted out of internal/db
+	// onto db.Executor / db.NewExecutor(d).
+	{"db", "assistant/overviewoutline/outlinestore", []string{"overview_outline.go"}, []string{
+		"OutlineNodeRow", "OutlinePromptConfigRow",
+		"ErrOutlineNodeNotFound", "ErrInvalidOutlineNode", "ErrOutlineNodeProtected",
+		"ListOutlineNodes", "GetOutlineNode", "GetOutlineNodeBySourceKey",
+		"InsertOutlineNode", "EditOutlineNode", "UpdateOutlineNodeAuto",
+		"SetOutlineSubtreeCleared", "ClearReadOutlineNodes",
+		"GetOutlinePromptConfig", "PutOutlinePromptConfig", "DeleteOutlinePromptConfig",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",
