@@ -4,12 +4,14 @@ import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.util.concurrent.CancellationException
 
 /** Disconnecting clears the local data the dialog promises (#4990). */
 @RunWith(RobolectricTestRunner::class)
@@ -74,6 +76,69 @@ class PairingCleanupTest {
                 app.getSharedPreferences(name, Application.MODE_PRIVATE).all.isEmpty(),
             )
         }
+    }
+
+    /** A start can be cancelled before any of its writes (#53157): what is left of the cleanup is neither done nor marked, and the next start does it all. */
+    @Test fun aStartCutShortAnywhereIsNotMarkedAndIsDoneAgain() {
+        seedSensitivePairingPrefs()
+        val scoped = listOf(app.filesDir, app.cacheDir, app.noBackupFilesDir).map { File(it, "hub-data/hub/generation/inbox-replies/kept") }
+        // It is asked before each write, and once more before the mark.
+        for (last in 1..startupStores.size + 1) {
+            seedUnversionedData()
+            var asked = 0
+            assertThrows(CancellationException::class.java) {
+                clearUnversionedPairingData(app, ensureActive = { if (++asked == last) throw CancellationException("stopped") })
+            }
+            assertEquals(last, asked)
+            assertFalse("cut short at $last", cleanupMark.exists())
+            assertEquals(startupStores.take(last - 1), clearedStores())
+            if (last == 1) assertTrue("a start that is cancelled already begins nothing", unversionedFiles.all(File::exists))
+
+            scoped.forEach(::write)
+            clearUnversionedPairingData(app)
+            assertCleanedUp()
+            scoped.forEach { assertTrue("what belongs to a pairing stays: $it", it.exists()) }
+            sensitivePairingPrefs.forEach { assertFalse(it, app.getSharedPreferences(it, Application.MODE_PRIVATE).all.isEmpty()) }
+        }
+    }
+
+    @Test fun aStartAfterAWholeCleanupWritesNothing() {
+        seedUnversionedData()
+        clearUnversionedPairingData(app)
+        assertCleanedUp()
+        startupStores.forEach(::fill)
+        clearUnversionedPairingData(app, ensureActive = { error("nothing is left to write") })
+        assertEquals("what was written since stays", emptyList<String>(), clearedStores())
+    }
+
+    @Test fun aCleanupThatFailsIsNotMarkedEither() {
+        seedUnversionedData()
+        val undeletable = File(app.filesDir, "notify-exits.log/child").also(::write)
+        assertThrows(IllegalStateException::class.java) { clearUnversionedPairingData(app) }
+        assertFalse(cleanupMark.exists())
+        assertTrue(undeletable.parentFile!!.deleteRecursively())
+        clearUnversionedPairingData(app)
+        assertCleanedUp()
+    }
+
+    private val cleanupMark = File(app.noBackupFilesDir, "pairing-legacy-cleanup-v2")
+
+    /** In the order in which a start clears them, with one write each. */
+    private val startupStores = listOf("chat-cache-scope", "settings-readiness", "notify_recovery", "notification_actions")
+    private val unversionedFiles = listOf(File(app.filesDir, "chat-images/old"), File(app.cacheDir, "inbox-downloads/old"), File(app.noBackupFilesDir, "list-snapshots/old"))
+
+    private fun seedUnversionedData() {
+        check(!cleanupMark.exists() || cleanupMark.delete())
+        unversionedFiles.forEach(::write)
+        startupStores.forEach(::fill)
+    }
+    private fun write(file: File) { check(file.parentFile!!.isDirectory || file.parentFile!!.mkdirs()); file.writeText("data") }
+    private fun fill(store: String) = check(app.getSharedPreferences(store, Application.MODE_PRIVATE).edit().putString("key", "value").commit())
+    private fun clearedStores() = startupStores.filter { app.getSharedPreferences(it, Application.MODE_PRIVATE).all.isEmpty() }
+    private fun assertCleanedUp() {
+        assertTrue("a whole cleanup is marked", cleanupMark.exists())
+        assertEquals(startupStores, clearedStores())
+        assertTrue(unversionedFiles.none(File::exists))
     }
 
     private val sensitivePairingPrefs = listOf(

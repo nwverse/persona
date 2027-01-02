@@ -1,14 +1,17 @@
 package persona.android.di
 
+import android.app.Application
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.NetworkInfo
+import android.os.FileUtils
 import android.security.keystore.KeyGenParameterSpec
 import androidx.arch.core.executor.ArchTaskExecutor
 import androidx.arch.core.executor.TaskExecutor
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.testing.WorkManagerTestInitHelper
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.Key
@@ -22,7 +25,10 @@ import java.security.spec.AlgorithmParameterSpec
 import java.util.Collections
 import java.util.Date
 import java.util.Enumeration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.KeyGeneratorSpi
 import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
@@ -30,10 +36,13 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -46,6 +55,7 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -58,14 +68,17 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.RealObject
 import org.robolectric.shadows.ShadowApplication
+import org.robolectric.shadows.ShadowFileUtils
 import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.shadows.ShadowNetworkInfo
+import org.robolectric.util.ReflectionHelpers
 import persona.android.PersonaApp
 import persona.android.assist.AssistOverlayPresence
 import persona.android.data.PairingStore
 import persona.core.contracts.Hello
 import persona.core.contracts.HubScope
 import persona.core.contracts.ServerEvent
+import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.EndpointOverrides
 import persona.core.data.HubCredentials
 import persona.core.data.HubDataStore
@@ -144,6 +157,58 @@ class ConnectionRuntimeStartupTest {
             if (!released && restoreLock.isLocked) restoreLock.unlock()
             runtime.groups.value.forEach { it.close() }
             runtime.dataStore.close()
+        }
+    }
+
+    /**
+     * What a start clears away first takes four writes to disk, and none of them can be interrupted (#53157). Whichever of them is in flight,
+     * stop() ends the start with that one, within its limit. The next start does the whole cleanup, and the pairing is still there.
+     */
+    @Test
+    @Config(shadows = [ShadowHeldFileSync::class])
+    fun aStoppedStartEndsWithTheWriteInFlightAndTheNextOneStartsOver() = runBlocking<Unit> {
+        savePairing()
+        val mark = File(app.noBackupFilesDir, "pairing-legacy-cleanup-v2")
+        val stores = listOf("chat-cache-scope", "settings-readiness", "notify_recovery", "notification_actions")
+            .map { app.getSharedPreferences(it, Application.MODE_PRIVATE) }
+        for (inFlight in 1..stores.size) {
+            check(!mark.exists() || mark.delete())
+            stores.forEach { check(it.edit().putString("key", "value").commit()) }
+            ShadowHeldFileSync.holdFrom(inFlight)
+            val stopped = ConnectionRuntime(app)
+            try {
+                stopped.start()
+                assertTrue("write $inFlight is in flight", ShadowHeldFileSync.reached())
+                val startup = ReflectionHelpers.getField<Job>(stopped, "startup")
+                // As soon as the start is cancelled the disk answers, for this write alone: another one would be in flight until the end.
+                CoroutineScope(startup + Dispatchers.Unconfined).launch { try { awaitCancellation() } finally { ShadowHeldFileSync.letOneGo() } }
+
+                stopped.stop()
+
+                assertTrue("the start is over when stop() returns, at write $inFlight", startup.isCompleted)
+                assertTrue(startup.isCancelled)
+                assertEquals("no write is begun after it", inFlight, ShadowHeldFileSync.begun())
+                assertFalse("an interrupted cleanup is not marked", mark.exists())
+                assertEquals(List(stores.size) { it < inFlight }, stores.map { it.all.isEmpty() })
+                assertNotEquals("to be stopped is not to fail", ConnectionState.Revoked, stopped.state.value)
+                assertEquals("nothing is opened after it", emptyList<GroupRuntime>(), stopped.groups.value)
+            } finally {
+                ShadowHeldFileSync.letAllGo()
+                stopped.dataStore.close()
+            }
+
+            val next = ConnectionRuntime(app)
+            try {
+                next.start()
+                withTimeout(10_000) { next.settled() }
+                assertTrue("a whole cleanup is marked", mark.exists())
+                assertTrue(stores.all { it.all.isEmpty() })
+                assertEquals("test-hub", next.activeCredentials()?.hubId)
+            } finally {
+                next.stop()
+                next.groups.value.forEach { it.close() }
+                next.dataStore.close()
+            }
         }
     }
 
@@ -427,6 +492,37 @@ class ConnectionRuntimeStartupTest {
 
     private fun field(target: Any, name: String, value: Any) {
         target.javaClass.getDeclaredField(name).apply { isAccessible = true }.set(target, value)
+    }
+}
+
+/** A disk that stops answering: from the given write of the startup cleanup on, each one waits until the test lets it go. */
+@Implements(FileUtils::class)
+class ShadowHeldFileSync : ShadowFileUtils() {
+    private class Hold(val from: Int) {
+        val begun = AtomicInteger()
+        val reached = CountDownLatch(1)
+        val answers = Semaphore(0)
+    }
+
+    companion object {
+        @Volatile private var hold = Hold(Int.MAX_VALUE)
+
+        fun holdFrom(write: Int) { hold = Hold(write) }
+        fun reached() = hold.reached.await(10, TimeUnit.SECONDS)
+        fun begun() = hold.begun.get()
+        fun letOneGo() = hold.answers.release()
+        fun letAllGo() { val held = hold; hold = Hold(Int.MAX_VALUE); held.answers.release(1_000) }
+
+        @JvmStatic @Implementation fun sync(stream: FileOutputStream?): Boolean {
+            val held = hold
+            val cleanup = Thread.currentThread().stackTrace.any { it.methodName.startsWith("clearUnversionedPairingData") }
+            if (cleanup && held.begun.incrementAndGet() >= held.from) {
+                held.reached.countDown()
+                check(held.answers.tryAcquire(30, TimeUnit.SECONDS)) { "the test never let this write go" }
+            }
+            stream?.fd?.sync()
+            return true
+        }
     }
 }
 
