@@ -1053,7 +1053,13 @@ test('a late export of one wake cannot settle the next wake', async (t) => {
 
 for (const exportSettleTimeoutMs of [450, 1100]) {
   test(`a chained timeout protects the next wake with a ${exportSettleTimeoutMs} ms export window`, async (t) => {
+    // The settle windows are driven by Date.now while the ACP round-trips and
+    // poll timers stay real. Freeze the clock so a slow chunk/export round-trip
+    // under CI scheduling jitter cannot expire the first boundary before the
+    // chained wake is established. Advance it explicitly to retire each wake.
+    t.mock.timers.enable({ apis: ['Date'] })
     const { node, directory, chunk, runtime } = await fixture(t, { autonomousIdleMs: 700, exportPollMs: 20, exportSettleTimeoutMs })
+    const advance = (ms) => t.mock.timers.tick(ms)
     const reply = 'Workflow finished.'
     const steps = []
     const exportWake = () => {
@@ -1064,12 +1070,18 @@ for (const exportSettleTimeoutMs of [450, 1100]) {
     const retired = () => runtime.idle() && node.last('session.delta')?.text === ''
 
     await chunk(reply)
+    advance(700)
     await until('the first wake times out', retired)
     const firstExpiry = Date.now() + exportSettleTimeoutMs
     await chunk(reply)
     exportWake()
+    // Let the real export poll consume the first missed boundary while the
+    // frozen clock is still inside its settle window.
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    advance(700)
     await until('the second wake also times out', retired)
-    await new Promise((resolve) => setTimeout(resolve, Math.max(0, firstExpiry - Date.now() + 30)))
+    const waitMs = Math.max(0, firstExpiry - Date.now() + 30)
+    if (waitMs) advance(waitMs)
 
     await chunk(reply)
     exportWake()
