@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -83,16 +84,16 @@ func TestStateErrorVerdict(t *testing.T) {
 		wantStatus int
 		wantCode   string
 	}{
-		{&db.ArtifactStateConflictError{}, http.StatusConflict, "CONFLICT"},
+		{&statestore.ArtifactStateConflictError{}, http.StatusConflict, "CONFLICT"},
 		{db.ErrArtifactNotFound, http.StatusNotFound, "NOT_FOUND"},
-		{db.ErrArtifactStateLocked, http.StatusForbidden, "STATE_LOCKED"},
-		{db.ErrArtifactStateQuotaExceeded, http.StatusConflict, "QUOTA_EXCEEDED"},
-		{db.ErrArtifactStateValueTooLarge, http.StatusRequestEntityTooLarge, "VALUE_TOO_LARGE"},
-		{db.ErrArtifactStateInvalidKey, http.StatusBadRequest, "INVALID_KEY"},
-		{db.ErrArtifactStateInvalidScope, http.StatusBadRequest, "INVALID_KEY"},
-		{db.ErrArtifactStateInvalidValue, http.StatusBadRequest, "INVALID_VALUE"},
-		{db.ErrArtifactStateAppendOnly, http.StatusForbidden, "APPEND_ONLY"},
-		{db.ErrArtifactGuestAppendDisabled, http.StatusForbidden, "GUEST_APPEND_DISABLED"},
+		{statestore.ErrArtifactStateLocked, http.StatusForbidden, "STATE_LOCKED"},
+		{statestore.ErrArtifactStateQuotaExceeded, http.StatusConflict, "QUOTA_EXCEEDED"},
+		{statestore.ErrArtifactStateValueTooLarge, http.StatusRequestEntityTooLarge, "VALUE_TOO_LARGE"},
+		{statestore.ErrArtifactStateInvalidKey, http.StatusBadRequest, "INVALID_KEY"},
+		{statestore.ErrArtifactStateInvalidScope, http.StatusBadRequest, "INVALID_KEY"},
+		{statestore.ErrArtifactStateInvalidValue, http.StatusBadRequest, "INVALID_VALUE"},
+		{statestore.ErrArtifactStateAppendOnly, http.StatusForbidden, "APPEND_ONLY"},
+		{statestore.ErrArtifactGuestAppendDisabled, http.StatusForbidden, "GUEST_APPEND_DISABLED"},
 		{errors.New("boom"), http.StatusServiceUnavailable, "UNAVAILABLE"},
 	}
 	for _, tc := range cases {
@@ -105,13 +106,13 @@ func TestStateErrorVerdict(t *testing.T) {
 
 func TestStateBusError(t *testing.T) {
 	var rpcErr *rpc.Error
-	if err := StateBusError(db.ErrArtifactStateAppendOnly); !errors.As(err, &rpcErr) || rpcErr.Code != "append_only" {
+	if err := StateBusError(statestore.ErrArtifactStateAppendOnly); !errors.As(err, &rpcErr) || rpcErr.Code != "append_only" {
 		t.Fatalf("append-only error = %#v", err)
 	}
-	if err := StateBusError(db.ErrArtifactStateInvalidKey); !errors.As(err, &rpcErr) || rpcErr.Code != "invalid_key" {
+	if err := StateBusError(statestore.ErrArtifactStateInvalidKey); !errors.As(err, &rpcErr) || rpcErr.Code != "invalid_key" {
 		t.Fatalf("invalid key bus error = %#v", err)
 	}
-	if err := StateBusError(&db.ArtifactStateConflictError{Current: &db.ArtifactStateItem{Revision: 7}}); err.Error() != "published page data changed (current rev 7)" {
+	if err := StateBusError(&statestore.ArtifactStateConflictError{Current: &statestore.ArtifactStateItem{Revision: 7}}); err.Error() != "published page data changed (current rev 7)" {
 		t.Fatalf("conflict error = %v", err)
 	}
 	var defaultRPC *rpc.Error
@@ -144,19 +145,19 @@ func TestStateScopeParam(t *testing.T) {
 
 func TestStateProjection(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
-	it := db.ArtifactStateItem{
-		Key: "k", Scope: db.ArtifactStateGuestAppend, Value: []byte(`{"a":1}`),
-		Revision: 3, Bytes: 5, UpdatedBy: db.ArtifactStateByGuest, UpdatedAt: now,
+	it := statestore.ArtifactStateItem{
+		Key: "k", Scope: statestore.ArtifactStateGuestAppend, Value: []byte(`{"a":1}`),
+		Revision: 3, Bytes: 5, UpdatedBy: statestore.ArtifactStateByGuest, UpdatedAt: now,
 	}
 	dto := StateItemOf(it, false)
 	if dto.By != "guest" || dto.UpdatedBy != "" || dto.UpdatedAt != now || string(dto.Value) != `{"a":1}` {
 		t.Fatalf("guest projection without writer = %+v", dto)
 	}
-	owner := StateItemOf(db.ArtifactStateItem{Key: "k", Scope: db.ArtifactStateMine, UpdatedBy: "dev_1"}, true)
+	owner := StateItemOf(statestore.ArtifactStateItem{Key: "k", Scope: statestore.ArtifactStateMine, UpdatedBy: "dev_1"}, true)
 	if owner.UpdatedBy != "dev_1" || owner.By != "" {
 		t.Fatalf("owner projection = %+v", owner)
 	}
-	page := db.ArtifactStateListPage{Items: []db.ArtifactStateItem{it}, NextCursor: "abc"}
+	page := statestore.ArtifactStateListPage{Items: []statestore.ArtifactStateItem{it}, NextCursor: "abc"}
 	list := StateListOf(page, false)
 	if len(list.Items) != 1 || list.NextCursor == nil || *list.NextCursor != "YWJj" { // base64 RawURLEncoding of "abc"
 		t.Fatalf("list projection = %+v", list)
@@ -238,14 +239,14 @@ func TestClampAgentListLimit(t *testing.T) {
 }
 
 func TestWireStateItem(t *testing.T) {
-	small := db.ArtifactStateItem{Key: "k", Scope: db.ArtifactStateMine, Revision: 2, Bytes: 4, Value: []byte(`"ab"`)}
+	small := statestore.ArtifactStateItem{Key: "k", Scope: statestore.ArtifactStateMine, Revision: 2, Bytes: 4, Value: []byte(`"ab"`)}
 	if got := WireStateItem(small, true); string(got.Value) != `"ab"` || got.Truncated {
 		t.Fatalf("small value projection = %+v", got)
 	}
 	if got := WireStateItem(small, false); string(got.Value) != "" {
 		t.Fatalf("includeValue=false must omit value: %+v", got)
 	}
-	big := db.ArtifactStateItem{Key: "big", Value: bytes.Repeat([]byte("x"), StateAgentMaxReadBytes+10)}
+	big := statestore.ArtifactStateItem{Key: "big", Value: bytes.Repeat([]byte("x"), StateAgentMaxReadBytes+10)}
 	got := WireStateItem(big, true)
 	if !got.Truncated || got.OriginalBytes != len(big.Value) || len(got.ValuePreview) > StateAgentMaxReadBytes {
 		t.Fatalf("large value projection = %+v", got)

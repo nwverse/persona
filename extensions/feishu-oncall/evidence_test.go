@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -202,5 +205,71 @@ func TestEvidenceInstructionsReachBothEventPaths(t *testing.T) {
 				t.Fatalf("missing %q in %q", field, text)
 			}
 		}
+	}
+}
+
+type errAfterOneRowConnector struct {
+	rows *errAfterOneRowRows
+}
+
+func (c errAfterOneRowConnector) Connect(context.Context) (driver.Conn, error) {
+	return errAfterOneRowConn{rows: c.rows}, nil
+}
+
+func (c errAfterOneRowConnector) Driver() driver.Driver { return errAfterOneRowDriver{} }
+
+type errAfterOneRowDriver struct{}
+
+func (errAfterOneRowDriver) Open(string) (driver.Conn, error) {
+	return nil, errors.New("unexpected Open")
+}
+
+type errAfterOneRowConn struct {
+	rows *errAfterOneRowRows
+}
+
+func (c errAfterOneRowConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unexpected Prepare")
+}
+
+func (c errAfterOneRowConn) Close() error              { return nil }
+func (c errAfterOneRowConn) Begin() (driver.Tx, error) { return nil, errors.New("unexpected Begin") }
+
+func (c errAfterOneRowConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	return c.rows, nil
+}
+
+type errAfterOneRowRows struct {
+	calls int
+	err   error
+}
+
+func (r *errAfterOneRowRows) Columns() []string {
+	return []string{"id", "title", "summary", "root_cause", "correction_notes"}
+}
+
+func (r *errAfterOneRowRows) Close() error { return nil }
+
+func (r *errAfterOneRowRows) Next(dest []driver.Value) error {
+	r.calls++
+	if r.calls == 1 {
+		dest[0], dest[1], dest[2], dest[3], dest[4] = "case_1", "prior title", "prior summary", "prior cause", "prior note"
+		return nil
+	}
+	return r.err
+}
+
+func TestIssueContextReturnsEmptyOnRowsErr(t *testing.T) {
+	rows := &errAfterOneRowRows{err: errors.New("mid-iteration read error")}
+	db := sql.OpenDB(errAfterOneRowConnector{rows: rows})
+	defer db.Close()
+
+	s := &oncallStore{db: db}
+	got := s.issueContext(oncallPersonaJob{ChatID: "oc_demo"})
+	if rows.calls != 2 {
+		t.Fatalf("expected 2 Next calls (one row then error), got %d", rows.calls)
+	}
+	if got != "" {
+		t.Fatalf("expected empty context on rows.Err(), got %q", got)
 	}
 }

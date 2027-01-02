@@ -6,9 +6,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/db"
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 )
 
@@ -474,10 +474,10 @@ func (h *Service) artifactLimits() ArtifactsLimitsConfig {
 	return artifactapp.EffectiveLimits(h.ConfigView().Artifacts().Limits)
 }
 
-// artifactStateLimits are the quotas a write to a published page's stored data checks (db.SetArtifactState).
-func (h *Service) artifactStateLimits() db.ArtifactStateLimits {
+// artifactStateLimits are the quotas a write to a published page's stored data checks (statestore.Store.SetArtifactState).
+func (h *Service) artifactStateLimits() statestore.ArtifactStateLimits {
 	l := h.artifactLimits()
-	return db.ArtifactStateLimits{
+	return statestore.ArtifactStateLimits{
 		MaxValueBytes: l.MaxStateValueBytes,
 		MaxPageBytes:  l.MaxStateBytesPerPage,
 		MaxPageKeys:   l.MaxStateKeysPerPage,
@@ -486,10 +486,10 @@ func (h *Service) artifactStateLimits() db.ArtifactStateLimits {
 	}
 }
 
-// artifactPreviewStateLimits are the quotas of a pre-publish preview's temporary data (db.SetArtifactPreviewState).
-func (h *Service) artifactPreviewStateLimits() db.ArtifactStateLimits {
+// artifactPreviewStateLimits are the quotas of a pre-publish preview's temporary data (statestore.Store.SetArtifactPreviewState).
+func (h *Service) artifactPreviewStateLimits() statestore.ArtifactStateLimits {
 	l := h.artifactLimits()
-	return db.ArtifactStateLimits{
+	return statestore.ArtifactStateLimits{
 		MaxValueBytes: l.MaxStateValueBytes,
 		MaxPageBytes:  l.MaxPreviewStateBytes,
 		MaxPageKeys:   l.MaxPreviewStateKeys,

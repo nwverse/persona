@@ -34,6 +34,7 @@ import (
 	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/statestore"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
@@ -1555,13 +1556,12 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 		Key:              "streak",
 		Value:            assistantwire.ArtifactStateValue(`{"days":7}`),
 	})
-	if err != nil || setMine.Status != assistantwire.WebPublishOutcomeStateWritten ||
-		setMine.DataTrust != assistantwire.ArtifactStateDataTrust ||
-		setMine.StateItem == nil || setMine.StateItem.UpdatedBy != db.ArtifactStateByAssistant {
+	if err != nil || setMine.Status != assistantwire.WebPublishOutcomeStateWritten || setMine.DataTrust != assistantwire.ArtifactStateDataTrust || setMine.StateItem == nil || setMine.StateItem.UpdatedBy != statestore.ArtifactStateByAssistant {
 		t.Fatalf("member agent mine state_set = (%+v, %v)", setMine, err)
 	}
-	dbItem, ok, err := store.GetArtifactState(ctx, issuer, sub.Subject, string(agentArtID), db.ArtifactStateMine, "streak")
-	if err != nil || !ok || dbItem.UpdatedBy != db.ArtifactStateByAssistant || string(dbItem.Value) != `{"days":7}` {
+	ss := statestore.NewFromDB(store)
+	dbItem, ok, err := ss.GetArtifactState(ctx, issuer, sub.Subject, string(agentArtID), statestore.ArtifactStateMine, "streak")
+	if err != nil || !ok || dbItem.UpdatedBy != statestore.ArtifactStateByAssistant || string(dbItem.Value) != `{"days":7}` {
 		t.Fatalf("center DB item = (%+v, %v, %v)", dbItem, ok, err)
 	}
 
@@ -1572,8 +1572,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 		Scope:            assistantwire.ArtifactStateScopeMine,
 		IncludeValues:    true,
 	})
-	if err != nil || listMine.Status != assistantwire.WebPublishOutcomeStateListed ||
-		listMine.DataTrust != assistantwire.ArtifactStateDataTrust || len(listMine.StateItems) != 1 {
+	if err != nil || listMine.Status != assistantwire.WebPublishOutcomeStateListed || listMine.DataTrust != assistantwire.ArtifactStateDataTrust || len(listMine.StateItems) != 1 {
 		t.Fatalf("member assistant state_list = (%+v, %v)", listMine, err)
 	}
 	getMine, err := p.Execute(ctx, asstCaller, assistantwire.WebPublishRequest{
@@ -1582,8 +1581,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 		Scope:            assistantwire.ArtifactStateScopeMine,
 		Key:              "streak",
 	})
-	if err != nil || getMine.Status != assistantwire.WebPublishOutcomeStateRead ||
-		getMine.DataTrust != assistantwire.ArtifactStateDataTrust || getMine.StateItem == nil {
+	if err != nil || getMine.Status != assistantwire.WebPublishOutcomeStateRead || getMine.DataTrust != assistantwire.ArtifactStateDataTrust || getMine.StateItem == nil {
 		t.Fatalf("member assistant state_get = (%+v, %v)", getMine, err)
 	}
 
@@ -1684,7 +1682,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 		resp, raw := doArtifactNodeReq(t, member, "entry.example.com", http.MethodGet, "/api/v1/interactions", ownerTok, "", nil, nil)
 		return resp.StatusCode == http.StatusOK && strings.Contains(string(raw), "artstate_")
 	})
-	if _, exists, _ := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule"); exists {
+	if _, exists, _ := ss.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), statestore.ArtifactStatePublicRead, "schedule"); exists {
 		t.Fatal("public-read key must not exist in center DB before owner confirms")
 	}
 
@@ -1693,14 +1691,14 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 	case out := <-pubSetDone:
 		if out.err != nil || out.res.Status != assistantwire.WebPublishOutcomeStateWritten ||
 			out.res.DataTrust != assistantwire.ArtifactStateDataTrust ||
-			out.res.StateItem == nil || out.res.StateItem.UpdatedBy != db.ArtifactStateByAssistant {
+			out.res.StateItem == nil || out.res.StateItem.UpdatedBy != statestore.ArtifactStateByAssistant {
 			t.Fatalf("member public-read state_set outcome = (%+v, %v)", out.res, out.err)
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for public-read state_set settlement across mesh")
 	}
-	pubItem, ok, err := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule")
-	if err != nil || !ok || pubItem.UpdatedBy != db.ArtifactStateByAssistant || string(pubItem.Value) != `{"day":"Friday"}` {
+	pubItem, ok, err := ss.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), statestore.ArtifactStatePublicRead, "schedule")
+	if err != nil || !ok || pubItem.UpdatedBy != statestore.ArtifactStateByAssistant || string(pubItem.Value) != `{"day":"Friday"}` {
 		t.Fatalf("center DB public-read item after confirm = (%+v, %v, %v)", pubItem, ok, err)
 	}
 
@@ -1730,7 +1728,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for public-read state_delete decline across mesh")
 	}
-	if _, ok, _ := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule"); !ok {
+	if _, ok, _ := ss.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), statestore.ArtifactStatePublicRead, "schedule"); !ok {
 		t.Fatal("declined public-read delete must keep key in center DB")
 	}
 
@@ -1759,7 +1757,7 @@ func TestArtifactsTwoHubPageStateActionsAndPublicReadConfirmation(t *testing.T) 
 	case <-time.After(15 * time.Second):
 		t.Fatal("timed out waiting for public-read state_delete confirm across mesh")
 	}
-	if _, ok, _ := store.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), db.ArtifactStatePublicRead, "schedule"); ok {
+	if _, ok, _ := ss.GetArtifactState(ctx, issuer, sub.Subject, string(asstArtID), statestore.ArtifactStatePublicRead, "schedule"); ok {
 		t.Fatal("confirmed public-read delete must remove key from center DB")
 	}
 

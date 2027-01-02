@@ -1423,6 +1423,60 @@ class GitHubAppJwtAndSecurityTests(unittest.TestCase):
             )
             self.assertEqual(verify.returncode, 0, verify.stderr.decode("utf-8", errors="replace"))
 
+    def test_create_github_app_jwt_uses_fchmod_and_closes_fd_on_error(self):
+        pem = "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----"
+        with tempfile.TemporaryDirectory() as tmp:
+            key_path = str(Path(tmp) / "gh-app-key-test.pem")
+
+            def make_temp():
+                fd = os.open(key_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+                return fd, key_path
+
+            # Failure during os.fchmod must close raw fd and unlink temp file without calling os.chmod.
+            closed_fds: list[int] = []
+            real_close = os.close
+
+            def tracking_close(fd: int) -> None:
+                closed_fds.append(fd)
+                real_close(fd)
+
+            fd_holder: list[int] = []
+
+            def mkstemp_tracked(**_kwargs):
+                fd, path = make_temp()
+                fd_holder.append(fd)
+                return fd, path
+
+            with (
+                mock.patch.object(ai_review.tempfile, "mkstemp", side_effect=mkstemp_tracked),
+                mock.patch.object(ai_review.os, "chmod", side_effect=AssertionError("os.chmod must not be called")),
+                mock.patch.object(ai_review.os, "fchmod", side_effect=OSError("fchmod failed")) as fchmod_mock,
+                mock.patch.object(ai_review.os, "close", side_effect=tracking_close),
+            ):
+                with self.assertRaisesRegex(OSError, "fchmod failed"):
+                    ai_review.create_github_app_jwt("6495350", pem, now=1700000000)
+
+            self.assertEqual(fchmod_mock.call_args_list, [mock.call(fd_holder[0], 0o600)])
+            self.assertEqual(closed_fds, [fd_holder[0]])
+            self.assertFalse(os.path.exists(key_path))
+
+            # Failure during os.fdopen must also close raw fd once and unlink temp file.
+            closed_fds.clear()
+            fd_holder.clear()
+            with (
+                mock.patch.object(ai_review.tempfile, "mkstemp", side_effect=mkstemp_tracked),
+                mock.patch.object(ai_review.os, "chmod", side_effect=AssertionError("os.chmod must not be called")),
+                mock.patch.object(ai_review.os, "fchmod") as fchmod_mock,
+                mock.patch.object(ai_review.os, "fdopen", side_effect=OSError("fdopen failed")),
+                mock.patch.object(ai_review.os, "close", side_effect=tracking_close),
+            ):
+                with self.assertRaisesRegex(OSError, "fdopen failed"):
+                    ai_review.create_github_app_jwt("6495350", pem, now=1700000000)
+
+            self.assertEqual(fchmod_mock.call_args_list, [mock.call(fd_holder[0], 0o600)])
+            self.assertEqual(closed_fds, [fd_holder[0]])
+            self.assertFalse(os.path.exists(key_path))
+
     def test_ark_create_session_always_sends_empty_vault_ids(self):
         captured: list[tuple[str, str, dict]] = []
 

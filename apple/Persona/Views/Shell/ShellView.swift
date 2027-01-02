@@ -81,6 +81,7 @@ struct ShellView: View {
                               })
             .environment(\.shell, shell)
             .environment(\.shellRailEdge, railEdge)
+            .readsSideBarTop(edge: railEdge)
             .readsVerticalBarEdge($railEdge)
             .sheet(isPresented: $model.shellSettings, onDismiss: { model.consumePendingLinkSheet() }) {
                 // The sheet outlives RootView's rebuild for a new look: it takes the look as its identity too, or Appearance's

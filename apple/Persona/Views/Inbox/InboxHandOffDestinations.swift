@@ -30,12 +30,45 @@ nonisolated struct InboxHandOffPage: Decodable, Sendable {
     }
 
     nonisolated struct Offers: Decodable, Sendable {
+        typealias Preset = InboxHandOffPreset
+
+        /// One element of `presets`: an item that is not a preset is left out instead of failing the item page.
+        private struct PresetBox: Decodable {
+            var preset: Preset?
+            init(from decoder: Decoder) throws { preset = try? Preset(from: decoder) }
+        }
+
         var targets: [Address]
         var more: Int
+        var presets: [Preset]?
         var conversations: [Chat]?
         var more_conversations: Int?
 
+        enum CodingKeys: String, CodingKey {
+            case presets, targets, more, conversations
+            case more_conversations = "more_conversations"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            targets = try c.decode([Address].self, forKey: .targets)
+            more = try c.decode(Int.self, forKey: .more)
+            conversations = try? c.decodeIfPresent([Chat].self, forKey: .conversations)
+            more_conversations = try? c.decodeIfPresent(Int.self, forKey: .more_conversations)
+            // An older manager omits `presets`; a malformed block reads as no presets, so this client's own asks stand in.
+            presets = (try? c.decodeIfPresent([PresetBox].self, forKey: .presets))?.compactMap(\.preset)
+        }
+
         func permits(_ key: SessionKey) -> Bool { more > 0 || targets.contains(Address(key)) }
+
+        /// The one-tap asks to draw, in order: the manager's valid presets, else this client's own (`InboxAsk.allCases`).
+        var asks: [InboxHandOffAsk] { InboxHandOffOffers.asks(presets) }
+
+        /// Existing conversations the manager offers; an absent field (an older manager, or none offered) offers none.
+        var offeredConversations: [Chat] { conversations ?? [] }
+
+        /// Eligible conversations outside `conversations`; zero when the manager lists them all or omits the count.
+        var remainingConversations: Int { more_conversations ?? 0 }
     }
 
     let item: InboxItem
@@ -52,7 +85,7 @@ nonisolated struct InboxHandOffPage: Decodable, Sendable {
     }
 
     func chats(group: String, pins: [String]) -> [InboxDestination] {
-        let live = (offers.conversations ?? []).map { $0.row(group: group, unavailable: false) }
+        let live = offers.offeredConversations.map { $0.row(group: group, unavailable: false) }
         let blocked = unavailable.map { $0.row(group: group, unavailable: true) }
         return InboxDestination.ordered(live + blocked, pins: pins, pinID: { $0.sessionID })
     }

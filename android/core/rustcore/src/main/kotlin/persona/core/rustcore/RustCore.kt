@@ -224,6 +224,13 @@ internal object NativeBridge {
 
     @JvmStatic external fun projectScreenVideo(input: String): String
 
+    /** Off-thread host/debug only. JSON null is a result; an empty string is a failed call. */
+    @JvmStatic external fun projectTodoWrites(input: String): String
+
+    @JvmStatic external fun projectComments(input: String): String
+
+    @JvmStatic external fun projectMapTiles(input: String): String
+
     /** Off-thread host/debug replays of retained data. No edit is sent or persisted. */
     @JvmStatic external fun projectSpeakersNames(input: String): String
 

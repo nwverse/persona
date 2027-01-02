@@ -73,6 +73,69 @@ final class PersonaCoreProjectionTests: XCTestCase {
         print("PersonaCore Swift/C inbox: \(count) complete results across 10 fixture files")
     }
 
+    func testEveryEntriesFixtureThroughTheRealCBinding() throws {
+        let counts = try ProjectionBindingReplay.entries()
+        XCTAssertEqual(counts.full, 64)
+        XCTAssertEqual(counts.tray, 13)
+        print("PersonaCore Swift/C entries: \(counts.full) complete snapshots and \(counts.tray) tray-only cases")
+    }
+
+    func testEveryTriageFixtureThroughTheRealCBinding() throws {
+        let counts = try ProjectionBindingReplay.triage()
+        XCTAssertEqual(counts.decisions, 75)
+        XCTAssertEqual(counts.groups, 14)
+        XCTAssertEqual(counts.related, 3)
+        print(
+            "PersonaCore Swift/C triage: \(counts.decisions) decisions, \(counts.groups) groups and \(counts.related) related key sets"
+        )
+    }
+
+    func testEveryCardActionFixtureThroughTheRealCBinding() throws {
+        let counts = try ProjectionBindingReplay.cardActions()
+        XCTAssertEqual(counts.primary, 33)
+        XCTAssertEqual(counts.supplemental, 4)
+        print(
+            "PersonaCore Swift/C card_actions: \(counts.primary) ordered cards and \(counts.supplemental) leader/review cases"
+        )
+    }
+
+    func testEveryBackgroundFoldFixtureThroughTheRealCBinding() throws {
+        let counts = try ProjectionBindingReplay.backgroundFold()
+        XCTAssertEqual(counts.cases, 20)
+        XCTAssertEqual(counts.additionalLocks, 2)
+        print(
+            "PersonaCore Swift/C background_fold: \(counts.cases) folds and \(counts.additionalLocks) additional settled locks"
+        )
+    }
+
+    func testEverySideFoldFixtureThroughTheRealCBinding() throws {
+        let count = try ProjectionBindingReplay.sideFold()
+        XCTAssertEqual(count, 15)
+        print("PersonaCore Swift/C side_fold: \(count) complete fold/row/card objects")
+    }
+
+    func testEveryDeepLinksFixtureThroughTheRealCBinding() throws {
+        let counts = try ProjectionBindingReplay.deepLinks()
+        XCTAssertEqual(counts.build, 28)
+        XCTAssertEqual(counts.links, 4)
+        XCTAssertEqual(counts.parse, 78)
+        XCTAssertEqual(counts.ownerPaths, 12)
+        XCTAssertEqual(counts.desktopRoutes, 14)
+        print(
+            "PersonaCore Swift/C deep_links: \(counts.build) build, \(counts.links) links, \(counts.parse) parse, \(counts.ownerPaths) owner paths, \(counts.desktopRoutes) desktop routes"
+        )
+    }
+
+    func testEveryRewindEditFixtureThroughTheRealCBinding() throws {
+        let counts = try ProjectionBindingReplay.rewindEdit()
+        XCTAssertEqual(counts.eligibility, 36)
+        XCTAssertEqual(counts.rewindPoints, 26)
+        XCTAssertEqual(counts.branchView, 8)
+        print(
+            "PersonaCore Swift/C rewind_edit: \(counts.eligibility) eligibility, \(counts.rewindPoints) rewind points and \(counts.branchView) branch views"
+        )
+    }
+
     func testJSONComparisonKeepsLargeIntegersAndScalarFailuresExact() throws {
         let larger = try ProjectionFixture.decode("9007199254740993", "large integer")
         let smaller = try ProjectionFixture.decode("9007199254740992", "adjacent integer")
@@ -113,6 +176,13 @@ final class PersonaCoreProjectionTests: XCTestCase {
             PersonaCoreProjections.sessionSearch,
             PersonaCoreProjections.chatSearch,
             PersonaCoreProjections.inbox,
+            PersonaCoreProjections.entries,
+            PersonaCoreProjections.triage,
+            PersonaCoreProjections.cardActions,
+            PersonaCoreProjections.backgroundFold,
+            PersonaCoreProjections.sideFold,
+            PersonaCoreProjections.deepLinks,
+            PersonaCoreProjections.rewindEdit,
         ] {
             XCTAssertThrowsError(try projection("")) { error in
                 XCTAssertEqual(error as? PersonaCoreProjectionError, .emptyResult)

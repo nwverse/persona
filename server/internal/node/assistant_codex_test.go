@@ -501,6 +501,12 @@ type pushRow struct {
 	at     time.Time
 }
 
+func (h *fakeHub) answers(f func(proto.Interaction) proto.Resolution) {
+	h.mu.Lock()
+	h.answer = f
+	h.mu.Unlock()
+}
+
 func (h *fakeHub) setCatalog(digest string, probe func()) {
 	h.mu.Lock()
 	h.catalogDigest, h.onCatalog = digest, probe

@@ -790,6 +790,9 @@ export_replay!(
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectScreenLink, screen_link);
 #[cfg(feature = "frame-replay")]
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectScreenVideo, screen_video);
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectTodoWrites, todo_writes);
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectComments, comments);
+export_replay!(Java_persona_core_rustcore_NativeBridge_projectMapTiles, map_tiles);
 #[cfg(feature = "meeting-replay")]
 export_replay!(
     Java_persona_core_rustcore_NativeBridge_projectSpeakersNames,
