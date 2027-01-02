@@ -71,9 +71,9 @@ func (m *Machine) orcaBotsCapable() bool {
 	return m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.OrcaBots)
 }
 
-// orcaBotsLoop finds the computers' bots until ctx ends.
+// orcaBotsLoop reads computers' rosters until ctx ends (for discovery, hand-registered bot_id endpoints, or blocked-folder enforcement).
 func (h *Manager) orcaBotsLoop(ctx context.Context) {
-	if !h.orcaBotsOn() && len(h.boundOrcaBots()) == 0 {
+	if !h.orcaBotsOn() && len(h.boundOrcaBots()) == 0 && h.opts.BlocksAgentFolder == nil {
 		return
 	}
 	t := time.NewTimer(orcaBotsFirst)

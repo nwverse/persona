@@ -189,6 +189,13 @@ func TestOrcaBotDiscoverySetting(t *testing.T) {
 			t.Fatalf("discovery %q: on=%v calls=%v found=%v tools=%v", v, h.orcaBotsOn(), peer.calls, h.orcaBots.found, h.orcaBotTools())
 		}
 	}
+	// Blocked-folder rules still trigger roster reads while discovery is off, without registering discovered sources/tools.
+	h, peer := orcaBotsManager(t, true, "")
+	h.opts.BlocksAgentFolder = func(machine, _ string) bool { return machine == "machine-b" }
+	h.initAgents()
+	if h.discoverOrcaBots(ctx); !hasRoster(peer.calls) || len(h.orcaBots.found) != 0 || len(h.orcaBotTools()) != 0 {
+		t.Fatalf("blocked folder with discovery off: calls=%v found=%v tools=%v", peer.calls, h.orcaBots.found, h.orcaBotTools())
+	}
 }
 
 func callBotTool(t *testing.T, h *Manager, name, args string, out any) {
