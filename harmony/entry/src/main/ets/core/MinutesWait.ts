@@ -4,6 +4,8 @@
  * Pure TypeScript so shared cross-platform fixture cases run directly on the host.
  */
 
+import { projectedMinutesWait } from './MinutesWaitProjection.ts';
+
 export interface MinutesWaitResult {
   readonly line: 'checking' | 'writing' | 'none';
   readonly doneMinutes?: number;
@@ -19,6 +21,12 @@ export function resolveMinutesWait(
   minutesState: string,
   hasMinutes: boolean
 ): MinutesWaitResult {
+  return projectedMinutesWait(transcription, minutesState, hasMinutes, (): MinutesWaitResult =>
+    localMinutesWait(transcription, minutesState, hasMinutes));
+}
+
+function localMinutesWait(transcription: Record<string, Object> | null | undefined,
+  minutesState: string, hasMinutes: boolean): MinutesWaitResult {
   if (minutesState !== 'pending' || hasMinutes) {
     return { line: 'none' };
   }
