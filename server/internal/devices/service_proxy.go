@@ -118,7 +118,9 @@ func dialHTTPConnectProxy(ctx context.Context, base *net.Dialer, proxyAddr, auth
 		}
 		return nil, sanitizeProxyError(fmt.Errorf("http proxy CONNECT response: %w", err), secrets)
 	}
-	_ = resp.Body.Close()
+	// Do not call resp.Body.Close(): http.ReadResponse wraps br without owning external resources, and draining
+	// would either consume tunnel bytes on a 200 response with Content-Length/chunked framing (RFC 9110 §9.3.6)
+	// or stall waiting on a refused response body before closing the connection.
 	if resp.StatusCode != http.StatusOK {
 		status := clip(textfmt.OneLine(sanitizeProxyText(resp.Status, secrets)), 80)
 		return nil, fmt.Errorf("http proxy refused CONNECT: %s", status)

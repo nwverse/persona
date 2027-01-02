@@ -334,6 +334,59 @@ func TestHTTPConnectPreservesBufferedBytesAfter200(t *testing.T) {
 	}
 }
 
+func TestHTTPConnectDoesNotDrainResponseBodies(t *testing.T) {
+	t.Run("200_with_content_length_does_not_consume_tunnel_bytes", func(t *testing.T) {
+		const payload = "FIRST-TUNNEL-FRAME"
+		p := startTestConnectProxy(t, func(c net.Conn, _ *http.Request) {
+			_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\nContent-Length: 999\r\n\r\n"+payload)
+		})
+		base := &net.Dialer{Timeout: 5 * time.Second}
+		dial, err := connectorProxyDialer(base, "http://"+p.ln.Addr().String())
+		if err != nil {
+			t.Fatalf("connectorProxyDialer: %v", err)
+		}
+		conn, err := dial(t.Context(), "tcp", "target.example:443")
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer conn.Close()
+		got, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatalf("ReadAll: %v", err)
+		}
+		if string(got) != payload {
+			t.Fatalf("tunnel payload = %q, want %q", string(got), payload)
+		}
+	})
+
+	t.Run("non_200_with_unwritten_body_fails_immediately", func(t *testing.T) {
+		release := make(chan struct{})
+		p := startTestConnectProxy(t, func(c net.Conn, _ *http.Request) {
+			_, _ = io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 4096\r\n\r\n")
+			<-release
+		})
+		t.Cleanup(func() { close(release) })
+
+		base := &net.Dialer{Timeout: 5 * time.Second}
+		dial, err := connectorProxyDialer(base, "http://"+p.ln.Addr().String())
+		if err != nil {
+			t.Fatalf("connectorProxyDialer: %v", err)
+		}
+		start := time.Now()
+		conn, err := dial(t.Context(), "tcp", "target.example:443")
+		if err == nil {
+			_ = conn.Close()
+			t.Fatal("expected 403 refusal")
+		}
+		if !strings.Contains(err.Error(), "403") {
+			t.Fatalf("err = %v, want 403", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("403 refusal took %s, want immediate return without draining body", elapsed)
+		}
+	})
+}
+
 func TestHTTPConnectPreservesBufferedServerHelloForTLS(t *testing.T) {
 	// End-to-end verification that even when the proxy writes the 200 header and early upstream TLS bytes
 	// together, TLS handshake with public-key pinning succeeds without losing bytes.
