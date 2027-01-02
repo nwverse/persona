@@ -163,17 +163,6 @@ def docker(*args, timeout=120):
     return run([DOCKER, *args], timeout)
 
 
-def postgres_ready(pg):
-    # A stalled docker exec is one failed probe. Keep the overall install alarm fatal.
-    try:
-        return docker("exec", pg, "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona",
-                      "-c", "select 1", timeout=10).returncode == 0
-    except TimedOut as exc:
-        if not isinstance(exc.__context__, subprocess.TimeoutExpired):
-            raise
-        return False
-
-
 def wait_for(what, seconds, probe, interval=0.3):
     deadline = time.monotonic() + seconds
     while True:
@@ -633,7 +622,8 @@ def main():
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as mpool:
                 core_f = mpool.submit(Machine, f"{prefix}-core", network)
                 full_f = mpool.submit(Machine, f"{prefix}-full", network)
-                wait_for("Postgres readiness", 90, lambda: postgres_ready(pg))
+                wait_for("Postgres readiness", 90, lambda: docker(
+                    "exec", pg, "psql", "-h", "127.0.0.1", "-U", "persona", "-d", "persona", "-c", "select 1", timeout=10).returncode == 0)
                 must([DOCKER, "exec", pg, "createdb", "-h", "127.0.0.1", "-U", "persona", "persona_full"], 30, "the full edition's database")
                 return core_f.result(), full_f.result()
 
