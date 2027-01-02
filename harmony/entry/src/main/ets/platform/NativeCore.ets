@@ -381,6 +381,12 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectProviderImportLink(input));
   hooks.coreProjectInboxSources = displayReplay(() => typeof native.coreProjectInboxSources === 'function',
     (input: string): string => native.coreProjectInboxSources(input));
+  hooks.coreProjectBotSessions = displayReplay(() => typeof native.coreProjectBotSessions === 'function',
+    (input: string): string => native.coreProjectBotSessions(input));
+  hooks.coreProjectPassedUpCards = displayReplay(() => typeof native.coreProjectPassedUpCards === 'function',
+    (input: string): string => native.coreProjectPassedUpCards(input));
+  hooks.coreProjectChatExport = displayReplay(() => typeof native.coreProjectChatExport === 'function',
+    (input: string): string => native.coreProjectChatExport(input));
   hooks.coreProjectTodoCounts = displayReplay(() => typeof native.coreProjectTodoCounts === 'function',
     (input: string): string => native.coreProjectTodoCounts(input));
   hooks.coreProjectPrefScope = displayReplay(() => typeof native.coreProjectPrefScope === 'function',
@@ -597,6 +603,9 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectSessionInfo) names.push('coreProjectSessionInfo');
   if (hooks.coreProjectProviderImportLink) names.push('coreProjectProviderImportLink');
   if (hooks.coreProjectInboxSources) names.push('coreProjectInboxSources');
+  if (hooks.coreProjectBotSessions) names.push('coreProjectBotSessions');
+  if (hooks.coreProjectPassedUpCards) names.push('coreProjectPassedUpCards');
+  if (hooks.coreProjectChatExport) names.push('coreProjectChatExport');
   if (hooks.coreProjectTodoCounts) names.push('coreProjectTodoCounts');
   if (hooks.coreProjectPrefScope) names.push('coreProjectPrefScope');
   if (hooks.coreProjectFileTypesExt) names.push('coreProjectFileTypesExt');

@@ -473,7 +473,7 @@ func TestAuthorizeWithdrawWhitelistAndWithdrawLiveStoreSafety(t *testing.T) {
 	t.Run("AuthorizeMessageSendWithdraw rejects non-message_send liveIx without durable row", func(t *testing.T) {
 		h := newFakeHost(t)
 		h.SetStore(&platformtest.MemStore{})
-		c := New(h)
+		c := newTestComponent(h)
 		bashIx := proto.Interaction{
 			ID: "ix_bash_live", Kind: proto.IxPermission, ToolName: "Bash",
 			MachineID: "m1", SessionID: "s1", CreatedAt: now, ExpiresAt: now.Add(time.Hour),
@@ -498,7 +498,7 @@ func TestAuthorizeWithdrawWhitelistAndWithdrawLiveStoreSafety(t *testing.T) {
 			finishErr: writeBoom,
 		}
 		h.SetStore(st)
-		c := New(h)
+		c := newTestComponent(h)
 		ix := proto.Interaction{ID: "ix_plain_fail", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
 		won, _, _, err := c.WithdrawLive(ctx, ix.ID, ix, true, "obsolete", now.Add(time.Second))
 		if won || !errors.Is(err, writeBoom) {
@@ -515,7 +515,7 @@ func TestAuthorizeWithdrawWhitelistAndWithdrawLiveStoreSafety(t *testing.T) {
 			expiresAt: now.Add(time.Hour),
 		}
 		h.SetStore(st)
-		c := New(h)
+		c := newTestComponent(h)
 		ix := proto.Interaction{ID: "ix_plain_occ", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
 		won, _, _, err := c.WithdrawLive(ctx, ix.ID, ix, true, "obsolete", now.Add(time.Second))
 		if err != nil || !won {

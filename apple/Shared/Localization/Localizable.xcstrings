@@ -115694,6 +115694,52 @@
         }
       }
     },
+    "Hide Model Mismatch Warnings": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide Model Mismatch Warnings"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "モデルの不一致警告を非表示"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏模型不一致提示"
+          }
+        }
+      }
+    },
+    "Show replies from a different model name as an ordinary model label instead of a warning banner on this device. Tapping the label still opens the full model details.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show replies from a different model name as an ordinary model label instead of a warning banner on this device. Tapping the label still opens the full model details."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オンにすると、このデバイスでは回答したモデルが選択と異なる場合も警告バナーを表示せず、通常のモデルラベルとして表示します。タップするとモデル詳細を引き続き確認できます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启后，在本设备上当回复模型与所选模型不一致时，不再显示黄色警告条，而是按普通模型标签显示；点击仍可查看完整模型详情。"
+          }
+        }
+      }
+    },
     "Hide Paste Button in Chat": {
       "extractionState": "manual",
       "localizations": {
@@ -307448,19 +307494,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "appearance display color theme style text size layout dark light glow return enter keyboard send hold dictate transcribe voice input mic"
+            "value": "appearance display color theme style text size layout dark light glow return enter keyboard send hold dictate transcribe voice input mic model mismatch warning orange reply label hide"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "外观 显示 颜色 主题 风格 字号 布局 深色 浅色 发光 回车 键盘 发送 按住 听写 语音 转文字 输入框 麦克风"
+            "value": "外观 显示 颜色 主题 风格 字号 布局 深色 浅色 发光 回车 键盘 发送 按住 听写 语音 转文字 输入框 麦克风 模型 不一致 警告 黄色 回复 标签 隐藏"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "外観 表示 色 テーマ スタイル 文字サイズ レイアウト ダーク ライト Return キーボード 送信 長押し 音声入力 文字起こし 入力欄 マイク"
+            "value": "外観 表示 色 テーマ スタイル 文字サイズ レイアウト ダーク ライト Return キーボード 送信 長押し 音声入力 文字起こし 入力欄 マイク モデル 不一致 警告 オレンジ 回答 ラベル 非表示"
           }
         }
       }

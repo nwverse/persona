@@ -166,7 +166,7 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	n.initFileEngines()
 	t.Cleanup(n.listPush.Drain)
 	t.Cleanup(n.resumeWait.Wait)
-	t.Cleanup(n.starts.close)
+	t.Cleanup(n.sessionLaunch.Close)
 	// Runners survive a node restart. Stop them before the test removes home.
 	t.Cleanup(func() {
 		n.processes.WarmPool().Close()

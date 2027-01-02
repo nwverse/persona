@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
@@ -66,10 +67,10 @@ func TestLegacyUpgradeReclaimsUnrecordedCompanionAndStartsFresh(t *testing.T) {
 			var oldConv string
 			var oldRunner *nodeassistant.Runner
 			waitFor(t, "legacy companion supervised", func() bool {
-				liveCompanions.Range(func(k, v any) bool {
-					if c := v.(*hostedCompanion); c.dataDir == data && c.runner.Runtime() == agy.CompanionRuntime && c.runner.Meta().ChildPID > 0 {
-						oldConv = k.(string)
-						oldRunner = c.runner
+				hosted.Range(func(k string, c *hosted.Companion) bool {
+					if c.DataDir() == data && c.Runner().Runtime() == agy.CompanionRuntime && c.Runner().Meta().ChildPID > 0 {
+						oldConv = k
+						oldRunner = c.Runner()
 						return false
 					}
 					return true
@@ -77,7 +78,7 @@ func TestLegacyUpgradeReclaimsUnrecordedCompanionAndStartsFresh(t *testing.T) {
 				return oldConv != ""
 			})
 			oldMeta := oldRunner.Meta()
-			if _, err := os.Stat(companionRecordPath(data, oldConv)); !errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Stat(hosted.CompanionRecordPath(data, oldConv)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("legacy predecessor wrote companion record unexpectedly: %v", err)
 			}
 
@@ -105,7 +106,7 @@ func TestLegacyUpgradeReclaimsUnrecordedCompanionAndStartsFresh(t *testing.T) {
 				oldRunner.HandOff(0)
 				<-oldRunner.Done()
 				enableAgy(oldHost, false)
-				liveCompanions.Delete(oldConv) // the predecessor process is gone, and what it supervised with it
+				hosted.NewRunners(data, runnerHandoverPossible).Untrack(oldRunner) // the predecessor process is gone, and what it supervised with it
 			}
 			handoverPlatformSupported = oldPlatform
 
@@ -160,9 +161,9 @@ func TestLegacyUpgradeReclaimsUnrecordedCompanionAndStartsFresh(t *testing.T) {
 			// listed in liveCompanions a moment before its record is written).
 			waitFor(t, "fresh companion started by successor", func() bool { return strings.Contains(nextLogs.String(), "agy runtime: running") })
 			var newConv string
-			liveCompanions.Range(func(k, v any) bool {
-				if c := v.(*hostedCompanion); c.dataDir == data && c.runner.Runtime() == agy.CompanionRuntime && c.runner.Meta().ChildPID > 0 && k.(string) != oldConv {
-					newConv = k.(string)
+			hosted.Range(func(k string, c *hosted.Companion) bool {
+				if c.DataDir() == data && c.Runner().Runtime() == agy.CompanionRuntime && c.Runner().Meta().ChildPID > 0 && k != oldConv {
+					newConv = k
 					return false
 				}
 				return true
@@ -170,7 +171,7 @@ func TestLegacyUpgradeReclaimsUnrecordedCompanionAndStartsFresh(t *testing.T) {
 			if newConv == "" {
 				t.Fatalf("successor runs no fresh companion; its log:\n%s", nextLogs)
 			}
-			if _, err := os.Stat(companionRecordPath(data, newConv)); err != nil {
+			if _, err := os.Stat(hosted.CompanionRecordPath(data, newConv)); err != nil {
 				t.Fatalf("fresh companion record missing for future handovers: %v", err)
 			}
 
@@ -248,10 +249,10 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		var oldCompConv string
 		var oldCompRunner *nodeassistant.Runner
 		waitFor(t, "predecessor companion supervised", func() bool {
-			liveCompanions.Range(func(k, v any) bool {
-				if c := v.(*hostedCompanion); c.runner.Runtime() == agy.CompanionRuntime && c.runner.Meta().ChildPID > 0 {
-					oldCompConv = k.(string)
-					oldCompRunner = c.runner
+			hosted.Range(func(k string, c *hosted.Companion) bool {
+				if c.Runner().Runtime() == agy.CompanionRuntime && c.Runner().Meta().ChildPID > 0 {
+					oldCompConv = k
+					oldCompRunner = c.Runner()
 					return false
 				}
 				return true
@@ -275,7 +276,7 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		}); err != nil {
 			t.Fatal(err)
 		}
-		_ = os.Remove(companionRecordPath(data, oldCompConv))
+		_ = os.Remove(hosted.CompanionRecordPath(data, oldCompConv))
 		killNodeOf(a, p)
 		oldCompRunner.HandOff(0)
 		<-oldCompRunner.Done()
@@ -301,8 +302,8 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		// Fresh companion starts cleanly once adoption finishes.
 		waitFor(t, "successor started fresh companion", func() bool {
 			found := false
-			liveCompanions.Range(func(k, v any) bool {
-				if c := v.(*hostedCompanion); c.runner.Runtime() == agy.CompanionRuntime && c.runner.Meta().ChildPID > 0 && k.(string) != oldCompConv {
+			hosted.Range(func(k string, c *hosted.Companion) bool {
+				if c.Runner().Runtime() == agy.CompanionRuntime && c.Runner().Meta().ChildPID > 0 && k != oldCompConv {
 					found = true
 					return false
 				}
@@ -354,10 +355,10 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		var oldCompConv string
 		var oldCompRunner *nodeassistant.Runner
 		waitFor(t, "predecessor companion supervised", func() bool {
-			liveCompanions.Range(func(k, v any) bool {
-				if c := v.(*hostedCompanion); c.runner.Runtime() == agy.CompanionRuntime && c.runner.Meta().ChildPID > 0 {
-					oldCompConv = k.(string)
-					oldCompRunner = c.runner
+			hosted.Range(func(k string, c *hosted.Companion) bool {
+				if c.Runner().Runtime() == agy.CompanionRuntime && c.Runner().Meta().ChildPID > 0 {
+					oldCompConv = k
+					oldCompRunner = c.Runner()
 					return false
 				}
 				return true
@@ -367,7 +368,7 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		if err := writeRunnerTx(data, &runnerTx{ID: "u-empty-legacy", Target: "v2", From: "v1", Runners: []string{}, Exited: true}); err != nil {
 			t.Fatal(err)
 		}
-		_ = os.Remove(companionRecordPath(data, oldCompConv))
+		_ = os.Remove(hosted.CompanionRecordPath(data, oldCompConv))
 		oldCompRunner.HandOff(0)
 		<-oldCompRunner.Done()
 		enableAgy(oldHost, false)
@@ -383,8 +384,8 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 
 		waitFor(t, "successor started fresh companion", func() bool {
 			found := false
-			liveCompanions.Range(func(k, v any) bool {
-				if c := v.(*hostedCompanion); c.runner.Runtime() == agy.CompanionRuntime && c.runner.Meta().ChildPID > 0 && k.(string) != oldCompConv {
+			hosted.Range(func(k string, c *hosted.Companion) bool {
+				if c.Runner().Runtime() == agy.CompanionRuntime && c.Runner().Meta().ChildPID > 0 && k != oldCompConv {
 					found = true
 					return false
 				}

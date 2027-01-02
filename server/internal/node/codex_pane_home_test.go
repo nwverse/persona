@@ -12,11 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
-
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -236,7 +235,7 @@ func TestCodexPaneStillBoundToAClaudeSessionIsNotItsThread(t *testing.T) {
 		n.localTranscripts.Paths().Replace(map[string]string{claudeID: filepath.Join(n.home, ".claude", "projects", "-code", claudeID+".jsonl")}, nil)
 		n.mu.Unlock()
 		n.setAgentsAt([]host.Agent{{Agent: "codex", PaneID: pane, Cwd: n.home, AgentStatus: proto.StatusIdle}}, 0, nil)
-		if _, listed := n.agent(claudeID); listed || n.codexBlocked(claudeID) {
+		if _, listed := n.agent(claudeID); listed || n.CodexBlocked(claudeID) {
 			t.Fatalf("pane %s: the Claude session it is still bound to became its Codex thread (listed %v) and a blocked id", pane, listed)
 		}
 		if _, known := n.codexPool.Source(claudeID); known {

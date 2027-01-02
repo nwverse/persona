@@ -40,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
@@ -381,8 +382,8 @@ type assistantMessage struct {
 // put it to whatever runs the conversation, and keeps the records of what came of that. It returns the conversation.
 func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options ...modelExecution) (_ string, sendErr error) {
 	id, cwd, launcher, text, images, mode, effort := m.id, m.cwd, m.launcher, m.text, m.images, m.mode, m.effort
-	if webBundleSessionReserved(id, assistant.NewIDFrom(ctx)) {
-		return "", errWebBundleReviewSession
+	if startflow.Reserved(id, assistant.NewIDFrom(ctx)) {
+		return "", startflow.ErrReserved
 	}
 	if (text != "" || len(images) != 0) && id != "" {
 		n.processes.WarmPool().Input(id)
@@ -436,7 +437,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	if state, ok := n.state.Get(id); ok && state.SegmentRetired() {
 		return "", sessionexec.Refusal("conversation_retired", i18n.T(i18n.From(ctx), "rpc-errors.conversation_retired"), nil)
 	}
-	if nodeassistant.ExternalStartupOf(ctx) != nil && ctx.Err() != nil {
+	if startflow.ExternalStartupOf(ctx) != nil && ctx.Err() != nil {
 		return "", externalAdapterError(ctx, ctx.Err())
 	}
 	timing.Mark("typing_locked", true)
@@ -1256,7 +1257,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			if pruned, clean := n.healClaudeRefusalTranscript(id); pruned {
 				n.processes.ForgetTurnContext(id) // a fresh process takes the whole snapshot
 				if !clean {                       // its file went with its only turn: started again below, an empty chat meanwhile
-					drop := n.startsBegun.begin(id, n.startWait())
+					drop := n.sessionLaunch.Recent().Begin(id, time.Now(), n.startWait())
 					defer func() {
 						if sendErr != nil {
 							drop()

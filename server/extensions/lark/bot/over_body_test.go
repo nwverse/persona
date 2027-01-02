@@ -384,11 +384,15 @@ func TestUnknownOutcomeReplayKeepsStoredBody(t *testing.T) {
 	}
 
 	s2 := buildService(t, feishu, recs, &fakeHost{})
+	requestsBeforeReplay := feishu.messageRequestCount()
 	if _, err := s2.send(context.Background(), p); err == nil {
 		t.Fatal("unknown outcome must block resend")
 	}
-	if sends, _, _, _, _ := feishu.counts(); sends != 1 {
-		t.Fatalf("replay must not call the platform again, sends=%d", sends)
+	if added := feishu.messageRequestCount() - requestsBeforeReplay; added != 0 {
+		t.Fatalf("replay must not call the platform again, added=%d", added)
+	}
+	if total := feishu.messageRequestCount(); total != sendMaxAttempts {
+		t.Fatalf("total requests = %d, want %d bounded first-call attempts", total, sendMaxAttempts)
 	}
 	if doc := receiptForRef(t, recs, p.Ref); doc.CardText != overQuestion {
 		t.Fatalf("body must survive replay, got %q", doc.CardText)

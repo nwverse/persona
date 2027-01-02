@@ -26,6 +26,7 @@ package node
 
 import (
 	"context"
+	"golang.org/x/sys/windows"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,7 +46,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
-	"golang.org/x/sys/windows"
 )
 
 func TestOrcaCodexResumeLiveWindows(t *testing.T) {

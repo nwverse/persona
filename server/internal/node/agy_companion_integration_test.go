@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agytest"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/resident/hosted"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimehost/companions"
@@ -61,7 +62,7 @@ func TestPackagedAgyCompanionLogsDialFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := launchHostedProcess(t.Context(), data, "agyc-test", agy.CompanionRuntime, noderunner.CommandSpec(cmd))
+	r, err := hosted.LaunchHostedProcess(t.Context(), data, "agyc-test", agy.CompanionRuntime, noderunner.CommandSpec(cmd))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -887,12 +888,12 @@ func TestAgyBridgeReclaimsTheCompanionAnEarlierNodeLeft(t *testing.T) {
 		t.Skip("POSIX shell child")
 	}
 	data := agyCompanionTestDir(t)
-	r, err := launchHostedProcess(t.Context(), data, "agyc-0000aaaa", agy.CompanionRuntime, noderunner.CommandSpec(exec.Command("sh", "-c", "trap '' TERM; exec sleep 600")))
+	r, err := hosted.LaunchHostedProcess(t.Context(), data, "agyc-0000aaaa", agy.CompanionRuntime, noderunner.CommandSpec(exec.Command("sh", "-c", "trap '' TERM; exec sleep 600")))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), reclaimRunnersWait)
+		ctx, cancel := context.WithTimeout(context.Background(), hosted.ReclaimRunnersWait)
 		defer cancel()
 		_, _ = noderunner.Reclaim(ctx, data, r.Conv())
 	})
@@ -903,15 +904,15 @@ func TestAgyBridgeReclaimsTheCompanionAnEarlierNodeLeft(t *testing.T) {
 	t.Cleanup(func() { _ = old.Process.Kill(); _ = old.Wait() })
 	instance := fmt.Sprintf("builtin-agy-%d-1-ab", old.Process.Pid)
 	socket := filepath.Join(data, "runtime.sock")
-	records := companionRunners{data}
+	records := hosted.NewRunners(data, runnerHandoverPossible)
 	records.Track(r, func() ([]byte, error) {
 		return (agy.CompanionState{Instance: instance, Socket: socket, AgyBin: "agy"}).Encode()
 	})
 	records.Untrack(r)
-	if _, err := os.Stat(companionRecordPath(data, r.Conv())); err != nil {
+	if _, err := os.Stat(hosted.CompanionRecordPath(data, r.Conv())); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := r.HandOffLive(runnerHandoverWithin); !ok {
+	if _, ok := r.HandOffLive(hosted.RunnerHandoverWithin); !ok {
 		t.Fatal("runner handoff failed")
 	}
 	prog := testAgyProgram{probe: testProbe, find: func() string { return "" }}
@@ -930,7 +931,7 @@ func TestAgyBridgeReclaimsTheCompanionAnEarlierNodeLeft(t *testing.T) {
 	_ = old.Process.Kill()
 	_ = old.Wait()
 	waitWithin(t, 20*time.Second, "orphan reclaimed", func() bool {
-		_, err := os.Stat(companionRecordPath(data, r.Conv()))
+		_, err := os.Stat(hosted.CompanionRecordPath(data, r.Conv()))
 		return errors.Is(err, os.ErrNotExist)
 	})
 	if listed, err := noderunner.List(t.Context(), data); err != nil || len(listed) != 0 {
@@ -1414,8 +1415,8 @@ func TestAgyBridgeLiveBinaryCutoverUpdatesPathAndHandoverState(t *testing.T) {
 			return false
 		}
 		var handoverBin string
-		liveCompanions.Range(func(_, v any) bool {
-			raw, err := v.(*hostedCompanion).state()
+		hosted.Range(func(_ string, v *hosted.Companion) bool {
+			raw, err := v.State()
 			if err != nil {
 				return true
 			}

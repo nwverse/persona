@@ -175,8 +175,9 @@ func TestStartFileInRealShells(t *testing.T) {
 			c := exec.Command(bin, "-ic", startfile.StartLine(file, startID, bin))
 			c.Env = []string{"HOME=" + home, "ZDOTDIR=" + home, "PATH=" + path + ":/usr/bin:/bin"}
 			out, _ := c.CombinedOutput()
-			probe := &startProbe{anchor: startID, program: "nosuch", launcher: "nosuch", startFile: file, firstWord: "."}
-			refused, _ := probe.verdict(startfile.StartLine(file, startID, bin)+"\n"+string(out), func() bool { return true })
+			probe := testShellProbe(startID, "nosuch", "nosuch", "", nil)
+			probe.TypedLine(file, ".")
+			refused, _ := probe.Verdict(startfile.StartLine(file, startID, bin)+"\n"+string(out), func() bool { return true })
 			var re *rpc.Error
 			if !errors.As(refused, &re) || re.Code != proto.CodeLauncherMissing || !strings.Contains(string(re.Data), `"missing":"nosuch"`) {
 				t.Errorf("%s: start refused %v for %q", sh.name, refused, out)
