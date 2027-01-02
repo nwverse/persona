@@ -11,7 +11,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
@@ -182,16 +181,8 @@ func (s *linkSwitches) hold(mids []string, now time.Time) (func(), error) {
 	}), nil
 }
 
-// linkSwitchAudit recovers switches when their in-memory record is gone.
-type linkSwitchAudit interface {
-	LinkSwitchLatest(ctx context.Context, machine string) (*db.LinkSwitchRow, error)
-	LinkSwitchHistory(ctx context.Context, machine, operation string) ([]db.LinkSwitchRow, error)
-}
-
-func (h *Hub) switchAudit() linkSwitchAudit {
-	a, _ := h.store.(linkSwitchAudit)
-	return a
-}
+func (h *Hub) switchAudit() trust.LinkSwitchAudit   { return trust.SwitchAudit(h.store) }
+func (h *Hub) linkInUseStore() trust.LinkInUseStore { return trust.LinkInUse(h.store) }
 
 type linkSwitchOp struct {
 	known, latest, begun     bool
@@ -452,13 +443,14 @@ func (h *Hub) linkSwitchReady(ctx context.Context, c *busConn, p devicewire.Link
 	if err := h.machineAccess().CheckSwitch(mid, h.userLang); err != nil {
 		return err
 	}
+	linkInUse := h.linkInUseStore()
 	switch {
 	case !h.linkPairable():
 		return linkSwitchRefusal(devicewire.LinkSwitchCodeUnavailable, i18n.T(h.userLang(), "hub-pairing.tls_required"))
-	case h.store == nil:
+	case h.store == nil || linkInUse == nil:
 		return errors.New("no database")
 	}
-	inUse, err := h.store.MachineLinkInUse(ctx, mid)
+	inUse, err := linkInUse.MachineLinkInUse(ctx, mid)
 	if err != nil {
 		return err
 	}

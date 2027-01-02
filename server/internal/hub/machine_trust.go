@@ -21,19 +21,15 @@ func (h *Hub) machineAccess() trust.Access {
 }
 
 func (h *Hub) machineTrust() trust.Service[*Machine, *busConn] {
-	ts, _ := h.store.(trust.Store)
-	cr, _ := h.store.(trust.CredentialRevoker)
 	var dir string
 	if h.cfg != nil {
 		dir = h.cfg.dir
 	}
-	return trust.New(h.machineAccess(), h.reg(), ts, cr, h, dir)
+	return trust.NewFromRaw(h.machineAccess(), h.reg(), h.store, h, dir)
 }
 
 func (h *Hub) machineRevocations() trust.Revocations {
-	rs, _ := h.store.(trust.RevokeStore)
-	cr, _ := h.store.(trust.CredentialRevoker)
-	return trust.NewRevocations(&h.trust.revocations, rs, cr, h.centerStore())
+	return trust.NewRevocationsFromRaw(&h.trust.revocations, h.store, h.centerStore())
 }
 
 func (h *Hub) CloseCredential(id string) { h.devtok.devices.RevokeCredential(id, h.revocationDeps()) }

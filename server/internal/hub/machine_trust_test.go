@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,7 +35,7 @@ func trustHub(t *testing.T, machines ...MachineConfig) (*Hub, *db.DB) {
 		h.reg().AddRosterMachine(mc.ID, m)
 		h.cfg.Machines = append(h.cfg.Machines, mc)
 		entries = append(entries, map[string]any{"id": mc.ID, "name": mc.Name, "kind": mc.Kind})
-		if err := database.ForgetMachineTrust(ctx, mc.ID); err != nil {
+		if err := truststore.NewFromDB(database).ForgetMachineTrust(ctx, mc.ID); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -48,10 +49,10 @@ func trustHub(t *testing.T, machines ...MachineConfig) (*Hub, *db.DB) {
 
 // pendingFixture models a fresh read for tests without a trust store.
 func pendingFixture(h *Hub, ids ...string) {
-	_, _ = h.trust.Load(context.Background(), func(context.Context) ([]db.PendingMachine, error) {
-		rows := make([]db.PendingMachine, len(ids))
+	_, _ = h.trust.Load(context.Background(), func(context.Context) ([]truststore.PendingMachine, error) {
+		rows := make([]truststore.PendingMachine, len(ids))
 		for i, id := range ids {
-			rows[i] = db.PendingMachine{ID: id, CreatedAt: time.Now()}
+			rows[i] = truststore.PendingMachine{ID: id, CreatedAt: time.Now()}
 		}
 		return rows, nil
 	})
@@ -208,7 +209,7 @@ func TestPendingComputer(t *testing.T) {
 	}
 	h.trust.FleetLeft(func(id string) bool { return id == "trust-own" }) // the manager let it go
 	requireThat(t, !h.trust.Leaving("trust-new") && !h.trust.Untrusted("trust-new"), "still kept out after it left")
-	audit, err := database.MachineAudits(ctx, "trust-new")
+	audit, err := truststore.NewFromDB(database).MachineAudits(ctx, "trust-new")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,8 +232,8 @@ func TestPendingComputerExpires(t *testing.T) {
 		}
 	}
 	now := time.Now()
-	_, err := h.trust.Load(ctx, func(context.Context) ([]db.PendingMachine, error) {
-		return []db.PendingMachine{{ID: "trust-old", CreatedAt: now.Add(-25 * time.Hour)}, {ID: "trust-young", CreatedAt: now}}, nil
+	_, err := h.trust.Load(ctx, func(context.Context) ([]truststore.PendingMachine, error) {
+		return []truststore.PendingMachine{{ID: "trust-old", CreatedAt: now.Add(-25 * time.Hour)}, {ID: "trust-young", CreatedAt: now}}, nil
 	})
 	requireNoError(t, err)
 	for _, cause := range []string{db.DRQuarantineCausePromote, db.DRQuarantineCauseSelfFenced} { // no writes (#37697)
@@ -244,35 +245,36 @@ func TestPendingComputerExpires(t *testing.T) {
 	h.admin.dr.SetMemoryState(db.DRQuarantine{}, "")
 	h.machineTrust().Sweep(ctx, time.Now(), h.expiryPermit)
 	requireThat(t, !h.trust.Pending("trust-old") && h.trust.Pending("trust-young"), "the old one stays or the young one went")
-	list, err := database.PendingMachines(ctx)
+	list, err := truststore.NewFromDB(database).PendingMachines(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if slices.ContainsFunc(list, func(p db.PendingMachine) bool { return p.ID == "trust-old" }) {
+	if slices.ContainsFunc(list, func(p truststore.PendingMachine) bool { return p.ID == "trust-old" }) {
 		t.Fatal("its row stays")
 	}
 	b, _ := os.ReadFile(filepath.Join(h.cfg.dir, "hub.json"))
 	if strings.Contains(string(b), "trust-old") || !strings.Contains(string(b), "trust-young") {
 		t.Fatalf("hub.json: %s", b)
 	}
-	audit, _ := database.MachineAudits(ctx, "trust-old")
+	audit, _ := truststore.NewFromDB(database).MachineAudits(ctx, "trust-old")
 	if len(audit) != 2 || audit[1].Action != "expire" || audit[1].Actor != "hub" {
 		t.Fatalf("audit %+v", audit)
 	}
-	_ = database.ForgetMachineTrust(ctx, "trust-young")
+	_ = truststore.NewFromDB(database).ForgetMachineTrust(ctx, "trust-young")
 }
 
 // failingTrust is the test database whose pending computers cannot be read until fail is false.
 type failingTrust struct {
 	*db.DB
+	*truststore.Store
 	fail bool
 }
 
-func (f *failingTrust) PendingMachines(ctx context.Context) ([]db.PendingMachine, error) {
+func (f *failingTrust) PendingMachines(ctx context.Context) ([]truststore.PendingMachine, error) {
 	if f.fail {
 		return nil, errors.New("database down")
 	}
-	return f.DB.PendingMachines(ctx)
+	return f.Store.PendingMachines(ctx)
 }
 
 // When the pending computers cannot be read, no computer passes for a confirmed one (the assistant runs on none, it
@@ -283,7 +285,7 @@ func TestPendingComputersUnreadable(t *testing.T) {
 	if err := h.machineTrust().Register(ctx, "trust-a", "dev-1"); err != nil {
 		t.Fatal(err)
 	}
-	f := &failingTrust{DB: database, fail: true}
+	f := &failingTrust{DB: database, Store: truststore.NewFromDB(database), fail: true}
 	h.store = f
 	pendingFixture(h)
 	if h.machineTrust().Load(ctx) {
@@ -322,5 +324,5 @@ func TestPendingComputersUnreadable(t *testing.T) {
 	if !h.trust.Pending("trust-a") {
 		t.Fatal("the pending one was lost")
 	}
-	_ = database.ForgetMachineTrust(ctx, "trust-a")
+	_ = truststore.NewFromDB(database).ForgetMachineTrust(ctx, "trust-a")
 }

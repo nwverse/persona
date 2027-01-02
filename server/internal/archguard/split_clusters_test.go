@@ -625,6 +625,15 @@ var movedClusters = []struct {
 		"ForgetAssistantStartOp", "ReconcileAssistantStartOp", "DeleteExpiredAssistantStartOp",
 		"RecoverAssistantStartOps", "CleanupAssistantStartOps",
 	}},
+	// Machine trust and link-switch audit persistence (#34788, #53549): extracted out of internal/db onto
+	// db.Executor / db.NewExecutor(d) and package-level db.DropDeviceRowsTx, and MachineLinkInUse removed from hub.Store.
+	{"db", "hub/machinecards/trust/truststore", []string{"machine_trust.go"}, []string{
+		"TrustPending", "TrustConfirmed",
+		"PendingMachine", "LinkSwitchRow", "MachineAudit",
+		"PendingMachines", "SetMachinePending", "ConfirmMachine", "ForgetMachineTrust",
+		"RevokeMachineCredentials", "MachineLinkInUse", "LinkSwitchLatest", "LinkSwitchHistory",
+		"AddMachineAudit", "MachineAudits",
+	}},
 	// The needs-you rules (#15250): fleetcount.AgentsNeedsYou decides them, fleetcountadapt renders them, fleetview
 	// writes the text they share with the working rows. agentKey and keyOf stay with foldSidesIn until it moves too.
 	{"assistant", "assistant/fleetcount", nil, []string{"needer", "needsYou", "waitingSince", "liveCounts", "cardStands",

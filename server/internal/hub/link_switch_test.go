@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -40,14 +41,14 @@ func clearSwitchIDs(t *testing.T, database *db.DB) {
 	t.Helper()
 	ctx := context.Background()
 	for _, id := range switchTestIDs {
-		requireNoError(t, database.ForgetMachineTrust(ctx, id))
-		requireNoError(t, resultError(database.RevokeMachineCredentials(ctx, id)))
+		requireNoError(t, truststore.NewFromDB(database).ForgetMachineTrust(ctx, id))
+		requireNoError(t, resultError(truststore.NewFromDB(database).RevokeMachineCredentials(ctx, id)))
 		// A switch an earlier test left under way holds the computer (the audit is not cleared): ended here.
-		latest, err := database.LinkSwitchLatest(ctx, id)
+		latest, err := truststore.NewFromDB(database).LinkSwitchLatest(ctx, id)
 		requireNoError(t, err)
 		if latest != nil && !switchEnded(latest.Step) {
 			detail, _ := json.Marshal(map[string]string{"operation": latest.Operation, "step": switchRolledBack})
-			requireNoError(t, database.AddMachineAudit(ctx, id, "link_switch", "test", detail))
+			requireNoError(t, truststore.NewFromDB(database).AddMachineAudit(ctx, id, "link_switch", "test", detail))
 		}
 	}
 }
@@ -202,7 +203,7 @@ func TestLinkSwitchBeginsOnAHubJSONComputer(t *testing.T) {
 	for _, secret := range []string{tok, got.Link} {
 		requireThat(t, logs.about(secret) == 0, "the log has the pairing link")
 	}
-	audits, err := database.MachineAudits(ctx, "lsw-bare")
+	audits, err := truststore.NewFromDB(database).MachineAudits(ctx, "lsw-bare")
 	requireNoError(t, err)
 	var steps []string
 	for _, a := range audits {
@@ -264,7 +265,7 @@ func TestLinkSwitchBeginsOnAKeptComputer(t *testing.T) {
 		Outcome: devicewire.LinkSwitchRolledBack}))
 	_ = json.Unmarshal(k.has("lsw-far"), &e)
 	requireThat(t, e["kind"] == "ssh" && e["tailcat_addr"] == "tc-s3cret" && len(e) == 6, "rolled back: its keeper's entry %v", e)
-	if ok, _ := database.MachineLinkInUse(ctx, "lsw-far"); ok {
+	if ok, _ := truststore.NewFromDB(database).MachineLinkInUse(ctx, "lsw-far"); ok {
 		t.Fatal("its code still works")
 	}
 }
@@ -333,7 +334,7 @@ func TestLinkSwitchBeginComparesTheEntry(t *testing.T) {
 		if mc := h.cfgEntry(id); kindOf(*mc) != "ssh" {
 			t.Fatalf("%s's running kind %q", id, mc.Kind)
 		}
-		if ok, _ := database.MachineLinkInUse(ctx, id); ok {
+		if ok, _ := truststore.NewFromDB(database).MachineLinkInUse(ctx, id); ok {
 			t.Fatalf("%s: a code was made", id)
 		}
 	}
@@ -381,7 +382,7 @@ func TestLinkSwitchSucceeded(t *testing.T) {
 	requireThat(t, !h.linkSwitch.live("lsw-bare", time.Now()), "still switching")
 	h.naming().NameAfterSystem(ctx, "lsw-bare", "bare-host")
 	requireEqual(t, listedName(h, "lsw-bare"), "bare-host", "not named after its system once the switch ended")
-	audits, _ := database.MachineAudits(ctx, "lsw-bare")
+	audits, _ := truststore.NewFromDB(database).MachineAudits(ctx, "lsw-bare")
 	var steps []string
 	for _, a := range audits {
 		var d map[string]any

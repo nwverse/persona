@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/clitext"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -436,7 +437,7 @@ func revokeNodeOfflinePG(ctx context.Context, databaseURL string, mid wireids.Ma
 		ConnectorRevoked:   connRevoked,
 		Via:                "cli-offline",
 	})
-	_ = database.AddMachineAudit(ctx, string(mid), "revoke", "cli-offline", detail)
+	_ = truststore.NewFromDB(database).AddMachineAudit(ctx, string(mid), "revoke", "cli-offline", detail)
 	return nodeRevokeResponse{
 		OK:      true,
 		Offline: true,
@@ -487,7 +488,7 @@ func unrevokeNodeOfflinePG(ctx context.Context, databaseURL string, mid wireids.
 		RePairRequired: true,
 		Via:            "cli-offline",
 	})
-	_ = database.AddMachineAudit(ctx, string(mid), "unrevoke", "cli-offline", detail)
+	_ = truststore.NewFromDB(database).AddMachineAudit(ctx, string(mid), "unrevoke", "cli-offline", detail)
 	return nodeUnrevokeResponse{
 		OK:             true,
 		Offline:        true,

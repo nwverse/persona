@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 	"github.com/nwverse/persona/server/internal/hub/machineremove"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -47,6 +48,13 @@ type ConnectorDeletion interface {
 
 func NewRevocations(book *machineremove.RevokeBook, rs RevokeStore, creds CredentialRevoker, connectors ConnectorDeletion) Revocations {
 	return Revocations{book, rs, creds, connectors}
+}
+
+// NewRevocationsFromRaw resolves RevokeStore and CredentialRevoker from raw.
+func NewRevocationsFromRaw(book *machineremove.RevokeBook, raw any, connectors ConnectorDeletion) Revocations {
+	rs, _ := raw.(RevokeStore)
+	cr, _ := truststore.Resolve[CredentialRevoker](raw)
+	return NewRevocations(book, rs, cr, connectors)
 }
 
 func (p Revocations) Load(ctx context.Context) error {

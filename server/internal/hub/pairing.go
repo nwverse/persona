@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/trust"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/trust/truststore"
 	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -408,10 +409,10 @@ func (h *Hub) serveComputerCode(w http.ResponseWriter, r *http.Request, who prin
 		writeAddMachineErr(w, err)
 		return
 	}
-	reply := pairCodeReply{pairCode: p, Trust: db.TrustConfirmed, Added: added, Manager: h.reg().EntryOwner(id),
+	reply := pairCodeReply{pairCode: p, Trust: truststore.TrustConfirmed, Added: added, Manager: h.reg().EntryOwner(id),
 		Command: "persona-link pair '" + p.PairURL + "'", Install: h.computerInstall(p.PairURL)}
 	if h.trust.Pending(id) {
-		reply.Trust = db.TrustPending
+		reply.Trust = truststore.TrustPending
 	}
 	if mc := h.knownEntry(id); mc != nil {
 		reply.Name = mc.Name
