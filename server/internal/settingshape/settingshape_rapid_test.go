@@ -3,7 +3,9 @@ package settingshape
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -11,7 +13,7 @@ import (
 	"pgregory.net/rapid"
 )
 
-// Pure and deterministic: no clock, network, or goroutines.
+// Self-contained property tests (no clock, network, or goroutines); properties hold for every generated input and failures reproduce via -rapid.seed.
 
 func genCaseVariant(t *rapid.T, label, base string) string {
 	var b strings.Builder
@@ -246,8 +248,16 @@ func TestRapidDropMembersMatchesJSONValidity(t *testing.T) {
 		if json.Valid(bad) {
 			t.Fatalf("mutation %d unexpectedly valid JSON: %q", mutation, bad)
 		}
-		if out, err := dropMembers(bad, drop); err == nil {
-			t.Fatalf("dropMembers(%q) succeeded with %q, want error", bad, out)
+		out, err := dropMembers(bad, drop)
+		if err == nil {
+			t.Fatalf("dropMembers(%q) succeeded with %q, want *json.SyntaxError", bad, out)
+		}
+		if errors.Is(err, io.EOF) {
+			t.Fatalf("dropMembers(%q) returned bare io.EOF (%v), want *json.SyntaxError", bad, err)
+		}
+		var synErr *json.SyntaxError
+		if !errors.As(err, &synErr) {
+			t.Fatalf("dropMembers(%q) err = %T (%v), want *json.SyntaxError", bad, err, err)
 		}
 	})
 }

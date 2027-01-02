@@ -2,6 +2,8 @@ package settingshape
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"reflect"
 	"regexp"
 	"slices"
@@ -244,6 +246,9 @@ func TestPointerToSegmentedPreservesAndChecksRoundTrip(t *testing.T) {
 		if err := CheckRoundTrip[*segmentedSettings]([]byte(`{"name":"a","one":true}`)); err != nil {
 			t.Fatalf("valid pointer CheckRoundTrip failed: %v", err)
 		}
+		if err := CheckRoundTrip[*valueSegmentedSettings]([]byte(`{"name":"a","one":true}`)); err != nil {
+			t.Fatalf("valid value-receiver pointer CheckRoundTrip failed: %v", err)
+		}
 		for name, err := range map[string]error{
 			"pointer two segments":        CheckRoundTrip[*twoSegments]([]byte(`{}`)),
 			"double pointer two segments": CheckRoundTrip[**twoSegments]([]byte(`{}`)),
@@ -378,12 +383,16 @@ func TestUnmarshalSegmentsRejectsMalformedJSONWhenDroppingHidden(t *testing.T) {
 	}
 
 	for _, malformed := range []string{
+		``,
+		`  `,
 		`{`,
 		`{"hidden":1`,
 		`{"hidden":1,"one":true`,
 		`{"hidden":{"nested":[1,2]},"one":true`,
 		`{"hidden":1,`,
 		`{"hidden":1,}`,
+		`{"hidden" 1}`,
+		`{1:2}`,
 		`{"hidden":1]`,
 		`{"hidden":1,"one":true]`,
 		`{"hidden":1,"one":true} trailing`,
@@ -393,11 +402,21 @@ func TestUnmarshalSegmentsRejectsMalformedJSONWhenDroppingHidden(t *testing.T) {
 		`{"hidden":1}}`,
 		"{\"hidden\":1,\"one\":true}\x00",
 		`null trailing`,
+		`123 trailing`,
+		`[1] trailing`,
 	} {
 		seg := &segOf[stored]{}
 		err := UnmarshalSegments([]byte(malformed), &request, []Segment{seg})
 		if err == nil {
-			t.Errorf("UnmarshalSegments(%q) succeeded with %+v, want error", malformed, seg.v)
+			t.Errorf("UnmarshalSegments(%q) succeeded with %+v, want *json.SyntaxError", malformed, seg.v)
+		} else {
+			if errors.Is(err, io.EOF) {
+				t.Errorf("UnmarshalSegments(%q) returned bare io.EOF (%v), want *json.SyntaxError", malformed, err)
+			}
+			var synErr *json.SyntaxError
+			if !errors.As(err, &synErr) {
+				t.Errorf("UnmarshalSegments(%q) err = %T (%v), want *json.SyntaxError", malformed, err, err)
+			}
 		}
 		if seg.v.One != nil {
 			t.Errorf("UnmarshalSegments(%q) mutated segment field to %v on error", malformed, *seg.v.One)

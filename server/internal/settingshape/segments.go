@@ -121,6 +121,10 @@ func UnmarshalSegments(data []byte, fields any, segments []Segment) error {
 // dropMembers copies the object data without the members drop names. The others keep their order and their repeats, so
 // they decode as they would from data itself. Data that is no object is returned as it is.
 func dropMembers(data []byte, drop func(string) bool) ([]byte, error) {
+	if !json.Valid(data) {
+		var raw json.RawMessage
+		return nil, json.Unmarshal(data, &raw)
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
 		return data, err
