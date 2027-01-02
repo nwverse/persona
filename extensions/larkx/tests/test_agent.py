@@ -568,6 +568,14 @@ class AgentTest(unittest.TestCase):
         time.sleep(0.1)
         self.assertEqual(self.hub.received, [])
 
+    def test_owner_agent_in_bot_dm_still_reaches_hub(self):
+        peer = message("incoming", "d1", 1, kind="dm", text="notice")
+        peer["sender_type"] = "bot"
+        self.c.on_message(peer)
+        self.assertTrue(self.c.store.chat("d1")["bot"])
+        self.c._on_live(message("request", "d1", 2, kind="dm", sender=ME, text="/agent summarize"))
+        self.assertEqual(self.handed()["message"]["text"], "summarize")
+
     def test_my_live_agent_goes_to_the_hub_with_where_it_was_written(self):
         self.backend.chats["g1"] = {"name": "项目群", "last_position": 0}
         self.c._on_live(message("m1", "g1", 1, kind="group", text="周五发布"))
