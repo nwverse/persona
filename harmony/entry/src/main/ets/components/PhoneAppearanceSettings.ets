@@ -22,6 +22,7 @@ import { HAND_PREFERENCE_MODES, HandPreferenceMode } from '../core/HandPreferenc
 import { nativeHandPreference, NativeHandPreference } from '../platform/NativeHandPreference';
 import { shouldShowSettingsCopyEntry } from '../core/SettingsCopy';
 import { SettingsCopySheet } from './SettingsCopySheet';
+import { ScreenshotBannerSettingRow } from './settings/ScreenshotWatermarkViews';
 
 const NAVIGATION: string[] = ['merged','separate'];
 const DISPLAY: string[] = ['avatar','compact','cards','list'];
@@ -258,6 +259,7 @@ export struct PhoneAppearanceSettings {
       this.chatSwitch(true)
       this.chatSwitch(false)
       this.hapticsSwitch()
+      this.screenshotBannerSwitch()
     }.width('100%').backgroundColor(Colors.card(true)).borderRadius(PhoneStyle.cardRadius).clip(true)
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
       .shadow(PhoneStyle.cardElevation(this.environment.dark))
@@ -400,7 +402,16 @@ export struct PhoneAppearanceSettings {
           })
       }.padding({ left: 14, right: 16, top: 12, bottom: 12 }).width('100%')
         .constraintSize({ minHeight: PhoneStyle.formSize(68, 106.7, this.environment.fontScale) })
+      Divider().color(Colors.divider).strokeWidth(0.5).margin({ left: 60 })
     }.width('100%')
+  }
+  @Builder screenshotBannerSwitch() {
+    ScreenshotBannerSettingRow({
+      look: this.look,
+      active: this.active && this.route === 'appearance',
+      classic: false,
+      identity: 'settings.appearance.screenshot_banner'
+    })
   }
   @Builder displaySwitch(titleKey: string, hintKey: string, isOn: boolean, saving: boolean, isHerdr: boolean, onChange: (v: boolean) => void) {
     Row({ space: 12 }) {

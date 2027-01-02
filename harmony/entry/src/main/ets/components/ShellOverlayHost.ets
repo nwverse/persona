@@ -419,6 +419,8 @@ export struct ShellOverlayHost {
           phoneChatsSelectedKey: this.phoneChatsSelectedKey,
           phoneChatsBottomRoomVp: this.phoneChatsBottomRoomVp,
           phoneChatsCompactInset: this.compactNavInset,
+          screenshotWatermarkLook: this.look,
+          screenshotWatermarkIsWide: this.isWide,
           onPhoneChatsSelectTab: (card: PhoneBarCard) => this.onPhoneChatsSelectTab(card),
           onPhoneChatsBeginDragFromBar: (card: PhoneBarCard) => this.onPhoneChatsBeginDragFromBar(card),
           onPhoneChatsUnpinQuick: (card: PhoneBarCard) => this.onPhoneChatsUnpinQuick(card),

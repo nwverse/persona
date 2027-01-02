@@ -34,7 +34,7 @@ registerHooks({
     if (url === 'native-environment:accessibility') return {format:'module',shortCircuit:true,source:'export const accessibility={isAnimationReduceEnabledSync:()=>globalThis.__personaNativeEnvironment.readMotion()};'};
     if (url === 'native-environment:display') return { format: 'module', shortCircuit: true, source: `
       const s = globalThis.__personaNativeEnvironment;
-      export const window = {WindowStatusType:{FULL_SCREEN:1},AvoidAreaType:{TYPE_NAVIGATION_INDICATOR:3,TYPE_SYSTEM:0,TYPE_KEYBOARD:5}};
+      export const window = {WindowStatusType:{FULL_SCREEN:1},AvoidAreaType:{TYPE_NAVIGATION_INDICATOR:3,TYPE_SYSTEM:0,TYPE_CUTOUT:1,TYPE_KEYBOARD:5}};
       export const display = {
         isFoldable: () => s.foldable,
         getFoldStatus: () => s.foldStatus,
@@ -322,4 +322,60 @@ test('NativeEnvironment caches morphMetrics reference within identical morph/fon
   env.dark = true;
   assert.notEqual(env.morphMetrics, dual720);
   assert.equal(env.morphMetrics.dark, true);
+});
+
+test('NativeEnvironment tracks TYPE_CUTOUT, statusBarHidden, and screenshot listener lifecycle without leaks', () => {
+  screen.density = 3.0;
+  const env = new NativeEnvironment();
+  const events = new Map();
+  let fullScreenProp = false;
+  let sysVisible = true;
+  const win = {
+    getWindowProperties: () => ({ windowRect: { top: 0, width: 1179, height: 2556 }, isFullScreen: fullScreenProp }),
+    getWindowStatus: () => 1,
+    getWindowAvoidArea: (type) => {
+      if (type === 0) return { visible: sysVisible, topRect: { left: 0, top: 0, width: 1179, height: 144 } };
+      if (type === 1) return { topRect: { left: 540, top: 30, width: 99, height: 66 } };
+      return { bottomRect: { height: 0 } };
+    },
+    on: (name, cb) => events.set(name, cb),
+    off: (name, cb) => {
+      assert.equal(events.get(name), cb);
+      events.delete(name);
+    }
+  };
+
+  let hits = 0;
+  const unsubscribe = env.subscribeScreenshot(() => { hits++; });
+  // Not bound yet -> no window listener yet, binds automatically on bindWindow.
+  env.bindWindow(win);
+  assert.equal(env.windowWidthVp, 393);
+  assert.equal(env.windowHeightVp, 852);
+  assert.equal(env.safeTopVp, 48);
+  assert.equal(env.statusBarHidden, false);
+  assert.equal(env.cutoutRectsVp.length, 1);
+  assert.deepEqual(env.cutoutRectsVp[0], { left: 180, top: 10, width: 33, height: 22 });
+  assert.equal(events.has('screenshot'), true);
+
+  events.get('screenshot')();
+  assert.equal(hits, 1);
+
+  sysVisible = false;
+  events.get('avoidAreaChange')({ type: 0, area: {} });
+  assert.equal(env.statusBarHidden, true);
+
+  const staleCb = events.get('screenshot');
+  unsubscribe();
+  assert.equal(events.has('screenshot'), false);
+  staleCb();
+  assert.equal(hits, 1, 'retired screenshot callback must not notify after unsubscribe');
+
+  const unsub2 = env.subscribeScreenshot(() => { hits += 10; });
+  assert.equal(events.has('screenshot'), true);
+  env.unbindWindow();
+  assert.equal(events.has('screenshot'), false);
+  assert.deepEqual(env.cutoutRectsVp, []);
+  assert.equal(env.safeTopVp, 0);
+  unsub2();
+  screen.density = 3.2;
 });
