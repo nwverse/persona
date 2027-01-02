@@ -2,6 +2,9 @@ package kb
 
 import (
 	"context"
+	"fmt"
+
+	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 	"time"
 )
 
@@ -118,44 +121,83 @@ func (e *Engine) FinishProjects(now time.Time, busy func(slug string) bool) []st
 
 // FinishProjectsContext skips scans and publication once the caller cancels.
 func (e *Engine) FinishProjectsContext(ctx context.Context, now time.Time, busy func(string) bool) []string {
-	if e.Store.ReadOnly() || ctx.Err() != nil {
-		return nil
+	out, _ := e.FinishProjectsWithError(ctx, now, busy)
+	return out
+}
+
+// FinishProjectsWithError preserves admission failures for the maintenance lane.
+func (e *Engine) FinishProjectsWithError(ctx context.Context, now time.Time, busy func(string) bool) ([]string, error) {
+	if e.Store.ReadOnly() {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	defer e.Store.DeferContextCallbacks(ctx)()
-	projects, err := e.Store.ProjectsContext(ctx)
-	if err != nil {
-		return nil
+	projects, _, scanErr := e.scanProjects(ctx, &e.finishScan)
+	if !usableCandidatePage(ctx, scanErr, len(projects)) {
+		return nil, scanErr
 	}
 	var out []string
-	for _, p := range projects {
-		if ctx.Err() != nil {
-			break
+	for _, snapshot := range projects {
+		if err := ctx.Err(); err != nil {
+			return out, err
 		}
-		if !p.Live() || p.referenceOnly() || p.Status != "active" && p.Status != "paused" || p.Kind == "long" || taggingFieldLocked(&p.Tagging, "status") {
+		if busy != nil && busy(snapshot.Slug) {
 			continue
 		}
-		if busy != nil && busy(p.Slug) {
+		p, err := e.finishProject(ctx, snapshot.Slug, now)
+		if err != nil {
+			return out, err
+		}
+		if p == nil {
 			continue
 		}
-		ended, last := e.projectEnded(p)
-		if !ended {
-			continue
-		}
-		if at := e.lastLogAt(p.Slug); at.After(last) {
-			last = at
-		}
-		if now.Sub(last) < projectFinishQuiet {
-			continue
-		}
-		p.Status = "done"
-		if err := e.Store.PutProject(p); err != nil {
-			e.logf("project %s: %v", p.Slug, err)
-			continue
-		}
+		e.Store.notify(KindProject, p.Slug, "metadata")
+		e.Store.notifyContextPut(KindProject, p.Slug, nil, "", false)
 		e.indexContext(ctx, KindProject, p.Slug, p.Name, p.Tagging, p.OneLine, p.Updated)
 		out = append(out, p.Slug)
 	}
-	return out
+	return out, scanErr
+}
+
+// Reread and validate under metaMu, taking the disk phase only after the mutex.
+// Writes finish before releasing either lock; all remote observers are outside.
+func (e *Engine) finishProject(ctx context.Context, slug string, now time.Time) (*Project, error) {
+	s := e.Store
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	phase, end, err := heavydisk.BeginPhase(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
+	p, ok := s.Project(slug)
+	if !ok || !p.Live() || p.referenceOnly() || p.Status != "active" && p.Status != "paused" || p.Kind == "long" || taggingFieldLocked(&p.Tagging, "status") {
+		return nil, nil
+	}
+	ended, last := e.projectEndedContext(phase, p)
+	if err := phase.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", heavydisk.ErrPhase, err)
+	}
+	if !ended {
+		return nil, nil
+	}
+	if at := e.lastLogAt(p.Slug); at.After(last) {
+		last = at
+	}
+	if err := phase.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", heavydisk.ErrPhase, err)
+	}
+	if now.Sub(last) < projectFinishQuiet {
+		return nil, nil
+	}
+	p.Status, p.Updated = "done", e.now().UTC()
+	if err := s.writeProjectReplayMetadata(p); err != nil {
+		return nil, err
+	}
+	s.bumpMutationVersion()
+	return p, nil
 }
 
 // lastLogAt is when the newest line of slug's timeline was written (zero: none, or not readable).

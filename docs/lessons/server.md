@@ -17,6 +17,10 @@ Releasing a flock is not the same as ending its context: end the phase timer too
 remote work. Queue committed index snapshots until after mutation locks release, and test ingestion during a blocked
 mirror. Preserve the disk-phase error marker through scans, test unlocked deadline fallback, and pace failed full
 scans with deduplicated diagnostics rather than silently keeping a tight retry loop.
+A phase deadline must not discard all prefix progress and restart forever: retain a bounded scan cursor and process
+completed candidates outside the claim. Finishing projects is a separate publication path and must reacquire disk
+admission too. Register mirrors as soon as a local side write succeeds, even if a later write can fail. New lock
+protocols need an executable state model with replayable seeds, host contention and cancellation interleavings.
 
 ## Unknown manager capabilities are not disabled modules (#52862)
 

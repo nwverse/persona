@@ -213,27 +213,28 @@ func (e *Engine) RefreshProjectsWithError(ctx context.Context, max int) (int, er
 	if e.Model == nil {
 		return 0, nil
 	}
-	var projects []*Project
-	if err := heavydisk.Scan(ctx, func(scan context.Context) (err error) {
-		projects, err = e.Store.ProjectsContext(scan)
-		return err
-	}); err != nil {
-		return 0, err
+	projects, ids, scanErr := e.scanProjects(ctx, &e.projectScan)
+	if !usableCandidatePage(ctx, scanErr, len(projects)) {
+		return 0, scanErr
 	}
 	now := e.now()
 	pace := e.pacing()
 	var dirty []*Project
-	live := map[string]bool{}
+	live := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		live[id] = true
+	}
 	for _, p := range projects {
 		if p.Dirty && p.Status != "ignored" && p.Live() && !p.referenceOnly() {
-			live[p.Slug] = true
 			if e.retries().projects.waits(p.Slug, "", now) || !pace.projectDue(p, now) {
 				continue
 			}
 			dirty = append(dirty, p)
+		} else {
+			e.retries().projects.clear(p.Slug)
 		}
 	}
-	e.retries().projects.keep(live) // done, merged or gone in the meantime
+	e.retries().projects.keep(live) // Preserve unread-page backoff; prune IDs absent from this cycle.
 	sort.Slice(dirty, func(i, j int) bool {
 		return projectRefreshBefore(dirty[i], dirty[j], now, pace.projectEvery)
 	})
@@ -267,7 +268,10 @@ func (e *Engine) RefreshProjectsWithError(ctx context.Context, max int) (int, er
 			n++
 		}
 	}
-	return n, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return n, err
+	}
+	return n, scanErr
 }
 
 func (e *Engine) refreshProject(ctx context.Context, p *Project) error {

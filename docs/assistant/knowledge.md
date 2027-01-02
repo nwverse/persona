@@ -382,13 +382,17 @@ Before it touches the disk, it takes the data directory's heavy-disk lock (`<dat
 separate disk phases: context-aware candidate scans and local publication reacquire the lock without waiting, with a five-second
 cooperative budget. Prompt preparation, model calls, project busy queries, deduplication, Moments linking and remote index callbacks
 hold no disk claim. Project calls retain their six-minute model budget; chat compression retains three minutes, deduplication two
-minutes and Moments linking three minutes. Person-note index mirrors are collected during local compression writes and published only after the disk claim ends; derived person scores use the same cancelable index path. Disk admission errors, including a phase deadline with a healthy parent context, leave project refresh due without model-failure backoff. Mid-phase host contention emits the same deduplicated `reason=lock_held` yield log as admission.
+minutes and Moments linking three minutes. Person-note index mirrors are collected immediately after each local note write and published after disk and mutation locks end, even if the later chat write fails or is rejected; derived person scores use the same cancelable index path. Disk admission errors, including a phase deadline with a healthy parent context, leave project refresh due without model-failure backoff. Mid-phase host contention emits the same deduplicated `reason=lock_held` yield log as admission.
 
 Caller cancellation propagates to each model call and the project busy query (at most
 five seconds). Project and chat index publication also carries the caller context with a five-second cap per index call.
 Chat publication ends the disk phase and cancels its timer before derived work; queued index snapshots run only after
 its apply/chat and purge-policy locks are released, so a slow mirror does not block live message ingestion.
-Scan cancellation and deadlines retain their disk-phase classification. A deferred chat commit stops further model calls
+Scan cancellation and deadlines retain their disk-phase classification. Candidate scans retain an in-memory ID snapshot
+and next unread position across a phase deadline. Completed prefix candidates remain usable with a healthy caller;
+subsequent rounds resume at the unread tail, including when the prefix has no due work. A new cycle observes new IDs,
+and purge epoch changes discard the cursor. Project finishing independently reacquires a scan phase and a phase for
+each local status publication, rereading current state under the metadata lock; host deferral stays due. A deferred chat commit stops further model calls
 in that round. Failed full scans emit deduplicated phase diagnostics and wait for the normal scan interval instead of
 immediately repeating the same full scan. A canceled project-busy query skips the project-finishing scan.
 

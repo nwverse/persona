@@ -305,9 +305,12 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 	if compressor == nil {
 		return false
 	}
-	chats, err := e.DueForCompressionContext(ctx, time.Now())
-	if err != nil {
-		return c.diskRetryImmediately(ctx, kbHeavyScan, err)
+	chats, scanErr := e.DueForCompressionContext(ctx, time.Now())
+	if scanErr != nil {
+		immediate := c.diskRetryImmediately(ctx, kbHeavyScan, scanErr)
+		if len(chats) == 0 || ctx.Err() != nil || !errors.Is(scanErr, heavydisk.ErrPhase) || !errors.Is(scanErr, context.DeadlineExceeded) {
+			return immediate
+		}
 	}
 	for i, chat := range chats {
 		if c.archiveControl.paused() || i >= kbCompressMax {
@@ -338,7 +341,7 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 	if ctx.Err() == nil {
 		c.heavyDisk.ran(c.kbLogf(), kbHeavyScan+"_phase")
 	}
-	return ctx.Err() != nil
+	return scanErr != nil || ctx.Err() != nil
 }
 
 type kbProjectScans struct {
@@ -376,16 +379,24 @@ func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kb
 		}
 		c.heavyDisk.ran(c.kbLogf(), kbHeavyProjects+"_phase")
 		// A finished source can close a quiet project, unless an unfinished to-do keeps it open (#9427).
+		var finishErr error
 		c.guarded(ctx, func() {
 			busy := c.ProjectBusy(ctx, e)
 			if ctx.Err() != nil {
 				return
 			}
-			if done := e.FinishProjectsContext(ctx, now, busy); len(done) > 0 {
+			done, err := e.FinishProjectsWithError(ctx, now, busy)
+			finishErr = err
+			if len(done) > 0 {
 				c.host.Logf("kb: finished %d project(s) whose chats have all ended: %s", len(done), strings.Join(done, ", "))
 			}
 		})
 		if ctx.Err() != nil {
+			return
+		}
+		if finishErr != nil {
+			immediate := c.diskRetryImmediately(ctx, kbHeavyProjects, finishErr)
+			scans.ran(now, immediate || errors.Is(finishErr, heavydisk.ErrPhase))
 			return
 		}
 		scans.ran(now, more)

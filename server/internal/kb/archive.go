@@ -144,6 +144,10 @@ type Engine struct {
 	// (WriteHistory) may download while the archive runs.
 	failed atomic.Int32
 
+	compressionScan candidateCursor
+	projectScan     candidateCursor
+	finishScan      candidateCursor
+
 	find findCache // what Find read last time, kept while the files are unchanged (find_cache.go)
 
 	lexiconOnce   sync.Once

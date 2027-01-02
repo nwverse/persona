@@ -178,13 +178,12 @@ func (e *Engine) DueForCompression(now time.Time) []*Chat {
 
 // DueForCompressionContext bounds the disk scan and leaves incomplete work due.
 func (e *Engine) DueForCompressionContext(ctx context.Context, now time.Time) ([]*Chat, error) {
-	var chats []*Chat
-	err := heavydisk.Scan(ctx, func(scan context.Context) (err error) {
-		chats, err = e.Store.ChatsContext(scan)
-		return err
+	chats, _, scanErr := scanCandidatePage(ctx, e.Store, KindChat, &e.compressionScan, func(_ context.Context, id string) (*Chat, bool, error) {
+		c, ok := e.Store.Chat(id)
+		return c, ok, nil
 	})
-	if err != nil {
-		return nil, err
+	if !usableCandidatePage(ctx, scanErr, len(chats)) {
+		return nil, scanErr
 	}
 	pace := e.pacing()
 	var out []*Chat
@@ -204,7 +203,10 @@ func (e *Engine) DueForCompressionContext(ctx context.Context, now time.Time) ([
 		}
 		return out[i].Pending > out[j].Pending
 	})
-	return out, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	return out, scanErr
 }
 
 func samePendingWork(current, snapshot *Chat) bool {
@@ -530,11 +532,10 @@ func (e *Engine) writeChatDigest(ctx context.Context, releaseDisk func(), mirror
 			}
 		}
 	}
-	var noteIndexes []*Person
 	for _, p := range d.People {
 		if person, noteWritten := e.notePersonNoteWritten(c, p.Name, p.Note); noteWritten {
 			dirtyPeople[person.ID] = true
-			noteIndexes = append(noteIndexes, person)
+			e.queueIndex(mirrors, ctx, KindPerson, person.ID, person.Name, person.Tagging, person.Note, person.LastSeen)
 		}
 	}
 	var prevImp string
@@ -571,9 +572,6 @@ func (e *Engine) writeChatDigest(ctx context.Context, releaseDisk func(), mirror
 	}
 	// The remaining derived writes and remote index callbacks need no disk exclusivity.
 	releaseDisk()
-	for _, person := range noteIndexes {
-		e.queueIndex(mirrors, ctx, KindPerson, person.ID, person.Name, person.Tagging, person.Note, person.LastSeen)
-	}
 	e.queueIndex(mirrors, ctx, KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
 	// A DM is mostly about the other person: their profile follows it. Group-only contacts inherit a bounded derived
 	// signal from their scored chats and live projects so they do not stay at relevance=0 indefinitely.

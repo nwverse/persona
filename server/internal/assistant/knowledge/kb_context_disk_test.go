@@ -109,3 +109,43 @@ func TestContextBackendCallbacksReleaseDiskAndReceiveCaller(t *testing.T) {
 		})
 	}
 }
+
+// The busy query is lock-free; a host backup can win before finishing starts.
+type finishingHost struct {
+	Host
+	tool     *hostTool
+	acquired atomic.Bool
+}
+
+func (h *finishingHost) OpenTodoProjects(context.Context) ([]string, error) {
+	if h.acquired.CompareAndSwap(false, true) {
+		h.tool.lock()
+	}
+	return nil, nil
+}
+
+func TestProjectFinishingHostDeferralKeepsScanDue(t *testing.T) {
+	c, e, log, tool := heavyDiskFixture(t)
+	e.Model = nil
+	now := time.Now()
+	old := now.Add(-5 * 24 * time.Hour)
+	if err := e.Store.PutChat(&kb.Chat{ID: "source", Kind: "pr", State: "merged", StateAt: old, Created: old, LastAt: old}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutProject(&kb.Project{Slug: "garden", Name: "Garden", Status: "active", Chats: []string{"source"}}); err != nil {
+		t.Fatal(err)
+	}
+	c.host = &finishingHost{Host: c.host, tool: tool}
+	scans := &kbProjectScans{links: now}
+	c.kbProjectUpkeep(t.Context(), e, scans)
+	p, _ := e.Store.Project("garden")
+	if p.Status != "active" || !scans.due(time.Now()) || log.count("step=project_scan action=yield reason=lock_held") != 1 {
+		t.Fatalf("finishing consumed host deferral: status=%s more=%v", p.Status, scans.more)
+	}
+	tool.unlock()
+	c.kbProjectUpkeep(t.Context(), e, scans)
+	p, _ = e.Store.Project("garden")
+	if p.Status != "done" {
+		t.Fatal("finishing did not resume after host release")
+	}
+}
