@@ -50,6 +50,8 @@ type OwnerReceipts struct {
 	clientRowIdx  map[string][]int // client_msg_id -> row indexes
 	itemRowIdx    map[string][]int // canonical item stem -> row indexes
 	firstTurnRows []int
+	// loadComplete is false when a required receipt/segment lookup failed, so fallback claims must stay disabled.
+	loadComplete bool
 }
 
 // Logical segment scope for a receipt row. The logical root pair is unrestricted: app sends recorded there are
@@ -75,16 +77,18 @@ type ownerReceiptRow struct {
 // NewOwnerReceipts builds an immutable OwnerReceipts lookup from persisted receipt rows.
 // The reserved FirstTurnReceiptKey is kept separate from client_msg_id matching so callers cannot spoof it.
 func NewOwnerReceipts(rows []db.AssistantShareReceipt) OwnerReceipts {
-	return newOwnerReceipts(rows, nil)
+	return newOwnerReceipts(rows, nil, true)
 }
 
 // newOwnerReceipts tags each row with the logical segment scope of its (machine, session) pair. A nil pairSeg
-// (the exported constructor's direct/test callers) gives every row the unrestricted scope.
-func newOwnerReceipts(rows []db.AssistantShareReceipt, pairSeg map[[2]string]string) OwnerReceipts {
+// (the exported constructor's direct/test callers) gives every row the unrestricted scope. complete records whether
+// every required receipt/segment lookup succeeded; incomplete loads disable fallback claims.
+func newOwnerReceipts(rows []db.AssistantShareReceipt, pairSeg map[[2]string]string, complete bool) OwnerReceipts {
 	if len(rows) == 0 {
-		return OwnerReceipts{}
+		return OwnerReceipts{loadComplete: complete}
 	}
 	var out OwnerReceipts
+	out.loadComplete = complete
 	for _, r := range rows {
 		idx := len(out.rows)
 		scope := scopeAny
@@ -222,6 +226,7 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 	seen := map[key]bool{}
 	pairSeg := map[[2]string]string{}
 	var rows []db.AssistantShareReceipt
+	loadComplete := true
 
 	var lc *db.LogicalConversation
 	if o.logical != nil {
@@ -229,6 +234,10 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 			lc = got
 		} else if got, err := o.resolveLogicalRoot(session); err == nil && got != nil {
 			lc = got
+		} else {
+			// Logical metadata is required to scope merged segments; a failed lookup means the receipt set is not
+			// known complete, so fallback claims must stay disabled.
+			loadComplete = false
 		}
 	}
 	// scopeFor classifies a loaded (machine, session) pair: logical root receipts are unrestricted; ordinal>1
@@ -270,6 +279,7 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 		seen[sk] = true
 		got, err := rs.AssistantShareReceipts(ctx, m, sid)
 		if err != nil {
+			loadComplete = false
 			return
 		}
 		rows = append(rows, got...)
@@ -288,7 +298,7 @@ func (o Options) LoadOwnerReceipts(ctx context.Context, store any, machine, sess
 			add(seg.MachineID, seg.SessionID)
 		}
 	}
-	return newOwnerReceipts(rows, pairSeg)
+	return newOwnerReceipts(rows, pairSeg, loadComplete)
 }
 
 // Matches reports whether it is corroborated by a durable write-once owner receipt.
@@ -371,7 +381,7 @@ func (o Options) ReadMessages(
 	}
 	var pending []pendingItem
 	flush := func() assistantwire.AssistantMessagesResult {
-		batch.SetFallbackEnabled(startAfter == 0 && since.IsZero() && !truncated)
+		batch.SetFallbackEnabled(receipts.loadComplete && startAfter == 0 && since.IsZero() && !truncated)
 		batch.Resolve()
 		// Persist each unique fallback binding before projecting so the claim is cross-read one-to-one.
 		batch.Claim(ctx, store)

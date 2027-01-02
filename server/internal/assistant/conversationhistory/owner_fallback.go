@@ -203,12 +203,14 @@ func (b *ReceiptBatch) Claim(ctx context.Context, store any) {
 	if !ok || cs == nil {
 		return
 	}
-	// A pre-# stem shared by several coalesced sends (EchoRecord.Parts) cannot identify one item. Do not bind a
-	// receipt to that shared stem, and clear the in-memory claim so a later same-stem truncated item is not promoted.
+	// A pre-# stem shared by several coalesced sends (EchoRecord.Parts) within the same logical segment cannot
+	// identify one item. Do not bind a receipt to that shared stem, and clear the in-memory claim so a later
+	// same-stem truncated item is not promoted. Count by (segment scope, stem) so same-named physical lines in
+	// different segments are not conflated.
 	stemCount := map[string]int{}
 	for _, ob := range b.obs {
-		if stem := canonicalItemID(ob.it.ID); stem != "" {
-			stemCount[stem]++
+		if key := scopedStemKey(ob.it); key != "" {
+			stemCount[key]++
 		}
 	}
 	for i := range b.obs {
@@ -222,7 +224,7 @@ func (b *ReceiptBatch) Claim(ctx context.Context, store any) {
 		}
 		row := b.receipts.rows[ob.claimRow]
 		itemID := canonicalItemID(ob.it.ID)
-		if itemID == "" || stemCount[itemID] > 1 {
+		if itemID == "" || stemCount[scopedStemKey(ob.it)] > 1 {
 			ob.claim = ""
 			continue
 		}
@@ -257,4 +259,18 @@ func (b *ReceiptBatch) fallbackRowAvailable(ri int, row ownerReceiptRow) bool {
 func receiptInWindow(itemTS, created time.Time) bool {
 	return !itemTS.Before(created.Add(-ownerReceiptClockSlack)) &&
 		!itemTS.After(created.Add(ownerReceiptQueueWindow))
+}
+
+// scopedStemKey namespaces a canonical line stem by the projected logical segment prefix ("" for the first
+// segment), so coalesced-send detection is per physical transcript line rather than across segments.
+func scopedStemKey(it proto.Item) string {
+	segID := ""
+	if seg, _, ok := proto.ParseSegmentItemID(it.ID); ok {
+		segID = seg
+	}
+	stem := canonicalItemID(it.ID)
+	if stem == "" {
+		return ""
+	}
+	return segID + "\x00" + stem
 }

@@ -101,7 +101,7 @@ func TestReceiptPairingGateProperties(t *testing.T) {
 			pairSeg[[2]string{r.machine, r.session}] = r.scope
 		}
 
-		receipts := newOwnerReceipts(rows, pairSeg)
+		receipts := newOwnerReceipts(rows, pairSeg, true)
 		batch := receipts.NewReceiptBatch(false)
 		batch.SetFallbackEnabled(true)
 
@@ -161,7 +161,7 @@ func TestReceiptPairingGateProperties(t *testing.T) {
 		// Persist claims and reload: a later batch must not reuse a now-numbered row.
 		store := &propClaimStore{rows: storeRows}
 		batch.Claim(context.Background(), store)
-		reloaded := newOwnerReceipts(flattenStoreRows(storeRows), pairSeg)
+		reloaded := newOwnerReceipts(flattenStoreRows(storeRows), pairSeg, true)
 		batch2 := reloaded.NewReceiptBatch(false)
 		for _, it := range items {
 			batch2.Observe(it, false)
