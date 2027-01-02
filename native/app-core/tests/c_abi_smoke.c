@@ -4566,6 +4566,9 @@ static void check_approval_screen(const char *fixtures, const char *manifest_pat
         if (!policy) {
             expect_empty(project, kind, "truncated", "{\"frame_hex\":\"0000000201\"}");
             expect_empty(project, kind, "bad_encode", "{\"encode\":{\"type\":\"unknown\",\"code\":256,\"body_hex\":\"\"}}");
+            expect_empty(project, kind, "unexpected_field", project == persona_core_project_screen_video
+                ? "{\"encode\":{\"type\":\"update\",\"pause\":true}}"
+                : "{\"encode\":{\"type\":\"attach\",\"token\":\"t\",\"extra\":1}}");
         }
         printf("c-abi: %s %zu/%zu complete results (%zu byte-exact); swapped manifest rejected\n",
                kind, matched, suites[s].count, byte_exact);

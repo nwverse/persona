@@ -1,7 +1,7 @@
 //! One helper or client message. Parameter sets and samples are opaque bytes;
 //! the replay neither negotiates a codec nor interprets a video bitstream.
 
-use crate::frame_replay::{self, Octets, Reader, Wire};
+use crate::frame_replay::{self, ExtraFields, Octets, Reader, Wire};
 use crate::projection_input::{Record, Text, record};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
@@ -27,6 +27,8 @@ impl<'de> Deserialize<'de> for Measurement {
 // Decode only known fields and omit absent options when sending to older peers.
 #[derive(Deserialize, Serialize)]
 struct Greeting {
+    #[serde(flatten, skip_serializing)]
+    extra: ExtraFields,
     version: i64,
     codec: String,
     display: i64,
@@ -48,19 +50,28 @@ struct Greeting {
 
 #[derive(Deserialize, Serialize)]
 struct HeartbeatBody {
+    #[serde(flatten, skip_serializing)]
+    extra: ExtraFields,
     last: i64,
 }
 
 #[derive(Deserialize, Serialize)]
 struct PausedBody {
+    #[serde(flatten, skip_serializing)]
+    extra: ExtraFields,
     reason: String,
 }
 
 #[derive(Deserialize, Serialize)]
-struct ResumedBody {}
+struct ResumedBody {
+    #[serde(flatten, skip_serializing)]
+    extra: ExtraFields,
+}
 
 #[derive(Deserialize, Serialize)]
 struct FrameTiming {
+    #[serde(flatten, skip_serializing)]
+    extra: ExtraFields,
     kbps: i64,
     fps: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,6 +92,8 @@ struct FrameTiming {
 
 #[derive(Deserialize, Serialize)]
 struct EncodingBody {
+    #[serde(flatten, skip_serializing)]
+    extra: ExtraFields,
     width: i64,
     height: i64,
     fps: i64,
@@ -92,6 +105,8 @@ struct EncodingBody {
 
 #[derive(Deserialize, Serialize)]
 struct PathHint {
+    #[serde(flatten, skip_serializing)]
+    extra: ExtraFields,
     kind: String,
     via: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -100,6 +115,8 @@ struct PathHint {
 
 #[derive(Deserialize, Serialize)]
 struct StartBody {
+    #[serde(flatten, skip_serializing)]
+    extra: ExtraFields,
     max_size: i64,
     fps: i64,
     max_kbps: i64,
@@ -118,6 +135,8 @@ struct StartBody {
 
 #[derive(Deserialize, Serialize)]
 struct UpdateBody {
+    #[serde(flatten, skip_serializing)]
+    extra: ExtraFields,
     #[serde(skip_serializing_if = "Option::is_none")]
     display: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,11 +204,33 @@ impl Wire for VideoMessage {
             #[serde(borrow, rename = "type")]
             kind: Text<'a>,
         }
+        // Read JSON variants from the original object. Its outer tag is the
+        // only field that is not part of the wire body. Nested paths have no tag.
+        let only_tag = |extra: &ExtraFields| extra.len() == 1 && extra.contains_key("type");
+        let valid_path = |path: &Option<Record<PathHint>>| path.as_ref().is_none_or(|p| p.extra.is_empty());
         match record::<Tag<'_>>(raw)?.kind.0.as_ref() {
-            "timing" => record(raw).map(Self::Timing),
-            "encoding" => record(raw).map(Self::Encoding),
-            "start" => record(raw).map(Self::Start),
-            "update" => record(raw).map(Self::Update),
+            "hello" => record::<Greeting>(raw).filter(|m| only_tag(&m.extra)).map(Self::Hello),
+            "heartbeat" => record::<HeartbeatBody>(raw)
+                .filter(|m| only_tag(&m.extra))
+                .map(Self::Heartbeat),
+            "paused" => record::<PausedBody>(raw)
+                .filter(|m| only_tag(&m.extra))
+                .map(Self::Paused),
+            "resumed" => record::<ResumedBody>(raw)
+                .filter(|m| only_tag(&m.extra))
+                .map(Self::Resumed),
+            "timing" => record::<FrameTiming>(raw)
+                .filter(|m| only_tag(&m.extra))
+                .map(Self::Timing),
+            "encoding" => record::<EncodingBody>(raw)
+                .filter(|m| only_tag(&m.extra))
+                .map(Self::Encoding),
+            "start" => record::<StartBody>(raw)
+                .filter(|m| only_tag(&m.extra) && valid_path(&m.path))
+                .map(Self::Start),
+            "update" => record::<UpdateBody>(raw)
+                .filter(|m| only_tag(&m.extra) && valid_path(&m.path))
+                .map(Self::Update),
             _ => record(raw),
         }
     }

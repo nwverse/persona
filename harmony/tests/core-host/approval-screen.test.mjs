@@ -92,6 +92,11 @@ for (const [kind, { symbol, host, invoke, rows }] of Object.entries(readers)) {
     assert.equal(hasCoreProjection(symbol), true);
     await replay(kind, input => invoke(JSON.stringify(input), decode, () => assert.fail('unexpected fallback')));
     for (const bad of ['{', 'null', '[]', '{}']) assert.equal(getCoreProjections()[symbol](bad), '');
+    if (kind === 'screen_video') {
+      assert.equal(getCoreProjections()[symbol]('{"encode":{"type":"update","pause":true}}'), '');
+    } else if (kind === 'screen_link') {
+      assert.equal(getCoreProjections()[symbol]('{"encode":{"type":"attach","token":"t","extra":1}}'), '');
+    }
     for (const failure of [() => { throw new Error('native'); }, () => '', () => '{', () => '{}', () => 'null']) {
       native[symbol] = failure;
       checkFallback();

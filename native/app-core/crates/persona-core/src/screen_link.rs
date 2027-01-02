@@ -1,8 +1,8 @@
 //! Replay the shared link framing vocabulary. Channels and route descriptions
 //! are data only: this codec never chooses a route, attaches or sends anything.
 
-use crate::frame_replay::{self, Octets, Reader, Wire};
-use crate::projection_input::Record;
+use crate::frame_replay::{self, ExtraFields, Octets, Reader, Wire};
+use crate::projection_input::{Record, record};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_BYTES: usize = frame_replay::envelope_limit(LinkMessage::MAX_FRAME);
@@ -18,6 +18,8 @@ fn no_text(s: &Option<String>) -> bool {
 
 #[derive(Deserialize, Serialize)]
 struct RouteCandidate {
+    #[serde(flatten, skip_serializing)]
+    extra: ExtraFields,
     kind: String,
     addr: String,
     #[serde(skip_serializing_if = "no_number")]
@@ -26,6 +28,8 @@ struct RouteCandidate {
 
 #[derive(Deserialize, Serialize)]
 struct LinkPaths {
+    #[serde(flatten, skip_serializing)]
+    extra: ExtraFields,
     version: i64,
     token: String,
     #[serde(skip_serializing_if = "no_text")]
@@ -41,6 +45,8 @@ struct LinkPaths {
 
 #[derive(Deserialize, Serialize)]
 struct AttachBody {
+    #[serde(flatten, skip_serializing)]
+    extra: ExtraFields,
     token: String,
 }
 
@@ -112,6 +118,16 @@ fn append_offset(out: &mut Vec<u8>, channel: u8, offset: u64) {
 
 impl Wire for LinkMessage {
     const MAX_FRAME: usize = 1 << 20;
+
+    fn message(raw: &str) -> Option<Self> {
+        let message = record(raw)?;
+        let valid = match &message {
+            Self::Paths { paths } => paths.extra.is_empty() && paths.candidates.iter().all(|c| c.extra.is_empty()),
+            Self::Attach(body) => body.extra.is_empty(),
+            _ => true, // Binary variants deny unknown fields during deserialization.
+        };
+        valid.then_some(message)
+    }
 
     fn read(code: u8, body: &mut Reader<'_>) -> Option<Self> {
         Some(match code {

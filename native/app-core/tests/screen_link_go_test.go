@@ -48,6 +48,14 @@ func TestNativeLinkReference(t *testing.T) {
 			if _, _, _, err := readChanOffset(body); err != nil {
 				continue
 			}
+		case TypePing:
+			if len(body) < 8 {
+				continue
+			}
+		case TypePong:
+			if len(body) < 16 {
+				continue
+			}
 		case TypePaths, TypeAttach:
 			if !json.Valid(body) {
 				continue

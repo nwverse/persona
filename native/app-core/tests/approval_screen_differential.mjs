@@ -95,6 +95,9 @@ function linkFrames() {
   for (const type of [1, 2, 10, 11, 14]) {
     for (let n = 0; n < 9; n++) frames.push(wire(type, payload(n)));
   }
+  for (const [type, size] of [[6, 8], [7, 16]]) {
+    for (let n = 0; n < size; n++) frames.push(wire(type, payload(n)));
+  }
   frames.push(wire(8, ...Array.from({ length: 255 }, (_, n) => entry(255 - n))));
   for (let i = 0; i < 4096; i++) {
     const ch = 1 + random(255);
@@ -141,7 +144,7 @@ async function checkLinks(host, frames, reference) {
       assert.equal(output.frame_hex, encoded, `link encoding ${i}`);
     }
   }
-  assert.equal(rejected, 57);
+  assert.equal(rejected, 81);
   console.log(`link: ${reference.length} Go comparisons, including ${rejected} refusals`);
 }
 

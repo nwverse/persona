@@ -89,6 +89,8 @@ class ApprovalScreenBindingFixtureTest {
             }
             assertEquals(row["expected"], Json.parseToJsonElement(bridge.invoke(null, raw) as String))
         }
+        assertEquals("", NativeBridge.projectScreenVideo("""{"encode":{"type":"update","pause":true}}"""))
+        assertEquals("", NativeBridge.projectScreenLink("""{"encode":{"type":"attach","token":"t","extra":1}}"""))
         val ping = """{"frame_hex":"0000000906ffffffffffffffff"}"""
         val max = """{"type":"ping","value":18446744073709551615}"""
         assertEquals(Json.parseToJsonElement(max), Json.parseToJsonElement(NativeBridge.projectScreenLink(ping)))

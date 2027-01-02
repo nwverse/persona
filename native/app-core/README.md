@@ -1281,9 +1281,12 @@ live approval flow, opens a transport or decodes media. Do not log route credent
   the call. The stream parser on a device may instead wait for the rest of an incomplete message.
 - The ordered channel lists reject duplicate and zero channels as the node does. Unknown link types project
   only `type: "unknown"` and `code`; supply the original opaque `body_hex` separately to encode one. Unknown
-  video messages already include `body_hex`. JSON bodies ignore unrecognized fields, omit absent options and
-  preserve finite measurement literals. Keep unsigned 64-bit values as raw JSON when a host number cannot
-  represent them exactly. `resumed` on the video wire encodes `{}`; `keyframe` has no body.
+  video messages already include `body_hex`. Link codes 12 and 13 belong to the separate UDP negotiation
+  and remain opaque in this fixture vocabulary. Incoming JSON bodies ignore unrecognized fields. Local
+  `encode` requests reject unexpected keys, including nested keys, so a typo cannot silently drop a setting.
+  Both directions omit absent options and preserve finite measurement literals. Keep unsigned 64-bit values
+  as raw JSON when a host number cannot represent them exactly. `resumed` on the video wire encodes `{}`;
+  `keyframe` has no body.
 
 The `frame-replay` feature can be left out of the build. Android Release disables it and excludes all three
 replay exports. Malformed requests return empty C bytes or an empty JNI string. The optional HarmonyOS
@@ -2070,6 +2073,7 @@ The `ohos`-feature NAPI projection exports are `coreProjectSort`, `coreProjectAg
 `coreProjectGraphLayout`, `coreProjectMinutesWait`, `coreProjectPromptCache`,
 `coreProjectBotSessions`, `coreProjectPassedUpCards`, `coreProjectChatExport`,
 `coreProjectDueGroups`, `coreProjectAttentionDecay`, `coreProjectScreenInput`,
+`coreProjectApprovalPolicy`, `coreProjectScreenLink`, `coreProjectScreenVideo`,
 `coreProjectTodoCounts`, `coreProjectPrefScope`, `coreProjectFileTypesExt`, `coreProjectFileTypes`,
 `coreProjectAnswer`, `coreDisplayAnswer`, `coreProjectMarkdown`,
 `coreProjectStreamChunks`, `coreProjectStreamRepair` (#9241), `coreProjectPlainOpenFence` (#9563),

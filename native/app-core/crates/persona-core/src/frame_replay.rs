@@ -4,6 +4,10 @@ use crate::projection_input::{Text, record};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
+// Incoming messages may have future fields. Retain only their names so the
+// local encoder can reject typos without a second list of allowed fields.
+pub(super) type ExtraFields = std::collections::BTreeMap<String, serde::de::IgnoredAny>;
+
 /// Hex is a property of the host JSON envelope, never of a binary field on the wire.
 pub(super) struct Octets(pub Vec<u8>);
 

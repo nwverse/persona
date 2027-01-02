@@ -256,6 +256,52 @@ fn measurements_survive_without_an_intermediate_float_rounding() {
 }
 
 #[test]
+fn future_peer_fields_are_ignored_but_local_typos_are_not_sent() {
+    for (codec, raw) in [(link as Codec, LINK), (video, VIDEO)] {
+        let doc: Value = serde_json::from_str(raw).unwrap();
+        for case in doc["cases"].as_array().unwrap() {
+            let mut local = case["expected"].clone();
+            if local["type"] == "unknown" && local.get("body_hex").is_none() {
+                local["body_hex"] = json!(&case["input"]["frame_hex"].as_str().unwrap()[10..]);
+            }
+            assert!(codec(&json!({"encode":local}).to_string()).is_ok());
+            local["unexpected"] = json!(null);
+            assert!(codec(&json!({"encode":local}).to_string()).is_err(), "{}", case["name"]);
+        }
+    }
+    for (codec, bad) in [
+        (video as Codec, json!({"type":"update","pause":true})),
+        (
+            video,
+            json!({"type":"update","path":{"via":"wifi","kind":"relay","typo":null}}),
+        ),
+        (
+            video,
+            json!({"type":"start","max_size":1,"fps":1,"max_kbps":1,"codecs":[],"path":{"via":"wifi","kind":"relay","type":1}}),
+        ),
+        (video, json!({"type":"timing","kbps":1,"fps":30,"target_kbp":4000})),
+        (
+            link,
+            json!({"type":"paths","paths":{"version":1,"token":"t","candidates":[],"typo_port":49321}}),
+        ),
+        (
+            link,
+            json!({"type":"paths","paths":{"version":1,"token":"t","candidates":[{"kind":"lan","addr":"a","typo":1}]}}),
+        ),
+    ] {
+        assert!(codec(&json!({"encode":bad}).to_string()).is_err());
+    }
+    assert_eq!(
+        project(link, &frame(4, br#"{"token":"t","future":1}"#)),
+        json!({"type":"attach","token":"t"})
+    );
+    assert_eq!(
+        project(video, &frame(19, br#"{"pause":true}"#)),
+        json!({"type":"update"})
+    );
+}
+
+#[test]
 fn json_is_an_object_and_unknown_fields_do_not_survive() {
     for (codec, codes) in [(link as Codec, &[3, 4][..]), (video, &[1, 4, 5, 6, 7, 8, 16, 19][..])] {
         for &code in codes {
