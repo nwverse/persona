@@ -520,6 +520,8 @@ def _commit_oid(ref):
         ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=30,
     )
     return result.stdout.strip() if result.returncode == 0 else None
@@ -564,7 +566,7 @@ def _fetch_refspec(ref):
 
 
 def _git_fetch(*args, git_filter="blob:none"):
-    cmd = ["git", "-c", "protocol.version=2", "fetch", "--no-tags"]
+    cmd = ["git", "-c", "gc.auto=0", "-c", "protocol.version=2", "fetch", "--no-tags"]
     if git_filter:
         cmd.append(f"--filter={git_filter}")
     cmd.extend(args)
@@ -757,7 +759,7 @@ def _try_fetch_from_local_mirror(mirror_repo, *refspecs, unshallow=False):
     """
     if not refspecs:
         return False
-    cmd = ["git"]
+    cmd = ["git", "-c", "gc.auto=0"]
     for path in _safe_directory_paths(mirror_repo):
         cmd.extend(["-c", f"safe.directory={path}"])
     cmd.extend(["fetch", "--no-tags"])
@@ -770,6 +772,8 @@ def _try_fetch_from_local_mirror(mirror_repo, *refspecs, unshallow=False):
         env=_env_with_safe_directory(mirror_repo),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
     if result.returncode == 0:
@@ -799,13 +803,35 @@ def _is_promisor_repo():
     return result.returncode == 0 and result.stdout.strip() == "true"
 
 
+_UPDATE_REF_TIMEOUT_SECONDS = 60
+
+
+def _format_subprocess_output(*streams):
+    parts = []
+    for stream in streams:
+        if not stream:
+            continue
+        if isinstance(stream, bytes):
+            text = stream.decode("utf-8", errors="replace").strip()
+        else:
+            text = str(stream).strip()
+        if text:
+            parts.append(text)
+    return "; ".join(parts)
+
+
 def _resolve_remote_branch_oid(branch):
-    result = subprocess.run(
-        ["git", "-c", "protocol.version=2", "ls-remote", "--heads", "origin", branch],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        result = subprocess.run(
+            ["git", "-c", "protocol.version=2", "ls-remote", "--heads", "origin", branch],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if result.returncode != 0:
         return None
     for line in result.stdout.splitlines():
@@ -817,19 +843,60 @@ def _resolve_remote_branch_oid(branch):
 
 def _try_pin_origin_ref_locally(ref):
     """If `ref` is `origin/<branch>` and its remote tip commit is already present locally (for example via
-    the checkout's depth=20 PR merge commit or a shared alternates object store), update `refs/remotes/origin/<branch>`
-    directly without running `git fetch`."""
+    the checkout's depth=20 PR merge commit or a shared alternates object store), ensure
+    `refs/remotes/origin/<branch>` points to that commit without running `git fetch`."""
     if not ref.startswith("origin/"):
         return None
     branch = ref[len("origin/"):]
+    if not branch:
+        return None
     remote_oid = _resolve_remote_branch_oid(branch)
-    if remote_oid and _commit_oid(remote_oid) == remote_oid:
-        subprocess.run(
-            ["git", "update-ref", f"refs/remotes/origin/{branch}", remote_oid],
-            check=True,
-            timeout=30,
-        )
+    if not remote_oid:
+        return None
+    full_ref = f"refs/remotes/origin/{branch}"
+    if _commit_oid(full_ref) == remote_oid:
         return remote_oid
+    if _commit_oid(remote_oid) != remote_oid:
+        return None
+    cmd = [
+        "git",
+        "-c", "gc.auto=0",
+        "-c", "core.filesRefLockTimeout=5000",
+        "update-ref",
+        full_ref,
+        remote_oid,
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_UPDATE_REF_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if _commit_oid(full_ref) == remote_oid:
+            return remote_oid
+        detail = _format_subprocess_output(exc.stderr, exc.stdout)
+        suffix = f" ({detail})" if detail else ""
+        print(
+            f"paths: git update-ref {full_ref} {remote_oid} timed out after "
+            f"{_UPDATE_REF_TIMEOUT_SECONDS}s{suffix}; falling back to fetch",
+            file=sys.stderr,
+        )
+        return None
+    if result.returncode == 0:
+        return remote_oid
+    if _commit_oid(full_ref) == remote_oid:
+        return remote_oid
+    detail = _format_subprocess_output(result.stderr, result.stdout)
+    suffix = f" ({detail})" if detail else ""
+    print(
+        f"paths: git update-ref {full_ref} {remote_oid} failed with exit {result.returncode}"
+        f"{suffix}; falling back to fetch",
+        file=sys.stderr,
+    )
     return None
 
 
@@ -877,7 +944,7 @@ def ensure_base(base, *, full_range=False, fetch_origin_main=False):
                 # case), git does not graft base_oid into .git/shallow and falsely trigger --fetch-full-range
                 # deepening on already-fetched history.
                 _git_fetch("--depth=20", "origin", "+refs/heads/main:refs/remotes/origin/main", git_filter=fetch_filter)
-        except subprocess.CalledProcessError:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             pass
 
     if mirror_repo is not None:

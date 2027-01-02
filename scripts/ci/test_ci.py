@@ -718,6 +718,98 @@ class PullRequestBaseTests(unittest.TestCase):
         with mock.patch.object(paths.subprocess, "run", return_value=subprocess.CompletedProcess([], 128, "", "dubious")):
             self.assertTrue(paths._is_shallow_repo(mirror))
 
+    def test_try_pin_origin_ref_locally_skips_update_ref_when_already_pinned(self):
+        remote_oid = "a" * 40
+        with mock.patch.object(paths, "_resolve_remote_branch_oid", return_value=remote_oid), \
+                mock.patch.object(paths, "_commit_oid", side_effect=lambda ref: remote_oid if ref == "refs/remotes/origin/main" else None), \
+                mock.patch.object(paths.subprocess, "run") as run_mock:
+            self.assertEqual(paths._try_pin_origin_ref_locally("origin/main"), remote_oid)
+        run_mock.assert_not_called()
+
+        # When the ref is not yet pinned, update-ref disables auto-gc and sets a ref-lock timeout.
+        with mock.patch.object(paths, "_resolve_remote_branch_oid", return_value=remote_oid), \
+                mock.patch.object(paths, "_commit_oid", side_effect=lambda ref: remote_oid if ref == remote_oid else None), \
+                mock.patch.object(paths.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run_mock:
+            self.assertEqual(paths._try_pin_origin_ref_locally("origin/main"), remote_oid)
+        run_mock.assert_called_once_with(
+            [
+                "git",
+                "-c", "gc.auto=0",
+                "-c", "core.filesRefLockTimeout=5000",
+                "update-ref",
+                "refs/remotes/origin/main",
+                remote_oid,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=paths._UPDATE_REF_TIMEOUT_SECONDS,
+        )
+
+    def test_try_pin_origin_ref_locally_converges_on_concurrent_lock_contention_and_timeout(self):
+        remote_oid = "b" * 40
+        lock_err = subprocess.CompletedProcess(
+            [], 128, "", "fatal: cannot lock ref 'refs/remotes/origin/main': Unable to create '.git/refs/remotes/origin/main.lock': File exists.",
+        )
+        # First check sees ref absent, commit present locally; after a racing shard creates the ref, re-check converges.
+        commit_answers = iter([None, remote_oid, remote_oid])
+        with mock.patch.object(paths, "_resolve_remote_branch_oid", return_value=remote_oid), \
+                mock.patch.object(paths, "_commit_oid", side_effect=lambda _ref: next(commit_answers)), \
+                mock.patch.object(paths.subprocess, "run", return_value=lock_err):
+            self.assertEqual(paths._try_pin_origin_ref_locally("origin/main"), remote_oid)
+
+        # Same convergence guarantee when git update-ref hits TimeoutExpired after a peer updated the ref.
+        timeout_exc = subprocess.TimeoutExpired(
+            cmd=["git", "update-ref", "refs/remotes/origin/main", remote_oid],
+            timeout=paths._UPDATE_REF_TIMEOUT_SECONDS,
+            output=b"",
+            stderr=b"lock contention",
+        )
+        commit_answers = iter([None, remote_oid, remote_oid])
+        with mock.patch.object(paths, "_resolve_remote_branch_oid", return_value=remote_oid), \
+                mock.patch.object(paths, "_commit_oid", side_effect=lambda _ref: next(commit_answers)), \
+                mock.patch.object(paths.subprocess, "run", side_effect=timeout_exc):
+            self.assertEqual(paths._try_pin_origin_ref_locally("origin/main"), remote_oid)
+
+    def test_try_pin_origin_ref_locally_falls_back_on_unconverged_timeout_or_error(self):
+        remote_oid = "c" * 40
+        timeout_exc = subprocess.TimeoutExpired(
+            cmd=["git", "update-ref", "refs/remotes/origin/main", remote_oid],
+            timeout=paths._UPDATE_REF_TIMEOUT_SECONDS,
+            output=b"",
+            stderr=b"simulated io stall",
+        )
+        stderr_buf = []
+
+        def fake_print(*args, **kwargs):
+            stderr_buf.append(" ".join(str(a) for a in args))
+
+        with mock.patch.object(paths, "_resolve_remote_branch_oid", return_value=remote_oid), \
+                mock.patch.object(paths, "_commit_oid", side_effect=lambda ref: remote_oid if ref == remote_oid else None), \
+                mock.patch.object(paths.subprocess, "run", side_effect=timeout_exc), \
+                mock.patch("builtins.print", side_effect=fake_print):
+            self.assertIsNone(paths._try_pin_origin_ref_locally("origin/main"))
+        self.assertTrue(any("simulated io stall" in line and "falling back to fetch" in line for line in stderr_buf), stderr_buf)
+
+        # ensure_base falls back to _git_fetch when _try_pin_origin_ref_locally returns None.
+        fetched = []
+        ref_state = {"origin/main": None}
+
+        def fake_git_fetch(*args, **kwargs):
+            fetched.append((args, kwargs))
+            ref_state["origin/main"] = remote_oid
+
+        with mock.patch.object(paths, "_default_fetch_filter", return_value=None), \
+                mock.patch.object(paths, "_local_mirror_repo", return_value=(None, False)), \
+                mock.patch.object(paths, "_commit_oid", side_effect=lambda ref: "d" * 40 if ref == "HEAD" else ref_state.get(ref)), \
+                mock.patch.object(paths, "_try_pin_origin_ref_locally", return_value=None), \
+                mock.patch.object(paths, "_git_fetch", side_effect=fake_git_fetch), \
+                mock.patch.object(paths, "_has_merge_base", return_value=True):
+            self.assertEqual(paths.ensure_base("origin/main"), remote_oid)
+        self.assertEqual(len(fetched), 1)
+        self.assertEqual(fetched[0][0], ("--depth=50", "origin", "+refs/heads/main:refs/remotes/origin/main"))
+
 
 class ManualWorkflowTests(unittest.TestCase):
     def test_dispatch_defaults_to_every_platform(self):
