@@ -9,13 +9,13 @@ import (
 	"strings"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -147,14 +147,14 @@ func (f ResolveFlow) carryOut(p ResolvePort, ctx context.Context, d cardbook.Dec
 		if note := outboundtext.SanitizeOwnerDenyNote(r.Message, cardpolicy.ClarifyQuestionRunes); note != "" {
 			out.text += " Owner note: " + note
 		}
-		p.Durable().Finish(ctx, ix, durable, db.PreparedApprovalDenied)
+		p.Durable().Finish(ctx, ix, durable, approvalstore.PreparedApprovalDenied)
 		return out
 	case !r.UserAllowed():
 		if r.Allow != nil {
 			// An assistant's or a supervisor's Allow is neither the owner's Allow nor their Deny.
 			out.report, out.text = "cancelled", textfmt.CmpOr(op.Unanswered, "The approval ended without a fresh owner Allow; nothing changed.")
 		}
-		p.Durable().Finish(ctx, ix, durable, db.PreparedApprovalCancelled)
+		p.Durable().Finish(ctx, ix, durable, approvalstore.PreparedApprovalCancelled)
 		return out
 	}
 	out.report = "resolved"
@@ -168,7 +168,7 @@ func (f ResolveFlow) carryOut(p ResolvePort, ctx context.Context, d cardbook.Dec
 			out.r = proto.Resolution{Dismiss: true, Reason: "caller_gone"}
 			out.text = fmt.Sprintf("The change was approved after its caller stopped waiting: nothing changed (%v).", err)
 			out.notice = cardbook.TerminalNoticeFor(ix, out.status, out.r, nil)
-			p.Durable().Finish(ctx, ix, durable, db.PreparedApprovalCancelled)
+			p.Durable().Finish(ctx, ix, durable, approvalstore.PreparedApprovalCancelled)
 			return out
 		}
 	}
@@ -192,7 +192,7 @@ func (f ResolveFlow) carryOut(p ResolvePort, ctx context.Context, d cardbook.Dec
 		out.text, out.err = op.Apply(applyCtx, r)
 	}
 	if out.err == nil {
-		p.Durable().Finish(ctx, ix, durable, db.PreparedApprovalCompleted)
+		p.Durable().Finish(ctx, ix, durable, approvalstore.PreparedApprovalCompleted)
 		return out
 	}
 	// One classifier maps stale, withdrawn, not applied and uncertain to status, words, receipt and the row's end

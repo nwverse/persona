@@ -14,15 +14,15 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
-
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable/approvalstore"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -509,7 +509,7 @@ func (m *fleetMem) SavePreparedApproval(_ context.Context, interactionID string,
 		m.preparedRows = map[string]*memPreparedApproval{}
 	}
 	if old, ok := m.preparedRows[interactionID]; ok {
-		if old.state == db.PreparedApprovalPending || old.state == db.PreparedApprovalExecuting || !createdAt.After(old.createdAt) {
+		if old.state == approvalstore.PreparedApprovalPending || old.state == approvalstore.PreparedApprovalExecuting || !createdAt.After(old.createdAt) {
 			return errors.New("prepared approval already active")
 		}
 	}
@@ -521,7 +521,7 @@ func (m *fleetMem) SavePreparedApproval(_ context.Context, interactionID string,
 	m.preparedRows[interactionID] = &memPreparedApproval{
 		interactionID: interactionID, createdAt: createdAt.UTC(), expiresAt: expiresAt.UTC(), family: family,
 		toolName: toolName, machineID: machineID, sessionID: sessionID, idempotencyToken: idempotencyToken,
-		state: db.PreparedApprovalPending, envelope: append([]byte(nil), envelope...),
+		state: approvalstore.PreparedApprovalPending, envelope: append([]byte(nil), envelope...),
 	}
 	return nil
 }
@@ -530,7 +530,7 @@ func (m *fleetMem) UpdatePreparedApprovalExpiry(_ context.Context, interactionID
 	m.fmu.Lock()
 	defer m.fmu.Unlock()
 	row := m.preparedRows[interactionID]
-	if row == nil || !row.createdAt.Equal(createdAt.UTC()) || row.state != db.PreparedApprovalPending {
+	if row == nil || !row.createdAt.Equal(createdAt.UTC()) || row.state != approvalstore.PreparedApprovalPending {
 		return errors.New("prepared approval not pending")
 	}
 	row.expiresAt = expiresAt.UTC()
@@ -557,8 +557,8 @@ func (m *fleetMem) ClaimPreparedApprovalExecution(_ context.Context, interaction
 	if row == nil || !row.createdAt.Equal(createdAt.UTC()) {
 		return false, "", nil
 	}
-	if row.state == db.PreparedApprovalPending && row.expiresAt.After(now.UTC()) {
-		row.state = db.PreparedApprovalExecuting
+	if row.state == approvalstore.PreparedApprovalPending && row.expiresAt.After(now.UTC()) {
+		row.state = approvalstore.PreparedApprovalExecuting
 		return true, row.state, nil
 	}
 	return false, row.state, nil
@@ -571,7 +571,7 @@ func (m *fleetMem) FinishPreparedApproval(_ context.Context, interactionID strin
 	if row == nil || !row.createdAt.Equal(createdAt.UTC()) {
 		return nil
 	}
-	if row.state == db.PreparedApprovalPending || row.state == db.PreparedApprovalExecuting {
+	if row.state == approvalstore.PreparedApprovalPending || row.state == approvalstore.PreparedApprovalExecuting {
 		row.state = state
 	}
 	return nil
