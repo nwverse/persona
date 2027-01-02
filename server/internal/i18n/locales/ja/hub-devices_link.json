@@ -1,4 +1,4 @@
 {
   "computer_offline": "コンピューターがオフライン",
-  "bad_proxy": "proxy は socks5://ホスト:ポート の形式で入力してください"
+  "bad_proxy": "proxy は http://ホスト:ポート または socks5://ホスト:ポート の形式で入力してください"
 }

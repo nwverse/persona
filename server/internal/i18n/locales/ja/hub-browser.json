@@ -36,5 +36,16 @@
   "rpc_linux_cdp_unconfigured": "Linux の Chromium CDP が未設定か、まだ準備完了を報告していません。PERSONA_BROWSER_CDP_PORT または PERSONA_BROWSER_CDP_URL にループバックの Chromium エンドポイントを設定して再確認してください。",
   "rpc_linux_cdp_unreachable": "ローカルの Chromium CDP（{url}）に接続できません（{detail}）。--remote-debugging-port={port} --remote-debugging-address=127.0.0.1 を指定して Chromium を起動してから再確認してください。",
   "rpc_linux_cdp_config": "Linux の Chromium CDP 設定が無効です：{detail}",
-  "rpc_linux_cdp_lifecycle": "Linux ノードでは ego lite のインストールではなく、PERSONA_BROWSER_CDP_PORT または PERSONA_BROWSER_CDP_URL で設定したローカルループバックの Chromium CDP ブラウザーを使用します"
+  "rpc_linux_cdp_lifecycle": "Linux ノードでは ego lite のインストールではなく、PERSONA_BROWSER_CDP_PORT または PERSONA_BROWSER_CDP_URL で設定したローカルループバックの Chromium CDP ブラウザーを使用します",
+  "rpc_windows_missing": "この Windows コンピューターに ego lite がインストールされていません",
+  "rpc_windows_already_installed": "ego lite はすでにインストールされています",
+  "rpc_windows_desktop_locked": "この Windows デスクトップはロックされているため、ego lite を実行できません。そのコンピューターのデスクトップのロックを解除してから、もう一度お試しください",
+  "rpc_windows_desktop_away": "この Windows デスクトップに誰もログインしていないため、ego lite を実行できません。そのコンピューターのデスクトップにログインしてから、もう一度お試しください",
+  "rpc_windows_install_step": "winget で ego lite をインストール中",
+  "rpc_windows_winget_missing": "この Windows コンピューターでは winget を利用できません。https://lite.ego.app/ から ego lite を手動でインストールして初回セットアップを完了してから、もう一度確認してください",
+  "rpc_windows_install_manual": "Windows で ego lite をインストールできませんでした：{detail}。https://lite.ego.app/ から ego lite を手動でインストールして初回セットアップを完了してから、もう一度確認してください",
+  "rpc_windows_open_step": "その Windows コンピューターで ego lite を起動中",
+  "rpc_windows_ego_browser_missing": "この Windows コンピューターに ego-browser がインストールされていません。先に ego lite をインストールして初回セットアップを完了してください",
+  "rpc_windows_cookies_unreadable": "この Windows コンピューターの ego のサインインデータを読み取れませんでした。もう一度お試しください。それでも失敗する場合は、そのコンピューターで ego lite を開き直してください",
+  "rpc_windows_secret_fill": "browser.call：Windows では op:// のシークレット入力はまだサポートされていません"
 }

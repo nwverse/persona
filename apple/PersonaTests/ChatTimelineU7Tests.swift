@@ -2701,4 +2701,70 @@ struct ChatTimelineU7Tests {
         }
     }
 
+    @Test func u7HasTurnErrorGatesUnanchoredAndReloadingReads() {
+        // Offline / degraded unanchored fallback (`anchored == false, historyNotFound == false`) must NOT trigger
+        // `settleMissingAnchor` via `u7Error`, or historical cards latch into `settledFallbackIDs` before an
+        // authoritative transcript lands.
+        #expect(!ChatView.u7HasTurnError(
+            assistant: true, viewingBranchHistory: false, anchored: false, historyNotFound: false,
+            hasFailure: true, rebuilding: false, reloadingHistory: false
+        ))
+        // In-flight rebuild or history reload also holds error settling.
+        #expect(!ChatView.u7HasTurnError(
+            assistant: true, viewingBranchHistory: false, anchored: true, historyNotFound: false,
+            hasFailure: true, rebuilding: true, reloadingHistory: false
+        ))
+        #expect(!ChatView.u7HasTurnError(
+            assistant: true, viewingBranchHistory: false, anchored: true, historyNotFound: false,
+            hasFailure: true, rebuilding: false, reloadingHistory: true
+        ))
+        // Anchored, confirmed 404, or branch-history views with an active failure still settle as U7 requires.
+        #expect(ChatView.u7HasTurnError(
+            assistant: true, viewingBranchHistory: false, anchored: true, historyNotFound: false,
+            hasFailure: true, rebuilding: false, reloadingHistory: false
+        ))
+        #expect(ChatView.u7HasTurnError(
+            assistant: true, viewingBranchHistory: false, anchored: false, historyNotFound: true,
+            hasFailure: true, rebuilding: false, reloadingHistory: false
+        ))
+        #expect(ChatView.u7HasTurnError(
+            assistant: true, viewingBranchHistory: true, anchored: false, historyNotFound: false,
+            hasFailure: true, rebuilding: true, reloadingHistory: true
+        ))
+        // Non-assistant styles or absent failures stay false.
+        #expect(!ChatView.u7HasTurnError(
+            assistant: false, viewingBranchHistory: false, anchored: true, historyNotFound: false,
+            hasFailure: true, rebuilding: false, reloadingHistory: false
+        ))
+        #expect(!ChatView.u7HasTurnError(
+            assistant: true, viewingBranchHistory: false, anchored: true, historyNotFound: false,
+            hasFailure: false, rebuilding: false, reloadingHistory: false
+        ))
+    }
+
+    @Test func supervisionInputLineResolvesCausalAnchorInLineItems() throws {
+        let conversation = "u7-supervision-input-\(UUID().uuidString)"
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let sup = item("sup-1#0", seq: 10, role: "user", text: "Supervision wake", at: t0, causalSeq: 10, turnID: "t-10")
+        let u2 = item("u-2#0", seq: 20, role: "user", text: "Later prompt", at: t0.addingTimeInterval(600), causalSeq: 20, turnID: "t-20")
+        let supLine = ChatLine.supervisionInput(sup)
+        #expect(ChatLines.lineItems(supLine).map(\.id) == ["sup-1#0"])
+
+        let dispatched = card("plan-sup", conversation: conversation, at: t0.addingTimeInterval(5), kind: .plan,
+                              after: "sup-1#0", turnID: "t-10", causalSeq: 11, causalEpoch: 1,
+                              body: .object(["todos": .array([.object(["id": .string("todo-sup"), "title": .string("Task")])])]))
+        let timeline = U7.LiveTimeline(conversation: conversation)
+        let context = ChatLines.U7Context(
+            items: [sup, u2], timeline: timeline, settled: true, error: false, hasMore: false,
+            clearFloor: 0, beforeClear: false, liveCardIDs: [], stateFeed: [dispatched]
+        )
+        let out = ChatLines.mergeFeed([supLine, ChatLine.row(.user(u2))], [dispatched], u7: context)
+        let ids = out.map(\.id)
+        let supIdx = try #require(ids.firstIndex(of: "sup-1#0"))
+        let cardIdx = try #require(ids.firstIndex(of: "feed-plan-sup"))
+        let u2Idx = try #require(ids.firstIndex(of: "u-2#0"))
+        #expect(supIdx < cardIdx && cardIdx < u2Idx, "card anchored to .supervisionInput must resolve before later user message")
+        #expect(timeline.settledFallbackIDs.isEmpty)
+    }
+
 }

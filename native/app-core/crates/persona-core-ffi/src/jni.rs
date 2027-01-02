@@ -836,6 +836,21 @@ export_replay!(
 );
 #[cfg(feature = "snapshot-replay")]
 export_replay!(Java_persona_core_rustcore_NativeBridge_projectTodoPush, todo_push);
+#[cfg(feature = "lookup-background-presets")]
+export_replay!(
+    Java_persona_core_rustcore_NativeLookupReplay_projectPeopleLookupBounds,
+    people_lookup_bounds
+);
+#[cfg(feature = "lookup-background-presets")]
+export_replay!(
+    Java_persona_core_rustcore_NativeLookupReplay_projectMainChatBackground,
+    main_chat_background
+);
+#[cfg(feature = "lookup-background-presets")]
+export_replay!(
+    Java_persona_core_rustcore_NativeLookupReplay_projectOnboardPresets,
+    onboard_presets
+);
 
 #[cfg(not(feature = "release-android"))]
 #[unsafe(no_mangle)]

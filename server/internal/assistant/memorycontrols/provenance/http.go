@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance/provenancestore"
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -222,7 +223,7 @@ func (s *Service) handleMemoryDelete(w http.ResponseWriter, r *http.Request) {
 	unlock := s.lockArtifact(artID)
 	defer unlock()
 
-	if _, ok := s.store().(eraseHistoryStore); ok && memorypurge.StoreOf(s.host.Store()) != nil {
+	if _, ok := provenancestore.Resolve[eraseHistoryStore](s.host.Store()); ok && memorypurge.StoreOf(s.host.Store()) != nil {
 		if !memoryPurgeName.MatchString(name) || name == "MEMORY.md" {
 			apierr.Write(w, http.StatusBadRequest, ErrInvalidRequest)
 			return
@@ -271,7 +272,7 @@ func (s *Service) handleList(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	resp, err := s.List(r.Context(), db.ArtifactProvenanceFilter{
+	resp, err := s.List(r.Context(), provenancestore.ArtifactProvenanceFilter{
 		ArtifactKind: kind,
 		Scope:        strings.TrimSpace(q.Get("scope")),
 		Name:         strings.TrimSpace(q.Get("name")),
@@ -407,7 +408,7 @@ func writeNoStoreJSON(w http.ResponseWriter, v any) {
 func writeError(w http.ResponseWriter, err error) {
 	w.Header().Set("Cache-Control", "no-store")
 	switch {
-	case errors.Is(err, ErrInvalidRequest), errors.Is(err, db.ErrArtifactInvalidInput):
+	case errors.Is(err, ErrInvalidRequest), errors.Is(err, provenancestore.ErrArtifactInvalidInput):
 		apierr.Write(w, http.StatusBadRequest, err)
 	case errors.Is(err, ErrNotFound):
 		apierr.Write(w, http.StatusNotFound, err)
@@ -415,7 +416,7 @@ func writeError(w http.ResponseWriter, err error) {
 		apierr.WriteCode(w, http.StatusConflict, assistantwire.CodeConflict, err)
 	case errors.Is(err, ErrDigestMismatch):
 		apierr.Write(w, http.StatusUnprocessableEntity, err)
-	case errors.Is(err, db.ErrArtifactContentTooLarge):
+	case errors.Is(err, provenancestore.ErrArtifactContentTooLarge):
 		apierr.Write(w, http.StatusRequestEntityTooLarge, err)
 	case errors.Is(err, db.ErrWriterLeaseLost):
 		apierr.Write(w, http.StatusServiceUnavailable, err)

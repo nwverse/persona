@@ -59,7 +59,7 @@ func (s *Component) adoptConversationTopicsLogical(ctx context.Context, st conve
 		return errConversationTopicsNotFound
 	}
 	row, known := s.host.HistorySession(ctx, machine, id)
-	sourceEngine, sourceLauncher := s.host.SourceExecutionIdentity(ctx, machine, row, known)
+	sourceEngine, sourceLauncher := s.sourceExecutionIdentity(ctx, machine, row, known)
 	var historyGen string
 	if hs, ok := s.host.Store().(durablehistory.PageStore); ok {
 		if h, err := hs.ConversationHistory(ctx, machine, id); err == nil && h != nil && h.History != "" {
@@ -130,11 +130,11 @@ func (s *Component) resolveConversationTopicsMode(ctx context.Context, machine, 
 }
 
 func (c *Component) conversationTopicsFromRequest(ctx context.Context, id string) (ConversationTopicResolved, error) {
-	return c.resolveConversationTopics(ctx, c.host.RequestMachine(ctx, id), id)
+	return c.resolveConversationTopics(ctx, c.requestMachine(ctx, id), id)
 }
 
 func (c *Component) conversationTopicsFromRequestEnsuringLogical(ctx context.Context, id string) (ConversationTopicResolved, error) {
-	return c.resolveConversationTopicsEnsuringLogical(ctx, c.host.RequestMachine(ctx, id), id)
+	return c.resolveConversationTopicsEnsuringLogical(ctx, c.requestMachine(ctx, id), id)
 }
 
 func (c *Component) conversationTopicsEmptyRead(ctx context.Context, machine, id string) assistantwire.ConversationTopicsRead {
@@ -144,7 +144,7 @@ func (c *Component) conversationTopicsEmptyRead(ctx context.Context, machine, id
 		Labels:     conversationTopicLabels(lang),
 		Board: &assistantwire.ConversationTopicBoard{
 			LogicalConversationID: wireids.ConversationID(id),
-			Persistent:            c.host.Persistent(ctx, machine, id),
+			Persistent:            c.boardPersistent(ctx, machine, id),
 			Freshness:             "unknown",
 			Topics:                []assistantwire.ConversationTopic{},
 		},
@@ -190,7 +190,7 @@ func (c *Component) conversationTopicsRead(ctx context.Context, resolved Convers
 	out := assistantwire.ConversationTopicsRead{Capability: assistantwire.ConversationTopicsAvailable, Labels: conversationTopicLabels(lang)}
 	board := &assistantwire.ConversationTopicBoard{
 		LogicalConversationID: wireids.ConversationID(resolved.Key.LogicalConversationID),
-		Persistent:            c.host.Persistent(ctx, resolved.Logical.MachineID, resolved.Logical.SessionID),
+		Persistent:            c.boardPersistent(ctx, resolved.Logical.MachineID, resolved.Logical.SessionID),
 		Freshness:             "unknown", Topics: []assistantwire.ConversationTopic{},
 	}
 	out.Board = board
@@ -203,7 +203,7 @@ func (c *Component) conversationTopicsRead(ctx context.Context, resolved Convers
 	board.Freshness = snapshot.Board.Freshness
 	board.LastError = assistantwire.ConversationTopicFailure(snapshot.Board.LastError)
 	board.UpdatedAt = snapshot.Board.UpdatedAt
-	todos := c.host.TodoViews(ctx, snapshot.Topics)
+	todos := c.todoViews(ctx, snapshot.Topics)
 	for _, row := range snapshot.Topics {
 		if row.DeletedAt != nil {
 			continue
@@ -291,7 +291,7 @@ func (c *Component) Routes() {
 		id := r.PathValue("id")
 		resolved, err := c.conversationTopicsFromRequest(ctx, id)
 		if errors.Is(err, errConversationTopicsNotFound) {
-			machine := c.host.RequestMachine(ctx, id)
+			machine := c.requestMachine(ctx, id)
 			if validSessionID(id) && c.host.HistoryEligible(ctx, machine, id) {
 				apierr.WriteJSON(w, c.conversationTopicsEmptyRead(ctx, machine, id))
 				return

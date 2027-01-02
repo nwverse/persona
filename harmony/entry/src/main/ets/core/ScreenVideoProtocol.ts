@@ -7,6 +7,9 @@
  * can import and test directly.
  */
 
+import { projectedTierLadder } from './ScreenTierLadderProjection.ts';
+import { projectedControlFrame, projectedReport, projectedVideoBody } from './ScreenVideoProjection.ts';
+
 export const SCREEN_VIDEO_PROTOCOL_VERSION: number = 1;
 export const SCREEN_VIDEO_MAX_MESSAGE_BYTES: number = 4 * 1024 * 1024;
 export const SCREEN_VIDEO_LOADING_DELAY_MS: number = 350;
@@ -538,7 +541,8 @@ export function encodeStartMessage(msg: ScreenVideoStartMessage): Uint8Array {
     if (msg.path.min_rtt_ms !== undefined) p['min_rtt_ms'] = msg.path.min_rtt_ms;
     payload['path'] = p;
   }
-  return frameScreenVideoMessage(SCREEN_VIDEO_MSG_START, utf8Encode(JSON.stringify(payload)));
+  return projectedControlFrame('start', payload,
+    (): Uint8Array => frameScreenVideoMessage(SCREEN_VIDEO_MSG_START, utf8Encode(JSON.stringify(payload))));
 }
 
 export function encodeUpdateMessage(msg: ScreenVideoUpdateMessage): Uint8Array {
@@ -560,7 +564,8 @@ export function encodeUpdateMessage(msg: ScreenVideoUpdateMessage): Uint8Array {
     if (msg.path.min_rtt_ms !== undefined) p['min_rtt_ms'] = msg.path.min_rtt_ms;
     payload['path'] = p;
   }
-  return frameScreenVideoMessage(SCREEN_VIDEO_MSG_UPDATE, utf8Encode(JSON.stringify(payload)));
+  return projectedControlFrame('update', payload,
+    (): Uint8Array => frameScreenVideoMessage(SCREEN_VIDEO_MSG_UPDATE, utf8Encode(JSON.stringify(payload))));
 }
 
 export function encodeKeyframeMessage(): Uint8Array {
@@ -568,6 +573,10 @@ export function encodeKeyframeMessage(): Uint8Array {
 }
 
 export function encodeReceiverReport(report: ScreenVideoReceiverReport): Uint8Array {
+  return projectedReport(report, localReceiverReport);
+}
+
+function localReceiverReport(report: ScreenVideoReceiverReport): Uint8Array {
   const body = new Uint8Array(25);
   writeU32BE(body, 0, report.lastFrame);
   writeU64BE(body, 4, report.captureMicros);
@@ -735,6 +744,13 @@ function parsePath(raw: Object | undefined): ScreenVideoPathInfo | undefined {
 
 /** Decodes any framed message body; unknown types return `{ kind: 'unknown', type, body }`. */
 export function decodeScreenVideoMessage(type: number, body: Uint8Array): ScreenVideoDecodedMessage {
+  if (type === SCREEN_VIDEO_MSG_FORMAT || type === SCREEN_VIDEO_MSG_FRAME || type === SCREEN_VIDEO_MSG_REPORT) {
+    return projectedVideoBody(type, body, type === SCREEN_VIDEO_MSG_FRAME, frameScreenVideoMessage, localVideoMessage);
+  }
+  return localVideoMessage(type, body);
+}
+
+function localVideoMessage(type: number, body: Uint8Array): ScreenVideoDecodedMessage {
   switch (type) {
     case SCREEN_VIDEO_MSG_HELLO: {
       const rec = parseJsonObject(body);
@@ -997,6 +1013,12 @@ export function buildScreenVideoTierLadder(
   capKbps: number,
   maxFps: number
 ): ScreenVideoTier[] {
+  return projectedTierLadder(pointsW, pointsH, pixelsW, pixelsH, maxSize, bias, capKbps, maxFps,
+    (): ScreenVideoTier[] => localTierLadder(pointsW, pointsH, pixelsW, pixelsH, maxSize, bias, capKbps, maxFps));
+}
+
+function localTierLadder(pointsW: number, pointsH: number, pixelsW: number, pixelsH: number, maxSize: number,
+  bias: ScreenVideoQualityBias, capKbps: number, maxFps: number): ScreenVideoTier[] {
   const minKbps = 200;
   const maxCap = 50000;
   const cap = !Number.isFinite(capKbps) || capKbps <= 0 ? maxCap : Math.min(Math.max(capKbps, minKbps), maxCap);

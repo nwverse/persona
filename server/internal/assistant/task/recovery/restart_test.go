@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -18,19 +19,18 @@ import (
 
 // fakeHost is the restart recovery's Host in its tests: the platform's fake, one task (task-1 in conversation conv-1,
 // ready unless notReady says otherwise, whose active Agent is mac/s-1), the open asks, the starts on their way, the
-// sessions with an unresolved approval, whether a session is a stopped Agent and whether a failed send may have landed,
-// what changes right after the recovery's first read of the task (afterTaskRead), and what the recovery asked of it, in
-// order.
+// sessions with an unresolved approval, whether a session is a stopped Agent, what changes right after the recovery's
+// first read of the task (afterTaskRead), and what the recovery asked of it, in order.
 type fakeHost struct {
 	*platformtest.FakeBase
 	notReady      bool
 	taskErr       error
 	asked         map[string]bool
-	starting      map[string]bool
+	claims        *taskapp.StartClaims
 	approval      map[string]bool
 	stopped       bool
-	unknown       bool
 	receipt       bool
+	liveWait      time.Duration
 	afterTaskRead func(*fakeHost)
 	mu            sync.Mutex
 	reports       []db.TodoRecoveryState
@@ -39,7 +39,27 @@ type fakeHost struct {
 	taskReads     []string
 }
 
-func (h *fakeHost) BootEpoch() string { return "boot-now" }
+func newFakeHost(t *testing.T) *fakeHost {
+	t.Helper()
+	claims := taskapp.NewStartClaims()
+	return &fakeHost{FakeBase: platformtest.NewBase(t), claims: &claims, liveWait: time.Minute}
+}
+
+func (h *fakeHost) component(extra ...Option) *Component {
+	opts := []Option{
+		WithStartClaims(h.claims),
+		WithBootEpoch(func() string { return "boot-now" }),
+		WithLiveSendWait(func() time.Duration { return h.liveWait }),
+		WithAppendFeedOnce(func(_ context.Context, id, conversation, kind, ref string, body any) (bool, error) {
+			from := body.(map[string]string)["from"]
+			h.note(&h.feed, conversation+" "+kind+" "+ref+" "+from+" "+id)
+			return true, nil
+		}),
+		WithOpenAsks(func(context.Context) map[string]bool { return h.asked }),
+	}
+	opts = append(opts, extra...)
+	return New(h, opts...)
+}
 
 func (h *fakeHost) ActiveAgent(_ context.Context, todoID, machine, session string) (bool, error) {
 	return todoID == "task-1" && machine == "mac" && session == "s-1", h.taskErr
@@ -65,10 +85,6 @@ func (h *fakeHost) TaskNow(rec db.TodoRecoveryState) (string, bool) {
 	return "conv-1", !h.notReady && rec.MachineID == "mac" && rec.SessionID == "s-1"
 }
 
-func (h *fakeHost) OpenAsks(context.Context) map[string]bool { return h.asked }
-
-func (h *fakeHost) TaskStartOnWay(id string) bool { return h.starting[id] }
-
 func (h *fakeHost) SessionUnresolvedApproval(c proto.Session) bool {
 	return c.PendingInteractions > 0 || h.approval[c.MachineID+"/"+c.SessionID]
 }
@@ -89,16 +105,6 @@ func (h *fakeHost) ResumeStopped(_ context.Context, origin, machine string, sess
 		return false, nil
 	}
 	h.note(&h.resumes, origin+" "+machine+"/"+session.SessionID+" "+params["client_msg_id"].(string))
-	return true, nil
-}
-
-func (h *fakeHost) LiveSendWait() time.Duration { return time.Minute }
-
-func (h *fakeHost) SendUnknown(error) bool { return h.unknown }
-
-func (h *fakeHost) AppendFeedOnce(_ context.Context, id, conversation, kind, ref string, body any) (bool, error) {
-	from := body.(map[string]string)["from"]
-	h.note(&h.feed, conversation+" "+kind+" "+ref+" "+from+" "+id)
 	return true, nil
 }
 
@@ -182,9 +188,9 @@ func (s *recoveryStore) row(id string) db.TodoRecoveryState {
 }
 
 func TestRecordSupervisedTaskActiveCheckpointsOnlyTheTasksActiveAgent(t *testing.T) {
-	h := &fakeHost{FakeBase: platformtest.NewBase(t)}
+	h := newFakeHost(t)
 	h.SetStore(nil)
-	c := New(h)
+	c := h.component()
 	if err := c.RecordSupervisedTaskActive(t.Context(), "task-1", "mac", "s-1", "boot-a"); err != nil {
 		t.Fatalf("no store: %v", err)
 	}
@@ -214,14 +220,14 @@ func TestRecordSupervisedTaskActiveCheckpointsOnlyTheTasksActiveAgent(t *testing
 }
 
 func TestResetSupervisedTaskRecoveryResetsTheTasksCheckpoint(t *testing.T) {
-	h := &fakeHost{FakeBase: platformtest.NewBase(t)}
+	h := newFakeHost(t)
 	h.SetStore(nil)
-	if err := New(h).ResetSupervisedTaskRecovery(t.Context(), "task-1"); err != nil {
+	if err := h.component().ResetSupervisedTaskRecovery(t.Context(), "task-1"); err != nil {
 		t.Fatalf("no store: %v", err)
 	}
 	st := newRecoveryStore()
 	h.SetStore(st)
-	if err := New(h).ResetSupervisedTaskRecovery(t.Context(), "task-1"); err != nil || !slices.Equal(st.resets, []string{"task-1"}) {
+	if err := h.component().ResetSupervisedTaskRecovery(t.Context(), "task-1"); err != nil || !slices.Equal(st.resets, []string{"task-1"}) {
 		t.Fatalf("resets = %v, err %v", st.resets, err)
 	}
 }
@@ -230,7 +236,7 @@ func TestResetSupervisedTaskRecoveryResetsTheTasksCheckpoint(t *testing.T) {
 // interrupted by the restart.
 func interrupted(t *testing.T) (*fakeHost, *recoveryStore, proto.Session) {
 	t.Helper()
-	h := &fakeHost{FakeBase: platformtest.NewBase(t)}
+	h := newFakeHost(t)
 	st := newRecoveryStore(db.TodoRecoveryState{TodoID: "task-1", MachineID: "mac", SessionID: "s-1", LastActiveBootEpoch: "boot-before"})
 	h.SetStore(st)
 	h.SetDevices(assistantwire.Device{ID: "mac", Name: "Mac", Online: true, Reachable: true})
@@ -249,7 +255,7 @@ func sessionsOf(list ...proto.Session) func(context.Context, string) ([]proto.Se
 
 func TestSweepReportsAnInterruptedTaskToTheSupervisorUnlessAutoResumeIsOn(t *testing.T) {
 	h, st, session := interrupted(t)
-	if err := New(h).Sweep(t.Context(), false, time.Now(), sessionsOf(session)); err != nil {
+	if err := h.component().Sweep(t.Context(), false, time.Now(), sessionsOf(session)); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.reports) != 1 || h.reports[0].TodoID != "task-1" || h.reports[0].OperationID == "" ||
@@ -276,7 +282,7 @@ func TestSweepResumesALiveAgentWithTheRecoveryPrompt(t *testing.T) {
 		sent = append(sent, params.(map[string]any))
 		return nil, nil
 	})
-	if err := New(h).Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err != nil {
+	if err := h.component().Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err != nil {
 		t.Fatal(err)
 	}
 	if len(sent) != 1 || sent[0]["session_id"] != "s-1" || sent[0]["client_msg_id"] == "" ||
@@ -302,7 +308,7 @@ func TestSweepResumesAStoppedAgentThroughTheHost(t *testing.T) {
 		t.Error("a stopped Agent was sent to as a live one")
 		return nil, nil
 	})
-	if err := New(h).Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err != nil {
+	if err := h.component().Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.resumes) != 1 || !strings.HasPrefix(h.resumes[0], "conv-1 mac/s-1 restart-recovery:") || len(h.feed) != 0 {
@@ -314,18 +320,23 @@ func TestSweepResumesAStoppedAgentThroughTheHost(t *testing.T) {
 }
 
 func TestSweepKeepsTheAttemptOnlyWhenAFailedSendMayHaveLanded(t *testing.T) {
-	for _, unknown := range []bool{false, true} {
+	for _, tc := range []struct {
+		unknown bool
+		err     error
+	}{
+		{false, errors.New("send failed")},
+		{true, context.DeadlineExceeded},
+	} {
 		h, st, session := interrupted(t)
-		h.unknown = unknown
-		h.HandleCalls(func(context.Context, string, string, any) (any, error) { return nil, errors.New("send failed") })
-		if err := New(h).Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err == nil {
+		h.HandleCalls(func(context.Context, string, string, any) (any, error) { return nil, tc.err })
+		if err := h.component().Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err == nil {
 			t.Fatal("a failed send was not reported")
 		}
 		rec := st.row("task-1")
-		if unknown && (rec.RecoveryAttempts != 1 || rec.OperationID != "") {
+		if tc.unknown && (rec.RecoveryAttempts != 1 || rec.OperationID != "") {
 			t.Fatalf("a send that may have landed: checkpoint %+v, want the attempt spent", rec)
 		}
-		if !unknown && (rec.RecoveryAttempts != 0 || rec.OperationID == "") {
+		if !tc.unknown && (rec.RecoveryAttempts != 0 || rec.OperationID == "") {
 			t.Fatalf("a refused send: checkpoint %+v, want the intent and the attempt budget kept", rec)
 		}
 		if len(h.feed) != 0 {
@@ -337,7 +348,7 @@ func TestSweepKeepsTheAttemptOnlyWhenAFailedSendMayHaveLanded(t *testing.T) {
 func TestSweepLeavesATaskItMayNotRecoverNow(t *testing.T) {
 	for name, set := range map[string]func(*fakeHost, *proto.Session){
 		"task not ready":        func(h *fakeHost, _ *proto.Session) { h.notReady = true },
-		"start on its way":      func(h *fakeHost, _ *proto.Session) { h.starting = map[string]bool{"task-1": true} },
+		"start on its way":      func(h *fakeHost, _ *proto.Session) { h.claims.Claim("task-1") },
 		"open ask":              func(h *fakeHost, _ *proto.Session) { h.asked = map[string]bool{"task-1": true} },
 		"computer unreachable":  func(h *fakeHost, _ *proto.Session) { h.SetDevices(assistantwire.Device{ID: "mac"}) },
 		"session needs you":     func(_ *fakeHost, s *proto.Session) { s.State = proto.StateNeedsYou },
@@ -357,7 +368,7 @@ func TestSweepLeavesATaskItMayNotRecoverNow(t *testing.T) {
 				t.Error("sent to a task the recovery may not touch now")
 				return nil, nil
 			})
-			err := New(h).Sweep(t.Context(), true, time.Now(), sessions)
+			err := h.component().Sweep(t.Context(), true, time.Now(), sessions)
 			if (err != nil) != (h.taskErr != nil) {
 				t.Fatalf("sweep error %v", err)
 			}
@@ -385,7 +396,7 @@ func TestSweepReadsTheTaskAndItsAsksAgainBeforeItResumes(t *testing.T) {
 				t.Error("resumed a task the recovery may no longer recover")
 				return nil, nil
 			})
-			if err := New(h).Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err != nil {
+			if err := h.component().Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err != nil {
 				t.Fatal(err)
 			}
 			if h.afterTaskRead != nil || len(h.reports) != 0 || len(h.feed) != 0 {
@@ -412,7 +423,7 @@ func TestSweepTakesASessionListedWithoutItsComputerAsTheCheckpoints(t *testing.T
 			sends++
 			return nil, nil
 		})
-		if err := New(h).Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err != nil {
+		if err := h.component().Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err != nil {
 			t.Fatal(err)
 		}
 		rec := st.row("task-1")
@@ -429,7 +440,7 @@ func TestSweepTakesASessionListedWithoutItsComputerAsTheCheckpoints(t *testing.T
 // pool its caller's ctx names.
 func TestSweepUsesTheBackgroundPool(t *testing.T) {
 	h, st, session := interrupted(t)
-	if err := New(h).Sweep(db.Control(t.Context()), false, time.Now(), sessionsOf(session)); err != nil {
+	if err := h.component().Sweep(db.Control(t.Context()), false, time.Now(), sessionsOf(session)); err != nil {
 		t.Fatal(err)
 	}
 	if len(st.pools) < 2 || slices.ContainsFunc(st.pools, func(r db.PoolRole) bool { return r != db.PoolBackground }) {
@@ -453,7 +464,7 @@ func TestSweepSendsTheResumeBeyondTheSweepsCtx(t *testing.T) {
 		sendErrs = append(sendErrs, ctx.Err())
 		return nil, nil
 	})
-	if err := New(h).Sweep(ctx, true, time.Now(), sessionsOf(session)); err != nil {
+	if err := h.component().Sweep(ctx, true, time.Now(), sessionsOf(session)); err != nil {
 		t.Fatal(err)
 	}
 	if len(sendErrs) != 1 || sendErrs[0] != nil || len(h.feed) != 1 {
@@ -466,7 +477,7 @@ func TestSweepSendsTheResumeBeyondTheSweepsCtx(t *testing.T) {
 
 func TestSweepReportsASessionMissingAfterAManagerRestart(t *testing.T) {
 	h, _, _ := interrupted(t)
-	if err := New(h).Sweep(t.Context(), true, time.Now(), sessionsOf()); err != nil {
+	if err := h.component().Sweep(t.Context(), true, time.Now(), sessionsOf()); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.reports) != 1 || !strings.Contains(h.reports[0].ReportReason, "missing from its computer") {
@@ -475,7 +486,7 @@ func TestSweepReportsASessionMissingAfterAManagerRestart(t *testing.T) {
 
 	h, _, _ = interrupted(t)
 	h.approval = map[string]bool{"mac/s-1": true}
-	if err := New(h).Sweep(t.Context(), true, time.Now(), sessionsOf()); err != nil || len(h.reports) != 0 {
+	if err := h.component().Sweep(t.Context(), true, time.Now(), sessionsOf()); err != nil || len(h.reports) != 0 {
 		t.Fatalf("a missing session with an unresolved approval: reports %+v, err %v", h.reports, err)
 	}
 }
@@ -483,14 +494,15 @@ func TestSweepReportsASessionMissingAfterAManagerRestart(t *testing.T) {
 func TestSweepWithoutTheLedgerDoesNothing(t *testing.T) {
 	h, _, session := interrupted(t)
 	h.SetStore(nil)
-	if err := New(h).Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err != nil || len(h.taskReads) != 0 {
+	if err := h.component().Sweep(t.Context(), true, time.Now(), sessionsOf(session)); err != nil || len(h.taskReads) != 0 {
 		t.Fatalf("no store: err %v, task reads %q", err, h.taskReads)
 	}
 }
 
 func TestSessionReadyAsksTheHostForApprovals(t *testing.T) {
-	h := &fakeHost{FakeBase: platformtest.NewBase(t), approval: map[string]bool{"mac/s-2": true}}
-	d := recoveryDelivery{s: New(h)}
+	h := newFakeHost(t)
+	h.approval = map[string]bool{"mac/s-2": true}
+	d := recoveryDelivery{s: h.component()}
 	for _, tc := range []struct {
 		session proto.Session
 		want    bool
@@ -502,5 +514,177 @@ func TestSessionReadyAsksTheHostForApprovals(t *testing.T) {
 		if got := d.sessionReady(tc.session); got != tc.want {
 			t.Errorf("sessionReady(%+v) = %t, want %t", tc.session, got, tc.want)
 		}
+	}
+}
+
+func TestNilCollaboratorsFailClosed(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	session := proto.Session{MachineID: "mac", SessionID: "s-1", Status: proto.StatusInterrupted, UpdatedAt: now.Add(-time.Minute)}
+
+	// Nil *Component and nil Host fail closed without panicking.
+	for _, tc := range []struct {
+		name string
+		comp *Component
+	}{
+		{"nil_component", nil},
+		{"nil_host", New(nil, nil)},
+		{"nil_host_with_options", New(nil,
+			WithBootEpoch(func() string { return "boot-now" }),
+			WithOpenAsks(func(context.Context) map[string]bool { return nil }),
+			WithLiveSendWait(func() time.Duration { return time.Second }),
+		)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.comp.RecordSupervisedTaskActive(ctx, "task-1", "mac", "s-1", "boot-a"); err != nil {
+				t.Fatalf("RecordSupervisedTaskActive: %v", err)
+			}
+			if err := tc.comp.ResetSupervisedTaskRecovery(ctx, "task-1"); err != nil {
+				t.Fatalf("ResetSupervisedTaskRecovery: %v", err)
+			}
+			if err := tc.comp.Sweep(ctx, true, now, sessionsOf(session)); err != nil {
+				t.Fatalf("Sweep: %v", err)
+			}
+			if tc.comp.SessionReady(session) {
+				t.Fatal("SessionReady must fail closed for nil component/host")
+			}
+			d := recoveryDelivery{s: tc.comp, sessions: sessionsOf(session), asksOK: true}
+			if _, ok, err := d.RecoveryTarget(ctx, db.TodoRecoveryState{TodoID: "task-1", MachineID: "mac", SessionID: "s-1"}); err != nil || ok {
+				t.Fatalf("RecoveryTarget = (_, %t, %v), want false, nil", ok, err)
+			}
+			if taken, err := d.ResumeRecovery(ctx, db.TodoRecoveryState{TodoID: "task-1", MachineID: "mac", SessionID: "s-1"}, session, 1, 2); err != nil || taken {
+				t.Fatalf("ResumeRecovery = (%t, %v), want false, nil", taken, err)
+			}
+			if err := d.ReportRecovery(ctx, db.TodoRecoveryState{TodoID: "task-1", MachineID: "mac", SessionID: "s-1"}); err != nil {
+				t.Fatalf("ReportRecovery = %v, want nil", err)
+			}
+		})
+	}
+
+	// Missing or nil collaborators fail closed during Sweep: no resume, no send, no supervisor report, no ledger mutation.
+	for _, tc := range []struct {
+		name  string
+		build func(*fakeHost) *Component
+	}{
+		{"no_options", func(h *fakeHost) *Component { return New(h) }},
+		{"nil_option", func(h *fakeHost) *Component { return New(h, nil) }},
+		{"nil_start_claims", func(h *fakeHost) *Component { return h.component(WithStartClaims(nil)) }},
+		{"nil_boot_epoch", func(h *fakeHost) *Component { return h.component(WithBootEpoch(nil)) }},
+		{"empty_boot_epoch", func(h *fakeHost) *Component { return h.component(WithBootEpoch(func() string { return "" })) }},
+		{"nil_open_asks", func(h *fakeHost) *Component { return h.component(WithOpenAsks(nil)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, st, sess := interrupted(t)
+			sends := 0
+			h.HandleCalls(func(context.Context, string, string, any) (any, error) {
+				sends++
+				return nil, nil
+			})
+			if err := tc.build(h).Sweep(ctx, true, now, sessionsOf(sess)); err != nil {
+				t.Fatalf("Sweep: %v", err)
+			}
+			rec := st.row("task-1")
+			if sends != 0 || len(h.reports) != 0 || len(h.resumes) != 0 || len(h.feed) != 0 ||
+				rec.RecoveryAttempts != 0 || rec.OperationID != "" || rec.ReportReason != "" {
+				t.Fatalf("%s acted unexpectedly: sends=%d reports=%d resumes=%d feed=%d row=%+v",
+					tc.name, sends, len(h.reports), len(h.resumes), len(h.feed), rec)
+			}
+		})
+	}
+
+	// Nil sessions callback fails closed without panicking or acting.
+	t.Run("nil_sessions_callback", func(t *testing.T) {
+		h, st, _ := interrupted(t)
+		if err := h.component().Sweep(ctx, true, now, nil); err != nil {
+			t.Fatalf("Sweep(nil sessions): %v", err)
+		}
+		if rec := st.row("task-1"); rec.RecoveryAttempts != 0 || rec.OperationID != "" || len(h.reports) != 0 {
+			t.Fatalf("nil sessions acted: row=%+v reports=%d", rec, len(h.reports))
+		}
+	})
+
+	// Nil AppendFeedOnce is a safe no-op and does not block or break a live resume.
+	t.Run("nil_append_feed_once_noop", func(t *testing.T) {
+		h, st, sess := interrupted(t)
+		sends := 0
+		h.HandleCalls(func(context.Context, string, string, any) (any, error) {
+			sends++
+			return nil, nil
+		})
+		if err := h.component(WithAppendFeedOnce(nil)).Sweep(ctx, true, now, sessionsOf(sess)); err != nil {
+			t.Fatalf("Sweep: %v", err)
+		}
+		if sends != 1 || len(h.feed) != 0 || st.row("task-1").RecoveryAttempts != 1 {
+			t.Fatalf("sends=%d feed=%d row=%+v", sends, len(h.feed), st.row("task-1"))
+		}
+	})
+}
+
+func TestDynamicLiveSendWaitClosureAndFallback(t *testing.T) {
+	wait := 250 * time.Millisecond
+	h, _, sess := interrupted(t)
+	c := h.component(WithLiveSendWait(func() time.Duration { return wait }))
+
+	var remaining []time.Duration
+	h.HandleCalls(func(ctx context.Context, _, _ string, _ any) (any, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok {
+			t.Fatal("expected bounded deadline on live send")
+		}
+		remaining = append(remaining, time.Until(deadline))
+		return nil, nil
+	})
+	if err := c.Sweep(t.Context(), true, time.Now().UTC(), sessionsOf(sess)); err != nil {
+		t.Fatalf("first sweep: %v", err)
+	}
+	if len(remaining) != 1 || remaining[0] <= 0 || remaining[0] > time.Second {
+		t.Fatalf("first send remaining = %v, want within (0, 1s] for 250ms closure", remaining)
+	}
+
+	// Mutating the captured variable after construction changes the timeout on subsequent sends without recreating Component.
+	wait = 15 * time.Second
+	if got := c.liveSendTimeout(); got != 15*time.Second {
+		t.Fatalf("dynamic liveSendTimeout() = %v, want 15s", got)
+	}
+	// Non-positive or nil closures fall back to defaultLiveSendWait (90s).
+	wait = 0
+	if got := c.liveSendTimeout(); got != defaultLiveSendWait {
+		t.Fatalf("zero liveSendTimeout() = %v, want %v", got, defaultLiveSendWait)
+	}
+	wait = -time.Second
+	if got := c.liveSendTimeout(); got != defaultLiveSendWait {
+		t.Fatalf("negative liveSendTimeout() = %v, want %v", got, defaultLiveSendWait)
+	}
+	if got := h.component(WithLiveSendWait(nil)).liveSendTimeout(); got != defaultLiveSendWait {
+		t.Fatalf("nil liveSendTimeout() = %v, want %v", got, defaultLiveSendWait)
+	}
+}
+
+func TestDirectStartClaimsCollaboratorBlocksWhileClaimedAndAllowsAfterFinish(t *testing.T) {
+	h, st, sess := interrupted(t)
+	sends := 0
+	h.HandleCalls(func(context.Context, string, string, any) (any, error) {
+		sends++
+		return nil, nil
+	})
+	c := h.component()
+
+	claim, won := h.claims.Claim("task-1")
+	if !won {
+		t.Fatal("expected to acquire start claim")
+	}
+	if err := c.Sweep(t.Context(), true, time.Now().UTC(), sessionsOf(sess)); err != nil {
+		t.Fatalf("sweep while claimed: %v", err)
+	}
+	if sends != 0 || st.row("task-1").RecoveryAttempts != 0 || st.row("task-1").OperationID != "" {
+		t.Fatalf("claimed task was recovered: sends=%d row=%+v", sends, st.row("task-1"))
+	}
+
+	h.claims.Finish(claim, proto.Session{}, false)
+	if err := c.Sweep(t.Context(), true, time.Now().UTC(), sessionsOf(sess)); err != nil {
+		t.Fatalf("sweep after claim finished: %v", err)
+	}
+	if sends != 1 || st.row("task-1").RecoveryAttempts != 1 {
+		t.Fatalf("released task was not recovered: sends=%d row=%+v", sends, st.row("task-1"))
 	}
 }

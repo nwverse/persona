@@ -18,13 +18,9 @@ type feedPorts struct {
 	ConversationMachine func(ctx context.Context, sid string, machine string) string
 	ConversationSpace   func(ctx context.Context, id string, notedOnly bool) (string, bool)
 	EnsureTodosLoaded   func(ctx context.Context) error
-	InteractionStore    func(machine string) (feed.InteractionStore, string)
 	LaterTodos          func(ctx context.Context) (map[string]string, bool)
-	MachineAllowed      func(ctx context.Context, machine string, id string) bool
 	PendingInteractions func() []proto.Interaction
 	PresentItem         func(ctx context.Context, item assistantwire.FeedItem) assistantwire.FeedItem
-	SessionTodos        func(want map[[2]string]bool) map[[2]string][]string
-	Todo                func(id string) (kept, open bool)
 }
 
 // NewFeed constructs the conversation feed component on the root's narrow ports and wired collaborators.
@@ -34,13 +30,9 @@ func NewFeed(base platform.Base, p FeedPorts, opts ...feed.Option) *feed.Compone
 		portCheck{"ConversationMachine", p.ConversationMachine != nil},
 		portCheck{"ConversationSpace", p.ConversationSpace != nil},
 		portCheck{"EnsureTodosLoaded", p.EnsureTodosLoaded != nil},
-		portCheck{"InteractionStore", p.InteractionStore != nil},
 		portCheck{"LaterTodos", p.LaterTodos != nil},
-		portCheck{"MachineAllowed", p.MachineAllowed != nil},
 		portCheck{"PendingInteractions", p.PendingInteractions != nil},
 		portCheck{"PresentItem", p.PresentItem != nil},
-		portCheck{"SessionTodos", p.SessionTodos != nil},
-		portCheck{"Todo", p.Todo != nil},
 	)
 	return feed.New(feedHost{Base: base, feedPorts: p}, opts...)
 }
@@ -64,16 +56,8 @@ func (h feedHost) EnsureTodosLoaded(ctx context.Context) error {
 	return h.feedPorts.EnsureTodosLoaded(ctx)
 }
 
-func (h feedHost) InteractionStore(machine string) (feed.InteractionStore, string) {
-	return h.feedPorts.InteractionStore(machine)
-}
-
 func (h feedHost) LaterTodos(ctx context.Context) (map[string]string, bool) {
 	return h.feedPorts.LaterTodos(ctx)
-}
-
-func (h feedHost) MachineAllowed(ctx context.Context, machine string, id string) bool {
-	return h.feedPorts.MachineAllowed(ctx, machine, id)
 }
 
 func (h feedHost) PendingInteractions() []proto.Interaction { return h.feedPorts.PendingInteractions() }
@@ -81,9 +65,3 @@ func (h feedHost) PendingInteractions() []proto.Interaction { return h.feedPorts
 func (h feedHost) PresentItem(ctx context.Context, item assistantwire.FeedItem) assistantwire.FeedItem {
 	return h.feedPorts.PresentItem(ctx, item)
 }
-
-func (h feedHost) SessionTodos(want map[[2]string]bool) map[[2]string][]string {
-	return h.feedPorts.SessionTodos(want)
-}
-
-func (h feedHost) Todo(id string) (kept, open bool) { return h.feedPorts.Todo(id) }

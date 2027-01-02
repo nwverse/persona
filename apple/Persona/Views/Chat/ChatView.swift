@@ -589,6 +589,25 @@ struct ChatView: View {
         return ready && !working && !rebuilding && !reloadingHistory
     }
 
+    /// Whether U7 may treat a session error as an authoritative turn-error settle trigger.
+    /// Mirrors `u7IsSettled`'s readiness gate so offline/degraded unanchored reads (`unanchoredFeedSettled`) and
+    /// in-flight rebuilds/reloads cannot latch pre-window cards into `settledFallbackIDs` before an authoritative
+    /// transcript (or confirmed 404) lands.
+    nonisolated static func u7HasTurnError(
+        assistant: Bool,
+        viewingBranchHistory: Bool,
+        anchored: Bool,
+        historyNotFound: Bool,
+        hasFailure: Bool,
+        rebuilding: Bool,
+        reloadingHistory: Bool
+    ) -> Bool {
+        guard assistant, hasFailure else { return false }
+        if viewingBranchHistory { return true }
+        let ready = anchored || historyNotFound
+        return ready && !rebuilding && !reloadingHistory
+    }
+
     private struct LinesKeyContext {
         var key: ChatScratch.LinesKey
         var scope: ChatReadingCheckpoint.Scope?
@@ -699,14 +718,22 @@ struct ChatView: View {
             beforeClear: u7BeforeClear, earlierBefore: store.earlierBefore
         )
         let roundActive = Self.roundActive(frozen: frozen, running: status.isActive)
-        let u7Error = style == .assistant
-            && ((session?.failureReason?.isEmpty == false) || (session?.turnError?.isEmpty == false))
+        let u7Anchored = keysPublishedBlocks ? store.blocksWindow.anchored : store.anchored
+        let u7Error = Self.u7HasTurnError(
+            assistant: style == .assistant,
+            viewingBranchHistory: viewingBranchHistory,
+            anchored: u7Anchored,
+            historyNotFound: store.historyNotFound,
+            hasFailure: (session?.failureReason?.isEmpty == false) || (session?.turnError?.isEmpty == false),
+            rebuilding: store.isRebuilding,
+            reloadingHistory: store.isReloadingHistory
+        )
         let u7Working = roundActive || status.isActive || store.hasLiveText
             || !store.pending.isEmpty || !store.arriving.isEmpty
         let u7Settled = Self.u7IsSettled(
             assistant: style == .assistant,
             viewingBranchHistory: viewingBranchHistory,
-            anchored: keysPublishedBlocks ? store.blocksWindow.anchored : store.anchored,
+            anchored: u7Anchored,
             historyNotFound: store.historyNotFound,
             working: u7Working,
             rebuilding: store.isRebuilding,
@@ -1598,7 +1625,7 @@ struct ChatView: View {
 
     private func answerPartLineView(_ line: ChatLine, item: Item, part: ChatAnswerParts.Part, index: Int, count: Int) -> AnyView {
         VStack(alignment: .leading, spacing: 0) {
-            AssistantTextPart(item: item, part: part, index: index, count: count).equatable()
+            AssistantTextPart(item: item, part: part, index: index, count: count, showsFooter: index == count - 1).equatable()
                 .chatMark(index == 0 ? "chat.answer." + item.id : "chat.answer.\(item.id).\(index)")
             if index == count - 1 {
                 #if os(iOS)
@@ -1607,7 +1634,6 @@ struct ChatView: View {
                 }
                 #endif
                 if let replyModel = line.replyModel { ReplyModelLabel(model: replyModel, itemID: item.id).equatable() }
-                ReplyUsageFooter(item: item)
             }
         }
         .unfolding(Unfolding(revealing: minimalReplies && scratch.revealingReply?.id == item.id

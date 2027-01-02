@@ -47,6 +47,10 @@ func useTP2(s *Component, f *tp1Host, rt *historyRuntimeTP1) *tp2Host {
 		f.answerNode("session.item", rt.itemTP2)
 	}
 	s.host = h
+	s.requestMachFn = h.RequestMachine
+	s.persistentFn = h.Persistent
+	s.todoViewsFn = h.TodoViews
+	s.backgroundFn = h.IsBackgroundSession
 	s.Routes()
 	return h
 }

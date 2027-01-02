@@ -2171,7 +2171,7 @@ alone does not revisit an earlier row's derived status. Personal invalidations u
 
 ### Memory delivery journal
 
-Applicability filtering adds one read-only assistant RPC for a memory extension to correlate its entry ids with the conversations that actually received them. It is available only when the owner enables `assistant.memory_applicability` (default `false`); no rows are written while that switch is off. The caller needs `assistant.entries.read`, and the manager supplies the authenticated extension id itself — params cannot name another extension.
+Applicability filtering adds one read-only assistant RPC for a memory extension to correlate its entry ids with the conversations that actually received them. The journal is independent of `assistant.memory_applicability` (default `false`): rows are written with that switch both off and on, and the switch controls only the assembly-time `where` / `who` / `when` checks. The caller needs `assistant.entries.read`, and the manager supplies the authenticated extension id itself — params cannot name another extension.
 
 `assistant.memory_deliveries.list` params (strict; unknown fields are `invalid_params`):
 
@@ -2189,10 +2189,10 @@ Applicability filtering adds one read-only assistant RPC for a memory extension 
 Result:
 
 ```json
-{"deliveries":[{"delivered_at":"2026-12-07T18:00:00Z","entry_ids":["qa-rule-1"],"conversation_id":"qa-conversation","actor":"main","space":"","project":"qa-project","scene":"standing"}],"retention_days":30}
+{"deliveries":[{"delivered_at":"2026-12-07T18:00:00Z","entry_ids":["qa-rule-1"],"conversation_id":"qa-conversation","actor":"main","space":"","project":"qa-project","scene":"standing","total_bytes":123}],"retention_days":30}
 ```
 
-Each row is one delivery chunk for the calling extension whose id array intersects the requested ids, newest first. `actor` is `main`, `leader`, `worker` or `background` (empty if the role could not be told); `scene` identifies the outlet (`standing`, `entity`, `leader_project`, `recall`, `handoff`, `agent_start` or `inbox`). `conversation_id` is the receiving conversation, or the supervisor/to-do origin conversation for a dispatch when the hub can resolve it, and empty otherwise; `space` and `project` are empty when the assembly could not establish them. Only ids and this metadata are stored: never entry text, subjects or categories. Rows are retained for 30 days and then deleted opportunistically, so an older range can simply return no rows. The same switch also performs the assembly-time `where` / `who` / `when` checks; see `docs/assistant/health.md` "Applicability and the delivery journal". An older Hub that does not know this method answers `unknown_method`; treat that as unavailable, not as an empty journal.
+Each row is one delivery chunk for the calling extension whose id array intersects the requested ids, newest first. `total_bytes` is the sum of the rendered entry-line lengths for the ids in that row, excluding section headings and template framing; it is zero for rows written before byte accounting. `actor` is `main`, `leader`, `worker` or `background` (empty if the role could not be told); `scene` identifies the outlet (`standing`, `entity`, `leader_project`, `recall`, `handoff`, `agent_start` or `inbox`). `conversation_id` is the receiving conversation, or the supervisor/to-do origin conversation for a dispatch when the hub can resolve it, and empty otherwise; `space` and `project` are empty when the assembly could not establish them. Only ids, integer byte counts and this metadata are stored: never entry text, subjects or categories. Rows are retained for 30 days and then deleted opportunistically, so an older range can simply return no rows. The `assistant.memory_applicability` switch separately performs the assembly-time `where` / `who` / `when` checks; see `docs/assistant/health.md` "Applicability and the delivery journal". An older Hub that does not know this method answers `unknown_method`; treat that as unavailable, not as an empty journal.
 
 Assistant tools `decision_record` and `decisions_query` write structured decisions and read them. Trusted owner
 question-card answers enter automatically with their card pointer. `decision_record` also accepts up to 20

@@ -223,6 +223,7 @@
   "meta_manager": "アシスタント：{name}",
   "view_workspace": "ワークスペース",
   "view_list": "リスト",
+  "view_request": "依頼別",
   "view_mode_label": "タスク表示切替",
   "more_options": "その他の操作",
   "detail_breadcrumb_label": "タスク階層",

@@ -265,7 +265,7 @@ internal fun conversationGroups(
     } else {
         emptyList<ConversationGroupSection<Session>>() to emptyList()
     }
-    return ConversationGroups(
+    val result = ConversationGroups(
         filtered.conversations.firstOrNull { it.key == filtered.mainSession && !it.archived },
         directions, others, names, filtered.leaderCounts,
         tree = filtered.directionTree,
@@ -283,6 +283,11 @@ internal fun conversationGroups(
         groupedIds = allGroupedIds,
         conversationGroupsEditable = filtered.conversationGroupsConditional,
     )
+    if (persona.core.data.ProjectionAdapters.enabled) {
+        persona.core.data.ProjectionAdapters.sidebarChats(snapshot, query.isNotBlank() || !activeTag.isNullOrEmpty(),
+            false, result.main, result.directions, result.pinned, result.others, result.sidebarGroups, result.recent, RECENT_LIMIT)
+    }
+    return result
 }
 
 /**

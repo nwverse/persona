@@ -605,4 +605,31 @@ func TestWriterLeaseInfoAndCheckWriterLeaseEpochTxFailClosed(t *testing.T) {
 	if err := CheckWriterLeaseEpochTx(ctx, stub, nil, 2); !errors.Is(err, ErrWriterLeaseLost) {
 		t.Fatalf("non-handle CheckWriterLeaseEpochTx(2) err = %v, want ErrWriterLeaseLost", err)
 	}
+
+	// CheckProjectionWriterTx is a no-op on nil or non-writerTx handles (matching checkProjectionWriter).
+	if err := CheckProjectionWriterTx(ctx, nil); err != nil {
+		t.Fatalf("CheckProjectionWriterTx(nil) err = %v, want nil", err)
+	}
+
+	// VerifyWriterLease fails closed on nil/detached executors and delegates to Transaction on custom executors.
+	for _, tc := range []struct {
+		name string
+		exec Executor
+	}{
+		{"nil_interface", nil},
+		{"zero_handle", SQLHandle{}},
+		{"nil_db", NewExecutor(nil)},
+		{"detached_db", NewExecutor(&DB{})},
+		{"nil_ptr_handle", (*SQLHandle)(nil)},
+		{"detached_ptr_handle", &SQLHandle{db: &DB{}}},
+	} {
+		t.Run("verify_"+tc.name, func(t *testing.T) {
+			if err := VerifyWriterLease(ctx, tc.exec); !errors.Is(err, ErrNilExecutor) {
+				t.Fatalf("VerifyWriterLease() err = %v, want ErrNilExecutor", err)
+			}
+		})
+	}
+	if err := VerifyWriterLease(ctx, stub); err != nil {
+		t.Fatalf("non-handle VerifyWriterLease err = %v, want nil", err)
+	}
 }
