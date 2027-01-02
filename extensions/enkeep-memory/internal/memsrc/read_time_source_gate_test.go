@@ -2,10 +2,12 @@ package memsrc
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/profile"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -54,6 +56,18 @@ func TestReadTimeSourceGateAcrossMemsrcExits(t *testing.T) {
 			Text:     "North studio kiln thermostat displays temperature in Celsius.",
 			Evidence: []entry.Evidence{aiEv},
 		},
+		"u-synth-ai-persona": {
+			ID: "u-synth-ai-persona", Facet: entry.Persona, Grain: entry.Action, Status: entry.Stable,
+			Origin: entry.Behavior, Domain: entry.Work, First: day, Last: day, Count: 3, Tagged: true,
+			Text:     "Prefers automated synthetic greenhouse summaries.",
+			Evidence: []entry.Evidence{aiEv},
+		},
+		"u-synth-owner-persona": {
+			ID: "u-synth-owner-persona", Facet: entry.Persona, Grain: entry.Action, Status: entry.Stable,
+			Origin: entry.Behavior, Domain: entry.Work, First: day, Last: day, Count: 3, Tagged: true,
+			Text:     "Prefers morning hand watering for terracotta pots.",
+			Evidence: []entry.Evidence{ownerEv},
+		},
 	}}
 
 	wantStatus := map[string]string{
@@ -61,6 +75,7 @@ func TestReadTimeSourceGateAcrossMemsrcExits(t *testing.T) {
 		"e-synth-mixed":      "active",
 		"e-synth-unverified": "active",
 		"e-synth-world-ai":   "active",
+		"u-synth-ai-persona": "candidate",
 	}
 	for id, want := range wantStatus {
 		if got := StatusInState(st, st.Entries[id]); got != want {
@@ -68,20 +83,65 @@ func TestReadTimeSourceGateAcrossMemsrcExits(t *testing.T) {
 		}
 	}
 
-	page, _, err := HubPageWith(st, nil, nil, Params{Limit: 100, AsOfDay: day})
+	sum := &profile.Summary{
+		Day: day, SourceCount: 2,
+		Overview: "Prefers automated synthetic greenhouse summaries; Prefers morning hand watering for terracotta pots.",
+		Sections: []profile.Section{{
+			Facet: entry.Persona, Summary: "Prefers automated synthetic greenhouse summaries.",
+			Points: []profile.Point{
+				{ID: "u-synth-ai-persona", Text: "Prefers automated synthetic greenhouse summaries"},
+				{ID: "u-synth-owner-persona", Text: "Prefers morning hand watering for terracotta pots"},
+			},
+		}},
+	}
+	page, _, err := HubPageWith(st, sum, nil, Params{Limit: 100, AsOfDay: day})
 	if err != nil {
 		t.Fatal(err)
 	}
-	delivered := make(map[string]bool, len(page.Entries))
+	delivered := make(map[string]Entry, len(page.Entries))
 	for _, it := range page.Entries {
-		delivered[it.ID] = true
+		delivered[it.ID] = it
 	}
-	if delivered["e-synth-all-ai"] {
+	if _, ok := delivered["e-synth-all-ai"]; ok {
 		t.Fatal("all-AI work-method entry leaked into HubPageWith")
 	}
-	for _, id := range []string{"e-synth-mixed", "e-synth-unverified", "e-synth-world-ai"} {
-		if !delivered[id] {
+	if _, ok := delivered["u-synth-ai-persona"]; ok {
+		t.Fatal("all-AI persona entry leaked into HubPageWith")
+	}
+	for _, id := range []string{"e-synth-mixed", "e-synth-unverified", "e-synth-world-ai", "u-synth-owner-persona"} {
+		if _, ok := delivered[id]; !ok {
 			t.Fatalf("expected %s in HubPageWith, delivered=%v", id, delivered)
+		}
+	}
+	for _, pid := range []string{"profile:overview", "profile:persona"} {
+		got, ok := delivered[pid]
+		if !ok {
+			t.Fatalf("expected %s to keep owner persona point", pid)
+		}
+		if strings.Contains(got.Text, "automated synthetic greenhouse summaries") {
+			t.Fatalf("all-AI persona text leaked into %s: %q", pid, got.Text)
+		}
+		if !strings.Contains(got.Text, "morning hand watering") {
+			t.Fatalf("owner persona text missing from %s: %q", pid, got.Text)
+		}
+	}
+
+	onlyAISum := &profile.Summary{
+		Day: day, SourceCount: 1,
+		Overview: "Prefers automated synthetic greenhouse summaries.",
+		Sections: []profile.Section{{
+			Facet: entry.Persona, Summary: "Prefers automated synthetic greenhouse summaries.",
+			Points: []profile.Point{{ID: "u-synth-ai-persona", Text: "Prefers automated synthetic greenhouse summaries"}},
+		}},
+	}
+	ClearPagePoolCache()
+	onlyAIPage, _, err := HubPageWith(st, onlyAISum, nil, Params{Limit: 100, AsOfDay: day})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range onlyAIPage.Entries {
+		if it.ID == "profile:overview" || it.ID == "profile:persona" {
+			t.Fatalf("all-AI-only profile summary leaked %s: %q", it.ID, it.Text)
 		}
 	}
 

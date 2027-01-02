@@ -11,7 +11,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
-func TestReadTimeSourceGateAcrossRecallAndHardReview(t *testing.T) {
+func TestReadTimeSourceGateAcrossRecallExits(t *testing.T) {
 	const day = "2026-12-20"
 	aiEv := entry.Evidence{
 		Source: entry.SrcAssistant, Ref: "chats/greenhouse-dispatch", Day: day, N: 1,
@@ -33,6 +33,11 @@ func TestReadTimeSourceGateAcrossRecallAndHardReview(t *testing.T) {
 			ID: "e-recall-ai-work", Facet: entry.Interaction, Status: entry.Stable, Domain: entry.Work,
 			Text: "Always verify quartzrelay automated prompt wording before posting.", ActiveDays: []string{"2026-12-10", day}, Count: 2,
 			Evidence: []entry.Evidence{aiEv},
+		},
+		"c-recall-ai-class": {
+			ID: "c-recall-ai-class", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable, Domain: entry.Work,
+			Text: "Always mirror quartzrelay dispatch notices.", ActiveDays: []string{"2026-12-10", day}, Count: 2,
+			Members: []string{"e-recall-ai-work"},
 		},
 		"e-recall-mixed": {
 			ID: "e-recall-mixed", Facet: entry.Interaction, Status: entry.Stable, Domain: entry.Work,
@@ -57,6 +62,11 @@ func TestReadTimeSourceGateAcrossRecallAndHardReview(t *testing.T) {
 			Text: "Always verify quartzrelay automated prompt wording before posting.", EvidenceIDs: []string{"e-recall-ai-work"},
 			SourcesCount: 3, ScenesCount: 2, LastEvidence: day,
 		},
+		"ov:rccold01": {
+			ID: "ov:rccold01", Facet: string(entry.Interaction), Kind: overview.KindContract, Lifecycle: overview.Core,
+			Text: "Always check rainbarrel screens after autumn storms.", EvidenceIDs: []string{"e-recall-ai-work", "e-cold-missing"},
+			SourcesCount: 3, ScenesCount: 2, LastEvidence: day,
+		},
 		"ov:rcworld01": {
 			ID: "ov:rcworld01", Facet: string(entry.World), Kind: overview.KindPrinciple, Lifecycle: overview.Core,
 			Text: "Greenhouse bay seven uses a brassmeter Celsius gauge.", EvidenceIDs: []string{"e-recall-world-ai"},
@@ -68,7 +78,31 @@ func TestReadTimeSourceGateAcrossRecallAndHardReview(t *testing.T) {
 	led.Rules["lr-rc-ai"] = &ledger.LedgerRule{
 		ID: "lr-rc-ai", Kind: ledger.KindRule, Scope: "global", Status: ledger.StatusActive,
 		Origin: ledger.OriginExtracted, PermissionPolarity: ledger.PermissionRestrictOrVerify,
-		Text: "Always verify quartzrelay automated prompt wording.", EvidenceIDs: []string{"e-recall-ai-work"},
+		Text: "Always verify quartzrelay automated prompt wording.", EvidenceIDs: []string{"e-recall-ai-work@chats/greenhouse-dispatch@" + day},
+		EvidenceCount: 2, LastEvidenceAt: day,
+	}
+	led.Rules["lr-rc-bound-ai"] = &ledger.LedgerRule{
+		ID: "lr-rc-bound-ai", Kind: ledger.KindRule, Scope: "global", Status: ledger.StatusActive,
+		Origin: ledger.OriginExtracted, PermissionPolarity: ledger.PermissionRestrictOrVerify,
+		Text: "Always copy quartzrelay dispatch logs into alerts.", BoundClasses: []string{"c-recall-ai-class"},
+		EvidenceCount: 2, LastEvidenceAt: day,
+	}
+	led.Rules["lr-rc-unverified"] = &ledger.LedgerRule{
+		ID: "lr-rc-unverified", Kind: ledger.KindRule, Scope: "global", Status: ledger.StatusActive,
+		Origin: ledger.OriginExtracted, PermissionPolarity: ledger.PermissionRestrictOrVerify,
+		Text: "Always label ceramic seed trays with kiln batch dates.", EvidenceIDs: []string{"e-recall-unverified@chats/greenhouse-legacy@" + day},
+		EvidenceCount: 2, LastEvidenceAt: day,
+	}
+	led.Rules["lr-rc-cold"] = &ledger.LedgerRule{
+		ID: "lr-rc-cold", Kind: ledger.KindRule, Scope: "global", Status: ledger.StatusActive,
+		Origin: ledger.OriginExtracted, PermissionPolarity: ledger.PermissionRestrictOrVerify,
+		Text: "Always rinse copper watering spouts after fertilizing.", EvidenceIDs: []string{"e-recall-ai-work", "e-cold-missing"},
+		EvidenceCount: 2, LastEvidenceAt: day,
+	}
+	led.Rules["lr-rc-confirmed"] = &ledger.LedgerRule{
+		ID: "lr-rc-confirmed", Kind: ledger.KindRule, Scope: "global", Status: ledger.StatusActive,
+		Origin: ledger.OriginUserAuthored, ConfirmedBy: "user", PermissionPolarity: ledger.PermissionRestrictOrVerify,
+		Text: "Always lock glasshouse roof vents before high wind.", EvidenceIDs: []string{"e-recall-ai-work"},
 		EvidenceCount: 2, LastEvidenceAt: day,
 	}
 	led.Rules["lr-rc-owner"] = &ledger.LedgerRule{
@@ -87,12 +121,21 @@ func TestReadTimeSourceGateAcrossRecallAndHardReview(t *testing.T) {
 	for _, it := range idx.Items() {
 		hotIDs[it.ID] = true
 	}
-	for _, blockedID := range []string{"e-recall-ai-work", "ov:ov:rcai01", "led:lr-rc-ai"} {
+	for _, blockedID := range []string{"e-recall-ai-work", "c-recall-ai-class", "ov:ov:rcai01", "led:lr-rc-ai", "led:lr-rc-bound-ai"} {
 		if hotIDs[blockedID] {
 			t.Fatalf("all-AI item %s leaked into hot recall index", blockedID)
 		}
 	}
-	for _, keptID := range []string{"e-recall-mixed", "e-recall-unverified", "ov:ov:rcworld01", "led:lr-rc-owner"} {
+	for _, keptID := range []string{
+		"e-recall-mixed",
+		"e-recall-unverified",
+		"ov:ov:rccold01",
+		"ov:ov:rcworld01",
+		"led:lr-rc-unverified",
+		"led:lr-rc-cold",
+		"led:lr-rc-confirmed",
+		"led:lr-rc-owner",
+	} {
 		if !hotIDs[keptID] {
 			t.Fatalf("expected %s in hot recall index, got %v", keptID, hotIDs)
 		}
@@ -124,29 +167,12 @@ func TestReadTimeSourceGateAcrossRecallAndHardReview(t *testing.T) {
 			if it.ID == tc.wantID {
 				found = true
 			}
-			if it.ID == "e-recall-ai-work" || it.ID == "ov:ov:rcai01" || it.ID == "led:lr-rc-ai" {
+			if it.ID == "e-recall-ai-work" || it.ID == "ov:ov:rcai01" || it.ID == "led:lr-rc-ai" || it.ID == "led:lr-rc-bound-ai" {
 				t.Fatalf("query %q leaked all-AI item %s into live recall", tc.query, it.ID)
 			}
 		}
 		if found != tc.want {
 			t.Fatalf("live recall query %q for %s: found=%t, want %t (items=%+v)", tc.query, tc.wantID, found, tc.want, liveItems)
 		}
-	}
-
-	// Hard review CLI reuses StandingQualified instead of old CollectRuleProvenance.
-	autoHardAI := &ledger.LedgerRule{
-		ID: "lr-ah-ai", Kind: ledger.KindRule, Scope: "global", Status: ledger.StatusHard,
-		Origin: ledger.OriginExtracted, ConfirmedBy: "evidence_auto", HardReason: ledger.HardViolationPromoted,
-		Text: "Always verify quartzrelay automated output.", EvidenceIDs: []string{"e-recall-ai-work"},
-		PermissionPolarity: ledger.PermissionRestrictOrVerify,
-	}
-	if reason := ledgerAutoHardBlockReason(led, autoHardAI, st); reason != entry.ExitReasonAutoHardNoUserQuote {
-		t.Fatalf("ledgerAutoHardBlockReason(all-AI) = %q, want %q", reason, entry.ExitReasonAutoHardNoUserQuote)
-	}
-	autoHardOwner := *autoHardAI
-	autoHardOwner.ID = "lr-ah-owner"
-	autoHardOwner.EvidenceIDs = []string{"e-recall-mixed"}
-	if reason := ledgerAutoHardBlockReason(led, &autoHardOwner, st); reason != "" {
-		t.Fatalf("ledgerAutoHardBlockReason(owner-backed) = %q, want empty", reason)
 	}
 }

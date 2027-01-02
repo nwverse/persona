@@ -1777,9 +1777,32 @@ func (s *State) EntryIsUntrustedAgentOnly(e *entry.Entry) bool {
 	return entry.IsUntrustedAgentOnly(e)
 }
 
-// EntryAllDefiniteAI reports whether a work-method or persona entry has live evidence and every row
-// is definitely AI- or platform-authored, using the precomputed lazy bit in O(1) for hot leaves.
+// EntryAllDefiniteAI and BackingAllDefiniteAI report whether hot work-method/persona entries are 100% definite AI.
 func (s *State) EntryAllDefiniteAI(e *entry.Entry) bool { return s.entryAllDefiniteAI(e, 0) }
+func (s *State) BackingAllDefiniteAI(idGroups ...[]string) bool { return s.allDefiniteAIIDs(0, idGroups...) }
+
+func (s *State) allDefiniteAIIDs(depth int, idGroups ...[]string) bool {
+	if s == nil {
+		return false
+	}
+	live := 0
+	for _, ids := range idGroups {
+		for _, raw := range ids {
+			id, _, _ := strings.Cut(raw, "@")
+			if id = strings.TrimSpace(id); id == "" {
+				continue
+			}
+			m := s.Entries[id]
+			if m == nil || !s.entryAllDefiniteAI(m, depth) {
+				return false
+			}
+			if m.Live() {
+				live++
+			}
+		}
+	}
+	return live > 0
+}
 
 func (s *State) entryAllDefiniteAI(e *entry.Entry, depth int) bool {
 	if s == nil || e == nil || depth > 3 || !(entry.IsWorkMethodFacet(e.Facet) || e.Facet == entry.Persona) ||
@@ -1794,17 +1817,7 @@ func (s *State) entryAllDefiniteAI(e *entry.Entry, depth int) bool {
 			return !entry.IsDefiniteAIOrPlatformEvidence(e.Facet, ev, s.QuoteHint(ev.Ref))
 		})
 	}
-	live := 0
-	for _, mid := range e.Members {
-		m := s.Entries[mid]
-		if m == nil || (m.Live() && !s.entryAllDefiniteAI(m, depth+1)) {
-			return false
-		}
-		if m.Live() {
-			live++
-		}
-	}
-	return live > 0
+	return s.allDefiniteAIIDs(depth+1, e.Members)
 }
 
 // EntryClockOf reports entry.ClockOf(e) in O(1) without touching disk.

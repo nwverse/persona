@@ -1917,7 +1917,7 @@ func recallSourcesFromLedgerWithSpaces(st *store.State, led *ledger.State, tombs
 	out := make([]memsrc.RecallSource, 0, len(ids))
 	for _, id := range ids {
 		r := led.Rules[id]
-		if r == nil || r.MergedInto != "" || !r.Status.StandingEligible() || (st != nil && !led.ClassifyVisibility(r, st, "", ledger.DefaultPolicy()).RecallEligible) {
+		if r == nil || r.MergedInto != "" || !r.Status.StandingEligible() || (st != nil && !ledger.IsUserOrSeedConfirmed(r) && st.BackingAllDefiniteAI(r.EvidenceIDs, r.ViolationIDs, r.BoundClasses)) {
 			continue
 		}
 		text := r.EffectiveText()

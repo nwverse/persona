@@ -2000,7 +2000,11 @@ func (s *State) standingQualifiedOrdinaryWith(r *LedgerRule, st *store.State, as
 			if directRuleProvenanceFor(r, st, batch).quotes < 1 {
 				return false, entry.ExitReasonAutoHardNoUserQuote
 			}
-		} else if r.PromotionBasis == nil || len(r.PromotionBasis.QuoteIDs) < 1 {
+		} else if UsesV07Provenance(r) {
+			if r.PromotionBasis == nil || len(r.PromotionBasis.QuoteIDs) < 1 {
+				return false, entry.ExitReasonAutoHardNoUserQuote
+			}
+		} else if collectRuleProvenanceWith(r, st, batch).NonS6UserQuotes < 1 {
 			return false, entry.ExitReasonAutoHardNoUserQuote
 		}
 		return true, ""
@@ -2148,13 +2152,21 @@ func (s *State) classifyVisibilityWithBatch(r *LedgerRule, st *store.State, asOf
 	}
 
 	prov := decisionRuleProvenanceWith(r, st, batch)
+	nonS6Quotes := prov.NonS6UserQuotes
 	var v07Prov RuleProvenanceV07
 	useV07 := UsesV07Provenance(r)
 	direct := directRuleProvenanceFor(r, st, batch)
-	if useV07 && st != nil {
+	if useV07 && st == nil {
+		if r.PromotionBasis != nil {
+			nonS6Quotes = len(r.PromotionBasis.QuoteIDs)
+		} else {
+			nonS6Quotes = 0
+		}
+		prov.NonS6UserQuotes = nonS6Quotes
+	} else if useV07 {
 		v07Prov.LatestDirectCorrectionDay = direct.latestCorrectionDay
 	}
-	if !confirmed && prov.NonS6UserQuotes < 1 {
+	if !confirmed && nonS6Quotes < 1 {
 		return withhold("no_non_s6_user_quote")
 	}
 
@@ -2270,16 +2282,36 @@ func recallTextSafetyBlockWith(r *LedgerRule, st *store.State, batch *exportBatc
 	return storeReason("")
 }
 
-func recallEvidenceQualifiedWithV07(r *LedgerRule, prov RuleProvenance, useV07 bool, v07Prov RuleProvenanceV07, directLeaves int, asOfDay string) bool {
-	if len(prov.UserWeeks) >= RecallMediumMinISOWeeks || (r != nil && normalizeScope(r.Scope) != "global" && prov.NonS6UserQuotes >= 1) {
+func recallEvidenceQualified(r *LedgerRule, prov RuleProvenance) bool {
+	if prov.HighStart {
 		return true
 	}
-	if !useV07 {
-		return prov.HighStart || prov.StableBackingCount >= 2
+	if len(prov.UserWeeks) >= RecallMediumMinISOWeeks {
+		return true
 	}
-	return v07Prov.HasFreshDirectCorrection(asOfDay) ||
-		(r != nil && (r.ViolationCount > 0 || r.LastViolationAt != "" || entry.IsExplicitCorrectionText(r.Text))) ||
-		directLeaves >= 2
+	if normalizeScope(r.Scope) != "global" && prov.NonS6UserQuotes >= 1 {
+		return true
+	}
+	return prov.StableBackingCount >= 2
+}
+
+func recallEvidenceQualifiedWithV07(r *LedgerRule, prov RuleProvenance, useV07 bool, v07Prov RuleProvenanceV07, directLeaves int, asOfDay string) bool {
+	if !useV07 {
+		return recallEvidenceQualified(r, prov)
+	}
+	if v07Prov.HasFreshDirectCorrection(asOfDay) {
+		return true
+	}
+	if r != nil && (r.ViolationCount > 0 || r.LastViolationAt != "" || entry.IsExplicitCorrectionText(r.Text)) {
+		return true
+	}
+	if len(prov.UserWeeks) >= RecallMediumMinISOWeeks {
+		return true
+	}
+	if normalizeScope(r.Scope) != "global" && prov.NonS6UserQuotes >= 1 {
+		return true
+	}
+	return directLeaves >= 2
 }
 
 // HotSlotEligible reports whether r qualifies for Band 0 Hot Slot (7-day TTL):
@@ -2370,7 +2402,15 @@ func (s *State) hotSlotCandidateCoreWithBatch(r *LedgerRule, st *store.State, as
 		}
 	}
 	prov := decisionRuleProvenanceWith(r, st, batch)
-	if !IsUserOrSeedConfirmed(r) && prov.NonS6UserQuotes < 1 {
+	nonS6Quotes := prov.NonS6UserQuotes
+	if st == nil && UsesV07Provenance(r) {
+		if r.PromotionBasis != nil {
+			nonS6Quotes = len(r.PromotionBasis.QuoteIDs)
+		} else {
+			nonS6Quotes = 0
+		}
+	}
+	if !IsUserOrSeedConfirmed(r) && nonS6Quotes < 1 {
 		return false
 	}
 	asOf := dayPrefix(asOfDay)

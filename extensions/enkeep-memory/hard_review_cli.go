@@ -850,7 +850,15 @@ func ledgerAutoHardBlockReason(ls *ledger.State, r *ledger.LedgerRule, st *store
 	if blocked, reason := ls.IsRuleBlockedBySafetyGates(r, st); blocked {
 		return entry.ExitReasonAutoHardSafetyBlocked + ":" + reason
 	}
-	if !ls.StandingQualified(r, st, "", ledger.DefaultPolicy()) {
+	if ledger.UsesV07Provenance(r) {
+		if st != nil {
+			if ledger.CollectRuleProvenanceV07(r, st).Quotes < 1 {
+				return entry.ExitReasonAutoHardNoUserQuote
+			}
+		} else if r.PromotionBasis == nil || len(r.PromotionBasis.QuoteIDs) < 1 {
+			return entry.ExitReasonAutoHardNoUserQuote
+		}
+	} else if ledger.CollectRuleProvenance(r, st).NonS6UserQuotes < 1 {
 		return entry.ExitReasonAutoHardNoUserQuote
 	}
 	return ""

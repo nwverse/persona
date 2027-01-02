@@ -137,9 +137,14 @@ func TestEntryAllDefiniteAIGateBoundaries(t *testing.T) {
 			ID: "m-owner-1", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Stable,
 			Evidence: []entry.Evidence{synthOwnerEvidence("2026-12-20")},
 		}
+		st.Entries["m-retired-owner"] = &entry.Entry{
+			ID: "m-retired-owner", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Retired,
+			Evidence: []entry.Evidence{synthOwnerEvidence("2026-12-20")},
+		}
 		hotAIClass := &entry.Entry{ID: "c-hot-ai", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable, Members: []string{"m-ai-1"}}
 		mixedClass := &entry.Entry{ID: "c-mixed", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable, Members: []string{"m-ai-1", "m-owner-1"}}
 		allColdClass := &entry.Entry{ID: "c-cold", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable, Members: []string{"m-cold-missing"}}
+		partialColdClass := &entry.Entry{ID: "c-partial-cold", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable, Members: []string{"m-ai-1", "m-cold-missing"}}
 		if !st.EntryAllDefiniteAI(hotAIClass) {
 			t.Fatal("all-hot-AI class must be blocked")
 		}
@@ -148,6 +153,12 @@ func TestEntryAllDefiniteAIGateBoundaries(t *testing.T) {
 		}
 		if st.EntryAllDefiniteAI(allColdClass) {
 			t.Fatal("all-cold class must fail-safe allow without scanning cold segments")
+		}
+		if st.EntryAllDefiniteAI(partialColdClass) {
+			t.Fatal("partial-cold class with missing cold member must fail-safe allow")
+		}
+		if st.BackingAllDefiniteAI([]string{"m-ai-1", "m-retired-owner"}) {
+			t.Fatal("backing with a retired owner-backed entry must fail-safe allow")
 		}
 	})
 }

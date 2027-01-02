@@ -36,7 +36,7 @@ func (o OverviewBackedProvider) Items(st *store.State) []profile.CandidateItem {
 	}
 	var out []profile.CandidateItem
 	covered := map[entry.Facet]bool{}
-	for _, p := range s.Sorted(func(p *Pattern) bool { return p.Used() }) {
+	for _, p := range s.Sorted(func(p *Pattern) bool { return p.Used() && !patternIsUntrustedAgentOnly(st, p) }) {
 		// A work-method pattern keeps a category only while today's Payload-First rules still find it (an older
 		// label on a bookkeeping rule is not the user's finance); ops runbooks are stripped below as before.
 		pcats := p.Categories

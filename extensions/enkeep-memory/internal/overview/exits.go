@@ -314,25 +314,24 @@ func EnrichSubjects(p *Pattern) []string {
 // untrusted coding/dispatched/meta-dev agent evidence as determined by
 // entry.IsUntrustedAgentOnly. Patterns backed by SessionDirectHuman or direct self-statements pass.
 func patternIsUntrustedAgentOnly(st *store.State, p *Pattern) bool {
-	if st == nil || p == nil || len(p.EvidenceIDs) == 0 {
+	if st == nil || p == nil || len(p.EvidenceIDs) == 0 ||
+		p.HardSource == HardSourceUserConfirmed || p.HardSource == HardSourceSeedHard {
 		return false
 	}
-	personaOnly := p.Facet == string(entry.Persona) || p.IsProfileCore()
-	sourceGated := p.Facet != string(entry.World) && p.Facet != string(entry.People)
-	if !personaOnly && !sourceGated {
+	if p.Facet != string(entry.World) && p.Facet != string(entry.People) && st.BackingAllDefiniteAI(p.EvidenceIDs) {
+		return true
+	}
+	if p.Facet != string(entry.Persona) && !p.IsProfileCore() {
 		return false
 	}
-	liveBacked, allUntrusted, allDefiniteAI := 0, personaOnly, sourceGated
+	liveBacked := 0
 	for _, id := range p.EvidenceIDs {
 		e := st.Entries[id]
-		if e == nil || !e.Live() {
-			continue
-		}
-		liveBacked++
-		allUntrusted = allUntrusted && st.EntryIsUntrustedAgentOnly(e)
-		allDefiniteAI = allDefiniteAI && st.EntryAllDefiniteAI(e)
-		if !allUntrusted && !allDefiniteAI {
+		if e == nil || (e.Live() && !st.EntryIsUntrustedAgentOnly(e)) {
 			return false
+		}
+		if e.Live() {
+			liveBacked++
 		}
 	}
 	return liveBacked > 0

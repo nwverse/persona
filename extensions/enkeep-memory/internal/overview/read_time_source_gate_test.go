@@ -43,6 +43,10 @@ func TestOverviewReadTimeSourceGateFourCases(t *testing.T) {
 			ID: "e-ai-world", Facet: entry.World, Status: entry.Stable, Last: day, Tagged: true,
 			Text: "Deck oven B uses a cast-iron hearth plate.", Evidence: []entry.Evidence{aiEv},
 		},
+		"e-ai-persona": {
+			ID: "e-ai-persona", Facet: entry.Persona, Status: entry.Stable, Last: day, Tagged: true,
+			Text: "Prefers automated bakery patrol summaries.", Evidence: []entry.Evidence{aiEv},
+		},
 	}}
 
 	s := newState()
@@ -66,11 +70,33 @@ func TestOverviewReadTimeSourceGateFourCases(t *testing.T) {
 		Text: "Deck oven B uses a cast-iron hearth plate.", EvidenceIDs: []string{"e-ai-world"},
 		ScenesCount: 2, SourcesCount: 3, LastEvidence: day,
 	}
+	s.Patterns["ov:cold01"] = &Pattern{
+		ID: "ov:cold01", Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Core,
+		Text: "Verify flour sack humidity before mixing dough.", EvidenceIDs: []string{"e-ai-work", "e-cold-owner-missing"},
+		ScenesCount: 2, SourcesCount: 3, LastEvidence: day,
+	}
+	s.Patterns["ov:perscold01"] = &Pattern{
+		ID: "ov:perscold01", Facet: string(entry.Persona), Kind: KindProfileCore, Lifecycle: Core,
+		Text: "Prefers hand-scored rye crusts over machine slits.", EvidenceIDs: []string{"e-ai-persona", "e-cold-owner-missing"},
+		ScenesCount: 2, SourcesCount: 3, LastEvidence: day,
+	}
+	s.Patterns["ov:userhard01"] = &Pattern{
+		ID: "ov:userhard01", Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Core,
+		Hard: true, HardSource: HardSourceUserConfirmed,
+		Text: "Always log proofing box temperature twice daily.", EvidenceIDs: []string{"e-ai-work"},
+		ScenesCount: 2, SourcesCount: 3, LastEvidence: day,
+	}
+	s.Patterns["ov:seedhard01"] = &Pattern{
+		ID: "ov:seedhard01", Facet: string(entry.Interaction), Kind: KindContract, Lifecycle: Core,
+		Hard: true, HardSource: HardSourceSeedHard,
+		Text: "Always cool brioche pans on brass racks.", EvidenceIDs: []string{"e-ai-work"},
+		ScenesCount: 2, SourcesCount: 3, LastEvidence: day,
+	}
 
 	if got := ExitClass(st, s.Patterns["ov:aiwork01"]); got != ExitClassUntrusted {
 		t.Fatalf("ExitClass(all-AI work pattern) = %q, want %q", got, ExitClassUntrusted)
 	}
-	for _, id := range []string{"ov:mix01", "ov:unv01", "ov:world01"} {
+	for _, id := range []string{"ov:mix01", "ov:unv01", "ov:world01", "ov:cold01", "ov:perscold01", "ov:userhard01", "ov:seedhard01"} {
 		if got := ExitClass(st, s.Patterns[id]); got == ExitClassUntrusted {
 			t.Fatalf("ExitClass(%s) unexpectedly marked untrusted", id)
 		}
@@ -87,10 +113,32 @@ func TestOverviewReadTimeSourceGateFourCases(t *testing.T) {
 		if seen["ov:pattern:aiwork01"] {
 			t.Fatalf("%s: all-AI work-method pattern leaked into overview exits", name)
 		}
-		for _, id := range []string{"ov:pattern:mix01", "ov:pattern:unv01", "ov:pattern:world01"} {
+		for _, id := range []string{
+			"ov:pattern:mix01",
+			"ov:pattern:unv01",
+			"ov:pattern:world01",
+			"ov:pattern:cold01",
+			"ov:profile:perscold01",
+			"ov:pattern:userhard01",
+			"ov:pattern:seedhard01",
+		} {
 			if !seen[id] {
 				t.Fatalf("%s: expected %s in overview exits, seen=%v", name, id, seen)
 			}
+		}
+	}
+
+	profItems := OverviewBackedProvider{Snapshot: func() *State { return s }}.Items(st)
+	profSeen := map[string]bool{}
+	for _, it := range profItems {
+		profSeen[it.ID] = true
+	}
+	if profSeen["ov:aiwork01"] {
+		t.Fatal("all-AI work-method pattern leaked into OverviewBackedProvider")
+	}
+	for _, id := range []string{"ov:mix01", "ov:unv01", "ov:world01", "ov:cold01", "ov:perscold01", "ov:userhard01", "ov:seedhard01"} {
+		if !profSeen[id] {
+			t.Fatalf("expected %s in OverviewBackedProvider, seen=%v", id, profSeen)
 		}
 	}
 }

@@ -407,7 +407,7 @@ func (c *compiler) usable(e *entry.Entry) bool {
 
 // Usable is the exits' shared gate for an entry of st (the overview card counts with it too).
 func Usable(st *store.State, e *entry.Entry) bool {
-	if !e.Live() || !e.Resident(st.Switches) || !StableInState(st, e) || st.SecondaryObservation(e) {
+	if !e.Live() || !e.Resident(st.Switches) || !StableInState(st, e) || st.SecondaryObservation(e) || st.EntryAllDefiniteAI(e) {
 		return false
 	}
 	if e.Origin == entry.Seed && !entry.On(st.Switches, entry.K21Seeds) { // the seeds' source switched off

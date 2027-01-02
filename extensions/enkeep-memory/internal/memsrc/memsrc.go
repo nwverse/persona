@@ -7260,6 +7260,9 @@ func profileItems(st *store.State, sum *profile.Summary, extras []Extra, tombsto
 		}
 	}
 	allowPoint := func(pt profile.Point) bool {
+		if st != nil && st.EntryAllDefiniteAI(st.Entries[strings.TrimSpace(pt.ID)]) {
+			return false
+		}
 		if !synthActive {
 			return true
 		}
