@@ -33,8 +33,9 @@ import (
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
-	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ccplugin"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
@@ -52,6 +53,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart/codexterminal"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover/codexhandoff"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
@@ -66,6 +68,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
+	"github.com/nwverse/persona/server/internal/node/agyswarm"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	assistantmemory "github.com/nwverse/persona/server/internal/node/assistant/memory"
@@ -144,8 +147,8 @@ type Node struct {
 
 	pollExists               nodekit.PollExistsCache
 	pollDirNames             nodekit.PollDirNamesCache
-	agyOutside               agyOutsideCache // the agy processes in terminals no engine runs (agyoutside.go)
-	agyProfileCalls          map[string]map[chan struct{}]context.CancelFunc
+	agyOutside               agyinput.OutsideCache // the agy processes in terminals no engine runs (agyoutside.go)
+	agyProfileCalls          profile.Calls
 	runtimeUsage             runtimeUsageReports
 	runtimeItemsFlights      runtimeItemsFlightGroup
 	runtimeUserInputsFlights runtimeUserInputsFlightGroup
@@ -284,30 +287,21 @@ type Node struct {
 
 	mu    sync.Mutex
 	state *record.Store
-	// agyShown: agy pane row -> the conversation it showed when it was last listed (agyaliases.go).
-	agyShown map[string]agyShown
-	// agyStopped: agy conversation -> the pane the user closed or stopped it in, and when (agystopped.go).
-	agyStopped map[string]agyStop
-	agyResume  runtimeextras.Tracker
-	// agyCompactions holds checkpoint cursors. Each cursor is accessed under its session's typing lock.
-	agyCompactions     map[string]*agyCompactionCursor
+	// agyLocal owns the per-node agy list, stop, title, root, revision, snapshot,
+	// metadata and compaction state under its own lock.
+	agyLocal           agy.Local
+	agyResume          runtimeextras.Tracker
 	projectGlobs       atomic.Int64          // counts project lookups (globProjects)
 	projectDirectories projectDirectoryCache // directory entries shared by session discovery and the usage sweep
 	dirProbes          localpath.Probes      // bounded availability probes for Claude and Antigravity directories
 	// liveClaudeScans counts liveClaudes calls, each a glob+stat+proc scan of every sessions/*.json directory.
 	liveClaudeScans atomic.Int64
-	listPush        listpush.Coalescer             // one inventory build at a time (resident/listpush)
-	agyWatchHashes  *lru[string, agyWatchBaseline] // session id -> last observed watch/page stepHashes across watch rebuilds (agypane.go)
-	agyRevisions    *lru[string, agyRevision]
-	agyMetas        *lru[string, *agyMetaEntry]
-	agyMetaFolds    *agytranscript.MetaFoldCache
-	agyScreenErrs   transcriptindex.AgyScreenErrorBook // conversation -> errors agy showed only on its screen (agyscreenerror.go)
-	agyParentSubs   *lru[string, agyParentSubagentInfo]
+	listPush        listpush.Coalescer            // one inventory build at a time (resident/listpush)
 	agyStarting     runtimeextras.AgyStartPanes   // panes with an in-flight Persona-started interactive agy launch (workagent.go)
-	agyRoots        agyRootsState                 // agy data directories besides the default (agyroots.go)
-	agyTitles       map[string]*agyTitleBook      // metadata path -> agy's own conversation titles, as last read (agytitle.go)
+	agyRoots        agy.RootBook                  // extra agy data directories and scan gate (agyroots.go)
+	agySwarms       agyswarm.Working              // Swarm workers at work per root/conversation (agyswarm.go)
 	agyHerdrTitles  panebind.AgyHerdrTitleTracker // herdr pane -> last resolved title synced via agent.rename (agytitle.go)
-	traexLive       map[string]bool               // traex session ids live on the previous sessionList pass (stopped-thread history refresh)
+	traexLocal      traex.Local                   // TRAE live session ids on the previous list pass (traex_history.go)
 	launches        termherdr.LaunchBook          // how Persona started the agent in each herdr pane, for herdr's restore (herdrresume.go)
 	panes           panes.PaneBook                // which session runs in which pane and what the hosts said; it has its own lock
 	processes       nodeassistant.Owner
@@ -351,9 +345,6 @@ type Node struct {
 	events           *termherdr.Events      // herdr's event stream (termhost/herdr/events_run.go)
 	claudeDirs       *machineops.ClaudeDirs // Claude config directories, blocked Agent folders and process scan (machineops)
 	cfiles           claudeFiles            // every claude's sessions/<pid>.json as last parsed (claudefiles.go)
-	agySnapshots     *lru[string, *agyPaneSnapshot]
-	agySnapshotBytes int64
-	agyReadLocks     [32]sync.Mutex // per-conversation striped lock for agyRead (agypane.go), decoupled from pushLock
 	ttft             turnTTFTTracker
 	toolViews        toolViewTracker
 	liveBook         livereply.Book     // the replies Claude is showing, from its MessageDisplay hook (transcriptindex/livereply)
@@ -381,7 +372,7 @@ type Node struct {
 	channelStarts      channelStartBook        // receipts for plugin-channel first turns
 	echoes             transcriptindex.EchoLog // sends tied to their transcript lines (echo.go)
 	withdraws          withdrawState           // messages Claude Code took back before answering them (withdrawn.go)
-	commandInputs      agyInputs
+	commandInputs      agy.InputStore
 	outsideQuestions   map[string]outsideAskCacheEntry
 	outsideQuestionsMu sync.Mutex
 	questionBook       codexdialog.Cards // Codex questions and approvals listed to the hub
@@ -414,13 +405,11 @@ type Node struct {
 	carriedBooks *resident.Books
 	ownBooks     resident.Books
 
-	// The pi family's panes listed by their fallback id, and omp's stopped sessions (pifamily.go, ompdisk.go).
-	ompDisk *light.DiskStore
-	// ompFullIndex is the uncapped catalog of every omp session file (sessions.history and old stopped sessions);
-	// ompTranscripts caches the parsed pi-compatible JSONL of stopped omp sessions for session.items paging.
-	ompFullIndex   *light.FullIndex
-	ompTranscripts *light.TranscriptCache
-	ompFiles       map[string]string // omp session id -> the session file herdr's omp integration reported (ompresume.go)
+	// ompDisk is the zero-value bounded scan handle (agentexec/light/disk.go); root consumes only its Sessions results.
+	ompDisk light.DiskStore
+	// ompLocal owns the uncapped catalog, the stopped-transcript cache and the session files herdr's omp integration
+	// reported (ompresume.go, placement.go).
+	ompLocal light.Local
 
 	// cursor owns the Cursor terminal driver's history/watch, pane, approval, hook and assistant-root state. The
 	// manager turns disk history on with node.configure (cursor_history.go); it is off by default.

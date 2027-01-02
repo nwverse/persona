@@ -3,7 +3,7 @@ package node
 import (
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -16,7 +16,7 @@ func (n *Node) normalizeSessionRowModel(s *proto.Session) {
 		return
 	}
 	s.Model = strings.TrimSpace(s.Model)
-	if transcriptindex.IsBracketedModel(s.Model) {
+	if modelswitch.IsBracketedModel(s.Model) {
 		s.Model = ""
 	}
 }

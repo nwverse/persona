@@ -52,7 +52,7 @@ func (n *Node) projectAgyExits(list []proto.Session, terminalCapabilities bool, 
 		agyExitProcesses,
 		func(root, conversation string) agy.ExitTranscriptCheck {
 			meta, ok := n.agyTranscriptMetaIn(root, conversation, now, agyFullTranscriptPath)
-			return agy.NewExitTranscriptCheck(ok, meta.completeRead, meta.Turn().FinalSeq(), len(meta.background.Running()))
+			return agy.NewExitTranscriptCheck(ok, meta.CompleteRead(), meta.Turn().FinalSeq(), len(meta.Background().Running()))
 		},
 	)
 }

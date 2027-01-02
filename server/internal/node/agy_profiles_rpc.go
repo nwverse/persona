@@ -119,26 +119,26 @@ func (n *Node) agyProfilesView() (assistantwire.AgyProfiles, error) {
 	out := assistantwire.AgyProfiles{PoolMode: mode}
 	seen := map[string]string{}
 	dataDir, _ := modelpool.AgyDataRootForEnv(nil, n.home, n.agyDataRoot())
-	identity, signedIn, isolation := agy.DefaultSignIn(filepath.Join(dataDir, agyProfileToken), nil, agyRuntimeGOOS, agy.KeychainStampFn)
+	identity, signedIn, isolation := agy.DefaultSignIn(filepath.Join(dataDir, profile.TokenFile), nil, agyRuntimeGOOS, agy.KeychainStampFn)
 	out.Profiles = append(out.Profiles, assistantwire.AgyProfileView{
 		Launcher: "agy", Enabled: proto.BoolTrue, SignedIn: signedIn, PoolMode: mode, IsolationMode: isolation,
 	})
-	if key := agyProfileBinding(identity, signedIn == proto.BoolTrue); key != "" {
+	if key := profile.Binding(identity, signedIn == proto.BoolTrue); key != "" {
 		seen[key] = "agy"
 	}
 	slices.SortFunc(profiles, func(a, b agyProfile) int {
 		return cmp.Or(cmp.Compare(a.Priority, b.Priority), cmp.Compare(a.ID, b.ID))
 	})
-	for _, profile := range profiles {
-		identity, signedIn, _ := readAgyProfileSignIn(n.home, profile.ID)
-		name := agyProfilePrefix + profile.ID
-		login := "personad node agy-profile login " + profile.ID
+	for _, prof := range profiles {
+		identity, signedIn, _ := profile.ReadSignIn(n.home, prof.ID)
+		name := agyProfilePrefix + prof.ID
+		login := "personad node agy-profile login " + prof.ID
 		view := assistantwire.AgyProfileView{
-			ID: proto.AgyProfileID(profile.ID), DisplayName: profile.DisplayName, Launcher: name, Enabled: proto.BoolOf(profile.Enabled),
+			ID: proto.AgyProfileID(prof.ID), DisplayName: prof.DisplayName, Launcher: name, Enabled: proto.BoolOf(prof.Enabled),
 			SignedIn: proto.BoolOf(signedIn), PoolMode: mode, IsolationMode: "file", LoginCommand: login,
 			HeadlessLoginCommand: login + " --no-browser",
 		}
-		if key := agyProfileBinding(identity, signedIn); key != "" {
+		if key := profile.Binding(identity, signedIn); key != "" {
 			view.DuplicateOf = seen[key]
 			if view.DuplicateOf == "" {
 				seen[key] = name

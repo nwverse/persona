@@ -8,11 +8,11 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	"github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -112,7 +112,7 @@ func (plainCLI) contextSources(*proto.Session, bool) (profile, path string, tool
 
 // fillWindow is the generic launcher lookup every CLI without its own usage source keeps.
 func (c plainCLI) fillWindow(s *proto.Session, _ *agyRound) {
-	if s.ContextWindow != 0 && s.ContextWindow != transcriptindex.ClaudeWindow {
+	if s.ContextWindow != 0 && s.ContextWindow != modelswitch.ClaudeWindow {
 		return
 	}
 	l, ok := c.n.managed.Launcher(s.Launcher)
@@ -123,7 +123,7 @@ func (c plainCLI) fillWindow(s *proto.Session, _ *agyRound) {
 	if s.RequestedModel != nil {
 		req = *s.RequestedModel
 	}
-	w := transcriptindex.LauncherContextWindow(l, int(s.ContextTokens), s.Model, req)
+	w := modelswitch.LauncherContextWindow(l, int(s.ContextTokens), s.Model, req)
 	if w > 0 {
 		s.ContextWindow = proto.Tokens32(w)
 		if existing := s.ContextBreakdown(); existing != nil {

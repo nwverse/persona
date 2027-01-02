@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
@@ -507,7 +508,7 @@ func TestToolViewsRuntimeEventsCallsAndAgyPane(t *testing.T) {
 	var agyTV toolViewTracker
 	agyRes := proto.ToolResult{ToolViews: []wire.View{testMapView("v-agy", "Agy Route")}}
 	agyTV.stripResult("agy-sess", "amap_route", &agyRes)
-	h := *newAgyHistory().SetToken("agy-pane:conv1").SetSeq(5).SetItems([]proto.Item{
+	h := *agytranscript.NewAgyHistory().SetToken("agy-pane:conv1").SetSeq(5).SetItems([]proto.Item{
 		{ID: "s1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "go"},
 		{ID: "s2#0", Seq: 2, Role: "assistant", Kind: proto.KindThinking, Text: "Planning route"},
 		{ID: "s3#0", Seq: 3, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "agy-tu", ToolName: "mcp_persona_deadbeef_amap_route"},

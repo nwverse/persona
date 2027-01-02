@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistant/tui"
@@ -42,20 +43,18 @@ import (
 	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
-// Universal codex helpers for every node compile shard (Refs #33387).
-func ageTraexStatus() {
-	traexCache.Lock()
-	for p, s := range traexCache.status {
-		s.at = s.at.Add(-time.Minute)
-		traexCache.status[p] = s
+// ageTraexStatus makes what the process remembers of the panes' screens a minute old, so the next list pass reads each
+// again.
+func ageTraexStatus(panes ...string) {
+	for _, pane := range panes {
+		now := time.Now()
+		status, _ := traex.Status(pane, now)
+		traex.RememberStatus(pane, status, now.Add(-time.Minute))
 	}
-	traexCache.Unlock()
 }
 
 func seedTraexPane(pid int, pane string) {
-	traexCache.Lock()
-	traexCache.panes[pid] = pane
-	traexCache.Unlock()
+	traex.RememberPane(pid, pane)
 }
 
 func writeTraexOwner(t *testing.T, home, thread string, pid int) {

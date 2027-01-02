@@ -3,8 +3,8 @@
 package node
 
 import (
-	"bytes"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
 	"io"
 	"log"
 	"os"
@@ -46,7 +46,7 @@ func TestAgyProfileLauncherAndUsage(t *testing.T) {
 	}
 	for _, id := range []string{"alpha", "beta"} {
 		addAgyProfileFixture(t, home, id)
-		token := filepath.Join(agyProfileData(agyProfileHome(home, id)), agyProfileToken)
+		token := filepath.Join(profile.DataDir(profile.HomeDir(home, id)), profile.TokenFile)
 		writeAgyProfileFixture(t, token, fmt.Sprintf(`{"id_token_email":"%[1]s@example.com","token":{"refresh_token":"fixture-%[1]s","expiry":"2999-01-01T00:00:00Z"}}`, id))
 	}
 	list := n.withAgyProfileLaunchers(original)
@@ -56,7 +56,7 @@ func TestAgyProfileLauncherAndUsage(t *testing.T) {
 		t.Fatalf("unexpected native launchers: %+v", list)
 	}
 	ch, err := n.agyChannelForRuntime(t.Context(), nil, "agy@alpha")
-	if err != nil || ch == nil || ch.ID != "agy@alpha" || ch.AuthMode != "oauth" || ch.Env["HOME"] != agyProfileHome(home, "alpha") {
+	if err != nil || ch == nil || ch.ID != "agy@alpha" || ch.AuthMode != "oauth" || ch.Env["HOME"] != profile.HomeDir(home, "alpha") {
 		t.Fatalf("profile channel = %+v, %v", ch, err)
 	}
 	if _, err := n.agyChannelForRuntime(t.Context(), newRuntimeDir().Add(nil), "agy@alpha"); err == nil {
@@ -103,80 +103,6 @@ printf '{"status":"SUCCESS","command":{"name":"usage","data":{"buckets":[{"windo
 	}
 }
 
-func TestAgyProfileChannelTracksAccountAcrossRefresh(t *testing.T) {
-	home := t.TempDir()
-	addAgyProfileFixture(t, home, "work")
-	node := &Node{home: home}
-	token := filepath.Join(agyProfileData(agyProfileHome(home, "work")), agyProfileToken)
-	revision := func(account, refresh string) string {
-		t.Helper()
-		writeAgyProfileFixture(t, token, fmt.Sprintf(`{"id_token_email":"%s@example.com","token":{"refresh_token":"%s"}}`, account, refresh))
-		channel, err := node.agyChannelFor(t.Context(), "agy@work")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(channel.Rev, account) || strings.Contains(channel.Rev, refresh) {
-			t.Fatal("channel revision disclosed sign-in data")
-		}
-		return channel.Rev
-	}
-	initial := revision("first-user", "first-refresh")
-	if initial != revision("first-user", "second-refresh") || initial == revision("next-user", "second-refresh") {
-		t.Fatal("channel revision must follow the account across token rotation")
-	}
-}
-
-func TestAgyProfileLoginAndStatusRedactSecrets(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fixture is a Unix shell script")
-	}
-	home := t.TempDir()
-	addAgyProfileFixture(t, home, "work")
-	const access = "fixture-access-secret"
-	const refresh = "fixture-refresh-secret"
-	const email = "fixture@example.com"
-	bin := filepath.Join(t.TempDir(), "agy")
-	const script = `#!/bin/sh
-test "$1 $2" = 'login --no-browser' || exit 10
-test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE:$PERSONA_AGY_PROFILE" = 1:work || exit 11
-test "$ANTIGRAVITY_CLI_CONFIG_DIR" = "$HOME/.gemini/antigravity-cli" || exit 12
-umask 077
-printf '%s\n' 'https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture.apps.googleusercontent.com&response_type=code&state=test'
-printf '%s\n' 'https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture.apps.googleusercontent.com&response_type=code&access_token=fixture-access-secret' >&2
-IFS= read -r answer
-test "$answer" = 'fake-verification-code' || exit 13
-printf '%s\n' '{"access_token":"` + access + `","refresh_token":"` + refresh + `","id_token_email":"` + email + `"}' > "$ANTIGRAVITY_CLI_CONFIG_DIR/antigravity-oauth-token"
-printf '%s\n' '` + access + `' '` + email + `'
-printf '%s\n' '` + refresh + `' >&2
-`
-	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", filepath.Dir(bin)+string(os.PathListSeparator)+os.Getenv("PATH"))
-	var login, status bytes.Buffer
-	if err := LoginAgyProfile(t.Context(), home, "work", true, strings.NewReader("fake-verification-code\n"), &login); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(login.String(), "accounts.google.com") {
-		t.Fatal("manual login did not relay the authorization link")
-	}
-	if err := WriteAgyProfileStatus(home, "work", true, &status); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(status.String(), `"signed_in":true`) || !strings.Contains(status.String(), `"identity":"account:`) {
-		t.Fatalf("expected signed-in digest, got %s", status.String())
-	}
-	registry, err := os.ReadFile(filepath.Join(home, ".persona", agyProfileDir, agyProfileRegistry))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, secret := range []string{access, refresh, email, "fake-verification-code"} {
-		if strings.Contains(login.String()+status.String()+string(registry), secret) {
-			t.Fatal("profile login, status, or registry exposed a credential")
-		}
-	}
-}
-
 func TestAgyProfileWarmWorkersUseIndependentHomes(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture is a Unix shell script")
@@ -184,7 +110,7 @@ func TestAgyProfileWarmWorkersUseIndependentHomes(t *testing.T) {
 	fx := setupFakeAgyWarm(t, nil)
 	for _, id := range []string{"alpha", "beta"} {
 		addAgyProfileFixture(t, fx.home, id)
-		writeAgyProfileFixture(t, filepath.Join(agyProfileData(agyProfileHome(fx.home, id)), agyProfileToken),
+		writeAgyProfileFixture(t, filepath.Join(profile.DataDir(profile.HomeDir(fx.home, id)), profile.TokenFile),
 			fmt.Sprintf(`{"refresh_token":"fixture-%s"}`, id))
 	}
 	for range 2 {
@@ -199,9 +125,9 @@ func TestAgyProfileWarmWorkersUseIndependentHomes(t *testing.T) {
 			t.Fatalf("worker startup without a profile: %+v", st)
 		}
 		dataDir := filepath.Join(st.GeminiDir, "antigravity-cli")
-		target, err := os.Readlink(filepath.Join(dataDir, agyProfileToken))
-		wantRoot := agyProfileData(agyProfileHome(fx.home, st.Profile))
-		if err != nil || target != filepath.Join(wantRoot, agyProfileToken) {
+		target, err := os.Readlink(filepath.Join(dataDir, profile.TokenFile))
+		wantRoot := profile.DataDir(profile.HomeDir(fx.home, st.Profile))
+		if err != nil || target != filepath.Join(wantRoot, profile.TokenFile) {
 			t.Fatalf("worker %s token link = %q, %v; want %s", st.Profile, target, err, wantRoot)
 		}
 		seen[st.Profile] = dataDir
@@ -219,7 +145,7 @@ func TestModelRunAgyProfileFailureStaysOnItsAccount(t *testing.T) {
 	asked := filepath.Join(home, "accounts")
 	t.Setenv("ACCOUNTS", asked)
 	addAgyProfileFixture(t, home, "work")
-	writeAgyProfileFixture(t, filepath.Join(agyProfileData(agyProfileHome(home, "work")), agyProfileToken), `{"refresh_token":"fixture-work"}`)
+	writeAgyProfileFixture(t, filepath.Join(profile.DataDir(profile.HomeDir(home, "work")), profile.TokenFile), `{"refresh_token":"fixture-work"}`)
 	t.Setenv("PATH", filepath.Dir(filepath.Join(home, "bin", "agy"))+string(os.PathListSeparator)+os.Getenv("PATH"))
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
 	t.Cleanup(n.adapters.agy.Close)

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/scan"
 	"github.com/nwverse/persona/server/internal/node/engineport"
@@ -302,9 +303,7 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	terms := n.terms.Take(func(string) bool { return true })
 	n.mu.Unlock()
 	n.sent.Forget() // the new engine's list goes once even when the old one's was the same (sessions_sent.go)
-	traexCache.Lock()
-	traexCache.panes, traexCache.status = map[int]string{}, map[string]traexState{}
-	traexCache.Unlock()
+	traex.ResetProcessCache()
 	n.eng.watchers.Restart(n.hosts, n.events, &n.panes, n.logger, n.watchFocus)
 	n.eng.mu.Unlock()
 	n.eng.use.Unlock()

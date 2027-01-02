@@ -32,7 +32,10 @@ func (n *Node) ownsAgyIdle(h *runtimeowner.Conn, id string) bool {
 }
 
 func (n *Node) agyIdleHardLimit(row proto.Session) int {
-	return n.agyContextWindowFor(&row, row.Model, int(row.ContextWindow), int(row.ContextTokens))
+	if row.ContextWindow > 0 {
+		return int(row.ContextWindow)
+	}
+	return n.agyContextWindowFor(&row)
 }
 
 func (n *Node) agyIdleAssistant(id string) bool {
@@ -57,8 +60,6 @@ func (n *Node) agyIdleManaged(id string) bool {
 			return true
 		}
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
 	return n.listPolicy.KeepHas(id)
 }
 

@@ -5,7 +5,6 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -19,7 +18,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -212,17 +210,6 @@ func TestMarkAgyExitedKeepsAReachableTerminalSendable(t *testing.T) {
 	}
 	if list[1].ReadOnlyReason != proto.ReadOnlyAgyTerminal || list[1].Capabilities.Send {
 		t.Fatalf("the unreachable terminal's row: %q %+v", list[1].ReadOnlyReason, list[1].Capabilities)
-	}
-}
-
-// A call that went out and got no answer may have reached agy: it is said as maybe delivered, so the echo record stays
-// and nothing resends it; any other failure is a refusal with nothing delivered.
-func TestAgyOutsideErrorSaysWhatMayHaveArrived(t *testing.T) {
-	if err := agyOutsideError(errAgyUnconfirmed); !sessionexec.MaybeDelivered(err) {
-		t.Fatalf("no answer: %v", err)
-	}
-	if err := agyOutsideError(errors.New("HTTP 401, unauthenticated")); refusalCode(err) != termflow.NotDelivered || sessionexec.MaybeDelivered(err) {
-		t.Fatalf("a refused call: %v", err)
 	}
 }
 

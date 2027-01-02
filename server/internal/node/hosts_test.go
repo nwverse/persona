@@ -119,16 +119,11 @@ func TestHerdrPaneEnvParsesLikeBefore(t *testing.T) {
 
 func TestPaneOfPIDWithoutHostsCachesNothing(t *testing.T) {
 	pid := os.Getpid()
-	traexCache.Lock()
-	delete(traexCache.panes, pid)
-	traexCache.Unlock()
+	traex.ResetProcessCache()
 	if p := (&Node{}).paneOfPID(pid); p != "" {
 		t.Fatalf("paneOfPID = %q", p)
 	}
-	traexCache.Lock()
-	_, cached := traexCache.panes[pid]
-	traexCache.Unlock()
-	if cached {
+	if _, cached := traex.CachedPane(pid); cached {
 		t.Fatal("a lookup without hosts must not be cached")
 	}
 }

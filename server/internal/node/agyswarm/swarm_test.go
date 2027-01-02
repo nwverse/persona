@@ -7,8 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -354,7 +352,7 @@ func TestReadBoardCapsUTF8ClippingAndSecurity(t *testing.T) {
 	})
 }
 
-func TestRootHelpersAndScanGate(t *testing.T) {
+func TestRootHelpers(t *testing.T) {
 	// t.TempDir is absolute on every platform; "/tmp/..." is not on Windows.
 	tmp := t.TempDir()
 	home1, customAgy, home2 := filepath.Join(tmp, "home1"), filepath.Join(tmp, "custom-agy"), filepath.Join(tmp, "home2")
@@ -370,50 +368,6 @@ func TestRootHelpersAndScanGate(t *testing.T) {
 	}
 
 	root2 := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root2, "brain"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	var mu sync.Mutex
-	var extra []string
-	var gate agyswarm.ScanGate
-	now := time.Now()
-	var calls atomic.Int32
-	readPID := func(int) string {
-		calls.Add(1)
-		return root2
-	}
-	gate.ScanPID(&mu, &extra, defaultRoot, 1234, func() time.Time { return now }, 30*time.Second, readPID)
-	gate.ScanPID(&mu, &extra, defaultRoot, 1234, func() time.Time { return now.Add(5 * time.Second) }, 30*time.Second, readPID)
-	if calls.Load() != 1 || len(extra) != 1 || extra[0] != root2 {
-		t.Fatalf("ScanPID calls=%d extra=%v", calls.Load(), extra)
-	}
-	gate.ScanPID(&mu, &extra, defaultRoot, 1234, func() time.Time { return now.Add(-time.Minute) }, 30*time.Second, readPID)
-	if calls.Load() != 2 {
-		t.Fatalf("ScanPID calls after backward clock step = %d, want 2", calls.Load())
-	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	var paneCalls int
-	gate.ScanPane(ctx, &mu, &extra, defaultRoot, "w1:p1", func() time.Time { return now }, 30*time.Second, func(context.Context, string) []string {
-		paneCalls++
-		cancel()
-		return nil
-	})
-	gate.ScanPane(t.Context(), &mu, &extra, defaultRoot, "w1:p1", func() time.Time { return now.Add(time.Second) }, 30*time.Second, func(context.Context, string) []string {
-		paneCalls++
-		return nil
-	})
-	if paneCalls != 2 {
-		t.Fatalf("ScanPane calls after canceled scan = %d, want 2", paneCalls)
-	}
-	gate.ScanPane(t.Context(), &mu, &extra, defaultRoot, "w1:p1", func() time.Time { return now.Add(-time.Minute) }, 30*time.Second, func(context.Context, string) []string {
-		paneCalls++
-		return nil
-	})
-	if paneCalls != 3 {
-		t.Fatalf("ScanPane calls after backward clock step = %d, want 3", paneCalls)
-	}
-
 	pfx := agyswarm.PrefixForRoot(defaultRoot, root2, "agy", func(yield func(string, string, string) bool) {
 		yield("agy2", root2, "work-"+testCoordUUID)
 	}, func(a, b string) bool { return a == b })
@@ -496,7 +450,7 @@ func TestReadBoardRealReadOnlySample(t *testing.T) {
 	}
 }
 
-func TestHasConversationKnownRootScanGateTieBreakAndNilGuards(t *testing.T) {
+func TestHasConversationAndNilGuards(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "brain", testCoordUUID), 0o700); err != nil {
 		t.Fatal(err)
@@ -512,17 +466,6 @@ func TestHasConversationKnownRootScanGateTieBreakAndNilGuards(t *testing.T) {
 		}
 	}
 
-	// Negative start in KnownConversationRoot must clamp to 0 instead of panicking.
-	var mu sync.Mutex
-	extra := []string{root}
-	gotRoot, total := agyswarm.KnownConversationRoot(&mu, &extra, testCoordUUID, -5)
-	if gotRoot != root || total != 1 {
-		t.Fatalf("KnownConversationRoot(start=-5) = (%q, %d), want (%q, 1)", gotRoot, total, root)
-	}
-	if r, n := agyswarm.KnownConversationRoot(nil, nil, testCoordUUID, 0); r != "" || n != 0 {
-		t.Fatalf("KnownConversationRoot(nil) = (%q, %d), want empty", r, n)
-	}
-
 	// Nil callbacks in PrefixForRoot, WalkProcRoots, ValidTranscriptPath, AddWorking, and nil Working receiver must not panic.
 	pfx := agyswarm.PrefixForRoot(root, root, "agy", func(yield func(string, string, string) bool) {
 		yield("agy2", root, "agy2-"+testCoordUUID)
@@ -533,7 +476,7 @@ func TestHasConversationKnownRootScanGateTieBreakAndNilGuards(t *testing.T) {
 	if roots := agyswarm.WalkProcRoots(context.Background(), []int{1}, nil, 4, nil); len(roots) != 0 {
 		t.Fatalf("WalkProcRoots(nil rootOfPID) = %v, want empty", roots)
 	}
-	if agyswarm.ValidTranscriptPath(root, filepath.Join(root, "x"), &mu, &extra, nil, nil) {
+	if agyswarm.ValidTranscriptPath(root, filepath.Join(root, "x"), func() []string { return []string{root} }, nil, nil) {
 		t.Fatal("ValidTranscriptPath(nil pathUnder) = true, want false")
 	}
 	sessions := []proto.Session{{SessionID: "s1"}}
@@ -541,27 +484,6 @@ func TestHasConversationKnownRootScanGateTieBreakAndNilGuards(t *testing.T) {
 	var nilWorking *agyswarm.Working
 	if tasks := nilWorking.Tasks(root, testCoordUUID, time.Now(), nil, nil); len(tasks) != 0 {
 		t.Fatalf("nil Working.Tasks = %v, want empty", tasks)
-	}
-
-	// ScanGate eviction with tied timestamps must deterministically evict the lexicographically smallest key.
-	t0 := time.Unix(1_700_000_000, 0)
-	for iter := 0; iter < 16; iter++ {
-		var gate agyswarm.ScanGate
-		var smu sync.Mutex
-		var sextra []string
-		for pid := 100; pid < 164; pid++ {
-			gate.ScanPID(&smu, &sextra, root, pid, func() time.Time { return t0 }, time.Minute, func(int) string { return "" })
-		}
-		// Inserting pid 164 at the same timestamp must deterministically evict "runtime-pid:100".
-		gate.ScanPID(&smu, &sextra, root, 164, func() time.Time { return t0 }, time.Minute, func(int) string { return "" })
-		called := false
-		gate.ScanPID(&smu, &sextra, root, 100, func() time.Time { return t0.Add(time.Second) }, time.Minute, func(int) string {
-			called = true
-			return ""
-		})
-		if !called {
-			t.Fatalf("iteration %d: ScanGate did not deterministically evict runtime-pid:100 on tied timestamps", iter)
-		}
 	}
 }
 
@@ -574,41 +496,6 @@ func TestRapidHasConversationRejectsInvalidIDs(t *testing.T) {
 		conv := rapid.SampledFrom([]string{"", ".", "..", "../", "a/b", `a\b`, "not-a-uuid"}).Draw(rt, "conv")
 		if agyswarm.HasConversation(root, conv) {
 			rt.Fatalf("HasConversation accepted invalid conversation %q", conv)
-		}
-	})
-}
-
-func TestRapidScanGateDeterministicTieEviction(t *testing.T) {
-	root := t.TempDir()
-	rapid.Check(t, func(rt *rapid.T) {
-		basePID := rapid.IntRange(100, 900).Draw(rt, "basePID")
-		t0 := time.Unix(1_700_000_000, 0)
-		var gate agyswarm.ScanGate
-		var mu sync.Mutex
-		var extra []string
-		// Fill all 64 slots at identical timestamp t0 with same-width keys "runtime-pid:DDD".
-		for i := 0; i < 64; i++ {
-			gate.ScanPID(&mu, &extra, root, basePID+i, func() time.Time { return t0 }, time.Minute, func(int) string { return "" })
-		}
-		// Pick the lexicographically smallest key among the 64 inserted PIDs.
-		smallestPID := basePID
-		smallestKey := fmt.Sprintf("runtime-pid:%d", basePID)
-		for i := 1; i < 64; i++ {
-			k := fmt.Sprintf("runtime-pid:%d", basePID+i)
-			if k < smallestKey {
-				smallestKey = k
-				smallestPID = basePID + i
-			}
-		}
-		// Insert a 65th PID at t0: must evict smallestKey deterministically and keep the next entry.
-		gate.ScanPID(&mu, &extra, root, basePID+64, func() time.Time { return t0 }, time.Minute, func(int) string { return "" })
-		evictedCalled := false
-		gate.ScanPID(&mu, &extra, root, smallestPID, func() time.Time { return t0.Add(time.Second) }, time.Minute, func(int) string {
-			evictedCalled = true
-			return ""
-		})
-		if !evictedCalled {
-			rt.Fatalf("expected %s to be deterministically evicted on tied timestamps", smallestKey)
 		}
 	})
 }

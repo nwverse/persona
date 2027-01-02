@@ -29,7 +29,7 @@ const (
 )
 
 // ScreenErrorStore is the bounded per-conversation screen-error cache
-// implemented by transcriptindex.AgyScreenErrorBook and ScreenErrorBook.
+// ScreenErrorBook implements.
 type ScreenErrorStore interface {
 	Due(cacheKey string, inputSeq, gap int) bool
 	Record(cacheKey string, inputSeq int, readErr bool, found bool, step agytranscript.AgyStep, maxTries, maxKept, maxConvs int) bool

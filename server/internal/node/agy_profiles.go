@@ -1,6 +1,7 @@
 package node
 
 import (
+	"context"
 	"io"
 	"os"
 
@@ -83,4 +84,9 @@ func WriteAgyProfileStatus(home, id string, asJSON bool, out io.Writer) error {
 func (n *Node) withAgyProfileLaunchers(list []proto.Launcher) []proto.Launcher {
 	inbox := n.runtimeSupportsInbox(n.runtimes.DiscoveredAgyAssistant())
 	return profile.WithLaunchers(n.home, list, n.runtimes.SupportsEnforcedReadonly(agyAgent), inbox)
+}
+
+// LoginAgyProfile invokes the installed CLI's OAuth login in the profile HOME.
+func LoginAgyProfile(ctx context.Context, home, id string, noBrowser bool, in io.Reader, out io.Writer) error {
+	return profile.LoginWith(ctx, home, id, noBrowser, in, out, func() string { return companions.FindAgyExecutable(userHome(), agentSystemDirs) })
 }

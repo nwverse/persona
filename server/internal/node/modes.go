@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
@@ -211,6 +212,28 @@ func (n *Node) noteModes(id, mode, effort string) {
 }
 func (n *Node) noteModesLocked(id, mode, effort string) {
 	n.settings.Note(id, mode, effort, time.Now())
+}
+
+// agyModeView reads the agy-relevant mode record under the settings lock.
+func (n *Node) agyModeView(id string) (agy.SwitchOrchMode, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	v, has := n.settings.View(id)
+	return v.Agy(), has
+}
+
+// agyPrevEffort reads the persisted effort override under the settings lock.
+func (n *Node) agyPrevEffort(id string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.settings.Effort(id)
+}
+
+// noteAgySwitch commits a model/effort switch into the mode record.
+func (n *Node) noteAgySwitch(id, model, from, effortModel, effort string, setEffort bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.settings.NoteAgy(id, model, from, effortModel, effort, setEffort, time.Now())
 }
 func (n *Node) writeModes(id, cwd, mode, effort string, explicit, modelEffort bool) {
 	if n.state == nil || id == "" || (mode == "" && effort == "") {

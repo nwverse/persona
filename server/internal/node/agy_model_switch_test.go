@@ -5,30 +5,47 @@ package node
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
-func withAgyCatalog(t *testing.T, models []proto.AgentModel) {
+// inFreshAgyProcess runs the calling test by itself in a new process, where the process-wide Antigravity catalogs are
+// empty, and reports whether this is that process: the other one only passes its result on and returns.
+func inFreshAgyProcess(t *testing.T) bool {
 	t.Helper()
-	agyModelCatalogCache.Lock()
-	old := agyModelCatalogCache.byID
-	agyModelCatalogCache.byID = map[string]agyCatalogEntry{}
-	agyModelCatalogCache.Unlock()
-	recordAgyModelCatalog(models)
-	t.Cleanup(func() {
-		agyModelCatalogCache.Lock()
-		agyModelCatalogCache.byID = old
-		agyModelCatalogCache.Unlock()
-	})
+	const env = "PERSONA_TEST_FRESH_AGY_PROCESS"
+	if os.Getenv(env) == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.count=1", "-test.timeout=2m")
+	cmd.Env = append(os.Environ(), env+"="+t.Name())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("in a process of its own: %v\n%s", err, out)
+	}
+	return false
+}
+
+// recordAgyCatalog has the node learn models the way `agy models` tells them, for the rest of the process: only in a
+// process of the test's own (inFreshAgyProcess), which knows none of them yet.
+func recordAgyCatalog(t *testing.T, models []proto.AgentModel) {
+	t.Helper()
+	for _, m := range models {
+		if entry, known := agy.CatalogFor(agy.CatalogRows{}, m.ID); known {
+			t.Fatalf("the process already knows %s: %+v", m.ID, entry)
+		}
+	}
+	agyModelsHost{}.Record(models, nil)
 }
 
 func withFastModelLook(t *testing.T) {
@@ -46,12 +63,15 @@ const agySwitchIdleScreen = "" +
 	"Gemini 4 Neon high │ Ctx 0.0% 0/1.05M\n"
 
 func TestAgyPaneAdvertisesModelAndCatalogEfforts(t *testing.T) {
+	if !inFreshAgyProcess(t) {
+		return
+	}
 	catalog := []proto.AgentModel{
 		{ID: "gemini-4-neon-low", Name: "Gemini 4 Neon (Low)", Efforts: []string{"low", "medium", "high", "xhigh"}, DefaultEffort: "low"},
 		{ID: "gemini-4-neon-high", Name: "Gemini 4 Neon (High)", Efforts: []string{"low", "medium", "high", "xhigh"}, DefaultEffort: "high"},
 		{ID: "plain-model", Name: "Plain Model"},
 	}
-	withAgyCatalog(t, catalog)
+	recordAgyCatalog(t, catalog)
 
 	n, f, home := herdrNode(t)
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, ""))
@@ -88,6 +108,9 @@ func TestAgyPaneAdvertisesModelAndCatalogEfforts(t *testing.T) {
 }
 
 func TestAgyPaneLiveModelAndEffortSwitch(t *testing.T) {
+	if !inFreshAgyProcess(t) {
+		return
+	}
 	withFastModelLook(t)
 	catalog := []proto.AgentModel{
 		{ID: "gemini-4-neon-high", Name: "Gemini 4 Neon (High)", Efforts: []string{"low", "medium", "high", "xhigh"}, DefaultEffort: "high"},
@@ -95,7 +118,7 @@ func TestAgyPaneLiveModelAndEffortSwitch(t *testing.T) {
 		{ID: "claude-opus-5-5-high", Name: "Claude Opus 5.5 (High)", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "high"},
 		{ID: "plain-model", Name: "Plain Model"},
 	}
-	withAgyCatalog(t, catalog)
+	recordAgyCatalog(t, catalog)
 
 	n, f, home := herdrNode(t)
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, ""))
@@ -110,6 +133,21 @@ func TestAgyPaneLiveModelAndEffortSwitch(t *testing.T) {
 		}
 		text, _ := c.Params["text"].(string)
 		prompts = append(prompts, text)
+		// The session write slot is taken at the root entry and released on
+		// return; the catalog cache has its own lock and must not wait on it.
+		if !n.execution().Writes().Pending(agyTestRow) {
+			t.Errorf("write slot Pending(%s)=false while typing %q", agyTestRow, text)
+		}
+		catalogDone := make(chan struct{})
+		go func() {
+			agy.RecordCatalog([]proto.AgentModel{{ID: "overlay-catalog-probe-" + text}})
+			close(catalogDone)
+		}()
+		select {
+		case <-catalogDone:
+		case <-time.After(2 * time.Second):
+			t.Errorf("catalog update blocked by the session write slot while typing %q", text)
+		}
 		switch text {
 		case "/model claude-opus-5-5-high":
 			screenText = "> /model\n  ⎿  Model set to Claude Opus 5.5 (High)\n" + agySwitchIdleScreen
@@ -124,6 +162,9 @@ func TestAgyPaneLiveModelAndEffortSwitch(t *testing.T) {
 	// 1. Switch model + matching effort: only /model is sent; effort reconciles to high and efforts narrow to [low medium high].
 	if _, err := request(t, n, "session.modes", map[string]any{"session_id": agyTestRow, "model": "claude-opus-5-5-high", "effort": "high"}); err != nil {
 		t.Fatalf("switch model: %v", err)
+	}
+	if n.execution().Writes().Pending(agyTestRow) {
+		t.Fatalf("write slot still held after the switch returned")
 	}
 	if !slices.Equal(prompts, []string{"/model claude-opus-5-5-high"}) {
 		t.Fatalf("prompts after model switch = %v", prompts)
@@ -320,7 +361,7 @@ func TestRunAgySwitchCommandHonorsContextCancel(t *testing.T) {
 		errCh := make(chan error, 1)
 		go func() {
 			_, err := n.runAgySwitchCommand(ctx, agyTestPane, "/model gemini-4-neon-medium", agySwitchIdleScreen, func(delta string) error {
-				return agyModelOutcome(delta, "gemini-4-neon-medium")
+				return agy.ModelOutcome(delta, "gemini-4-neon-medium")
 			})
 			errCh <- err
 		}()
@@ -355,7 +396,7 @@ func TestRunAgySwitchCommandHonorsContextCancel(t *testing.T) {
 		})
 
 		_, err := n.runAgySwitchCommand(ctx, agyTestPane, "/model gemini-4-neon-medium", agySwitchIdleScreen, func(delta string) error {
-			return agyModelOutcome(delta, "gemini-4-neon-medium")
+			return agy.ModelOutcome(delta, "gemini-4-neon-medium")
 		})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
@@ -367,6 +408,9 @@ func TestRunAgySwitchCommandHonorsContextCancel(t *testing.T) {
 }
 
 func TestAgyCatalogForNamedLauncherRuntime(t *testing.T) {
+	if !inFreshAgyProcess(t) {
+		return
+	}
 	n, _ := runtimeNode(t)
 	dialRuntime(t, n, map[string]any{
 		"runtime": "agy",
@@ -411,32 +455,32 @@ func TestAgyCatalogForNamedLauncherRuntime(t *testing.T) {
 	waitFor(t, "agy-work runtime registered", func() bool { return n.runtimes.LauncherRuntime("agy-work") != nil })
 	waitFor(t, "other-cli runtime registered", func() bool { return n.runtimes.LauncherRuntime("other-cli") != nil })
 
+	// Named launcher without its own runtime falls back to the default agy runtime while the global cache is empty.
+	entry, ok := n.agyCatalogFor("agy-fallback", "shared-model")
+	if !ok || !slices.Equal(entry.Efforts, []string{"low", "high"}) || entry.DefaultEffort != "high" {
+		t.Fatalf("agyCatalogFor(agy-fallback, shared-model) with empty global cache = %+v, %v; want [low high]/high", entry, ok)
+	}
+
 	// Seed shared global CLI catalog with different efforts for shared-model.
-	withAgyCatalog(t, []proto.AgentModel{
+	recordAgyCatalog(t, []proto.AgentModel{
 		{ID: "shared-model", Efforts: []string{"high", "xhigh"}, DefaultEffort: "xhigh"},
 	})
 
-	entry, ok := n.agyCatalogFor("agy-work", "work-only-model")
-	if !ok || !slices.Equal(entry.efforts, []string{"medium", "max"}) || entry.defaultEffort != "medium" {
+	entry, ok = n.agyCatalogFor("agy-work", "work-only-model")
+	if !ok || !slices.Equal(entry.Efforts, []string{"medium", "max"}) || entry.DefaultEffort != "medium" {
 		t.Fatalf("agyCatalogFor(agy-work, work-only-model) = %+v, %v; want [medium max]/medium", entry, ok)
 	}
 
 	// Named launcher runtime catalog takes precedence over global cache and default agy runtime.
 	entry, ok = n.agyCatalogFor("agy-work", "shared-model")
-	if !ok || !slices.Equal(entry.efforts, []string{"low", "medium"}) || entry.defaultEffort != "low" {
+	if !ok || !slices.Equal(entry.Efforts, []string{"low", "medium"}) || entry.DefaultEffort != "low" {
 		t.Fatalf("agyCatalogFor(agy-work, shared-model) = %+v, %v; want [low medium]/low", entry, ok)
 	}
 
-	// Named launcher without its own runtime falls back to shared catalog, then default agy runtime.
+	// Named launcher without its own runtime falls back to the shared catalog before the default agy runtime.
 	entry, ok = n.agyCatalogFor("agy-fallback", "shared-model")
-	if !ok || !slices.Equal(entry.efforts, []string{"high", "xhigh"}) || entry.defaultEffort != "xhigh" {
+	if !ok || !slices.Equal(entry.Efforts, []string{"high", "xhigh"}) || entry.DefaultEffort != "xhigh" {
 		t.Fatalf("agyCatalogFor(agy-fallback, shared-model) = %+v, %v; want [high xhigh]/xhigh", entry, ok)
-	}
-
-	withAgyCatalog(t, nil)
-	entry, ok = n.agyCatalogFor("agy-fallback", "shared-model")
-	if !ok || !slices.Equal(entry.efforts, []string{"low", "high"}) || entry.defaultEffort != "high" {
-		t.Fatalf("agyCatalogFor(agy-fallback, shared-model) with empty global cache = %+v, %v; want [low high]/high", entry, ok)
 	}
 
 	// Non-agy runtime advertising a launcher name is not used as an Antigravity catalog.
@@ -446,6 +490,9 @@ func TestAgyCatalogForNamedLauncherRuntime(t *testing.T) {
 }
 
 func TestAgyPaneUnsuffixedModelEffortSwitchAndRetention(t *testing.T) {
+	if !inFreshAgyProcess(t) {
+		return
+	}
 	withFastModelLook(t)
 	catalog := []proto.AgentModel{
 		{ID: "gemini-4-neon-high", Name: "Gemini 4 Neon (High)", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "high"},
@@ -453,7 +500,7 @@ func TestAgyPaneUnsuffixedModelEffortSwitchAndRetention(t *testing.T) {
 		{ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", Efforts: []string{"low", "medium", "high"}},
 		{ID: "plain-model", Name: "Plain Model"},
 	}
-	withAgyCatalog(t, catalog)
+	recordAgyCatalog(t, catalog)
 
 	t.Run("combined model and effort switch still sends /effort for unsuffixed models", func(t *testing.T) {
 		n, f, home := herdrNode(t)
@@ -578,6 +625,9 @@ func TestAgyPaneUnsuffixedModelEffortSwitchAndRetention(t *testing.T) {
 }
 
 func TestAgyPaneBypassRefusalAndStateAlignment(t *testing.T) {
+	if !inFreshAgyProcess(t) {
+		return
+	}
 	withFastModelLook(t)
 
 	t.Run("bypassPermissions pane refuses default and plan mode switches without touching pane", func(t *testing.T) {
@@ -607,7 +657,6 @@ func TestAgyPaneBypassRefusalAndStateAlignment(t *testing.T) {
 
 	t.Run("advertises suffixed launch model effort before transcript populates s.Model", func(t *testing.T) {
 		// No catalog loaded (or catalog entry without DefaultEffort): suffixed st.Model must still yield its effort tier.
-		withAgyCatalog(t, nil)
 		n, f, home := herdrNode(t)
 		seedAgents(t, n, f, agyTestAgent(agyTestPane, home, ""))
 		n.noteWorkAgent(context.Background(), n.hosts.Get(host.Herdr).(*herdrHost), agyTestPane, agyTestRow, home, agyAgent, agyAgent, "gemini-4-neon-high", "high", proto.ModeDefault)

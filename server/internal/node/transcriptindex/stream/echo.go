@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textlang"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -284,7 +285,7 @@ func (n Messages) Tag(id string, f *transcript.File, items []proto.Item) []proto
 	if f != nil && n.assistants.IsAssistantSession(id) {
 		items = f.FoldBackgroundPlaceholdersWith(items, func(b []proto.Item) []proto.Item { return n.echoes.Tag(id, transcriptindex.EchoInTranscript, b) })
 	}
-	MarkTextLang(items) // the reply's language, for the apps (text_lang.go)
+	textlang.MarkItems(items) // the reply's language, for the apps (text_lang.go)
 	return items
 }
 

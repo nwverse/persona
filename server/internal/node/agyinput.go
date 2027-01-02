@@ -41,9 +41,6 @@ const (
 	agyLSTokenEnv   = agyinput.LSTokenEnv
 )
 
-// agyInputs aliases the per-node cache owned by agentexec/agy so codexask_shim keeps its field type.
-type agyInputs = agy.InputStore
-
 // inputOrchDeps binds the node-local process, pane and cache helpers the agy
 // command-input orchestration in agentexec/agy needs.
 func (n *Node) inputOrchDeps() agy.InputOrchDeps {
@@ -85,7 +82,7 @@ func (n *Node) inputOrchDeps() agy.InputOrchDeps {
 		ProcessStartTime: procinfo.StartTime,
 		Tasks: func(root, conversation string, now time.Time) agy.BackgroundTasks {
 			if meta, ok := n.agyTranscriptMetaIn(root, conversation, now.UTC(), agyTranscriptPath); ok {
-				return meta.background
+				return meta.Background()
 			}
 			return agy.BackgroundTasks{}
 		},
@@ -149,6 +146,3 @@ func (n *Node) agyCompanionDriving(conversation string) bool {
 	return n.runtimes.AgyCompanionOwnsWrite(conversation, now, now) ||
 		(listed && n.isBuiltinAgyRuntime(owner) && agyRuntimeRowActive(row) && !n.runtimes.AgyNativeRows()[runtimeID])
 }
-
-// errAgyUnconfirmed mirrors the leaf sentinel for root callers.
-var errAgyUnconfirmed = agyinput.ErrUnconfirmed

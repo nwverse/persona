@@ -7,8 +7,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
 )
 
-type agyCompactionCursor = agy.CompactionCursor
-
 func localAgyCompactionRuntime(h *runtimeowner.Conn) bool {
 	if h == nil {
 		return false
@@ -33,15 +31,15 @@ func (n *Node) refreshAgyCompactions(id string, assistant bool, pass *agyRound) 
 	}
 }
 
-func (n *Node) observeAgyCompactionsLocked(h *runtimeowner.Conn, id string, startedNew bool) *agyCompactionCursor {
+func (n *Node) observeAgyCompactionsLocked(h *runtimeowner.Conn, id string, startedNew bool) *agy.CompactionCursor {
 	return n.observeAgyCompactions(h, id, startedNew, nil, nil)
 }
 
-func (n *Node) observeAgyCompactionsLockedIn(id string, startedNew bool, pass *agyRound) *agyCompactionCursor {
+func (n *Node) observeAgyCompactionsLockedIn(id string, startedNew bool, pass *agyRound) *agy.CompactionCursor {
 	return n.observeAgyCompactions(nil, id, startedNew, pass, nil)
 }
 
-func (n *Node) observeAgyCompactions(h *runtimeowner.Conn, id string, startedNew bool, pass *agyRound, snapshotSeq *uint64) *agyCompactionCursor {
+func (n *Node) observeAgyCompactions(h *runtimeowner.Conn, id string, startedNew bool, pass *agyRound, snapshotSeq *uint64) *agy.CompactionCursor {
 	if h == nil {
 		h = n.runtimes.OwnerOf(id)
 	}
@@ -67,14 +65,14 @@ func (n *Node) observeAgyCompactions(h *runtimeowner.Conn, id string, startedNew
 		}
 		defer unlock()
 	}
-	cursor, compacted := agy.ObserveCompaction(&n.mu, &n.agyCompactions, id, startedNew, readable, u.Checkpoints(), u.LastInput())
+	cursor, compacted := n.agyLocal.ObserveCompaction(id, startedNew, readable, u.Checkpoints(), u.LastInput())
 	if compacted {
 		n.processes.ContextCompacted(n.recoveryRecords(), newUUID, id)
 	}
 	return cursor
 }
 
-func (n *Node) explicitRuntimeContextCompacted(id string, cursor *agyCompactionCursor) {
+func (n *Node) explicitRuntimeContextCompacted(id string, cursor *agy.CompactionCursor) {
 	cursor.MarkExplicitPending()
 	n.processes.ContextCompacted(n.recoveryRecords(), newUUID, id)
 }

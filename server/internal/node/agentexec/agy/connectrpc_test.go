@@ -71,17 +71,7 @@ func TestAgyTerminalConnectRPC(t *testing.T) {
 
 func TestAgyTerminalPermissionModeAdvertising(t *testing.T) {
 	caps := &proto.SessionCapabilities{Send: true}
-	d := SwitchOrchDeps{
-		AgyAgent:           "agy",
-		Candidates:         func(models ...string) []string { return models },
-		ShownModel:         func(_, fromTranscript string) string { return fromTranscript },
-		StateLauncherModel: func(string) (string, string) { return "", "" },
-		Mode:               func(string) (SwitchOrchMode, bool) { return SwitchOrchMode{}, false },
-		GlobalLock:         func() {},
-		GlobalUnlock:       func() {},
-		GlobalGet:          func(string) (SwitchOrchEntry, bool) { return SwitchOrchEntry{}, false },
-	}
-	SwitchOrchPaneControls(d, &proto.Session{Capabilities: caps}, inputOrchTestRow)
+	PaneControls(&proto.Session{Capabilities: caps}, PaneControlFacts{})
 	if caps.Modes == nil || !*caps.Modes || caps.PermissionModes != proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan) {
 		t.Fatalf("wrong terminal permission capabilities: %+v", caps)
 	}

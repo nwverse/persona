@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
@@ -37,6 +38,37 @@ func (n *Node) WatchFor(parent context.Context, id string, since int) (err error
 	}
 	return stream.Subscribe(n.output(), parent, id, since, dbHistory, n, n.watchPump)
 }
+
+// agyPaneWatched reports whether id has an active Antigravity watch.
+func (n *Node) agyPaneWatched(id string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	w := n.watchBook.ActiveValue(id)
+	return w != nil && w.Local().agy != nil
+}
+
+// watchAgy registers one Antigravity watch unless the session is already watched. The record goes in under the node
+// lock; its first poll runs outside.
+func (n *Node) watchAgy(parent context.Context, id, pane, fixedConv string, since int, clientHistory string) {
+	n.mu.Lock()
+	if cur := n.watchBook.ActiveValue(id); cur != nil {
+		n.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	w := stream.NewWatch[watchCLI](parent, ctx, cancel, id)
+	w.Local().agy = &agyWatch{pane: pane, fixedConv: fixedConv, sent: agy.PaneWatchState{ClientHistory: clientHistory, Since: since}}
+	w.Follow(func() { n.pollAgyPane(w) })
+	n.watchBook.SetActive(id, w)
+	if n.watchBook.StartPump() {
+		go n.watchPump()
+	}
+	n.mu.Unlock()
+	context.AfterFunc(ctx, func() { stream.Ended(n.output(), w, n) })
+	n.pollAgyPane(w)
+	w.Arm()
+}
+
 func (n *Node) unwatch(id string) {
 	n.mu.Lock()
 	w, pw := n.watchBook.Remove(id)

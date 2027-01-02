@@ -141,7 +141,7 @@ func TestBackgroundTaskLogRejectsEscapingSymlink(t *testing.T) {
 }
 
 // Migrated pure timer-expiry boundary check from server/internal/node/agybackground_test.go.
-func TestBackgroundTimerExpiryWithoutTranscriptUpdate(t *testing.T) {
+func TestAgyBackgroundTimerExpiryWithoutTranscriptUpdate(t *testing.T) {
 	start := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
 	started := start.Format(time.RFC3339)
 	deadline := start.Add(time.Minute)

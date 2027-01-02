@@ -2,15 +2,16 @@ package agy_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"pgregory.net/rapid"
 )
 
 const (
@@ -57,9 +58,7 @@ func TestAgyRootForCoalescesConcurrentScans(t *testing.T) {
 	seedBrainDir(t, other, rootsTestID)
 
 	at := time.Date(2026, 11, 27, 18, 0, 0, 0, time.UTC)
-	var mu sync.Mutex
-	var extra []string
-	var gate agy.RootScanGate
+	var book agy.RootBook
 	reported := []agy.ReportedPane{agy.NewReportedPane(rootsTestPane, rootsTestID)}
 
 	started := make(chan struct{})
@@ -76,9 +75,9 @@ func TestAgyRootForCoalescesConcurrentScans(t *testing.T) {
 		return nil
 	}
 	resolve := func() string {
-		return agy.ResolveRoot(def, rootsTestID, nil, &mu, &extra, nil, nil, func() bool {
-			return agy.ScanReportedPanes(t.Context(), def, reported, &mu, &extra, func(ctx context.Context, pane string) bool {
-				return gate.ScanPane(ctx, &mu, &extra, def, pane, func() time.Time { return at }, agy.RootsRescan, readPane)
+		return book.Resolve(def, rootsTestID, nil, nil, nil, func() bool {
+			return book.ScanReported(t.Context(), def, reported, func(ctx context.Context, pane string) bool {
+				return book.ScanPane(ctx, def, pane, func() time.Time { return at }, agy.RootsRescan, readPane)
 			})
 		})
 	}
@@ -96,7 +95,7 @@ func TestAgyRootForCoalescesConcurrentScans(t *testing.T) {
 	case got := <-secondDone:
 		close(release)
 		<-firstDone
-		t.Fatalf("overlapping ResolveRoot returned early while initial scan was in flight: %q", got)
+		t.Fatalf("overlapping Resolve returned early while initial scan was in flight: %q", got)
 	case <-timer.C:
 	}
 
@@ -107,7 +106,7 @@ func TestAgyRootForCoalescesConcurrentScans(t *testing.T) {
 		t.Fatalf("readPane calls = %d, want 1", calls.Load())
 	}
 	if got1 != other || got2 != other {
-		t.Fatalf("concurrent ResolveRoot = (%q, %q), want both %q", got1, got2, other)
+		t.Fatalf("concurrent Resolve = (%q, %q), want both %q", got1, got2, other)
 	}
 }
 
@@ -117,9 +116,7 @@ func TestAgyRootForEmptyPaneListDoesNotBurnRescanCooldown(t *testing.T) {
 	seedBrainDir(t, other, rootsTestID)
 
 	at := time.Date(2026, 11, 27, 18, 0, 0, 0, time.UTC)
-	var mu sync.Mutex
-	var extra []string
-	var gate agy.RootScanGate
+	var book agy.RootBook
 	var reported []agy.ReportedPane
 	var asked []string
 	readPane := func(_ context.Context, pane string) []string {
@@ -130,16 +127,16 @@ func TestAgyRootForEmptyPaneListDoesNotBurnRescanCooldown(t *testing.T) {
 		return nil
 	}
 	resolve := func() string {
-		return agy.ResolveRoot(def, rootsTestID, nil, &mu, &extra, nil, nil, func() bool {
-			return agy.ScanReportedPanes(t.Context(), def, reported, &mu, &extra, func(ctx context.Context, pane string) bool {
-				return gate.ScanPane(ctx, &mu, &extra, def, pane, func() time.Time { return at }, agy.RootsRescan, readPane)
+		return book.Resolve(def, rootsTestID, nil, nil, nil, func() bool {
+			return book.ScanReported(t.Context(), def, reported, func(ctx context.Context, pane string) bool {
+				return book.ScanPane(ctx, def, pane, func() time.Time { return at }, agy.RootsRescan, readPane)
 			})
 		})
 	}
 
-	// Before any multi-account pane is reported, ResolveRoot falls back to default without scanning.
+	// Before any multi-account pane is reported, Resolve falls back to default without scanning.
 	if got := resolve(); got != def {
-		t.Fatalf("initial ResolveRoot = %q, want default %q", got, def)
+		t.Fatalf("initial Resolve = %q, want default %q", got, def)
 	}
 	if len(asked) != 0 {
 		t.Fatalf("unexpected pane scan before pane existed: %v", asked)
@@ -150,7 +147,7 @@ func TestAgyRootForEmptyPaneListDoesNotBurnRescanCooldown(t *testing.T) {
 	reported = []agy.ReportedPane{agy.NewReportedPane(rootsTestPane, rootsTestID)}
 
 	if got := resolve(); got != other {
-		t.Fatalf("ResolveRoot after pane appeared = %q, want %q", got, other)
+		t.Fatalf("Resolve after pane appeared = %q, want %q", got, other)
 	}
 	if strings.Join(asked, ",") != rootsTestPane {
 		t.Fatalf("asked panes = %v, want [%s]", asked, rootsTestPane)
@@ -169,9 +166,7 @@ func TestAgyRootForScansNewlyStartedPaneWithinCooldown(t *testing.T) {
 	seedBrainDir(t, other2, conv2)
 
 	at := time.Date(2026, 11, 27, 18, 0, 0, 0, time.UTC)
-	var mu sync.Mutex
-	var extra []string
-	var gate agy.RootScanGate
+	var book agy.RootBook
 	var reported []agy.ReportedPane
 	var asked []string
 	roots := map[string][]string{
@@ -183,16 +178,16 @@ func TestAgyRootForScansNewlyStartedPaneWithinCooldown(t *testing.T) {
 		return roots[pane]
 	}
 	resolve := func(conv string) string {
-		return agy.ResolveRoot(def, conv, nil, &mu, &extra, nil, nil, func() bool {
-			return agy.ScanReportedPanes(t.Context(), def, reported, &mu, &extra, func(ctx context.Context, pane string) bool {
-				return gate.ScanPane(ctx, &mu, &extra, def, pane, func() time.Time { return at }, agy.RootsRescan, readPane)
+		return book.Resolve(def, conv, nil, nil, nil, func() bool {
+			return book.ScanReported(t.Context(), def, reported, func(ctx context.Context, pane string) bool {
+				return book.ScanPane(ctx, def, pane, func() time.Time { return at }, agy.RootsRescan, readPane)
 			})
 		})
 	}
 
 	reported = []agy.ReportedPane{agy.NewReportedPane(rootsTestPane, rootsTestID)}
 	if got := resolve(rootsTestID); got != other1 {
-		t.Fatalf("first ResolveRoot = %q, want %q", got, other1)
+		t.Fatalf("first Resolve = %q, want %q", got, other1)
 	}
 
 	// Five seconds later (inside RootsRescan), a second pane starts in another account's root.
@@ -202,7 +197,7 @@ func TestAgyRootForScansNewlyStartedPaneWithinCooldown(t *testing.T) {
 		agy.NewReportedPane(pane2, conv2),
 	}
 	if got := resolve(conv2); got != other2 {
-		t.Fatalf("second ResolveRoot = %q, want %q", got, other2)
+		t.Fatalf("second Resolve = %q, want %q", got, other2)
 	}
 	if strings.Join(asked, ",") != rootsTestPane+","+pane2 {
 		t.Fatalf("asked panes = %v, want [%s %s]", asked, rootsTestPane, pane2)
@@ -212,9 +207,7 @@ func TestAgyRootForScansNewlyStartedPaneWithinCooldown(t *testing.T) {
 func TestAgyRootForThrottlesRepeatedScansOfSamePane(t *testing.T) {
 	def := filepath.Join(t.TempDir(), "default")
 	at := time.Date(2026, 11, 27, 18, 0, 0, 0, time.UTC)
-	var mu sync.Mutex
-	var extra []string
-	var gate agy.RootScanGate
+	var book agy.RootBook
 	reported := []agy.ReportedPane{agy.NewReportedPane(rootsTestPane, rootsTestID)}
 	var asked []string
 	readPane := func(_ context.Context, pane string) []string {
@@ -222,15 +215,15 @@ func TestAgyRootForThrottlesRepeatedScansOfSamePane(t *testing.T) {
 		return nil
 	}
 	resolve := func() string {
-		return agy.ResolveRoot(def, rootsTestID, nil, &mu, &extra, nil, nil, func() bool {
-			return agy.ScanReportedPanes(t.Context(), def, reported, &mu, &extra, func(ctx context.Context, pane string) bool {
-				return gate.ScanPane(ctx, &mu, &extra, def, pane, func() time.Time { return at }, agy.RootsRescan, readPane)
+		return book.Resolve(def, rootsTestID, nil, nil, nil, func() bool {
+			return book.ScanReported(t.Context(), def, reported, func(ctx context.Context, pane string) bool {
+				return book.ScanPane(ctx, def, pane, func() time.Time { return at }, agy.RootsRescan, readPane)
 			})
 		})
 	}
 
 	if got := resolve(); got != def {
-		t.Fatalf("first ResolveRoot = %q, want default %q", got, def)
+		t.Fatalf("first Resolve = %q, want default %q", got, def)
 	}
 	if len(asked) != 1 {
 		t.Fatalf("first asked = %v, want 1 scan", asked)
@@ -239,7 +232,7 @@ func TestAgyRootForThrottlesRepeatedScansOfSamePane(t *testing.T) {
 	// Within RootsRescan, the same pane must not be rescanned.
 	at = at.Add(10 * time.Second)
 	if got := resolve(); got != def {
-		t.Fatalf("throttled ResolveRoot = %q, want default %q", got, def)
+		t.Fatalf("throttled Resolve = %q, want default %q", got, def)
 	}
 	if len(asked) != 1 {
 		t.Fatalf("throttled asked = %v, want still 1 scan", asked)
@@ -253,18 +246,16 @@ func TestAgyRootForThrottlesRepeatedScansOfSamePane(t *testing.T) {
 	}
 }
 
-func TestRootScanGateBackwardClockStepRescans(t *testing.T) {
+func TestRootScanBackwardClockStepRescans(t *testing.T) {
 	def := filepath.Join(t.TempDir(), "default")
 	other := filepath.Join(t.TempDir(), "account-2", ".gemini", "antigravity-cli")
 	seedBrainDir(t, other, rootsTestID)
 
 	at := time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)
-	var mu sync.Mutex
-	var extra []string
-	var gate agy.RootScanGate
+	var book agy.RootBook
 
 	var pidCalls int
-	gate.ScanPID(&mu, &extra, def, 42, func() time.Time { return at }, agy.RootsRescan, func(int) string {
+	book.ScanPID(def, 42, func() time.Time { return at }, agy.RootsRescan, func(int) string {
 		pidCalls++
 		return ""
 	})
@@ -273,7 +264,7 @@ func TestRootScanGateBackwardClockStepRescans(t *testing.T) {
 	}
 	// Stepping the clock backward must expire the previous scan timestamp rather than pinning it.
 	at = at.Add(-time.Minute)
-	gate.ScanPID(&mu, &extra, def, 42, func() time.Time { return at }, agy.RootsRescan, func(int) string {
+	book.ScanPID(def, 42, func() time.Time { return at }, agy.RootsRescan, func(int) string {
 		pidCalls++
 		return other
 	})
@@ -282,12 +273,12 @@ func TestRootScanGateBackwardClockStepRescans(t *testing.T) {
 	}
 
 	var paneCalls int
-	gate.ScanPane(t.Context(), &mu, &extra, def, rootsTestPane, func() time.Time { return at }, agy.RootsRescan, func(context.Context, string) []string {
+	book.ScanPane(t.Context(), def, rootsTestPane, func() time.Time { return at }, agy.RootsRescan, func(context.Context, string) []string {
 		paneCalls++
 		return nil
 	})
 	at = at.Add(-time.Minute)
-	gate.ScanPane(t.Context(), &mu, &extra, def, rootsTestPane, func() time.Time { return at }, agy.RootsRescan, func(context.Context, string) []string {
+	book.ScanPane(t.Context(), def, rootsTestPane, func() time.Time { return at }, agy.RootsRescan, func(context.Context, string) []string {
 		paneCalls++
 		return nil
 	})
@@ -296,19 +287,17 @@ func TestRootScanGateBackwardClockStepRescans(t *testing.T) {
 	}
 }
 
-func TestRootScanGateCanceledScanPaneDoesNotBurnCooldown(t *testing.T) {
+func TestRootScanCanceledScanPaneDoesNotBurnCooldown(t *testing.T) {
 	def := filepath.Join(t.TempDir(), "default")
 	other := filepath.Join(t.TempDir(), "account-2", ".gemini", "antigravity-cli")
 	seedBrainDir(t, other, rootsTestID)
 
 	at := time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)
-	var mu sync.Mutex
-	var extra []string
-	var gate agy.RootScanGate
+	var book agy.RootBook
 
 	ctx, cancel := context.WithCancel(t.Context())
 	var calls int
-	got := gate.ScanPane(ctx, &mu, &extra, def, rootsTestPane, func() time.Time { return at }, agy.RootsRescan, func(c context.Context, _ string) []string {
+	got := book.ScanPane(ctx, def, rootsTestPane, func() time.Time { return at }, agy.RootsRescan, func(c context.Context, _ string) []string {
 		calls++
 		cancel()
 		return nil
@@ -319,11 +308,90 @@ func TestRootScanGateCanceledScanPaneDoesNotBurnCooldown(t *testing.T) {
 
 	// An immediate retry with a live context must not be throttled by the canceled scan.
 	at = at.Add(time.Second)
-	got = gate.ScanPane(t.Context(), &mu, &extra, def, rootsTestPane, func() time.Time { return at }, agy.RootsRescan, func(context.Context, string) []string {
+	got = book.ScanPane(t.Context(), def, rootsTestPane, func() time.Time { return at }, agy.RootsRescan, func(context.Context, string) []string {
 		calls++
 		return []string{other}
 	})
 	if !got || calls != 2 {
 		t.Fatalf("retry ScanPane after cancel got=%v calls=%d, want true/2", got, calls)
 	}
+}
+
+func TestRootScanThrottlesAndRemembers(t *testing.T) {
+	defaultRoot := filepath.Join(t.TempDir(), "default")
+	root2 := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root2, "brain"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var book agy.RootBook
+	now := time.Now()
+	var calls atomic.Int32
+	readPID := func(int) string {
+		calls.Add(1)
+		return root2
+	}
+	book.ScanPID(defaultRoot, 1234, func() time.Time { return now }, 30*time.Second, readPID)
+	book.ScanPID(defaultRoot, 1234, func() time.Time { return now.Add(5 * time.Second) }, 30*time.Second, readPID)
+	if extra := book.Extra(); calls.Load() != 1 || len(extra) != 1 || extra[0] != root2 {
+		t.Fatalf("ScanPID calls=%d extra=%v", calls.Load(), extra)
+	}
+	book.ScanPID(defaultRoot, 1234, func() time.Time { return now.Add(-time.Minute) }, 30*time.Second, readPID)
+	if calls.Load() != 2 {
+		t.Fatalf("ScanPID calls after backward clock step = %d, want 2", calls.Load())
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var paneCalls int
+	book.ScanPane(ctx, defaultRoot, "w1:p1", func() time.Time { return now }, 30*time.Second, func(context.Context, string) []string {
+		paneCalls++
+		cancel()
+		return nil
+	})
+	book.ScanPane(t.Context(), defaultRoot, "w1:p1", func() time.Time { return now.Add(time.Second) }, 30*time.Second, func(context.Context, string) []string {
+		paneCalls++
+		return nil
+	})
+	if paneCalls != 2 {
+		t.Fatalf("ScanPane calls after canceled scan = %d, want 2", paneCalls)
+	}
+	book.ScanPane(t.Context(), defaultRoot, "w1:p1", func() time.Time { return now.Add(-time.Minute) }, 30*time.Second, func(context.Context, string) []string {
+		paneCalls++
+		return nil
+	})
+	if paneCalls != 3 {
+		t.Fatalf("ScanPane calls after backward clock step = %d, want 3", paneCalls)
+	}
+}
+
+func TestRapidRootScanDeterministicTieEviction(t *testing.T) {
+	root := t.TempDir()
+	rapid.Check(t, func(rt *rapid.T) {
+		basePID := rapid.IntRange(100, 900).Draw(rt, "basePID")
+		t0 := time.Unix(1_700_000_000, 0)
+		var book agy.RootBook
+		// Fill all 64 slots at identical timestamp t0 with same-width keys "runtime-pid:DDD".
+		for i := 0; i < 64; i++ {
+			book.ScanPID(root, basePID+i, func() time.Time { return t0 }, time.Minute, func(int) string { return "" })
+		}
+		// Pick the lexicographically smallest key among the 64 inserted PIDs.
+		smallestPID := basePID
+		smallestKey := fmt.Sprintf("runtime-pid:%d", basePID)
+		for i := 1; i < 64; i++ {
+			k := fmt.Sprintf("runtime-pid:%d", basePID+i)
+			if k < smallestKey {
+				smallestKey = k
+				smallestPID = basePID + i
+			}
+		}
+		// Insert a 65th PID at t0: must evict smallestKey deterministically and keep the next entry.
+		book.ScanPID(root, basePID+64, func() time.Time { return t0 }, time.Minute, func(int) string { return "" })
+		evictedCalled := false
+		book.ScanPID(root, smallestPID, func() time.Time { return t0.Add(time.Second) }, time.Minute, func(int) string {
+			evictedCalled = true
+			return ""
+		})
+		if !evictedCalled {
+			rt.Fatalf("expected %s to be deterministically evicted on tied timestamps", smallestKey)
+		}
+	})
 }

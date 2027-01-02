@@ -1,12 +1,12 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
@@ -59,17 +59,6 @@ func (n *Node) traexTitle(id string) string {
 	return codexhistory.ThreadTitle(n.traexHome(), id)
 }
 
-var traexCache = struct {
-	sync.Mutex
-	panes  map[int]string // pid → its pane, a stored PaneRef (from its environment; a pid never moves)
-	status map[string]traexState
-}{panes: map[int]string{}, status: map[string]traexState{}}
-
-type traexState struct {
-	status string
-	at     time.Time
-}
-
 func traexThreadMap(threads map[string]appdb.Thread) map[string]traex.Thread {
 	out := make(map[string]traex.Thread, len(threads))
 	for id, t := range threads {
@@ -96,10 +85,7 @@ func (n *Node) traexOwnerDeps() traex.OwnerDeps {
 // paneOfPID reads the pane a process runs in from its environment (Linux: /proc; macOS: ps -E): the variable of the
 // first host whose PaneEnv it holds, as a stored PaneRef. Cached per pid.
 func (n *Node) paneOfPID(pid int) string {
-	traexCache.Lock()
-	p, ok := traexCache.panes[pid]
-	traexCache.Unlock()
-	if ok {
+	if p, ok := traex.CachedPane(pid); ok {
 		return p
 	}
 	if len(n.hosts.All()) == 0 {
@@ -113,6 +99,7 @@ func (n *Node) paneOfPID(pid int) string {
 		env, _ = exec.CommandContext(ctx, "ps", "-E", "-ww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
 		cancel()
 	}
+	var p string
 	for _, h := range n.hosts.All() {
 		if m := traex.PaneEnvRe(h.PaneEnv()).FindSubmatch(env); m != nil {
 			p = host.PaneRef{Kind: h.Kind(), ID: string(m[1])}.String()
@@ -123,9 +110,7 @@ func (n *Node) paneOfPID(pid int) string {
 			break
 		}
 	}
-	traexCache.Lock()
-	traexCache.panes[pid] = p
-	traexCache.Unlock()
+	traex.RememberPane(pid, p)
 	return p
 }
 
@@ -172,26 +157,17 @@ func (n *Node) traexStatus(ctx context.Context, p host.Agent) string {
 	if traex.TitleWorking(p.RawTitle) {
 		return proto.StatusWorking // braille spinner: a turn is running
 	}
-	traexCache.Lock()
-	s, ok := traexCache.status[p.PaneID]
-	traexCache.Unlock()
-	if ok && time.Since(s.at) < 2*time.Second {
-		return s.status
+	last, fresh := traex.Status(p.PaneID, time.Now())
+	if fresh {
+		return last
 	}
-	var status string
 	rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	text, err := n.readPane(rctx, p.PaneID, "visible", 40)
 	cancel()
-	if err != nil {
-		status = s.status // keep the last known
-		if status == "" {
-			status = proto.StatusUnknown
-		}
-	} else {
-		status = traex.ScreenStatus(text)
+	status := traex.ScreenStatus(text)
+	if err != nil { // keep the last known, also for the next 2s: a pane that does not answer costs the whole read
+		status = cmp.Or(last, proto.StatusUnknown)
 	}
-	traexCache.Lock()
-	traexCache.status[p.PaneID] = traexState{status, time.Now()}
-	traexCache.Unlock()
+	traex.RememberStatus(p.PaneID, status, time.Now())
 	return status
 }

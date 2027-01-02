@@ -194,7 +194,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeow
 	if own != nil && id != "" && allowOwner {
 		own.compactBegun(id, assistant)
 	}
-	var agyCompaction *agyCompactionCursor
+	var agyCompaction *agy.CompactionCursor
 	localAgy := localAgyCompactionRuntime(host)
 	if assistant && allowOwner && localAgy {
 		agyCompaction = n.observeAgyCompactionsLocked(host, id, false)

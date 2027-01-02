@@ -3,8 +3,10 @@ package node
 import (
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
-	"github.com/nwverse/persona/server/internal/node/agysubagent"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex/metadata"
@@ -34,7 +36,7 @@ func (n *Node) enrichAgyDesktopSession(s *proto.Session, runtimeRows []proto.Ses
 	needMeta := needCwd || needTitle || agysubagent.DesktopNeedsParent(*s) ||
 		s.UpdatedAt.IsZero() || (s.ContextTokens > 0 && s.ContextBreakdown() == nil)
 
-	var meta agySessionMeta
+	var meta agy.SessionMeta
 	var hasMeta bool
 	if hasConv && needMeta {
 		meta, hasMeta = n.agyDesktopTranscriptMeta(conversation)
@@ -77,9 +79,9 @@ func (n *Node) agyDesktopParentCwd(parentID string, runtimeRows []proto.Session)
 	return ""
 }
 
-func (n *Node) resolveAgyDesktopContext(s *proto.Session, meta agySessionMeta, hasMeta bool) {
+func (n *Node) resolveAgyDesktopContext(s *proto.Session, meta agy.SessionMeta, hasMeta bool) {
 	runtimeextras.ApplyAgyDesktopContext(s, hasMeta, meta.ModTime(), meta.ContextTokens(), meta.OutputTokens(),
-		func() int { return n.agyContextWindowFor(s, s.Model, 0, int(s.ContextTokens)) },
-		func(row *proto.Session, bd *proto.ContextBreakdown) { fillBreakdownDerived(row, bd, 0) },
-		func() { setAgyContextBreakdown(s, meta.ContextStats()) })
+		func() int { return n.agyContextWindowFor(s) },
+		func(row *proto.Session, bd *proto.ContextBreakdown) { modelswitch.FillBreakdownDerived(row, bd, 0) },
+		func() { agy.SetContextBreakdown(s, meta.ContextStats()) })
 }

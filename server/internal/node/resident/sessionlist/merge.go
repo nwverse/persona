@@ -194,7 +194,7 @@ func Merge[P any](ctx context.Context, pass *Round, facts P, agents map[string]h
 	from = len(out)
 	out = claude.Offline().AppendOffline(out, seen)
 	restart.coverOffline(out[from:], seen)
-	// omp's stopped sessions (ompdisk.go)
+	// omp's stopped sessions (omp_history.go)
 	out = append(out, omp.OmpOfflineRows(seen)...)
 	// Cursor CLI's conversations, once Cursor is on for this computer (cursor_history.go); a running companion's rows
 	// and the ones a Cursor pane runs are seen already.

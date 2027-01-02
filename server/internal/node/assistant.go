@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
@@ -207,7 +208,7 @@ func (n *Node) isManagedRuntimeLauncher(name string) bool {
 func (n *Node) pendingAutoCompanionRuntime(id string) (string, bool) {
 	if runtimeowner.IsAgyDesktopSessionID(id) {
 		if n.runtimeHost != nil && n.runtimeHost.companions.DesktopStarting() {
-			return agyDesktopRuntimeID, true
+			return runtimeextras.AgyDesktopRuntimeID, true
 		}
 		return "", false
 	}
@@ -836,7 +837,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	if nodekit.VisitorBinding(ctx) != "" && !n.runtimeSupportsGuest(onRuntime) || nodekit.VisitorRuntime(ctx) != "" && (onRuntime == nil || id != "") {
 		return "", nodekit.ErrVisitorMismatch
 	}
-	if strings.HasPrefix(rl, agyProfilePrefix) && onRuntime == nil && !runs {
+	if strings.HasPrefix(rl, profile.Prefix) && onRuntime == nil && !runs {
 		return "", errors.New("agy-profile: a local Antigravity companion is required")
 	}
 	if onRuntime != nil || runs {

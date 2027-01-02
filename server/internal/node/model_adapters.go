@@ -242,7 +242,7 @@ func (h agyModelsHost) DataRoot() string { return h.n.agyDataRoot() }
 func (h agyModelsHost) Window(column string) int { return transcriptindex.ParseAgyModelWindow(column) }
 
 func (h agyModelsHost) Record(models []proto.AgentModel, windows map[string]int) bool {
-	wider, changed := recordAgyModelWindows(windows), recordAgyModelCatalog(models)
+	wider, changed := agy.RecordModelWindows(windows), agy.RecordCatalog(models)
 	return wider || changed
 }
 

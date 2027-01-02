@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agysubagent"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agysubagent"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 

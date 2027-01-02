@@ -307,9 +307,7 @@ func TestAgyParkedAndQuitStillOpenUseExtraAccountRoot(t *testing.T) {
 	defaultRoot := t.TempDir()
 	extraRoot := t.TempDir()
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", defaultRoot)
-	n.agyRoots.mu.Lock()
-	n.agyRoots.extra = []string{extraRoot}
-	n.agyRoots.mu.Unlock()
+	learnAgyRoots(t, n, extraRoot)
 
 	cwd := t.TempDir()
 	const conv = "bbbb1111-2222-4333-8444-555566667777"

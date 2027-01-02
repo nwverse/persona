@@ -30,12 +30,4 @@ func (n *Node) mcpCaller(name, session, pane string, assistant bool) string {
 
 // PaneCaller is the agent session running in pane (a hook's PaneRef): the one the host shows there now, else the one
 // its hooks bound it to (an agent the host does not recognise); "" when none is known.
-func (n *Node) PaneCaller(pane string) string {
-	if pane == "" {
-		return ""
-	}
-	if id := n.sessionOfPane(pane); id != "" {
-		return id
-	}
-	return n.panes.View().Session(pane)
-}
+func (n *Node) PaneCaller(pane string) string { return paneCallerIn(n.panes.View(), pane) }

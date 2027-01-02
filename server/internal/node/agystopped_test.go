@@ -11,12 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimewire"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/startflow"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -132,9 +130,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 	t.Run("session.send unmasks working turn even when runtime.sessions races ahead and stays unmasked on fast completion", func(t *testing.T) {
 		n, hub := runtimeNode(t)
 		closedAt := time.Now()
-		n.mu.Lock()
-		n.agyStopped = map[string]agyStop{agyTestID: agy.NewStopMark(agyTestRow, closedAt)}
-		n.mu.Unlock()
+		n.agyLocal.NoteStop(agyTestID, agyTestRow, closedAt)
 
 		host := dialAgyCompanionForStoppedTest(t, n, convRow, closedAt.Add(-time.Minute))
 		waitFor(t, "initial stopped row pushed to hub", func() bool {
@@ -210,9 +206,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 	t.Run("failed send, refused A2A send, and concurrent newer close preserve agyStopped", func(t *testing.T) {
 		n, hub := runtimeNode(t)
 		closedAt := time.Now()
-		n.mu.Lock()
-		n.agyStopped = map[string]agyStop{agyTestID: agy.NewStopMark(agyTestRow, closedAt)}
-		n.mu.Unlock()
+		n.agyLocal.NoteStop(agyTestID, agyTestRow, closedAt)
 
 		host := dialAgyCompanionForStoppedTest(t, n, convRow, closedAt.Add(-time.Minute))
 		waitFor(t, "initial stopped row pushed to hub", func() bool {
@@ -256,9 +250,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 		// 3. A newer stop recorded while session.send is in flight must not be cleared by that send finishing.
 		setRuntimeAnswer(host, func(method string, _ json.RawMessage) (any, error) {
 			if method == "session.send" {
-				n.mu.Lock()
-				n.agyStopped[agyTestID] = agy.NewStopMark(agyTestRow, time.Now().Add(time.Second))
-				n.mu.Unlock()
+				n.agyLocal.NoteStop(agyTestID, agyTestRow, time.Now().Add(time.Second))
 			}
 			return map[string]any{"ok": true}, nil
 		})
@@ -274,9 +266,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 	t.Run("session.queue.send_now clears agyStopped on success and keeps it on error", func(t *testing.T) {
 		n, hub := runtimeNode(t)
 		closedAt := time.Now()
-		n.mu.Lock()
-		n.agyStopped = map[string]agyStop{agyTestID: agy.NewStopMark(agyTestRow, closedAt)}
-		n.mu.Unlock()
+		n.agyLocal.NoteStop(agyTestID, agyTestRow, closedAt)
 
 		host := dialAgyCompanionForStoppedTest(t, n, convRow, closedAt.Add(-time.Minute))
 		waitFor(t, "initial stopped row pushed to hub", func() bool {
@@ -315,9 +305,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 		closedAt := time.Now()
 		cwd := filepath.Join(n.home, ".persona", "assistant")
 		recordtest.Put(n.state, convRow, recordtest.Row{Launcher: agyAgent, Cwd: cwd})
-		n.mu.Lock()
-		n.agyStopped = map[string]agyStop{agyTestID: agy.NewStopMark(agyTestRow, closedAt)}
-		n.mu.Unlock()
+		n.agyLocal.NoteStop(agyTestID, agyTestRow, closedAt)
 
 		host := dialAgyCompanionForStoppedTest(t, n, convRow, closedAt.Add(-time.Minute))
 		waitFor(t, "initial stopped row pushed to hub", func() bool {
@@ -346,9 +334,7 @@ func TestAgyCompanionSendClearsStoppedMark(t *testing.T) {
 		})
 
 		// Re-mark stopped BEFORE pushing StatusDone so hub.lastList() observes StatusOffline (StopUser) before compact.
-		n.mu.Lock()
-		n.agyStopped[agyTestID] = agy.NewStopMark(agyTestRow, time.Now())
-		n.mu.Unlock()
+		n.agyLocal.NoteStop(agyTestID, agyTestRow, time.Now())
 		if err := host.peer.Notify("runtime.sessions", map[string]any{
 			"sessions": []map[string]any{{
 				"session_id": convRow,

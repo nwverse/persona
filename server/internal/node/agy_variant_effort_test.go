@@ -162,8 +162,10 @@ func TestAgyRuntimeModelEffortResolution(t *testing.T) {
 }
 
 func TestAgyPaneModelEffortParity(t *testing.T) {
+	if !inFreshAgyProcess(t) {
+		return
+	}
 	t.Run("agyPaneStartModel and agentResumeArgv", func(t *testing.T) {
-		withAgyCatalog(t, nil)
 		n, _, home := herdrNode(t)
 		catalog, _ := fakeAgyModels(t, home)
 		writeFile(t, catalog, strings.Join([]string{

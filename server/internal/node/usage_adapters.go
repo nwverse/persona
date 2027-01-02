@@ -65,9 +65,7 @@ func codexUsageSource(path, legacy string) string {
 
 // agyUsageRoots adds the roots learned from live accounts after T3 profiles.
 func (n *Node) agyUsageRoots() []string {
-	n.agyRoots.mu.Lock()
-	extra := append([]string(nil), n.agyRoots.extra...)
-	n.agyRoots.mu.Unlock()
+	extra := n.agyRoots.Extra()
 	return usagemeterlocal.AgyRoots(n.agyDataRoot(), t3code.Home(), extra, n.dirProbes.ListBudget(), n.dirReadable)
 }
 

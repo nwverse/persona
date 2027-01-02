@@ -24,7 +24,7 @@ type familySeenPane struct {
 
 // noteFamilyPanes remembers each omp pane, whether it is listed by its fallback id (omp-w1-p2) or by its session, and
 // forgets the panes gone. Claude's own first-seen map is paneSeen (panes_bind.go); this one is omp's, so a stopped
-// session's file can be told from the one a live omp is writing (ompdisk.go), also when a pane's session id goes
+// session's file can be told from the one a live omp is writing (omp_history.go), also when a pane's session id goes
 // missing again after it was reported. A pane that reports another session than before was first seen now: what its
 // directory had before is not its file.
 func (b *Book) noteFamilyPanes(mu *sync.Mutex, notes []familyNote) {

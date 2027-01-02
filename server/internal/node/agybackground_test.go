@@ -83,10 +83,10 @@ func TestAgyRuntimeBackgroundWaitingFromQuietShell(t *testing.T) {
 		t.Fatalf("quiet background shell with a finished foreground reply: waiting %v, stalled %v", s.BackgroundWaiting, s.BackgroundStalledSince)
 	}
 	meta, ok := n.agyTranscriptMeta(agyTestID)
-	if !ok || meta.background.FiniteShellCount() != 1 || s.Background[0].Daemon || !s.Background[1].Daemon || !s.Background[2].Daemon {
+	if !ok || meta.Background().FiniteShellCount() != 1 || s.Background[0].Daemon || !s.Background[1].Daemon || !s.Background[2].Daemon {
 		t.Fatalf("expected one finite command and two daemons: %+v", s.Background)
 	}
-	if running, ended := meta.background.Running(), meta.background.Ended(); len(running) != 3 ||
+	if running, ended := meta.Background().Running(), meta.Background().Ended(); len(running) != 3 ||
 		!running[0].StartedAt.Equal(at) || len(ended) != 1 || !ended[0].EndedAt.Equal(finished) ||
 		running[1].Kind != "shell" || !running[1].Daemon || running[2].Kind != "monitor" || !running[2].Daemon {
 		t.Fatalf("native task metadata: running %+v, ended %+v", running, ended)
@@ -96,7 +96,7 @@ func TestAgyRuntimeBackgroundWaitingFromQuietShell(t *testing.T) {
 	sampleAt := lookAt
 	probe := func(status string, tasks []proto.BackgroundTask) proto.Session {
 		next := proto.Session{SessionID: s.SessionID, Status: status, Background: tasks}
-		n.setAgyBackgroundWait(&next, agyTestID, meta.background, sampleAt)
+		n.setAgyBackgroundWait(&next, agyTestID, meta.Background(), sampleAt)
 		return next
 	}
 	for sampleAt.Sub(quietSince) < subagentlife.StallAfter {
@@ -228,37 +228,5 @@ func TestAgyPaneKeepsCompanionBackgroundAfterRewind(t *testing.T) {
 	row = listed(t, n)[agyTestRow]
 	if len(row.Background) != 1 || row.Background[0].ID != abandoned || len(row.BackgroundEnded()) != 2 {
 		t.Errorf("pane without a companion row should still read local tasks: %+v / %+v", row.Background, row.BackgroundEnded())
-	}
-}
-
-func TestAgyBackgroundTimerExpiryWithoutTranscriptUpdate(t *testing.T) {
-	n := &Node{home: t.TempDir()}
-	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
-	start := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
-	started := start.Format(time.RFC3339)
-	deadline := start.Add(time.Minute)
-	expiry := deadline.Add(agy.TimerExpiryGrace)
-	fallbackDeadline := start.Add(90 * time.Second)
-	fallbackExpiry := fallbackDeadline.Add(agy.TimerExpiryGrace)
-	planner := `{"step_index":0,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":60}},{"name":"schedule","args":{"DurationSeconds":60,"CronExpression":"0 * * * *"}}]}` + "\n"
-	path := agyTestFile(t, n.agyDataRoot(), agyTestID, planner+
-		agyBackgroundStep(1, "RUNNING", started, 1, "Timer: 60s", "")+
-		agyBackgroundStep(2, "RUNNING", started, 2, "Cron: 0 * * * *", "")+
-		agyBackgroundStep(9, "RUNNING", started, 3, "Timer: 1m 30s, Prompt: Fallback", ""))
-	if err := os.Chtimes(path, start, start); err != nil {
-		t.Fatal(err)
-	}
-	meta, ok := n.agyTranscriptMetaAt(agyTestID, expiry.Add(-time.Nanosecond))
-	if tasks := meta.background; !ok || len(tasks.Running()) != 3 || len(tasks.Ended()) != 0 || !tasks.NextExpiry().Equal(expiry) {
-		t.Fatalf("unexpected state during grace period: %+v", tasks)
-	}
-	meta, ok = n.agyTranscriptMetaAt(agyTestID, expiry)
-	if tasks := meta.background; !ok || len(tasks.Running()) != 2 || len(tasks.Ended()) != 1 || !tasks.NextExpiry().Equal(fallbackExpiry) ||
-		tasks.Ended()[0].ID != agyTestID+"/task-1" || tasks.Ended()[0].Status != proto.BackgroundTaskStatusCompleted || !tasks.Ended()[0].EndedAt.Equal(deadline) {
-		t.Fatalf("expected first timer expired at grace boundary: %+v", tasks)
-	}
-	meta, ok = n.agyTranscriptMetaAt(agyTestID, fallbackExpiry)
-	if tasks := meta.background; !ok || len(tasks.Running()) != 1 || tasks.Running()[0].ID != agyTestID+"/task-2" || len(tasks.Ended()) != 2 || !tasks.NextExpiry().IsZero() {
-		t.Fatalf("expected only cron to stay running after both timers expire: %+v", tasks)
 	}
 }

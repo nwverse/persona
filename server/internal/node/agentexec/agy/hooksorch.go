@@ -1,102 +1,56 @@
 package agy
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // Persona's report-only hooks and scoped Agent MCP server orchestration for
-// Antigravity in any terminal engine (#22019, #35774). The node root keeps the
-// hook file, Node state and locking; this file holds the pure decisions and
-// the plugin/doctor/CLI workflows behind narrow ports.
+// Antigravity in any terminal engine (#22019, #35774). The node root gathers
+// pane, state and file results; this file holds the pure decisions, plans and
+// the live-ownership predicate. The root performs plugin/doctor/CLI I/O.
 
-// HooksOrchDeps is the alias of the node-local port the hook orchestration
-// needs. Mutable Node state stays behind the closures.
-type HooksOrchDeps = hooksOrchDeps
-
-type hooksOrchDeps struct {
-	AgyAgent string
-	TabToken string
-	OffFile  string
-
-	// Command construction.
-	ShellQuote func(string) string
-	DataDir    func(home string) string
-	HomeFlag   string
-	AgyFlag    string
-
-	// Node ownership/state.
-	Starting         func(pane string) bool
-	PaneCaller       func(pane string) string
-	StateOwnsLaunch  func(id string) bool
-	Agent            func(id string) (host.Agent, bool)
-	Lock             func()
-	Unlock           func()
-	AgentTerms       func(pane string) string
-	TabMarkID        func(pane string) string
-	Panes            func() panes.View
-	PersonaTabLocked func(v panes.View, p host.Agent) string
-	PaneLive         func(ctx context.Context, pane string) (*host.Agent, bool)
-	LiveProbe        func(ctx context.Context, liveCheck func(context.Context) bool) bool
-	Probe            func(ctx context.Context, pane string) bool
-
-	// Cleared is a copy of the conversations left behind in pane.
-	Cleared           func(pane string) map[string]bool
-	SubagentOfCleared func(conversation string, unchecked map[string]bool) bool
-
-	// Hooks file/plugin reconciliation.
-	SessionScope   bool
-	SweepEnabled   bool
-	DataRoot       func() string
-	Wanted         func(bin, dir, home string) (json.RawMessage, error)
-	MCPWanted      func(bin, dir, home string) (json.RawMessage, error)
-	PluginFile     func(path, name string) string
-	Reconcile      func(path string, want, wantMCP json.RawMessage) (hooksChanged, mcpChanged bool, hooksErr, mcpErr error)
-	PluginState    func(path string, want, wantMCP json.RawMessage) (string, error)
-	UninstallHooks func(path string) (bool, error)
-	Sweep          func(enabled bool, agyDataRoot string)
-	Logf           func(format string, args ...any)
-
-	// Doctor.
-	Shorten func(s string, n int) string
-
-	// Standalone `node agy-hooks` command.
-	UserHome         func() (string, error)
-	SelfProgram      func(home, dir string) (string, string, error)
-	ProgramForDir    func(ctx context.Context, nodeSock, home, dir, selfBin string) string
-	SocketPath       func() string
-	HooksFileForHome func(home string) string
-}
-
-// HooksOrchCommand builds the command of one hook entry: this binary in
-// report-only mode, with the node's directory named when it is not the default.
-func HooksOrchCommand(bin, dir, home, event string, d HooksOrchDeps) string {
-	cmd := d.ShellQuote(bin) + " hook "
-	if dir != "" && dir != d.DataDir(home) {
-		cmd += d.HomeFlag + " " + d.ShellQuote(dir) + " "
+// HookCommand builds the command of one hook entry for goos: this binary in
+// report-only mode, with the node's directory named when it is not the default
+// (agy runs the hook with the terminal's environment, which has no
+// PERSONA_HOME). agy runs a hook command through the platform shell: POSIX sh
+// elsewhere and cmd.exe on Windows, where agy passes it as
+// `cmd /s /c "<command>"`.
+func HookCommand(goos, bin, dir, home, event string) string {
+	quote := osproc.ShellQuote
+	if goos == "windows" {
+		// cmd.exe has no single-quote syntax; double quotes keep a path with spaces in one word, and a Windows
+		// path cannot contain `"`, so nothing needs escaping. The command adds no outer quotes of its own: agy
+		// already wraps the whole command in the quotes of its `cmd /s /c "<command>"`, and cmd strips that outer
+		// pair. When --persona-home adds a second quoted path, an extra pair here would instead make cmd strip the
+		// first and last quote of the command itself and break it.
+		quote = func(s string) string { return `"` + s + `"` }
 	}
-	return cmd + d.AgyFlag + " " + event
+	cmd := quote(bin) + " hook "
+	if dir != "" && dir != identity.DataDir(home) {
+		cmd += nodeclient.HomeFlag + " " + quote(dir) + " "
+	}
+	return cmd + nodeclient.AgyFlag + " " + event
 }
 
-// HooksOrchFile returns agy's global hooks file under <config>/hooks.json
-// beside the data directory.
-func HooksOrchFile(dataRoot string) string {
+// HookFile returns agy's global hooks file under <config>/hooks.json beside the
+// data directory.
+func HookFile(dataRoot string) string {
 	return filepath.Join(filepath.Dir(dataRoot), "config", "hooks.json")
 }
 
-// HooksOrchInstalled reports whether agy is on this computer: its data or
-// config directory is present, or the program is found on PATH.
-func HooksOrchInstalled(dataRoot, configDir string) bool {
+// HookInstalled reports whether agy is on this computer: its data or config
+// directory is present, or the program is found on PATH.
+func HookInstalled(dataRoot, configDir string) bool {
 	for _, dir := range []string{dataRoot, configDir} {
 		if st, err := os.Stat(dir); err == nil && st.IsDir() {
 			return true
@@ -106,112 +60,138 @@ func HooksOrchInstalled(dataRoot, configDir string) bool {
 	return err == nil
 }
 
-// HooksOrchOptedOut reports whether the opt-out marker file exists in dir.
-func HooksOrchOptedOut(dir, offFile string) bool {
+// HookOptedOut reports whether the opt-out marker file exists in dir.
+func HookOptedOut(dir, offFile string) bool {
 	_, err := os.Stat(filepath.Join(dir, offFile))
 	return err == nil
 }
 
-// HooksOrchEnsure puts Persona's entries into agy's hooks file when agy is
-// here and the person has not removed them.
-func HooksOrchEnsure(d HooksOrchDeps, bin, dir, home string) {
-	dataRoot := d.DataRoot()
-	if !HooksOrchInstalled(dataRoot, filepath.Dir(HooksOrchFile(dataRoot))) {
-		return
-	}
-	HooksOrchEnsureForLaunch(d, bin, dir, home)
-	d.Sweep(d.SweepEnabled, dataRoot)
+// EnsureFacts are the observed facts the hook installation decision needs.
+type EnsureFacts = ensureFactsDTO
+
+type ensureFactsDTO struct {
+	SessionScope bool
+	// Launch says an agy Agent is about to start: agy is here, and no sweep runs.
+	Launch   bool
+	Dir      string
+	Bin      string
+	Home     string
+	OffFile  string
+	DataRoot string
 }
 
-// HooksOrchEnsureForLaunch reconciles the plugin before Persona starts or
-// resumes an agy Agent unless the node is session-scoped, misconfigured, or
-// explicitly opted out (#13950, #35774).
-func HooksOrchEnsureForLaunch(d HooksOrchDeps, bin, dir, home string) {
-	if d.SessionScope || dir == "" || bin == "" || HooksOrchOptedOut(dir, d.OffFile) {
-		return
+// EnsurePlan is the install/reconcile work the root executes.
+type EnsurePlan = ensurePlanDTO
+
+type ensurePlanDTO struct {
+	Reconcile bool
+	Sweep     bool
+	Path      string
+}
+
+// PlanEnsure decides whether Persona's entries should be reconciled at Path and
+// whether the stale MCP alias sweep should run. The sweep clears what an older
+// version left, so it also runs for a person who removed the entries.
+func PlanEnsure(f EnsureFacts) EnsurePlan {
+	path := HookFile(f.DataRoot)
+	if !f.Launch && !HookInstalled(f.DataRoot, filepath.Dir(path)) {
+		return EnsurePlan{}
 	}
-	want, err := d.Wanted(bin, dir, home)
-	if err != nil {
-		return
-	}
-	wantMCP, _ := d.MCPWanted(bin, dir, home)
-	path := HooksOrchFile(d.DataRoot())
-	hc, mc, he, me := d.Reconcile(path, want, wantMCP)
-	if he != nil {
-		d.Logf("agy hooks (%s): %v", path, he)
-	} else if hc {
-		d.Logf("agy hooks installed in %s", path)
-	}
-	if me != nil {
-		d.Logf("agy agent mcp (%s): %v", d.PluginFile(path, "mcp_config.json"), me)
-	} else if mc {
-		d.Logf("agy agent mcp installed in %s", d.PluginFile(path, "mcp_config.json"))
+	return EnsurePlan{
+		Reconcile: !f.SessionScope && f.Dir != "" && f.Bin != "" && !HookOptedOut(f.Dir, f.OffFile),
+		Sweep:     !f.Launch && !f.SessionScope && f.Home != "",
+		Path:      path,
 	}
 }
 
-// HooksOrchOwnedPane reports whether pane belongs to a Persona-owned agy tab.
-func HooksOrchOwnedPane(d HooksOrchDeps, ctx context.Context, pane string) bool {
-	if d.Starting(pane) {
-		return true
-	}
-	if sid := d.PaneCaller(pane); sid != "" && d.StateOwnsLaunch(sid) {
-		if a, ok := d.Agent(sid); !ok || a.Agent == d.AgyAgent {
-			return true
-		}
-	}
-	d.Lock()
-	v := d.Panes() // under the lock: a switch of the hosts before it leaves no mark to go by
-	if d.AgentTerms(pane) != "" || d.TabMarkID(pane) != "" {
-		d.Unlock()
-		return true
-	}
-	for p := range v.HostAgents() {
-		if p.PaneID != pane {
-			continue
-		}
-		if p.Agent != "" && p.Agent != d.AgyAgent {
-			d.Unlock()
-			return false
-		}
-		if !p.RestoreFailed && d.PersonaTabLocked(v, p) != "" {
-			d.Unlock()
-			return true
-		}
-	}
-	for p := range v.AllLayoutPanes() {
-		if p.PaneID != pane {
-			continue
-		}
-		if p.Agent != "" && p.Agent != d.AgyAgent {
-			d.Unlock()
-			return false
-		}
-		if !p.RestoreFailed && d.PersonaTabLocked(v, p) != "" {
-			d.Unlock()
-			return true
-		}
-	}
-	d.Unlock()
-	return HooksOrchProbePane(d, ctx, pane)
+// PaneRow is one matching pane row copied from a single pane view.
+type PaneRow = paneRowDTO
+
+type paneRowDTO struct {
+	Agent         string
+	RestoreFailed bool
+	Owned         bool
 }
 
-// HooksOrchProbePane probes the live host for an owned agy pane after the
-// cached engine/layout lists did not match.
-func HooksOrchProbePane(d HooksOrchDeps, ctx context.Context, pane string) bool {
-	return d.LiveProbe(ctx, func(pctx context.Context) bool {
-		a, ok := d.PaneLive(pctx, pane)
-		if !ok {
-			return false
-		}
-		return !a.RestoreFailed && a.Tokens[d.TabToken] != "" && (a.Agent == "" || a.Agent == d.AgyAgent)
-	})
+// PaneFacts are the ownership results captured from one pane view while the
+// node lock is held.
+type PaneFacts = paneFactsDTO
+
+type paneFactsDTO struct {
+	CallerID         string
+	CallerOwnsLaunch bool
+	CallerFound      bool
+	CallerAgent      string
+
+	AgentTerms string
+	PendingID  string
+
+	HostRows   []PaneRow
+	LayoutRows []PaneRow
 }
 
-// HooksOrchCleared says whether conversation, or extraParent, was left behind in pane, itself or as a subagent of one that
-// was, which is looked up on disk. checked keeps the conversations left behind there that were looked at.
-func HooksOrchCleared(d HooksOrchDeps, pane, conversation, extraParent string, checked map[string]bool) bool {
+// PaneVerdict is the ownership decision for a pane.
+type PaneVerdict = int
+
+const (
+	// PaneDeny means a foreign or restore-failed row owns the pane.
+	PaneDeny PaneVerdict = iota
+	// PaneAllow means a Persona mark or caller launch owns the pane.
+	PaneAllow
+	// PaneProbe means the cached view is inconclusive and a live probe is allowed.
+	PaneProbe
+)
+
+// DecidePane applies the ownership rules to facts from one consistent view.
+func DecidePane(f PaneFacts) PaneVerdict {
+	if f.CallerID != "" && f.CallerOwnsLaunch {
+		if !f.CallerFound || f.CallerAgent == AgentName {
+			return PaneAllow
+		}
+		// Any other caller, also one whose agent is not known, goes by the pane's rows.
+	}
+	if f.AgentTerms != "" || f.PendingID != "" {
+		return PaneAllow
+	}
+	for _, row := range slices.Concat(f.HostRows, f.LayoutRows) {
+		if row.Agent != "" && row.Agent != AgentName {
+			return PaneDeny
+		}
+		if !row.RestoreFailed && row.Owned {
+			return PaneAllow
+		}
+	}
+	return PaneProbe
+}
+
+// LiveFacts are the live host row results after the cached view was inconclusive.
+type LiveFacts = liveFactsDTO
+
+type liveFactsDTO struct {
+	Found         bool
+	RestoreFailed bool
+	TabToken      string
+	Agent         string
+}
+
+// LiveOwned decides whether a probed live row is a Persona-owned agy tab.
+func LiveOwned(f LiveFacts) bool {
+	return f.Found && !f.RestoreFailed && f.TabToken != "" &&
+		(f.Agent == "" || f.Agent == AgentName)
+}
+
+// ClearedSource supplies the cleared-conversation set and subagent review.
+type ClearedSource interface {
+	ClearedSet(pane string) map[string]bool
+	SubagentOfCleared(conversation string, unchecked map[string]bool) bool
+}
+
+// Cleared says whether conversation, or extraParent, was left behind in pane,
+// itself or as a subagent of one that was, looked up on disk. checked keeps the
+// conversations left behind there that were looked at.
+func Cleared(src ClearedSource, pane, conversation, extraParent string, checked map[string]bool) bool {
 	for {
-		cleared := d.Cleared(pane)
+		cleared := src.ClearedSet(pane)
 		if cleared[conversation] || extraParent != "" && cleared[extraParent] {
 			return true
 		}
@@ -219,28 +199,31 @@ func HooksOrchCleared(d HooksOrchDeps, pane, conversation, extraParent string, c
 		if len(cleared) == 0 {
 			return false
 		}
-		if d.SubagentOfCleared(conversation, cleared) {
+		if src.SubagentOfCleared(conversation, cleared) {
 			return true
 		}
 		maps.Copy(checked, cleared)
 	}
 }
 
-// HooksOrchDoctorOptions is the narrow subset of doctor options the hooks check reads.
-type HooksOrchDoctorOptions = hooksOrchDoctorOptions
+// DoctorFacts are the values the hooks doctor line reads.
+type DoctorFacts = doctorFactsDTO
 
-type hooksOrchDoctorOptions struct {
-	Lang         i18n.Lang
-	Bin          string
-	Dir          string
-	AgyHooksFile string
-	InsideNode   bool
+type doctorFactsDTO struct {
+	Lang    i18n.Lang
+	Dir     string
+	OffFile string
+
+	State    string
+	StateErr error
+
+	Shorten func(s string, n int) string
 }
 
-// HooksOrchDoctorCheck is the hooks doctor line the node converts to doctor.Check.
-type HooksOrchDoctorCheck = hooksOrchDoctorCheck
+// DoctorCheck is the hooks doctor line the node converts to doctor.Check.
+type DoctorCheck = doctorCheckDTO
 
-type hooksOrchDoctorCheck struct {
+type doctorCheckDTO struct {
 	Name   string
 	Items  []string
 	Status string
@@ -248,119 +231,66 @@ type hooksOrchDoctorCheck struct {
 	Hint   string
 }
 
-const hooksOrchCheckName = "agy-hooks"
+const hookCheckName = "agy-hooks"
 
-// HooksOrchCheck reports installed, missing or stale Persona entries in agy's
-// hooks file. Missing is a warning, not a failure.
-func HooksOrchCheck(d HooksOrchDeps, opts HooksOrchDoctorOptions) HooksOrchDoctorCheck {
-	c := HooksOrchDoctorCheck{Name: hooksOrchCheckName, Items: []string{}}
-	home, _ := os.UserHomeDir()
-	want, err := d.Wanted(opts.Bin, opts.Dir, home)
-	if err != nil {
-		c.Status, c.Detail = "warn", err.Error()
+// Doctor reports installed, missing or stale Persona entries in agy's hooks
+// file. Missing is a warning, not a failure.
+func Doctor(f DoctorFacts) DoctorCheck {
+	c := DoctorCheck{Name: hookCheckName, Items: []string{}}
+	if f.StateErr != nil {
+		c.Status, c.Detail = "warn", i18n.T(f.Lang, "node-doctor.agy_hooks_unreadable", i18n.Args{"error": f.Shorten(f.StateErr.Error(), 60)})
 		return c
 	}
-	wantMCP, _ := d.MCPWanted(opts.Bin, opts.Dir, home)
-	st, err := d.PluginState(opts.AgyHooksFile, want, wantMCP)
-	if err != nil {
-		c.Status, c.Detail = "warn", i18n.T(opts.Lang, "node-doctor.agy_hooks_unreadable", i18n.Args{"error": d.Shorten(err.Error(), 60)})
-		return c
-	}
-	switch st {
+	switch f.State {
 	case "installed":
-		c.Status, c.Detail = "ok", i18n.T(opts.Lang, "node-doctor.agy_hooks_installed")
+		c.Status, c.Detail = "ok", i18n.T(f.Lang, "node-doctor.agy_hooks_installed")
 	case "stale":
 		c.Status = "warn"
-		c.Detail = i18n.T(opts.Lang, "node-doctor.agy_hooks_stale")
-		c.Hint = i18n.T(opts.Lang, "node-doctor.agy_hooks_hint")
+		c.Detail = i18n.T(f.Lang, "node-doctor.agy_hooks_stale")
+		c.Hint = i18n.T(f.Lang, "node-doctor.agy_hooks_hint")
 	default:
-		if HooksOrchOptedOut(opts.Dir, d.OffFile) {
-			c.Status, c.Detail = "ok", i18n.T(opts.Lang, "node-doctor.agy_hooks_off")
+		if HookOptedOut(f.Dir, f.OffFile) {
+			c.Status, c.Detail = "ok", i18n.T(f.Lang, "node-doctor.agy_hooks_off")
 			return c
 		}
 		c.Status = "warn"
-		c.Detail = i18n.T(opts.Lang, "node-doctor.agy_hooks_missing")
-		c.Hint = i18n.T(opts.Lang, "node-doctor.agy_hooks_hint")
+		c.Detail = i18n.T(f.Lang, "node-doctor.agy_hooks_missing")
+		c.Hint = i18n.T(f.Lang, "node-doctor.agy_hooks_hint")
 	}
 	return c
 }
 
-// HooksOrchFix writes the entries again when missing or stale, unless the
-// person removed them or the check runs inside the node RPC (read-only).
-func HooksOrchFix(d HooksOrchDeps, opts HooksOrchDoctorOptions) bool {
-	if opts.AgyHooksFile == "" || opts.InsideNode {
-		return false
-	}
-	if HooksOrchOptedOut(opts.Dir, d.OffFile) {
-		return false
-	}
-	home, _ := os.UserHomeDir()
-	want, err := d.Wanted(opts.Bin, opts.Dir, home)
-	if err != nil {
-		return false
-	}
-	wantMCP, _ := d.MCPWanted(opts.Bin, opts.Dir, home)
-	hc, mc, _, _ := d.Reconcile(opts.AgyHooksFile, want, wantMCP)
-	return hc || mc
+// FixAllowed reports whether the doctor fix may rewrite the hooks file.
+func FixAllowed(path string, insideNode, optedOut bool) bool {
+	return path != "" && !insideNode && !optedOut
 }
 
-// HooksOrchCommandCLI runs `personad node agy-hooks [status|install|uninstall]`.
-func HooksOrchCommandCLI(d HooksOrchDeps, args []string, out io.Writer) error {
-	home, err := d.UserHome()
-	if err != nil {
-		return err
-	}
-	dir := d.DataDir(home)
-	_, bin, err := d.SelfProgram(home, dir)
-	if err != nil {
-		return err
-	}
-	bin = d.ProgramForDir(context.Background(), d.SocketPath(), home, dir, bin)
-	path := d.HooksFileForHome(home)
-	say := func(format string, a ...any) { fmt.Fprintf(out, format+"\n", a...) }
-	sub := "status"
+// ParseCLI resolves and validates the standalone command arguments.
+func ParseCLI(args []string) (sub string, err error) {
+	sub = "status"
 	if len(args) > 0 {
 		sub = args[0]
 	}
 	if len(args) > 1 {
-		return fmt.Errorf("usage: personad node agy-hooks [status|install|uninstall]")
+		return "", fmt.Errorf("usage: personad node agy-hooks [status|install|uninstall]")
 	}
 	switch sub {
-	case "status":
-		want, err := d.Wanted(bin, dir, home)
-		if err != nil {
-			return err
-		}
-		wantMCP, _ := d.MCPWanted(bin, dir, home)
-		st, err := d.PluginState(path, want, wantMCP)
-		if err != nil {
-			return err
-		}
-		say("agy-hooks: %s (%s)", st, path)
-	case "install":
-		_ = os.Remove(filepath.Join(dir, d.OffFile))
-		want, err := d.Wanted(bin, dir, home)
-		if err != nil {
-			return err
-		}
-		wantMCP, _ := d.MCPWanted(bin, dir, home)
-		if _, _, he, me := d.Reconcile(path, want, wantMCP); he != nil {
-			return he
-		} else if me != nil {
-			return me
-		}
-		say("agy-hooks: installed in %s", path)
-	case "uninstall":
-		if err := os.WriteFile(filepath.Join(dir, d.OffFile), nil, 0o600); err != nil {
-			return err
-		}
-		changed, err := d.UninstallHooks(path)
-		if err != nil {
-			return err
-		}
-		say("agy-hooks: %s (%s)", map[bool]string{true: "removed", false: "not installed"}[changed], path)
+	case "status", "install", "uninstall":
+		return sub, nil
 	default:
-		return fmt.Errorf("usage: personad node agy-hooks [status|install|uninstall]")
+		return "", fmt.Errorf("usage: personad node agy-hooks [status|install|uninstall]")
 	}
-	return nil
+}
+
+// StatusMessage renders the status subcommand output.
+func StatusMessage(state, path string) string {
+	return fmt.Sprintf("agy-hooks: %s (%s)", state, path)
+}
+
+// InstallMessage renders the install result.
+func InstallMessage(path string) string { return "agy-hooks: installed in " + path }
+
+// UninstallMessage renders the uninstall result.
+func UninstallMessage(path string, changed bool) string {
+	return fmt.Sprintf("agy-hooks: %s (%s)", map[bool]string{true: "removed", false: "not installed"}[changed], path)
 }

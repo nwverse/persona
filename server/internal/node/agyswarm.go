@@ -63,7 +63,7 @@ func (n *Node) listAgySwarms(list []proto.Session, panes map[string]string, now 
 // runtime's row, whose workers ended with their agy when neither the companion's nor a terminal's has it open.
 func (n *Node) agySwarmTasks(id, pane string, now time.Time) []proto.BackgroundTask {
 	if pane != "" {
-		return n.agyRoots.swarms.Tasks(n.agyRootKnownFor(pane), pane, now, nil, n.agyCandidateDataRoots)
+		return n.agySwarms.Tasks(n.agyRootKnownFor(pane), pane, now, nil, n.agyCandidateDataRoots)
 	}
 	h := n.runtimes.OwnerOf(id)
 	conversation, _, _ := n.agyRuntimeConversation(h, id)
@@ -71,7 +71,7 @@ func (n *Node) agySwarmTasks(id, pane string, now time.Time) []proto.BackgroundT
 	if !agyHasConversation(root, conversation) {
 		root = n.agyRootKnownFor(conversation)
 	}
-	return n.agyRoots.swarms.Tasks(root, conversation, now, func() bool {
+	return n.agySwarms.Tasks(root, conversation, now, func() bool {
 		active, known := h.ACPActive(id)
 		lock := agyLockUnknown
 		if known && !active {

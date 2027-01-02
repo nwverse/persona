@@ -2,6 +2,7 @@ package node
 
 import (
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"os"
 	"path/filepath"
@@ -87,14 +88,14 @@ func TestPathGuardManagedAgyProfileSecrets(t *testing.T) {
 	n.bindCodex()
 
 	profileToken := func(id string) string {
-		return filepath.Join(agyProfileData(agyProfileHome(home, id)), agyProfileToken)
+		return filepath.Join(profile.DataDir(profile.HomeDir(home, id)), profile.TokenFile)
 	}
 	// "work" stands in for a registered profile; "left" has no registry entry, as after a non-purge deregistration.
 	for _, id := range []string{"work", "left"} {
 		writeAgyProfileFixture(t, profileToken(id), `{"access_token":"fixture-`+id+`"}`)
 	}
 	writeAgyProfileFixture(t, filepath.Join(home, ".persona", agyProfileDir, agyProfileRegistry), "[]")
-	privateNote := filepath.Join(agyProfileHome(home, "work"), "installation_id")
+	privateNote := filepath.Join(profile.HomeDir(home, "work"), "installation_id")
 	writeAgyProfileFixture(t, privateNote, "fixture")
 
 	refused := []string{

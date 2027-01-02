@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
@@ -19,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func TestTraexOfflineTiedRowsKeepIDOrder(t *testing.T) {
@@ -165,44 +163,6 @@ func TestTraexWatchPushesRunningTurnItem(t *testing.T) {
 	})
 }
 
-func TestTraexNonPaginatedRunningTurnCompletesInPlace(t *testing.T) {
-	home := t.TempDir()
-	turn := historyTurn{thread: threadMain, id: "turn-1", ordinal: 7, status: "inProgress",
-		items: [][2]string{userItem("u1", "Inspect the export")}}
-	writeCodexHistory(t, home, []historyTurn{turn})
-	db := codexhistory.HistoryDBPath(home, codexNumberedDBGlob)
-	path := filepath.Join(t.TempDir(), "history.jsonl")
-	row := appdb.Thread{ID: threadMain, IncludeRunning: true, Paginated: false}
-	f := transcript.NewFile(path)
-	project := func(status string) string {
-		t.Helper()
-		res, err := writeCodexAppHistory(context.Background(), db, row, path, codexhistory.Mark{}, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if res.Turn != int64(turn.ordinal) || res.TurnID != turn.id || res.Status != status {
-			t.Fatalf("watermark for %s: %+v", status, res)
-		}
-		items, err := f.Refresh()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return historyText(items)
-	}
-	if got := project("inProgress"); !strings.Contains(got, "user:text:Inspect the export") {
-		t.Fatalf("running transcript: %s", got)
-	}
-	answer := answerItem("a1", "The export is correct.")
-	traexHistoryRevisionSQL(t, db, fmt.Sprintf(`BEGIN;
-		INSERT INTO thread_items VALUES ('%s', 'turn-1', 'a1', 1, 1, '%s', '%s');
-		UPDATE thread_turns SET status = 'completed' WHERE thread_id = '%s' AND turn_id = 'turn-1';
-		COMMIT;`, threadMain, answer[1], answer[0], threadMain))
-	if got := project("completed"); strings.Count(got, "user:text:Inspect the export") != 1 ||
-		strings.Count(got, "assistant:text:The export is correct.") != 1 {
-		t.Fatalf("completed transcript: %s", got)
-	}
-}
-
 func TestTraexPaginatedOwnerReplacesStaleHostSession(t *testing.T) {
 	n, _, _ := startNode(t)
 	traexHistoryFixture(t, n, nil)
@@ -212,17 +172,14 @@ func TestTraexPaginatedOwnerReplacesStaleHostSession(t *testing.T) {
 		t.Fatalf("picked guardian instead of paginated conversation: %v", owners)
 	}
 	const pane = "w1:p2"
-	traexCache.Lock()
-	previous, had := traexCache.panes[os.Getpid()]
-	traexCache.panes[os.Getpid()] = pane
-	traexCache.Unlock()
+	pid := os.Getpid()
+	previous, had := traex.CachedPane(pid)
+	traex.RememberPane(pid, pane)
 	t.Cleanup(func() {
-		traexCache.Lock()
-		defer traexCache.Unlock()
 		if had {
-			traexCache.panes[os.Getpid()] = previous
+			traex.RememberPane(pid, previous)
 		} else {
-			delete(traexCache.panes, os.Getpid())
+			traex.ResetProcessCache()
 		}
 	})
 	agents := []host.Agent{{Agent: traexAgent, PaneID: pane, AgentSession: &host.AgentSession{Kind: "id", Value: threadOld}}}

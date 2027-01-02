@@ -3,7 +3,7 @@
 agentplugin_test.go 1
 agy_desktop_mcp_test.go 2
 agy_launcher_runtime_test.go 9
-agy_profiles_test.go 2
+agy_profiles_test.go 1
 agy_remote_cli_test.go 3
 agyhooks_test.go 1
 assistant_model_probe_test.go 1

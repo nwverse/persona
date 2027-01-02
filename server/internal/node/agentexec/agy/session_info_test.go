@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func writeRegularAgyTranscript(t *testing.T, rootDir, conv, rel string, modTime time.Time) string {
@@ -260,21 +259,6 @@ func TestUsageMetaResolveContextInLiveDeltaAndRewind(t *testing.T) {
 	compactedSteps, _ := agytranscript.ParseSteps([]byte(raw+`{"step_index":3,"type":"CHECKPOINT","content":"Summary"}`+"\n"), conv)
 	compactedUsage := agytranscript.ExtractUsage(compactedSteps)
 
-	makeDeps := func(u agytranscript.AgyTranscriptUsage) UsageMetaDeps {
-		return UsageMetaDeps{
-			MetaForList: func(gotConv string) (agytranscript.AgyTranscriptUsage, bool) {
-				if gotConv != conv {
-					return agytranscript.AgyTranscriptUsage{}, false
-				}
-				return u, true
-			},
-			SetBreakdown: func(s *proto.Session, stats transcript.ContextStats) {
-				s.SetContextBreakdown(transcript.BuildContextBreakdown(stats, int(s.ContextTokens), int(s.ContextWindow), 0, false))
-			},
-			FillDerived: func(*proto.Session, *proto.ContextBreakdown) {},
-		}
-	}
-
 	cases := []struct {
 		name      string
 		usage     agytranscript.AgyTranscriptUsage
@@ -298,7 +282,7 @@ func TestUsageMetaResolveContextInLiveDeltaAndRewind(t *testing.T) {
 			if tc.out > 0 {
 				s.SetOutputTokens(tc.out)
 			}
-			UsageMetaResolveContextIn(makeDeps(tc.usage), &s, conv)
+			ResolveContext(&s, tc.usage, true)
 			bd := s.ContextBreakdown()
 			if !tc.wantKeep {
 				if bd != nil {

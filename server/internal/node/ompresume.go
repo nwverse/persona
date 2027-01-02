@@ -26,7 +26,7 @@ func orcaResumeRefusal(ctx context.Context) error {
 
 // ompKnownFile is the session file of id the node knows about: from the disk scan, else what herdr reported.
 func (n *Node) ompKnownFile(id string) string {
-	if p := n.ompSessionPath(id); p != "" && light.ResumePath(n.home, p) {
+	if p := n.ompLocal.File(id); p != "" && light.ResumePath(n.home, p) {
 		return p
 	}
 	if s, ok := n.ompDiskSession(id); ok && light.ResumePath(n.home, s.Path) { // a live one's file, for herdr's restore
@@ -36,13 +36,6 @@ func (n *Node) ompKnownFile(id string) string {
 		return s.Path
 	}
 	return ""
-}
-
-// ompSessionPath is the session file herdr's omp integration reported for id.
-func (n *Node) ompSessionPath(id string) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.ompFiles[id]
 }
 
 // ompResumeSession is what resuming id needs: the session file and the directory to open the tab in.
@@ -56,7 +49,7 @@ func (n *Node) ompResumeSession(id string) (light.DiskSession, bool) {
 		}
 		return s, true
 	}
-	p := n.ompSessionPath(id)
+	p := n.ompLocal.File(id)
 	if p == "" || !light.ResumePath(n.home, p) {
 		return light.DiskSession{}, false
 	}

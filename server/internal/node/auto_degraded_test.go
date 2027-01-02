@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/resident/runtimeowner"
@@ -262,11 +261,11 @@ func TestNamedAgentOutranksItsHostsRuntimeID(t *testing.T) {
 	if sent := host.got("session.send"); len(sent) != 1 || !strings.Contains(string(sent[0]), `"m2"`) {
 		t.Errorf("the message does not say the kept model: %s", sent)
 	}
-	n.agyStopped = map[string]agyStop{agyTestID: agy.NewStopMark(agyTestRow, time.Now())}
+	n.agyLocal.NoteStop(agyTestID, agyTestRow, time.Now())
 	if _, err, handled := n.runtimeHandle(t.Context(), conn, "session.queue.send_now", json.RawMessage(`{"session_id":"agy-`+agyTestID+`"}`)); !handled || err != nil {
 		t.Fatalf("session.queue.send_now = handled=%v err=%v", handled, err)
 	}
-	if len(n.agyStopped) != 1 {
+	if !n.clearAgyStopped(agyAgent+"-"+agyTestID, time.Now()) {
 		t.Error("Send now ended a stop mark, which only Antigravity's own does")
 	}
 }

@@ -183,7 +183,7 @@ func TestShareProjectionAgyCLIAndDesktop(t *testing.T) {
 	const paneConvID = "a0000000-0000-4000-8000-000000000003"
 	extraRoot := filepath.Join(t.TempDir(), "account-2")
 	agyFullTestFile(t, extraRoot, paneConvID, turn1)
-	n.agyRoots.extra = []string{extraRoot}
+	learnAgyRoots(t, n, extraRoot)
 	agent := host.Agent{
 		Agent:  agyAgent,
 		PaneID: agyTestPane,

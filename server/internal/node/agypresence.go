@@ -293,7 +293,7 @@ func (n *Node) agyLivePanes() map[string]agyLivePane {
 		}
 	}
 	out := map[string]agyLivePane{}
-	for candidate, ag := range live { // agyConversation takes n.mu itself and may read the transcript
+	for candidate, ag := range live { // agyConversation acquires the pane lock itself and may read the transcript
 		if conversation := n.agyConversation(candidate, ag.PaneID); conversation != "" {
 			out[conversation] = agyLivePane{id: candidate, agent: ag}
 		}

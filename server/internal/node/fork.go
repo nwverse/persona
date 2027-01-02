@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
@@ -220,7 +221,7 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 	midTurn = asideRunning && !whole
 	exposure := mcpcatalog.NewAgentExposure(n.dir, n.home, n.logf)
 	forkModel := modelswitch.InheritedModel(nil, firstNonEmpty(n.pickedModel(id), st.Model()), "", true, false)
-	forkFP, forkEff := modelswitch.InheritedModelFingerprint(forkModel, st.Model(), st.ModelFingerprint(), agySameModel), modelswitch.InheritedModelEffort(forkModel, st.Model(), st.ModelEffort(), agySameModel)
+	forkFP, forkEff := modelswitch.InheritedModelFingerprint(forkModel, st.Model(), st.ModelFingerprint(), agy.SameModel), modelswitch.InheritedModelEffort(forkModel, st.Model(), st.ModelEffort(), agy.SameModel)
 	if o.asideOf != "" {
 		// Keep the source's execution settings without making another supervisor or following future main-chat picks.
 		if n.state != nil {
@@ -256,7 +257,7 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 			config := n.branchProfile(profile, st.ConfigDir())
 			_, owned := n.state.PersonaStart(id)
 			model := modelswitch.InheritedModel(nil, forkModel, m.Tail().Model, owned, false)
-			from.Model, from.Fingerprint, from.Effort = model, modelswitch.InheritedModelFingerprint(model, st.Model(), st.ModelFingerprint(), agySameModel), modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agySameModel)
+			from.Model, from.Fingerprint, from.Effort = model, modelswitch.InheritedModelFingerprint(model, st.Model(), st.ModelFingerprint(), agy.SameModel), modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agy.SameModel)
 			mode, effort := n.currentModes(id, m)
 			limits.Policy = exposure.ForFork(st, recorded, launcher, cwd)
 			n.state.ForkProfile(newID, from, recordwire.ForkProfile{Launcher: launcher, Cwd: cwd, Config: config, Model: model, Mode: mode, Effort: effort}, guest, limits)
@@ -479,7 +480,7 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeowner.Conn, source p
 	persistFork := func() {
 		_, owned := n.state.PersonaStart(source.SessionID)
 		inheritedModel := modelswitch.InheritedModelForAgent(h.Agent(), proto.SourceRuntime, source.RequestedModel, firstNonEmpty(n.pickedModel(source.SessionID), st.Model()), source.Model, owned)
-		inheritedFP, inheritedEffort := modelswitch.InheritedModelFingerprint(inheritedModel, st.Model(), st.ModelFingerprint(), agySameModel), modelswitch.InheritedModelEffort(inheritedModel, st.Model(), st.ModelEffort(), agySameModel)
+		inheritedFP, inheritedEffort := modelswitch.InheritedModelFingerprint(inheritedModel, st.Model(), st.ModelFingerprint(), agy.SameModel), modelswitch.InheritedModelEffort(inheritedModel, st.Model(), st.ModelEffort(), agy.SameModel)
 		if assistant || out.Session != nil && identity.IsAssistantDir(out.Session.Cwd) {
 			cwd, launcher := firstNonEmpty(st.Cwd(), source.Cwd), firstNonEmpty(st.Launcher(), source.Launcher)
 			if out.Session != nil {

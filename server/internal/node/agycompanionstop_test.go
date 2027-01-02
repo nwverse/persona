@@ -171,18 +171,6 @@ func TestAgyCompanionStopFreshHookReportStaysHard(t *testing.T) {
 	}
 }
 
-// Ids outside the companion shape pass through untouched so every existing stop path is byte-for-byte
-// the same call.
-func TestResolveAgyCompanionStopPassesOtherIDs(t *testing.T) {
-	n := &Node{}
-	for _, id := range []string{agyTestRow, "agent-live-hex-id", "11111111-2222-4333-8444-555555555555", ""} {
-		got, err := n.ResolveStopID(id, false)
-		if err != nil || got != id {
-			t.Fatalf("resolve(%q) = %q, %v; want %q unchanged", id, got, err, id)
-		}
-	}
-}
-
 // The post-lock recheck keeps the routed row only while it stays the conversation's unique attribution:
 // a twin or a moved pane refuses hard; the same row or a pane that simply exited stays allowed.
 func TestAgyCompanionStopRecheck(t *testing.T) {
@@ -403,9 +391,7 @@ func TestAgyCompanionStopAndRetireResolveExtraAccountRoots(t *testing.T) {
 
 	newNode := func() *Node {
 		n, _, _ := herdrNode(t)
-		n.agyRoots.mu.Lock()
-		n.agyRoots.extra = []string{extraRoot}
-		n.agyRoots.mu.Unlock()
+		learnAgyRoots(t, n, extraRoot)
 		return n
 	}
 
@@ -427,9 +413,7 @@ func TestAgyCompanionStopAndRetireResolveExtraAccountRoots(t *testing.T) {
 	t.Run("resolveStopRuntime and runtimeSessionLocallyHeld probe extra root lock on unknown lock state", func(t *testing.T) {
 		lockState = agyLockUnknown
 		n, host, _ := runtimeCompactFixture(t)
-		n.agyRoots.mu.Lock()
-		n.agyRoots.extra = []string{extraRoot}
-		n.agyRoots.mu.Unlock()
+		learnAgyRoots(t, n, extraRoot)
 		beforeList := len(host.got("session.list"))
 		if err := n.ResolveStopRuntime(t.Context(), agyCompanionStopID); err != nil {
 			t.Fatalf("resolveStopRuntime = %v, want nil (extra-root unknown lock must veto runtimeFor)", err)

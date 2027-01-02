@@ -325,7 +325,7 @@ func (n *Node) agyUnlistedInfoDeps(h *runtimeowner.Conn) agy.UnlistedInfoDeps {
 				return agy.UnlistedMeta{}, false
 			}
 			row := proto.Session{SessionID: id, Model: cmp.Or(u.Model(), stateModel), Launcher: stateLauncher}
-			n.setAgyTranscriptContext(&row, u.agyTranscriptUsage)
+			n.setAgyTranscriptContext(&row, u.Usage())
 			return agy.NewUnlistedMeta(
 				u.ModTime(), u.Cwd(), u.First(), u.Model(),
 				u.Compactions(), u.Turns(), u.ContextTokens(), u.OutputTokens(), u.HasUsage(), row.ContextBreakdown(),

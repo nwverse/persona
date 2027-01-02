@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
@@ -492,9 +493,7 @@ func herdrNode(t *testing.T, concurrent ...bool) (*Node, *fakeHerdr, string) {
 	writeNodeClaudeSettings(t, n.dir, n.bin) // its hooks name this node's personad
 	resetGlobalCaches := func() {
 		sessionlist.ClearOfflineRows()
-		traexCache.Lock()
-		traexCache.panes, traexCache.status = map[int]string{}, map[string]traexState{}
-		traexCache.Unlock()
+		traex.ResetProcessCache()
 	}
 	resetGlobalCaches()
 	t.Cleanup(resetGlobalCaches)

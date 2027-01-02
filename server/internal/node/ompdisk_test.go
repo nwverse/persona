@@ -219,9 +219,9 @@ func TestOmpOfflineLookupOnlyForItsCalls(t *testing.T) {
 	id := "01a10000-0000-7000-8000-000000000061"
 	writeOmpSession(t, ompSessionsDir(home), "-w-calls", id, "stopped", "/w/calls", time.Now())
 	scanned := func() bool {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		return n.ompDisk != nil
+		n.ompDisk.Lock()
+		defer n.ompDisk.Unlock()
+		return !n.ompDisk.At.IsZero()
 	}
 	_, _ = request(t, n, "session.keys", map[string]any{"session_id": id, "keys": "x"})
 	if scanned() {

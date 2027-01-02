@@ -178,7 +178,7 @@ class PathTriggerTests(unittest.TestCase):
 
     def test_agy_node_wildcard(self):
         self.assertTrue(checker.path_matches_trigger("server/internal/node/agyfoo_bar.go"))
-        self.assertFalse(checker.path_matches_trigger("server/internal/node/agysubagent/x.go"))
+        self.assertFalse(checker.path_matches_trigger("server/internal/node/agyswarm/x.go"))
 
 
 if __name__ == "__main__":

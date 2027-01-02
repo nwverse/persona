@@ -1,8 +1,8 @@
 package node
 
-// OMP's full on-disk catalog for sessions.history (#24036). The uncapped scan and cache live in
-// server/internal/node/agentexec/light (history.go); this file keeps the Node-backed history projection, which applies the
-// node's ownership, scope and blocked-session rules.
+// OMP stopped-session disk resolution and sessions.history projection. The scan, catalog and transcript caches live in
+// server/internal/node/agentexec/light; this file keeps the node-owned lookup wiring: the live-pane guard, ownership,
+// scope and blocked-session rules.
 
 import (
 	"path/filepath"
@@ -14,14 +14,58 @@ import (
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
 )
 
-// ompFull returns this node's full-catalog index, made on first use (tests build Nodes by hand).
-func (n *Node) ompFull() *light.FullIndex {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.ompFullIndex == nil {
-		n.ompFullIndex = light.NewFullIndex()
+// ompSessions returns the recent stopped sessions, newest first: the zero-value DiskStore handle caches the scan for
+// its TTL, and a scan that runs out of time keeps the last result.
+func (n *Node) ompSessions() []light.DiskSession {
+	dir := filepath.Join(light.AgentDir(n.home), "sessions")
+	return n.ompDisk.Sessions(dir)
+}
+
+// ompDiskSession is the recent session id on disk, live or not.
+func (n *Node) ompDiskSession(id string) (light.DiskSession, bool) {
+	if id == "" {
+		return light.DiskSession{}, false
 	}
-	return n.ompFullIndex
+	for _, s := range n.ompSessions() {
+		if s.ID == id {
+			return s, true
+		}
+	}
+	return light.DiskSession{}, false
+}
+
+// ompSession is the stopped session id, false when it is not one of the recent ones (a live session has a row of its
+// own and is not listed from disk), or when a live family pane may be writing its file.
+func (n *Node) ompSession(id string) (light.DiskSession, bool) {
+	if _, live := n.agent(id); id == "" || live {
+		return light.DiskSession{}, false
+	}
+	s, ok := n.ompDiskSession(id)
+	if !ok || n.ompDiskWrittenByLivePane(s) {
+		return light.DiskSession{}, false
+	}
+	return s, true
+}
+
+// ompDiskWrittenByLivePane reports whether an omp pane the node knows only by its fallback id runs in the session's
+// directory, so its file may be the one omp is still writing. The pane snapshot is read under the node lock; the
+// directory comparison itself is the light owner's pure rule and never scans with the lock held.
+func (n *Node) ompDiskWrittenByLivePane(s light.DiskSession) bool {
+	live := n.ompFallbackPanes()
+	return len(live) > 0 && light.DiskWrittenByLivePane(s, live)
+}
+
+// OmpOfflineRows are the stopped sessions no live row covers, as the list wants them.
+func (source piCLI) OmpOfflineRows(seen map[string]bool) []proto.Session {
+	n := source.n
+	var out []proto.Session
+	for _, d := range n.ompSessions() {
+		if seen[d.ID] || d.ID == "" || n.ompDiskWrittenByLivePane(d) {
+			continue // a live row covers it, or a live pane may be writing it
+		}
+		out = append(out, light.OfflineSessionRow(d))
+	}
+	return out
 }
 
 // ompDiskAny resolves an omp session id to its file: the recent bounded scan first (its cache is warm on list
@@ -33,8 +77,7 @@ func (n *Node) ompDiskAny(id string) (light.DiskSession, bool) {
 	if s, ok := n.ompDiskSession(id); ok {
 		return s, true
 	}
-	dir := filepath.Join(light.AgentDir(n.home), "sessions")
-	return n.ompFull().Find(dir, id)
+	return n.ompLocal.FullFind(n.home, id)
 }
 
 // ompHistory lists every stopped omp session updated in the window, whatever its age or count. It is the uncapped
@@ -43,10 +86,9 @@ func (n *Node) ompDiskAny(id string) (light.DiskSession, bool) {
 // a live omp pane may still be writing is left to the live row, exactly as the live list does.
 func (source piCLI) OmpHistory(q historywire.Query, ownedOnly bool, runtimeIDs map[string]bool) []sessionhistory.Item[historywire.Row] {
 	n := source.n
-	dir := filepath.Join(light.AgentDir(n.home), "sessions")
 	keep := n.listPolicy.KeepSnapshot()
 	var out []sessionhistory.Item[historywire.Row]
-	for _, d := range n.ompFull().Sessions(dir) {
+	for _, d := range n.ompLocal.FullSessions(n.home) {
 		if d.ID == "" || runtimeIDs[d.ID] || n.ompDiskWrittenByLivePane(d) {
 			continue
 		}

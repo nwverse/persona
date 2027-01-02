@@ -349,7 +349,7 @@ def _glob_to_regex(pattern: str) -> "re.Pattern[str]":
     ``**`` matches any number of path segments (including zero), so
     ``dir/**`` matches ``dir/a.go`` and ``dir/a/b.go``; ``**/*.tla`` matches at
     every depth. fnmatch's ``*`` does cross separators, which would wrongly let
-    ``node/agy*.go`` match ``node/agysubagent/x.go``.
+    ``node/agy*.go`` match ``node/agyswarm/x.go``.
     """
     i = 0
     out = ["^"]

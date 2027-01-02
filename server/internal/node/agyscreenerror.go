@@ -22,7 +22,7 @@ func (n *Node) agyReadScreenError(id, pane, conversation, status string, turn ag
 		turn,
 		complete,
 		now,
-		&n.agyScreenErrs,
+		n.agyLocal.ScreenErrors(),
 		func() bool { return n.agyConversation(id, pane) == conversation },
 		func(ctx context.Context, p string, rows int) (string, error) {
 			return n.readPane(ctx, p, "recent-unwrapped", rows)
@@ -32,5 +32,5 @@ func (n *Node) agyReadScreenError(id, pane, conversation, status string, turn ag
 }
 
 func (n *Node) agyTurnScreenError(conversation string, turn agyTurnEvidence) (agyTurnEvidence, int64) {
-	return n.agyScreenErrs.TurnWithScreenErrors(conversation, turn)
+	return n.agyLocal.ScreenErrors().TurnWithScreenErrors(conversation, turn)
 }

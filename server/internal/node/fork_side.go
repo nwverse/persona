@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -175,7 +176,7 @@ func (n *Node) sideStartParams(parent proto.Session, prompt, clientMsgID string,
 	if mode := firstValidMode(modeLauncher, parent.PermissionMode); mode != "" {
 		params["permission_mode"] = mode
 	}
-	modelEffort := modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agySameModel)
+	modelEffort := modelswitch.InheritedModelEffort(model, st.Model(), st.ModelEffort(), agy.SameModel)
 	n.mu.Lock()
 	m, _ := n.settings.View(parent.SessionID)
 	n.mu.Unlock()

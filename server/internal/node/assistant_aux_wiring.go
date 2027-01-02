@@ -220,7 +220,7 @@ func (n *Node) agyCacheWarmEnvironment(h *runtimeowner.Conn, id, launcher string
 			}
 			ch.Env["CLOUD_CODE_URL"] = baseURL
 			ch.Env["NO_PROXY"], ch.Env["no_proxy"] = upper, lower
-			ch.Rev = agyChannelEnvHash(ch.Env)
+			ch.Rev = panebind.ChannelEnvHash(ch.Env)
 		}
 	}
 	return n.processes.WarmPool().PrepareAgyEnv(

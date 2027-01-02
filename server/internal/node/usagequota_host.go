@@ -11,14 +11,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
-
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/quota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/usagedir"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
@@ -63,7 +62,7 @@ func (n *Node) quotaSources() orchestrator.Sources {
 		func() *agentexec.Registry { return n.driverRegistry },            // driverRegistry
 		n.cursorActiveSince,                                               // cursorActiveSince
 		n.usageDirReadable,                                                // dirReadable
-		func(id string) (map[string]string, error) { return enabledAgyProfileEnv(n.home, id) }, // profileEnv
+		func(id string) (map[string]string, error) { return profile.EnabledEnv(n.home, id) }, // profileEnv
 		n.builtinAgyExecutable, // builtinAgyPath
 		n.trackAgyProfileCall,  // trackProfileCall
 		func(token any) bool {

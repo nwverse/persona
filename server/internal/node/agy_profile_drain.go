@@ -64,39 +64,13 @@ func (n *Node) drainDisabledAgyProfile(id string) bool {
 }
 
 func (n *Node) trackAgyProfileCall(ctx context.Context, id string) (context.Context, func()) {
-	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	n.mu.Lock()
-	if n.agyProfileCalls == nil {
-		n.agyProfileCalls = make(map[string]map[chan struct{}]context.CancelFunc)
-	}
-	if n.agyProfileCalls[id] == nil {
-		n.agyProfileCalls[id] = make(map[chan struct{}]context.CancelFunc)
-	}
-	n.agyProfileCalls[id][done] = cancel
-	n.mu.Unlock()
-	return ctx, func() {
-		cancel()
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		delete(n.agyProfileCalls[id], done)
-		if len(n.agyProfileCalls[id]) == 0 {
-			delete(n.agyProfileCalls, id)
-		}
-		close(done)
-	}
+	return n.agyProfileCalls.Track(ctx, id)
 }
 
 func (n *Node) drainAgyProfile(id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	n.mu.Lock()
-	var pending []chan struct{}
-	for done, stop := range n.agyProfileCalls[id] {
-		stop()
-		pending = append(pending, done)
-	}
-	n.mu.Unlock()
+	pending := n.agyProfileCalls.Cancel(id)
 	for _, done := range pending {
 		select {
 		case <-done:
@@ -115,5 +89,5 @@ func (n *Node) drainAgyProfile(id string) error {
 			peers = append(peers, host.Peer())
 		}
 	}
-	return profile.DrainPeers(ctx, peers, agyProfilePrefix+id)
+	return profile.DrainPeers(ctx, peers, profile.Prefix+id)
 }

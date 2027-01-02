@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -446,26 +447,10 @@ func TestTraexPreservesNativeHerdrLifecycle(t *testing.T) {
 	}, nil)
 
 	// Seed a stale cached status for w1:p1 and w1:p2 opposite to native Herdr reports to prove native wins.
-	traexCache.Lock()
-	prevStatus := map[string]traexState{}
 	for _, pane := range []string{"w1:p1", "w1:p2"} {
-		if st, ok := traexCache.status[pane]; ok {
-			prevStatus[pane] = st
-		}
-		traexCache.status[pane] = traexState{status: proto.StatusBlocked, at: time.Now()}
+		traex.RememberStatus(pane, proto.StatusBlocked, time.Now())
 	}
-	traexCache.Unlock()
-	t.Cleanup(func() {
-		traexCache.Lock()
-		defer traexCache.Unlock()
-		for _, pane := range []string{"w1:p1", "w1:p2"} {
-			if st, ok := prevStatus[pane]; ok {
-				traexCache.status[pane] = st
-			} else {
-				delete(traexCache.status, pane)
-			}
-		}
-	})
+	t.Cleanup(traex.ResetProcessCache)
 
 	sharedPID := os.Getpid()
 	const fg1, fg2 = 52001, 52002

@@ -121,9 +121,7 @@ func TestAgyUsagePathsSkipsBlockedExtraRootAndKeepsHealthy(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(blockedRoot, "brain"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	n.agyRoots.mu.Lock()
-	n.agyRoots.extra = []string{blockedRoot}
-	n.agyRoots.mu.Unlock()
+	learnAgyRoots(t, n, blockedRoot)
 
 	_ = blockDirProbeFor(t, n, blockedRoot)
 

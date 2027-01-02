@@ -175,7 +175,7 @@ func TestOmpEndToEndRefusesResumeOutsideAgentSessions(t *testing.T) {
 	cwd := t.TempDir()
 	const id = "01d10000-0000-7000-8000-000000000003"
 	outside := writeOmpSession(t, t.TempDir(), "-w-outside", id, "outside the trusted root", cwd, time.Now())
-	d := n.omps()
+	d := &n.ompDisk
 	d.Lock()
 	d.Dir = filepath.Join(light.AgentDir(home), "sessions")
 	d.At = time.Now()

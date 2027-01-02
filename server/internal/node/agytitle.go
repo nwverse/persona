@@ -75,14 +75,7 @@ func (n *Node) agyNativeTitleIn(conversation string, pass *agyRound) string {
 	}
 	return panebind.AgyResolveNativeTitle(
 		filepath.Join(n.agyRootKnownFor(conversation), filepath.FromSlash(panebind.MetadataRelPath)), conversation, panebind.MetadataMaxBytes, passBooks,
-		func(path string) *agyTitleBook { n.mu.Lock(); defer n.mu.Unlock(); return n.agyTitles[path] },
-		func(path string, book *agyTitleBook) {
-			n.mu.Lock()
-			if n.agyTitles == nil {
-				n.agyTitles = map[string]*agyTitleBook{}
-			}
-			n.agyTitles[path] = book
-			n.mu.Unlock()
-		}, sameAgyFile,
+		n.agyLocal.TitleBook,
+		n.agyLocal.PutTitleBook, sameAgyFile,
 	)
 }

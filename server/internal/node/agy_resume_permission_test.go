@@ -492,7 +492,7 @@ func TestAgyAssistantModeOfSurvivesNodeRestart(t *testing.T) {
 		t.Fatalf("initial assistant.send: %v", err)
 	}
 
-	// Simulate node restart: clear in-memory n.modes while keeping persisted n.state.
+	// Simulate node restart: clear in-memory modes while keeping persisted state.
 	n.mu.Lock()
 	resetSettingsBook(n)
 	n.mu.Unlock()
@@ -687,14 +687,5 @@ func TestAgyCompanionSendOmitsModeOnLiveAutoBypassFallback(t *testing.T) {
 	sentModesFallback := sendAndGetLast("m-modes-auto-fallback")
 	if _, has := sentModesFallback["mode"]; has {
 		t.Fatalf("session.send after session.modes(auto) fallback unexpectedly replayed mode: %v", sentModesFallback)
-	}
-}
-
-// A zero Node has no state store: mirror/resumeState must answer "no row", not panic on nil *record.Store (follow-up #35969; Refs #33387).
-func TestNoteAgyConversationModeNilStateGuard(t *testing.T) {
-	n := &Node{}
-	scan.NoteAgyConversationMode(n.state, "pane-1", "conv-1", "plan")
-	if _, ok := scan.ResumeState(n.state, "pane-1"); ok {
-		t.Fatal("resumeState on a Node without a state store must return ok=false")
 	}
 }

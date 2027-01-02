@@ -7,8 +7,8 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-	"github.com/nwverse/persona/server/internal/node/transcriptindex/stream"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textlang"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -63,7 +63,7 @@ func (n *Node) transcriptNavigation(ctx context.Context, id, method string, raw 
 		n.toolViews.attach(id, page.Items, false, nil)
 		n.ttft.annotate(id, page.Items, false)
 		page.Items = n.echoes.Tag(id, transcriptindex.EchoInTranscript, page.Items)
-		stream.MarkTextLang(page.Items)
+		textlang.MarkItems(page.Items)
 		return page, nil
 	}
 	return out, err
