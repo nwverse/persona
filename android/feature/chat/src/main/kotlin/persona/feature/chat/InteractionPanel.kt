@@ -380,6 +380,9 @@ internal fun InteractionForm(
         }
         if (stoppedWork && !interaction.stoppedWorkAnswerAllowed(action, value)) return
         val result = AnswerBuilder.build(interaction, action, value, context)
+        if (persona.core.data.ProjectionAdapters.enabled && interaction.kind == "question") {
+            persona.core.data.ProjectionAdapters.answerStep(interaction, action, value, context, result)
+        }
         if (!result.allowed || (stoppedWork && !interaction.stoppedWorkResultAllowed(result))) return
         if (result.resolution == null) update(result.draft)
         else { password = ""; fieldValues = emptyMap(); onAnswer(action, result.draft, planRead) }

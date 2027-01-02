@@ -23,7 +23,15 @@ import persona.core.contracts.api.TaskAnswerDelivery
 import persona.core.contracts.api.TasksApi
 import persona.core.contracts.api.TodoAnswerDeliveryRecord
 import persona.core.contracts.generated.TodoAskAnswered
+import persona.core.domain.answer.AnswerAction
+import persona.core.domain.answer.AnswerContext
+import persona.core.domain.answer.AnswerDraft
 import persona.core.domain.answer.AnswerEntry
+import persona.core.domain.answer.AnswerResult
+import persona.core.domain.lines.ChatSnapshot
+import persona.core.domain.sort.AgentListResult
+import persona.core.domain.tasks.AssistantConversation
+import persona.core.domain.tasks.BackgroundFolding
 import persona.core.domain.answer.AvailableAction
 import persona.core.domain.sort.AgentBotLine
 import persona.core.domain.tasks.PassedUpFrom
@@ -50,6 +58,10 @@ import persona.core.inbox.InboxSnapshot
 /** The compiler removes the entire branch, including argument evaluation, before shrinking. */
 object ProjectionAdapters {
     const val enabled = false
+    fun answerStep(card: Interaction, action: AnswerAction, draft: AnswerDraft, context: AnswerContext, local: AnswerResult) = Unit
+    fun backgroundFold(snapshot: persona.core.contracts.api.ChatSnapshot, projection: ChatSnapshot,
+        folding: BackgroundFolding, collaborationRoles: Boolean, local: AssistantConversation) = Unit
+    fun sortOrder(input: AgentListAdapter.Input, local: AgentListResult) = Unit
     fun sidebarChats(snapshot: persona.core.contracts.api.AssistantSnapshot, filtered: Boolean, orthogonal: Boolean,
         main: Session?, directions: List<Session>, pinned: List<Session>, others: List<Session>,
         groups: List<persona.core.domain.ConversationGroupSection<Session>>, recent: List<Session>, limit: Int) = Unit
