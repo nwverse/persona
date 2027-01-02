@@ -955,6 +955,9 @@ func (c *Collector) thingForGroup(ctx context.Context, group *inboxGroup, auth c
 	ownerAssigned := cardAssignsOwner(latest, auth)
 	oncallSig, oncallCand := c.cardOncallExtract(ctx, latest, auth, title, ownerAssigned)
 	coverage, coverageReason := batchContentCoverage(currentMessages)
+	mentioned := !group.handoff && slices.ContainsFunc(currentMessages, func(message cli.Message) bool {
+		return messageMentionsOwner(message, me)
+	})
 	thing := wire.ConnectorInboxThing{
 		ReleaseEntity:         release,
 		Thread:                thread,
@@ -964,6 +967,7 @@ func (c *Collector) thingForGroup(ctx context.Context, group *inboxGroup, auth c
 		Sender:                latest.Sender.Name,
 		Preview:               firstLine(MessageText(latest, lang)),
 		PreviewMedia:          MessageImage(latest),
+		Mentioned:             mentioned,
 		Context:               c.contextFor(currentMessages, history, me),
 		ContentCoverage:       coverage,
 		ContentCoverageReason: coverageReason,
@@ -1241,6 +1245,11 @@ func messageMentions(message cli.Message, me string) bool {
 	return mentionsOwner(message, me) || mentionsAll(message)
 }
 
+// messageMentionsOwner: the message @'s the owner in its text or card. An @all alone does not.
+func messageMentionsOwner(message cli.Message, me string) bool {
+	return mentionsOwner(message, me) || cardMentionsOwner(message, me)
+}
+
 // mentionsOwner: the message @'s the owner, by the mention's id only: another person can have the owner's display name.
 func mentionsOwner(message cli.Message, me string) bool {
 	if me == "" {
@@ -1411,7 +1420,7 @@ func contextLines(messages []cli.Message, me string, runes int) string {
 			name = message.Sender.ID
 		}
 		b.WriteString(name)
-		if mentionsOwner(message, me) || cardMentionsOwner(message, me) {
+		if messageMentionsOwner(message, me) {
 			b.WriteString(MarkOwner)
 		}
 		if mentionsAll(message) {
