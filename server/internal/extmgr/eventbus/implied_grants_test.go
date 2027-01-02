@@ -146,3 +146,14 @@ func TestImpliedGrantStateInstallIsolationPruningAndUpgrade(t *testing.T) {
 		t.Fatal("second Forget must report false")
 	}
 }
+
+func TestImpliedGrantStateStoredShape(t *testing.T) {
+	const stored = `{"considered":{"a":{"installed_at":5,"version":"1"}},"grants":{"a":{"rev":{"installed_at":5,"version":"1"},"topics":[{"topic":"agent.finished","at":"2026-09-01T00:00:00Z"}],"revoked":["inbox.changed"]}}}`
+	var state ImpliedGrantState
+	if err := json.Unmarshal([]byte(stored), &state); err != nil {
+		t.Fatal(err)
+	}
+	if raw, err := json.Marshal(state.Clone()); err != nil || string(raw) != stored || ImpliedEventGrantsKey != "extension_event_scope_grants" {
+		t.Fatalf("stored shape changed: %s (%v)", raw, err)
+	}
+}

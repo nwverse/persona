@@ -290,6 +290,23 @@ func TestImpliedEventGrantsArePerInstall(t *testing.T) {
 		t.Fatal("a check of the same install gave back a revoked topic")
 	}
 
+	// An update of this manager's that still declares no scope ends the grant, audited, and is never checked again.
+	editEventGrantsRaw(t, store, func(m map[string]any) {
+		m["considered"].(map[string]any)["example-late"].(map[string]any)["version"] = "0.9.0"
+		m["grants"].(map[string]any)["example-late"].(map[string]any)["rev"].(map[string]any)["version"] = "0.9.0"
+	})
+	restartEventGrantsListed(ps, false)
+	old := *ps.reg.Snapshot("example-late")
+	old.Record.Version = "0.9.0"
+	ps.eventGrantsChanged(ctx, extension.Change{ID: "example-late", Kind: "upgraded", Old: &old})
+	if got := eventAudits(store, "example-late"); got[len(got)-1] != "event_scope_implied_ended agent.needs_you,agent.finished" {
+		t.Fatalf("the end of the grant with the update is audited: %v", got)
+	}
+	restartEventGrants(ps)
+	if told("agent.finished", "example-late") {
+		t.Fatal("the update was granted at the next start")
+	}
+
 	store.mu.Lock()
 	store.failSetting = eventbus.ImpliedEventGrantsKey
 	store.mu.Unlock()
