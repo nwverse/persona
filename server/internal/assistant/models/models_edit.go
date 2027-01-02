@@ -702,7 +702,7 @@ func (s *Component) mainRoleTarget(ctx context.Context, machine, provider string
 		return machine, ""
 	}
 	machine, sid := cfg.mainRouteMachine, cfg.main
-	conversation, err := s.host.LogicalPickConversation(ctx, machine, sid)
+	conversation, err := s.logicalPickConversation(ctx, machine, sid)
 	if err != nil {
 		return machine, ""
 	}

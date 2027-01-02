@@ -1,23 +1,28 @@
 //! Stable numbering and interval unions. Raw labels are local to one input;
 //! numeric speaker IDs survive later inputs, including an empty retained roster.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{EPS, INVALID, MAX_CELLS, MAX_WORK};
-use crate::projection_input::{Record, finite_number, nullable};
+use crate::projection_input::{Record, Text, encode_sized, finite_number, nullable};
 
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) struct StableId(i64);
 
 impl<'de> Deserialize<'de> for StableId {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Self::parse(&String::deserialize(d)?).ok_or_else(|| serde::de::Error::custom(INVALID))
+        Self::parse(&Text::deserialize(d)?.0).ok_or_else(|| serde::de::Error::custom(INVALID))
     }
 }
 
 impl StableId {
+    pub fn digits(self) -> u32 {
+        self.0.ilog10() + 1
+    }
+
     fn parse(raw: &str) -> Option<Self> {
         raw.strip_prefix('s')
             .filter(|n| matches!(n.as_bytes().first(), Some(b'1'..=b'9')))
@@ -27,7 +32,9 @@ impl StableId {
 }
 
 fn merge_target<'de, D: Deserializer<'de>>(d: D) -> Result<Option<StableId>, D::Error> {
-    let raw: String = nullable(d)?;
+    let Some(Text(raw)) = Option::<Text<'_>>::deserialize(d)? else {
+        return Ok(None);
+    };
     if raw.is_empty() {
         return Ok(None);
     }
@@ -42,16 +49,21 @@ impl Serialize for StableId {
     }
 }
 
-#[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(try_from = "String")]
-pub(super) struct Cluster(String);
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct Cluster<'a>(Cow<'a, str>);
 
-impl TryFrom<String> for Cluster {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        let trimmed = value.trim();
-        (!trimmed.is_empty()).then(|| Self(trimmed.to_owned())).ok_or(INVALID)
+impl<'de: 'a, 'a> Deserialize<'de> for Cluster<'a> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let Text(raw) = Text::deserialize(d)?;
+        let trimmed = match raw {
+            Cow::Borrowed(label) => Cow::Borrowed(label.trim()),
+            Cow::Owned(label) if label.len() == label.trim().len() => Cow::Owned(label),
+            Cow::Owned(label) => Cow::Owned(label.trim().to_owned()),
+        };
+        if trimmed.is_empty() {
+            return Err(serde::de::Error::custom(INVALID));
+        }
+        Ok(Self(trimmed))
     }
 }
 
@@ -139,24 +151,30 @@ pub(super) fn union(mut spans: Vec<Interval>) -> Option<Vec<Interval>> {
     }
     spans.retain(|s| s.1 > s.0);
     spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let mut merged: Vec<Interval> = Vec::new();
-    for span in spans {
-        if let Some(last) = merged.last_mut()
-            && span.0 <= last.1
-        {
-            last.1 = last.1.max(span.1);
+    // Compact each sorted track in place. Touching spans belong to the same interval.
+    spans.dedup_by(|next, last| {
+        if next.0 <= last.1 {
+            last.1 = last.1.max(next.1);
+            true
         } else {
-            merged.push(span);
+            false
         }
-    }
-    Some(merged)
+    });
+    Some(spans)
 }
 
 pub(super) fn duration(spans: &[Interval]) -> f64 {
     spans.iter().map(|s| s.duration()).sum()
 }
 
-pub(super) fn overlap(mut left: &[Interval], mut right: &[Interval]) -> f64 {
+// Unions have strictly increasing ends. Discard only zero contributions; keep the
+// original order of all additions for decimal boundaries and nanosecond ties.
+pub(super) fn overlap_line(line: Interval, spans: &[Interval]) -> f64 {
+    let start = spans.partition_point(|span| span.1 <= line.0);
+    overlap(&[line], &spans[start..])
+}
+
+fn overlap(mut left: &[Interval], mut right: &[Interval]) -> f64 {
     let mut total = 0.0;
     while let (Some(a), Some(b)) = (left.first(), right.first()) {
         total += (a.1.min(b.1) - a.0.max(b.0)).max(0.0);
@@ -182,9 +200,9 @@ pub(super) fn index<K: Ord>(turns: &[Timed<K>]) -> Option<BTreeMap<&K, Vec<Inter
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Pairing {
-    #[serde(default, deserialize_with = "nullable")]
-    pub raw_turns: Vec<Timed<Cluster>>,
+pub(super) struct Pairing<'a> {
+    #[serde(default, borrow, deserialize_with = "nullable")]
+    pub raw_turns: Vec<Timed<Cluster<'a>>>,
     #[serde(default, deserialize_with = "nullable")]
     pub prev_turns: Vec<Timed<StableId>>,
     #[serde(default)]
@@ -194,7 +212,7 @@ pub(super) struct Pairing {
 }
 
 #[derive(Serialize)]
-pub(super) struct Numbered {
+struct Numbered {
     turns: Vec<Timed<StableId>>,
     next: i64,
     people: Vec<Member>,
@@ -210,7 +228,7 @@ fn pair_key(seconds: f64) -> f64 {
     }
 }
 
-pub(super) fn pair(input: Pairing) -> Option<Numbered> {
+pub(super) fn pair(input: Pairing<'_>) -> Option<String> {
     let roster = Roster::restore(input.next, &input.people)?;
     let old = index(&input.prev_turns)?;
     let new = index(&input.raw_turns)?;
@@ -221,45 +239,64 @@ pub(super) fn pair(input: Pairing) -> Option<Numbered> {
     if work > MAX_WORK {
         return None;
     }
-    // The index is lexical. A stable sort keeps that tie-break for simultaneous starts.
-    let mut ordered: Vec<_> = new.iter().collect();
-    ordered.sort_by(|a, b| a.1[0].0.total_cmp(&b.1[0].0));
-    let old_lengths: Vec<_> = old.iter().map(|(&id, spans)| (*id, spans, duration(spans))).collect();
-    let mut candidates = Vec::new();
-    for (position, (_, spans)) in ordered.iter().enumerate() {
-        let length = duration(spans);
-        for &(id, prev, previous_length) in &old_lengths {
+    // A simultaneous start is broken by the lexical cluster, not the input position.
+    let mut ordered: Vec<_> = new.iter().map(|(&key, spans)| (key, spans, duration(spans))).collect();
+    ordered.sort_unstable_by(|a, b| a.1[0].0.total_cmp(&b.1[0].0).then_with(|| a.0.cmp(b.0)));
+    // A track can have holes or enclose shorter tracks. Prefix maxima, unlike individual
+    // ends, are monotone. Search only the range that could intersect this old track.
+    let mut ends = Vec::with_capacity(ordered.len());
+    let mut latest = 0.0_f64;
+    for (_, spans, _) in &ordered {
+        latest = latest.max(spans.last()?.1);
+        ends.push(latest);
+    }
+    let mut candidates = Vec::with_capacity(old.len().min(new.len()));
+    let mut available = Vec::with_capacity(old.len());
+    for (slot, (&&id, prev)) in old.iter().enumerate() {
+        available.push(Some(id));
+        let previous_length = duration(prev);
+        let start = prev[0].0;
+        let end = prev.last()?.1;
+        let first = ends.partition_point(|&last| last <= start);
+        for (position, &(_, spans, length)) in ordered.iter().enumerate().skip(first) {
+            if spans[0].0 >= end {
+                break;
+            }
+            if spans.last()?.1 <= start {
+                continue;
+            }
             let common = overlap(spans, prev);
             if common > 0.0 && common + EPS >= length.min(previous_length) * 0.5 {
                 if candidates.len() == MAX_CELLS {
                     return None;
                 }
-                candidates.push((pair_key(common), id, position));
+                candidates.push((pair_key(common), slot, position));
             }
         }
     }
+    // Slots are dense and in numeric ID order. Validate the entire candidate budget
+    // before matching, even when the first few edges already cover every ID.
     candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-    let mut used = BTreeSet::new();
     let mut assigned = vec![None; ordered.len()];
-    for (_, id, position) in candidates {
-        if assigned[position].is_none() && used.insert(id) {
-            assigned[position] = Some(id);
+    for (_, slot, position) in candidates {
+        if assigned[position].is_none() {
+            assigned[position] = available[slot].take();
         }
     }
     let mut next = roster.next;
     if let Some(id) = old.keys().next_back() {
         next = next.max(id.0.checked_add(1)?);
     }
-    let mut people: Vec<_> = input
-        .people
-        .iter()
-        .map(|p| Member {
-            name: p.name.trim().to_owned(),
-            ..(**p).clone()
-        })
-        .collect();
+    let mut people = Vec::with_capacity(input.people.len().max(ordered.len()));
+    people.extend(input.people.iter().map(|p| Member {
+        id: p.id,
+        name: p.name.trim().to_owned(),
+        me: p.me,
+        merged_into: p.merged_into,
+        minor: p.minor,
+    }));
     let mut labels = BTreeMap::new();
-    for ((&cluster, _), matched) in ordered.into_iter().zip(assigned) {
+    for ((cluster, _, _), matched) in ordered.into_iter().zip(assigned) {
         let id = if let Some(id) = matched {
             id
         } else {
@@ -283,7 +320,8 @@ pub(super) fn pair(input: Pairing) -> Option<Numbered> {
         .iter()
         .map(|t| Timed(t.0.abs(), t.1, labels[&t.2]))
         .collect();
-    Some(Numbered { turns, next, people })
+    let capacity = 32 + input.raw_turns.len() * 24 + people.len() * 16;
+    encode_sized(&Numbered { turns, next, people }, capacity)
 }
 
 #[derive(Deserialize)]
@@ -299,12 +337,17 @@ pub(super) fn trim(input: Cut) -> Option<Vec<Timed<StableId>>> {
     if input.length < 0.0 {
         return None;
     }
-    let mut kept = Vec::new();
-    for t in input.turns {
+    let mut kept = input.turns;
+    // Even discarded turns have to be valid. Compact into the incoming allocation.
+    let mut count = 0;
+    for i in 0..kept.len() {
+        let t = &kept[i];
         let span = t.interval()?;
         if span.0 < input.length {
-            kept.push(Timed(span.0, span.1.min(input.length), t.2));
+            kept[count] = Timed(span.0, span.1.min(input.length), t.2);
+            count += 1;
         }
     }
+    kept.truncate(count);
     Some(kept)
 }

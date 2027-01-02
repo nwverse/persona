@@ -510,36 +510,52 @@ import PersonaWire
 
     private static func triageProjectMoving(_ member: String, to target: String,
                                              concern: Set<String>) -> @Sendable (String) throws -> String {
-        triageProjectInjecting(operation: "groups") { object in
-            var sections = object["sections"] as? [String: [[String]]] ?? [:]
-            for (key, rows) in sections {
-                var next: [[String]] = []
-                for var row in rows {
-                    row.removeAll { $0 == member }
-                    if !row.isEmpty { next.append(row) }
+        { request in
+            let object = try #require(JSONSerialization.jsonObject(with: Data(request.utf8)) as? [String: Any])
+            let operation = object["operation"] as? String
+            let output = try PersonaCoreProjections.triage(inputJSON: request)
+            if operation == "triage" {
+                let input = object["input"] as? [String: Any]
+                guard let todo = input?["todo"] as? [String: Any],
+                      todo["id"] as? String == member else { return output }
+                // The injected core moves the member in its single and grouped decisions alike.
+                return try Self.mutatedJSON(output) { value in
+                    value["section"] = target
+                    value["rule"] = target == "done" || target == "just_done" ? "closed" : "rest"
                 }
-                if next.isEmpty { sections.removeValue(forKey: key) } else { sections[key] = next }
             }
-            sections[target, default: []].append([member])
-            object["sections"] = sections
-            var open = 0, shelved = 0, finished = 0, cancelled = 0
-            for (section, rows) in sections {
-                for row in rows {
-                    for id in row {
-                        switch section {
-                        case "cancelled": cancelled += 1
-                        case "shelved": shelved += 1
-                        case "done": finished += 1
-                        case "just_done": if concern.contains(id) { finished += 1 } else { open += 1 }
-                        default: open += 1
+            guard operation == "groups" else { return output }
+            return try Self.mutatedJSON(output) { value in
+                var sections = value["sections"] as? [String: [[String]]] ?? [:]
+                for (key, rows) in sections {
+                    var next: [[String]] = []
+                    for var row in rows {
+                        row.removeAll { $0 == member }
+                        if !row.isEmpty { next.append(row) }
+                    }
+                    if next.isEmpty { sections.removeValue(forKey: key) } else { sections[key] = next }
+                }
+                sections[target, default: []].append([member])
+                value["sections"] = sections
+                var open = 0, shelved = 0, finished = 0, cancelled = 0
+                for (section, rows) in sections {
+                    for row in rows {
+                        for id in row {
+                            switch section {
+                            case "cancelled": cancelled += 1
+                            case "shelved": shelved += 1
+                            case "done": finished += 1
+                            case "just_done": if concern.contains(id) { finished += 1 } else { open += 1 }
+                            default: open += 1
+                            }
                         }
                     }
                 }
+                value["open"] = open
+                value["shelved"] = shelved
+                value["finished"] = finished
+                value["cancelled"] = cancelled
             }
-            object["open"] = open
-            object["shelved"] = shelved
-            object["finished"] = finished
-            object["cancelled"] = cancelled
         }
     }
 
@@ -570,6 +586,146 @@ import PersonaWire
         #expect(concernOnly.rules.contains("known-concern-gap"), "\(concernOnly.rules)")
         #expect(!concernOnly.rules.contains("group-sections"), "\(concernOnly.rules)")
         #expect(!concernOnly.rules.contains("group-counts"), "\(concernOnly.rules)")
+    }
+
+    private func crossSectionMergedRowSnapshot() throws -> TriageShadowSnapshot {
+        let input = try JSON.decoder.decode(TriageFixtureInput.self, from: Data(#"""
+        {
+          "now": "2026-11-10T12:00:00Z",
+          "sessions": [
+            {"machine_id":"m","session_id":"old","state":"idle","status":"idle","updated_at":"2026-11-06T08:00:00Z"}
+          ],
+          "todos": [
+            {"id":"concern-closed","title":"Answer the reported concern","kind":"concern",
+             "created_at":"2026-11-09T00:00:00Z","updated_at":"2026-11-10T11:00:00Z",
+             "done_at":"2026-11-10T11:00:00Z","done_by":"reported","agents":[],"origin":"main","plan_id":"plan-shared"},
+            {"id":"task-closed","title":"Finish the reported task",
+             "created_at":"2026-11-09T00:00:00Z","updated_at":"2026-11-10T10:00:00Z",
+             "done_at":"2026-11-10T10:00:00Z","agents":[],"origin":"main","plan_id":"plan-shared"},
+            {"id":"parked-stale","title":"Wait on the parked supervisor",
+             "created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-06T08:00:00Z",
+             "agents":[{"machine_id":"m","session_id":"old","linked_at":"2026-11-01T00:00:00Z"}],
+             "origin":"conv","supervision":{"supervisor":"sup","state":"parked"}}
+          ],
+          "include_quiet": true
+        }
+        """#.utf8))
+        return try triageSnapshot(input, now: try date(try #require(input.now)))
+    }
+
+    @Test func triageShadowCrossSectionMergedRowDoesNotMisreportGroupCounts() throws {
+        let snapshot = try crossSectionMergedRowSnapshot()
+        // The closed ordinary to-do shares the concern-led just_done row while the stale parked to-do is
+        // shelved natively and PR in the core, a known parked gap that also shifts the counts.
+        let outcome = TriageShadowComparator.compare(snapshot)
+        #expect(outcome.compared)
+        #expect(outcome.rules == ["known-parked-gap"], "\(outcome.rules)")
+    }
+
+    @Test func triageShadowReportsCoreCountInconsistencyAndOrdinaryDrift() throws {
+        let snapshot = try crossSectionMergedRowSnapshot()
+
+        // The core reports an open count that its own per-to-do placements do not add up to.
+        let inconsistent = TriageShadowComparator.compare(
+            snapshot, project: Self.triageProjectInjecting(operation: "groups") { object in
+                object["open"] = (object["open"] as? Int ?? 0) + 1
+            })
+        #expect(inconsistent.rules.contains("group-counts"), "\(inconsistent.rules)")
+        #expect(inconsistent.rules.contains("known-parked-gap"), "\(inconsistent.rules)")
+        #expect(!inconsistent.rules.contains("group-sections"), "\(inconsistent.rules)")
+
+        // The core files the ordinary closed to-do as open in both its single and grouped decisions and
+        // reports counts that match those decisions: a real ordinary count drift.
+        let drift = TriageShadowComparator.compare(snapshot, project: { request in
+            let object = try #require(JSONSerialization.jsonObject(with: Data(request.utf8)) as? [String: Any])
+            let operation = object["operation"] as? String
+            let output = try PersonaCoreProjections.triage(inputJSON: request)
+            if operation == "triage" {
+                let input = object["input"] as? [String: Any]
+                guard let todo = input?["todo"] as? [String: Any],
+                      todo["id"] as? String == "task-closed" else { return output }
+                return try Self.mutatedJSON(output) { value in
+                    value["section"] = "other"
+                    value["rule"] = "rest"
+                }
+            }
+            if operation == "groups" {
+                return try Self.mutatedJSON(output) { value in
+                    var sections = value["sections"] as? [String: [[String]]] ?? [:]
+                    for (key, rows) in sections {
+                        var next: [[String]] = []
+                        for var row in rows {
+                            row.removeAll { $0 == "task-closed" }
+                            if !row.isEmpty { next.append(row) }
+                        }
+                        if next.isEmpty { sections.removeValue(forKey: key) } else { sections[key] = next }
+                    }
+                    sections["other", default: []].append(["task-closed"])
+                    value["sections"] = sections
+                    value["open"] = (value["open"] as? Int ?? 0) + 1
+                    value["finished"] = (value["finished"] as? Int ?? 0) - 1
+                }
+            }
+            return output
+        })
+        #expect(drift.rules.contains("group-counts"), "\(drift.rules)")
+        #expect(drift.rules.contains("known-parked-gap"), "\(drift.rules)")
+    }
+
+    private func supersededFailedStartSnapshot() throws -> TriageShadowSnapshot {
+        let input = try JSON.decoder.decode(TriageFixtureInput.self, from: Data(#"""
+        {
+          "now": "2026-11-10T12:00:00Z",
+          "sessions": [
+            {"machine_id":"m","session_id":"old","state":"idle","status":"idle","updated_at":"2026-11-06T08:00:00Z"}
+          ],
+          "todos": [
+            {"id":"failed-start","title":"Deploy the self-hosted panel",
+             "created_at":"2026-11-09T00:00:00Z","updated_at":"2026-11-10T11:00:00Z",
+             "done_at":"2026-11-10T11:00:00Z","agents":[],"origin":"conv","plan_id":"plan-shared",
+             "start_error":"no launcher"},
+            {"id":"finished-work","title":"Panel: verify it on the hub",
+             "created_at":"2026-11-09T00:00:00Z","updated_at":"2026-11-10T10:00:00Z",
+             "done_at":"2026-11-10T10:00:00Z","agents":[],"origin":"conv","plan_id":"plan-shared",
+             "done_by":"review"},
+            {"id":"parked-stale","title":"Wait on the parked supervisor",
+             "created_at":"2026-11-01T00:00:00Z","updated_at":"2026-11-06T08:00:00Z",
+             "agents":[{"machine_id":"m","session_id":"old","linked_at":"2026-11-01T00:00:00Z"}],
+             "origin":"conv","supervision":{"supervisor":"sup","state":"parked"}}
+          ],
+          "include_quiet": true
+        }
+        """#.utf8))
+        return try triageSnapshot(input, now: try date(try #require(input.now)))
+    }
+
+    @Test func triageShadowSupersededFailedStartCountsWithKnownGapWithoutGroupCounts() throws {
+        let snapshot = try supersededFailedStartSnapshot()
+        // The core's single-to-do decision leaves the covered failed start waiting, while its grouped rows place
+        // it in done and count it finished. Beside the stale parked to-do only the parked gap remains.
+        let outcome = TriageShadowComparator.compare(snapshot)
+        #expect(outcome.compared)
+        #expect(outcome.rules == ["known-parked-gap"], "\(outcome.rules)")
+
+        // If the core does not supersede the failed start, the ordinary finished count really drifts.
+        let unsuperseded = TriageShadowComparator.compare(
+            snapshot, project: Self.triageProjectInjecting(operation: "groups") { object in
+                var sections = object["sections"] as? [String: [[String]]] ?? [:]
+                for (key, rows) in sections {
+                    var next: [[String]] = []
+                    for var row in rows {
+                        row.removeAll { $0 == "failed-start" }
+                        if !row.isEmpty { next.append(row) }
+                    }
+                    if next.isEmpty { sections.removeValue(forKey: key) } else { sections[key] = next }
+                }
+                sections["waiting", default: []].append(["failed-start"])
+                object["sections"] = sections
+                object["open"] = (object["open"] as? Int ?? 0) + 1
+                object["finished"] = (object["finished"] as? Int ?? 0) - 1
+            })
+        #expect(unsuperseded.rules.contains("group-counts"), "\(unsuperseded.rules)")
+        #expect(unsuperseded.rules.contains("known-parked-gap"), "\(unsuperseded.rules)")
     }
 
     @Test func triageShadowNamesKnownSchemaGaps() throws {

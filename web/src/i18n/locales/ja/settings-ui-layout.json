@@ -965,6 +965,8 @@
   "item_tray_verify_desc": "検収・確認待ちのタスクのカプセルをトレイに表示します。",
   "item_tray_wrapup": "まとめ",
   "item_tray_wrapup_desc": "フォローアップ待ちの引き継ぎ項目のカプセルをトレイに表示します。",
+  "item_usage_hide_accounts": "アカウント非表示ボタン",
+  "item_usage_hide_accounts_desc": "クォータ更新ボタンの横にアカウント非表示切替を表示し、利用状況のメールアドレスをモザイクで隠します。",
   "item_usage_pinned_bar": "ピン留めアカウントバー",
   "item_usage_pinned_bar_desc": "上部のピン留めアカウント概要とデフォルトに戻す操作を表示します。",
   "item_usage_refresh": "クォータ更新",

@@ -965,6 +965,8 @@
   "item_tray_verify_desc": "在任务托盘中显示等待你验收的任务胶囊。",
   "item_tray_wrapup": "收尾",
   "item_tray_wrapup_desc": "在任务托盘中显示待回写的收尾事项胶囊。",
+  "item_usage_hide_accounts": "隐藏账号按钮",
+  "item_usage_hide_accounts_desc": "在额度弹窗刷新按钮旁显示隐藏账号开关，点击后将额度里的账号邮箱替换为马赛克。",
   "item_usage_pinned_bar": "置顶账号栏",
   "item_usage_pinned_bar_desc": "显示顶部置顶账号摘要与恢复默认操作。",
   "item_usage_refresh": "刷新额度",

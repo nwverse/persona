@@ -157,14 +157,13 @@ func TestModelsHostExplicitPorts(t *testing.T) {
 	var nonNilRequest platform.Request = struct{ platform.Request }{}
 	fullPorts := func() ModelsPorts {
 		return ModelsPorts{
-			Settings:                func(context.Context) models.SettingsView { return models.SettingsView{} },
-			ConversationMachine:     func(_ context.Context, _, m string) string { return m },
-			LogicalExecutionMachine: func(_ context.Context, m, _ string) string { return m },
-			ExternalScope:           func(context.Context, string, string, models.ModelPick) (bool, bool) { return false, false },
-			ModelPurposeAllowed:     func(context.Context, string) bool { return true },
-			IsVisitorConversation:   func(context.Context, string, string) bool { return false },
-			ModelPickChanged:        func(context.Context, string) {},
-			ReportedModelsChanged:   func(context.Context, string) {},
+			Settings:              func(context.Context) models.SettingsView { return models.SettingsView{} },
+			ConversationMachine:   func(_ context.Context, _, m string) string { return m },
+			ExternalScope:         func(context.Context, string, string, models.ModelPick) (bool, bool) { return false, false },
+			ModelPurposeAllowed:   func(context.Context, string) bool { return true },
+			IsVisitorConversation: func(context.Context, string, string) bool { return false },
+			ModelPickChanged:      func(context.Context, string) {},
+			ReportedModelsChanged: func(context.Context, string) {},
 			SwitchAllConversation: func(_ context.Context, _, sid string) (string, assistantwire.ModelConversationRole, string) {
 				return sid, assistantwire.ModelConversationRoleOther, "assistant"
 			},

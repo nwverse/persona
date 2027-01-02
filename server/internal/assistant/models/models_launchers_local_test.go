@@ -47,7 +47,10 @@ func (d localDevs) NodeAnnounced(id, capability string) bool {
 func (d localDevs) Canonical(id string) string   { return id }
 func (d localDevs) Has(id string) bool           { return id == "server" || id == "mac" }
 func (d localDevs) ConnectedAt(string) time.Time { return time.Time{} }
-func (d localDevs) List() []devices.Summary      { return nil }
+func (d localDevs) SessionsWhere(string, func(*proto.Session) bool) ([]proto.Session, bool) {
+	return nil, false
+}
+func (d localDevs) List() []devices.Summary { return nil }
 
 func setLocalDevs(f *serviceHost, d localDevs) {
 	f.mu.Lock()

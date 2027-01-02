@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/phonewrite/phonewritestore"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,25 +26,32 @@ import (
 // primaryQueueStore keeps queued writes in memory; meshStore has no durable phone write queue.
 type primaryQueueStore struct {
 	*meshStore
-	queued []db.PhoneWrite
+	queued []phonewritestore.PhoneWrite
 }
 
-func (s *primaryQueueStore) EnqueuePhoneWrite(_ context.Context, id, tool string, args json.RawMessage) (*db.PhoneWrite, error) {
-	w := db.PhoneWrite{ID: id, Tool: tool, Args: args, State: "queued"}
+func (s *primaryQueueStore) EnqueuePhoneWrite(_ context.Context, id, tool string, args json.RawMessage) (*phonewritestore.PhoneWrite, error) {
+	w := phonewritestore.PhoneWrite{ID: id, Tool: tool, Args: args, State: "queued"}
 	s.mu.Lock()
 	s.queued = append(s.queued, w)
 	s.mu.Unlock()
 	return &w, nil
 }
 
-func (s *primaryQueueStore) FindQueuedPhoneWrite(context.Context, string, json.RawMessage) (*db.PhoneWrite, error) {
+func (s *primaryQueueStore) FindQueuedPhoneWrite(context.Context, string, json.RawMessage) (*phonewritestore.PhoneWrite, error) {
 	return nil, nil
 }
+func (s *primaryQueueStore) PhoneWrites(context.Context) ([]phonewritestore.PhoneWrite, error) {
+	return nil, nil
+}
+func (s *primaryQueueStore) CancelPhoneWrite(context.Context, string) (*phonewritestore.PhoneWrite, error) {
+	return nil, nil
+}
+func (s *primaryQueueStore) RecoverPhoneWrites(context.Context) error { return nil }
 
-func (s *primaryQueueStore) QueuedPhoneWrites(context.Context) ([]db.PhoneWrite, error) {
+func (s *primaryQueueStore) QueuedPhoneWrites(context.Context) ([]phonewritestore.PhoneWrite, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []db.PhoneWrite
+	var out []phonewritestore.PhoneWrite
 	for _, w := range s.queued {
 		if w.State == "queued" {
 			out = append(out, w)
@@ -328,7 +336,7 @@ func TestQueuedWritesWaitForThePrimaryDevice(t *testing.T) {
 	ipad := connectPhone(t, h, "ipad", "Test iPad", "ios", "phone_reminders_create")
 	choosePrimary(h, "dev_iphone", "Test iPhone")
 	got := h.callPhone(context.Background(), "phone_reminders_create", json.RawMessage(`{"title":"call back","queue_if_offline":true}`))
-	var receipt db.PhoneWrite
+	var receipt phonewritestore.PhoneWrite
 	if got.IsError || json.Unmarshal([]byte(textOf(got)), &receipt) != nil || receipt.State != "queued" || store.state(receipt.ID) != "queued" {
 		t.Fatalf("result = %+v, want a queue receipt while the primary device is away", got)
 	}
