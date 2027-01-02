@@ -2382,6 +2382,62 @@ codecs or external context indexing without embedding vendor SDKs in Persona Cor
   affect local crash recovery; callback errors never roll back committed local files and can be observed via
   `Store.SetContextBackendErrorHandler`.
 
+### Local runtime bridge (`manager.json` `kb.spi`, protocol `kb-spi/v1`)
+
+Unmodified `personad` binaries can attach out-of-process local sidecars to `BlobCodec` and `ContextBackend` through an
+opt-in, **file-only** `kb.spi` block in `manager.json` (`server/internal/kb/spibridge`,
+`server/internal/assistant/ownconfig`, wired in `server/internal/assistant/knowledge/kb.go`). Like
+`assistant.command_gate` and `kb.speaker_turns_import`, `kb.spi` is never carried in `manager.hello` and cannot be
+inspected or modified via app UI or remote `PUT /api/v1/assistant`. When `kb.spi` is omitted, the store opens on the
+unchanged plaintext fast path with zero overhead.
+
+```json
+{
+  "kb": {
+    "spi": {
+      "blob_codec": {
+        "endpoint": "unix:///var/run/persona-kb-spi/codec.sock",
+        "token_file": "/var/run/persona-kb-spi/token",
+        "timeout_ms": 5000
+      },
+      "context_backend": {
+        "endpoint": "http://127.0.0.1:18490",
+        "token_file": "/var/run/persona-kb-spi/token",
+        "timeout_ms": 5000
+      }
+    }
+  }
+}
+```
+
+- **Local transport boundaries (fail-closed)**:
+  - `endpoint` accepts only an absolute Unix domain socket (`unix:///abs/path.sock`) or a literal loopback HTTP address
+    (`http://127.0.0.1:<port>` or `http://[::1]:<port>`). Hostnames (including `localhost`), non-loopback IPs, `https://`,
+    URL userinfo, base paths, query/fragment components, `..` traversal segments, control characters, proxies, and HTTP
+    redirects are all rejected fail-closed.
+  - `token_file` (optional) must be an absolute path to a regular file (recommended mode `0600`, max 64 KiB). Trailing
+    newlines are stripped, the value is sent as `Authorization: Bearer <token>` on every request, and the token is never
+    logged or returned in errors. Missing, empty, or unreadable token files fail closed.
+  - `timeout_ms` defaults to `5000` (5 s) and is capped at `30000` (30 s); negative or oversized values are rejected.
+  - If `kb.spi` is configured with an invalid endpoint or unreadable `token_file`, both read-write and read-only store
+    opens fail closed rather than silently falling back to plaintext. Read-only mode wires `BlobCodec` as well so sealed
+    archives remain readable.
+- **Wire contract (`kb-spi/v1`)**: every request is a JSON `POST` carrying header `X-Persona-KB-SPI-Version: kb-spi/v1`.
+  - **BlobCodec** (raw payload limit 32 MiB; HTTP body limit 48 MiB):
+    - `POST /v1/blob/seal`: request `{"scope":"<KeyScope>","aad":"<std-base64>","plaintext":"<std-base64>"}` → `200 OK`
+      `{"ciphertext":"<std-base64>"}`.
+    - `POST /v1/blob/open`: request `{"scope":"<KeyScope>","aad":"<std-base64>","ciphertext":"<std-base64>"}` → `200 OK`
+      `{"plaintext":"<std-base64>"}`.
+    - Invalid scopes, non-200 status codes, missing fields, malformed/trailing JSON, invalid base64, or oversized bodies
+      all fail closed.
+  - **ContextBackend** (request/response body limit 4 MiB):
+    - `POST /v1/context/put`: request body is `kbwire.EntityEnvelope` JSON → `200 OK` or `204 No Content`.
+    - `POST /v1/context/delete`: request body is `kbwire.EntityRef` JSON → `200 OK` or `204 No Content`.
+    - `POST /v1/context/search`: request body is `kbwire.ContextQuery` JSON (validated via `q.Validate()`) → `200 OK`
+      `{"hits":[...kbwire.ContextHit]}`. Every returned hit is checked with `hit.Valid()` fail-closed before returning to
+      callers. Non-fatal post-commit `put`/`delete` errors are logged through `SetContextBackendErrorHandler` without
+      rolling back local files or logging secrets.
+
 ## Pages (checked with real data 2026-10-31)
 
 - All six type pills fit in one row (drop icons first, then wrap if needed), not a horizontal scroll view (the navigation bar mistakes it for the page's scroll view, also pushing events offscreen).

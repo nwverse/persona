@@ -19,11 +19,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kbsent"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension/hostpressure"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/spibridge"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -73,16 +75,17 @@ var (
 
 // kbState is the knowledge base's part of the Service.
 type kbState struct {
-	chatCompression chatCompressionSlot
-	owner           kbOwnerState // encrypted owner identities and their source provenance (kb_owner.go)
-	events          kbEventQueue // bounded, asynchronous notifications (kb_events.go)
-	dir, keyDir     string       // "" dir: none (unit tests that do not need one)
-	kick            chan struct{}
-	wake            chan struct{}          // the loop looks again at once (kbWake)
-	cur             atomic.Pointer[Opened] // nil while not open
+	chatCompression         chatCompressionSlot
+	owner                   kbOwnerState // encrypted owner identities and their source provenance (kb_owner.go)
+	events                  kbEventQueue // bounded, asynchronous notifications (kb_events.go)
+	dir, keyDir, configFile string       // "" dir: none (unit tests that do not need one); configFile: manager.json for file-only kb.spi
+	kick                    chan struct{}
+	wake                    chan struct{}          // the loop looks again at once (kbWake)
+	cur                     atomic.Pointer[Opened] // nil while not open
 
 	open        sync.Mutex // opening and closing
 	store       *kb.Store
+	spiClose    []func() // idle HTTP transport cleanup hooks for active kb.spi clients
 	key         []byte
 	unlock      func()
 	passed      bool // the one-time open maintenance finished (once a process; the archive lane only)
@@ -269,13 +272,78 @@ func (c *Component) kbOpen(ctx context.Context, set assistantwire.KBSettings) (*
 	return e, nil
 }
 
+func (c *Component) kbStoreSPIOptions() ([]kb.StoreOption, []func(), error) {
+	if c.kb.configFile == "" {
+		return nil, nil, nil
+	}
+	cfg, err := ownconfig.ReadKBSPIConfig(c.kb.configFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cfg.IsZero() {
+		return nil, nil, nil
+	}
+	var opts []kb.StoreOption
+	var closers []func()
+	closeAll := func() {
+		for _, fn := range closers {
+			fn()
+		}
+	}
+	if cfg.BlobCodec != nil {
+		codec, err := spibridge.NewBlobCodec(*cfg.BlobCodec)
+		if err != nil {
+			closeAll()
+			return nil, nil, err
+		}
+		closers = append(closers, codec.Close)
+		opts = append(opts, kb.WithBlobCodec(codec, nil))
+	}
+	if cfg.ContextBackend != nil {
+		backend, err := spibridge.NewContextBackend(*cfg.ContextBackend)
+		if err != nil {
+			closeAll()
+			return nil, nil, err
+		}
+		closers = append(closers, backend.Close)
+		opts = append(opts,
+			kb.WithContextBackend(backend),
+			kb.WithContextBackendErrorHandler(func(op string, ref kb.EntityRef, cbErr error) {
+				c.host.Logf("kb: context_backend %s %s/%s: %v", op, ref.Kind, ref.ID, cbErr)
+			}),
+		)
+	}
+	return opts, closers, nil
+}
+
+func (c *Component) closeSPILocked() {
+	for _, fn := range c.kb.spiClose {
+		fn()
+	}
+	c.kb.spiClose = nil
+}
+
 func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettings) (*kb.Engine, error) {
 	k := &c.kb
 	if set.ReadOnly {
-		st, err := kb.OpenReadOnly(k.dir)
+		spiOpts, spiClosers, err := c.kbStoreSPIOptions()
 		if err != nil {
 			return nil, err
 		}
+		var st *kb.Store
+		if len(spiOpts) == 0 {
+			st, err = kb.OpenReadOnly(k.dir)
+		} else {
+			st, err = kb.OpenReadOnlyWithOptions(k.dir, spiOpts...)
+		}
+		if err != nil {
+			for _, fn := range spiClosers {
+				fn()
+			}
+			return nil, err
+		}
+		c.closeSPILocked()
+		k.spiClose = spiClosers
 		e := &kb.Engine{Store: st, Logf: c.host.Logf, TextDays: set.TextDays, AttachmentDays: set.AttachmentDays, TrashDays: set.TrashDays, SelectDays: set.SelectDays, AttachmentDaysBySource: set.AttachmentDaysBySource, RecordingDaysFunc: c.recordingTextDaysNow, AudioDaysFunc: c.recordingAudioDaysNow, MinutesDaysFunc: c.minutesDaysNow, ExtraDirs: kbReadDirs(set.ExtraDirs), LexiconDir: c.kb.dir, AliasExpand: set.AliasExpand,
 			Selection: c.kbSelectionNow, ConsentSelection: c.historySelection, TopicsOn: c.topicsOn}
 		e.ArchiveFence = c.archiveFence()
@@ -287,16 +355,33 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 		return nil, errors.New("the user's time zone could not be read")
 	}
 	if k.store == nil {
+		spiOpts, spiClosers, err := c.kbStoreSPIOptions()
+		if err != nil {
+			return nil, err
+		}
+		closeNewSPI := func() {
+			for _, fn := range spiClosers {
+				fn()
+			}
+		}
 		if err := os.MkdirAll(k.dir, 0o700); err != nil {
+			closeNewSPI()
 			return nil, err
 		}
 		unlock, err := lockKBDir(k.dir)
 		if err != nil {
+			closeNewSPI()
 			return nil, err
 		}
-		st, err := kb.NewStoreWithEvents(k.dir, c.MemoryRetainConfigured)
+		var st *kb.Store
+		if len(spiOpts) == 0 {
+			st, err = kb.NewStoreWithEvents(k.dir, c.MemoryRetainConfigured)
+		} else {
+			st, err = kb.NewStoreWithOptions(k.dir, c.MemoryRetainConfigured, spiOpts...)
+		}
 		if err != nil {
 			unlock()
+			closeNewSPI()
 			return nil, err
 		}
 		if k.keyDir != "" && k.key == nil {
@@ -307,7 +392,8 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 			}
 		}
 
-		k.store, k.unlock = st, unlock
+		c.closeSPILocked()
+		k.store, k.unlock, k.spiClose = st, unlock, spiClosers
 		if err := c.kbOwnerOpen(k.key); err != nil {
 			c.host.Logf("kb: owner identities unavailable")
 		}
@@ -381,6 +467,7 @@ func (c *Component) closeLocked() {
 	if k.unlock != nil {
 		k.unlock()
 	}
+	c.closeSPILocked()
 	k.store, k.unlock = nil, nil
 }
 

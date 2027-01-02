@@ -374,3 +374,64 @@ func TestReadCommandGatePolicyMissingFile(t *testing.T) {
 		t.Fatalf("missing file: policy=%+v err=%v", got, err)
 	}
 }
+
+// kb.spi is strictly file-only: missing files or omitted blocks yield a zero SPIConfig, valid local
+// endpoints parse through Read and ReadKBSPIConfig without entering assistantwire.Hello, and invalid
+// endpoints fail closed.
+func TestReadKBSPIConfigFileOnlyAndValidation(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing-manager.json")
+	got, err := ReadKBSPIConfig(missing)
+	if err != nil || !got.IsZero() {
+		t.Fatalf("missing file: spi=%+v err=%v", got, err)
+	}
+
+	file := filepath.Join(t.TempDir(), "manager.json")
+	if err := os.WriteFile(file, []byte(`{"kb":{"text_days":30,"spi":{"blob_codec":{"endpoint":"unix:///tmp/blob.sock","token_file":"/tmp/blob.token","timeout_ms":4000},"context_backend":{"endpoint":"http://127.0.0.1:9123","timeout_ms":2500}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Read(file, maxBatch)
+	if err != nil {
+		t.Fatalf("Read valid kb.spi: %v", err)
+	}
+	if c.KB == nil || c.KB.SPI == nil || c.KB.SPI.BlobCodec == nil || c.KB.SPI.ContextBackend == nil {
+		t.Fatalf("Read lost kb.spi: %+v", c.KB)
+	}
+	spi, err := ReadKBSPIConfig(file)
+	if err != nil {
+		t.Fatalf("ReadKBSPIConfig: %v", err)
+	}
+	if spi.BlobCodec == nil || spi.BlobCodec.Endpoint != "unix:///tmp/blob.sock" || spi.BlobCodec.TokenFile != "/tmp/blob.token" || spi.BlobCodec.TimeoutMS != 4000 {
+		t.Fatalf("blob_codec = %+v", spi.BlobCodec)
+	}
+	if spi.ContextBackend == nil || spi.ContextBackend.Endpoint != "http://127.0.0.1:9123" || spi.ContextBackend.TimeoutMS != 2500 {
+		t.Fatalf("context_backend = %+v", spi.ContextBackend)
+	}
+	// Over must not carry kb.spi onto assistantwire.Hello (kb.spi stays file-only).
+	hello := c.Over(assistantwire.Hello{})
+	helloRaw, err := json.Marshal(hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(helloRaw), "blob.sock") || strings.Contains(string(helloRaw), "9123") || strings.Contains(string(helloRaw), "blob.token") {
+		t.Fatalf("kb.spi leaked into Hello: %s", helloRaw)
+	}
+
+	// Invalid endpoints fail closed in both Read and ReadKBSPIConfig.
+	for _, bad := range []string{
+		`{"kb":{"spi":{"blob_codec":{"endpoint":"https://example.com:8443"}}}}`,
+		`{"kb":{"spi":{"blob_codec":{"endpoint":"http://localhost:8080"}}}}`,
+		`{"kb":{"spi":{"context_backend":{"endpoint":"http://127.0.0.1:8080","timeout_ms":30001}}}}`,
+		`{"kb":{"spi":{"blob_codec":{"endpoint":"unix:///tmp/../escape.sock"}}}}`,
+		`{"kb":{"spi":{"blob_codec":{"endpoint":"http://127.0.0.1:8080","token_file":"relative.token"}}}}`,
+	} {
+		if err := os.WriteFile(file, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Read(file, maxBatch); err == nil {
+			t.Errorf("Read(%s) succeeded, want error", bad)
+		}
+		if _, err := ReadKBSPIConfig(file); err == nil {
+			t.Errorf("ReadKBSPIConfig(%s) succeeded, want error", bad)
+		}
+	}
+}

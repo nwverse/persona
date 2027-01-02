@@ -86,6 +86,7 @@ type EveningClocker interface {
 type Options struct {
 	Dir                     string                                         // data directory (~/.persona/data); "": none
 	KeyDir                  string                                         // handles.key directory; "": none kept
+	ConfigFile              string                                         // manager.json path for file-only kb.spi; "": disabled
 	ModuleSwitch            moduleswitch.Set                               // modules row fixed at startup
 	HandleFallback          func(pattern string, fn http.HandlerFunc)      // path-only HTTP fallbacks; nil skips
 	Connected               func() bool                                    // hub connectivity probe; nil defaults to true
@@ -170,7 +171,7 @@ func New(h Host, o Options) *Component {
 	c.archiveControl.resume = make(chan struct{}, 1)
 	c.kb.chatCompression.writer = &chatCompressionWriter{builtin: true}
 	c.kbHistoryInit()
-	c.kb.dir, c.kb.keyDir = o.Dir, o.KeyDir
+	c.kb.dir, c.kb.keyDir, c.kb.configFile = o.Dir, o.KeyDir, o.ConfigFile
 	c.moduleSwitch = o.ModuleSwitch
 	c.handleFallbackFn = o.HandleFallback
 	c.connectedFn = o.Connected
