@@ -10,6 +10,7 @@ import okhttp3.mockwebserver.MockResponse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.PlanOverlapSelection
 import persona.core.contracts.PlanTask
 import persona.core.contracts.generated.TaskPermissionPreview
 import persona.core.contracts.api.AskAnswer
@@ -27,6 +28,25 @@ class HttpTasksApiPlanPermissionTest {
             },
             features = MutableStateFlow(setOf("permissions.task-plan-preview")),
         )
+    }
+
+    @Test fun overlapChoicesReachPreviewAndBothStartRoutes() = runBlocking {
+        MockWebServer().use { server ->
+            val client = api(server)
+            val selection = PlanOverlapSelection(skipIndices = listOf(0), allowOverlapIndices = listOf(1))
+            server.enqueue(MockResponse().setBody("""{"permissions":[],"ready_count":1,"blocked_count":0}"""))
+            repeat(2) { server.enqueue(MockResponse().setBody("""{"plan":{"id":"p","state":"started"}}""")) }
+            client.previewPlanPermissions("p", selection = selection)
+            client.startPlanWithPermissions("p", false, permissions = listOf(TaskPermissionPreview()), selection = selection)
+            client.startPlan("p", false, null, selection)
+            for (route in listOf("permission-preview", "permission-start", "start")) {
+                val request = server.takeRequest()
+                assertEquals("/api/v1/task-plans/p/$route", request.path)
+                val body = request.body.readUtf8()
+                assertTrue(body.contains(""""skip_indices":[0]"""))
+                assertTrue(body.contains(""""allow_overlap_indices":[1]"""))
+            }
+        }
     }
 
     @Test fun sendsPermissionPreviewAndPartialStartRequests() = runBlocking {
@@ -80,6 +100,8 @@ class HttpTasksApiPlanPermissionTest {
             val body = req.body.readUtf8()
             assertTrue(body.contains(""""revision":"r2""""))
             assertTrue(!body.contains("confirm_unverified"))
+            assertTrue(!body.contains("skip_indices"))
+            assertTrue(!body.contains("allow_overlap_indices"))
         }
     }
 

@@ -28,6 +28,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import persona.core.contracts.PlanOverlapSelection
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.PlanTask
@@ -78,7 +79,7 @@ class UxInvariantsR4GeometryTest {
         override suspend fun today(conversation: String): FeedItem = error("unused")
         override suspend fun mainConversation(): String? = null
         override suspend fun inboxReply(itemId: String, text: String, card: String?) = Unit
-        override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?): PlanPermissionReview =
+        override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?, selection: PlanOverlapSelection): PlanPermissionReview =
             PlanPermissionReview(
                 permissions = listOf(
                     TaskPermissionPreview(

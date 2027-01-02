@@ -19,6 +19,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import persona.core.contracts.PlanOverlapSelection
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.PlanTask
@@ -47,7 +48,7 @@ class PlanEditSheetTest {
         override suspend fun todos() = emptyList<Todo>()
         override suspend fun feed(conversation: String, since: String?) = FeedResponse(emptyList(), mapOf(plan.id to plan))
         override suspend fun startPlan(id: String, remember: Boolean): TaskPlan = startPlan(id, remember, null)
-        override suspend fun startPlan(id: String, remember: Boolean, tasks: List<PlanTask>?): TaskPlan {
+        override suspend fun startPlan(id: String, remember: Boolean, tasks: List<PlanTask>?, selection: PlanOverlapSelection): TaskPlan {
             sent += tasks
             if (fail) throw IllegalStateException("task_no_machine")
             return plan.copy(tasks = tasks ?: plan.tasks, state = "started")

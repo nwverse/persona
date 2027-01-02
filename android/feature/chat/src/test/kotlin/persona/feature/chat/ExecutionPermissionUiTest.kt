@@ -34,6 +34,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import persona.core.contracts.PlanOverlapSelection
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.generated.PlanPermissionReview
@@ -178,7 +179,7 @@ class ExecutionPermissionUiTest {
             override suspend fun today(conversation: String): FeedItem = error("unused")
             override suspend fun mainConversation(): String? = null
             override suspend fun inboxReply(itemId: String, text: String, card: String?) = Unit
-            override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?): PlanPermissionReview =
+            override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?, selection: PlanOverlapSelection): PlanPermissionReview =
                 PlanPermissionReview(
                     readyCount = 1,
                     blockedCount = 1,
@@ -215,6 +216,7 @@ class ExecutionPermissionUiTest {
                 permissions: List<TaskPermissionPreview>,
                 startReadyOnly: Boolean,
                 confirmUnverified: List<Int>,
+                selection: PlanOverlapSelection,
             ): TaskPlan {
                 startedReadyOnly = startReadyOnly
                 return plan.copy(state = "started", tasks = listOf(plan.tasks[0].copy(todoId = "t-1"), plan.tasks[1].copy(permissionDeferred = true)))
@@ -272,7 +274,7 @@ class ExecutionPermissionUiTest {
             override suspend fun today(conversation: String): FeedItem = error("unused")
             override suspend fun mainConversation(): String? = null
             override suspend fun inboxReply(itemId: String, text: String, card: String?) = Unit
-            override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?): PlanPermissionReview {
+            override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?, selection: PlanOverlapSelection): PlanPermissionReview {
                 previewCalls += tasks
                 val requested = tasks?.firstOrNull()?.permission ?: "auto"
                 return PlanPermissionReview(
@@ -301,6 +303,7 @@ class ExecutionPermissionUiTest {
                 permissions: List<TaskPermissionPreview>,
                 startReadyOnly: Boolean,
                 confirmUnverified: List<Int>,
+                selection: PlanOverlapSelection,
             ): TaskPlan {
                 submittedEdits = tasks
                 submittedPermissions = permissions

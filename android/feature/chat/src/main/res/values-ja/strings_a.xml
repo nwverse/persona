@@ -350,6 +350,13 @@
     <plurals name="chat_tasks_plan_start_count">
         <item quantity="other">%1$d件のタスクを開始</item>
     </plurals>
+    <string name="chat_plan_overlap_match">既存のタスク：%1$s</string>
+    <string name="chat_plan_overlap_covered">別のタスクで対応済みです</string>
+    <string name="chat_plan_overlap_separate">別のタスクとして開始します</string>
+    <string name="chat_plan_overlap_cannot_start">このタスクは個別に開始できません。元のタスクを開いて確認してください。</string>
+    <string name="chat_plan_overlap_skipped">このタスクはスキップされます</string>
+    <string name="chat_plan_overlap_skip">このタスクをスキップ</string>
+    <string name="chat_plan_overlap_allow">それでも開始</string>
     <string name="chat_tasks_plan_start">開始</string>
     <string name="chat_tasks_plan_dismiss">開始しない</string>
     <string name="chat_tasks_now_needs_you">あなたの回答待ち</string>

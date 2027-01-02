@@ -18,6 +18,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.CancellationException
 import persona.core.contracts.generated.PlanPermissionReview
+import persona.core.contracts.generated.PlanTaskOverlap
 import persona.core.contracts.generated.PlanUnverifiedCause
 import persona.core.contracts.PlanTask
 import persona.core.contracts.generated.TaskPermissionPreview
@@ -30,6 +31,7 @@ import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.formatExecutionRuntimeLine
+import persona.core.domain.tasks.PlanOverlapReview
 import persona.core.domain.tasks.isPermissionPreviewChanged
 
 /**
@@ -55,6 +57,8 @@ internal class PlanPermissionController(
     val host: AssistantTaskHost,
 ) {
     val enabled: Boolean get() = host.tasks.supportsPlanPermissionPreview && plan.isPendingStart
+    var overlaps by mutableStateOf(PlanOverlapReview(plan))
+        private set
     var review by mutableStateOf<PlanPermissionReview?>(null)
         private set
     var loading by mutableStateOf(false)
@@ -71,9 +75,38 @@ internal class PlanPermissionController(
 
     val key: Any get() = Triple(plan.id, plan.state, reloadTick)
 
-    fun isTaskPending(index: Int): Boolean {
-        val task = plan.tasks.getOrNull(index) ?: return false
-        return if (plan.state == "open") true else task.permissionDeferred == true
+    fun isTaskPending(index: Int): Boolean = index in overlaps.active
+
+    private fun updateOverlaps(next: PlanOverlapReview) {
+        overlaps = next
+        review = null
+        ownerConfirmed.clear()
+        changedNotice = false
+        loadError = false
+        reloadTick++
+    }
+
+    fun setOverlapAllowed(index: Int, separate: Boolean) {
+        updateOverlaps(overlaps.setAllowed(index, separate))
+    }
+
+    fun refreshOverlaps(findings: List<PlanTaskOverlap>) {
+        val next = overlaps.refreshed(findings)
+        if (next.matches == overlaps.matches) return
+        if (next.selection != overlaps.selection) {
+            // Keep unaffected confirmations only while the new preview still has the same revision.
+            ownerConfirmed.keys.retainAll(next.active.toSet())
+            review = null
+            loadError = false
+            reloadTick++
+        }
+        overlaps = next
+    }
+
+    private fun startFailed(error: Throwable) {
+        val refreshed = overlaps.afterRefusal(error)
+        if (refreshed != null) updateOverlaps(refreshed)
+        host.onError(error)
     }
 
     fun overrideFor(index: Int): String? = overrides[index]
@@ -170,6 +203,11 @@ internal class PlanPermissionController(
             return ready to blocked
         }
 
+    val partialMode: Boolean get() = enabled && review != null && counts.let { (ready, blocked) -> ready > 0 && blocked > 0 }
+    val allBlocked: Boolean get() = enabled && review != null && counts.let { (ready, blocked) -> ready == 0 && blocked > 0 }
+    val canStart: Boolean get() = overlaps.active.isNotEmpty() &&
+        (!enabled || (!loading && review != null && !loadError && !changedNotice && !allBlocked))
+
     /** Effective edits carrying any user-selected mode edits sent to preview and start. */
     fun effectiveEdits(): List<PlanTask>? = edits
 
@@ -179,25 +217,22 @@ internal class PlanPermissionController(
     fun applyEdits(nextEdits: List<PlanTask>) {
         edits = nextEdits
         overrides.clear()
-        ownerConfirmed.clear()
-        changedNotice = false
-        reloadTick++
+        val edited = plan.tasks.indices.filterTo(mutableSetOf()) { nextEdits[it] != plan.tasks[it] }
+        updateOverlaps(PlanOverlapReview(plan, overlaps.matches.values.toList(), edited = edited))
     }
 
     fun recheck() {
         edits = null
-        changedNotice = false
         overrides.clear()
-        ownerConfirmed.clear()
-        reloadTick++
+        updateOverlaps(PlanOverlapReview(plan, overlaps.matches.values.toList()))
     }
 
     suspend fun loadPreview() {
-        if (!enabled) return
+        if (!enabled || overlaps.active.isEmpty()) return
         loading = true
         loadError = false
         try {
-            val loaded = host.tasks.previewPlanPermissions(plan, edits, host.manager)
+            val loaded = host.tasks.previewPlanPermissions(plan, edits, host.manager, overlaps.selection)
             review = loaded
             pruneOwnerConfirmed(loaded)
         } catch (cancelled: CancellationException) {
@@ -211,8 +246,9 @@ internal class PlanPermissionController(
     }
 
     fun start(remember: Boolean, startReadyOnly: Boolean, overrideEdits: List<PlanTask>? = null) {
+        if (overlaps.active.isEmpty()) return
         if (!enabled) {
-            host.tasks.startPlan(plan, remember, host.onError, overrideEdits ?: edits, host.manager)
+            host.tasks.startPlan(plan, remember, ::startFailed, overrideEdits ?: edits, host.manager, overlaps.selection)
             return
         }
         if (loading) return
@@ -231,13 +267,14 @@ internal class PlanPermissionController(
                     recheck()
                     changedNotice = true
                 } else {
-                    host.onError(err)
+                    startFailed(err)
                 }
             },
             edits = effectiveTaskEdits,
             permissions = currentReview.permissions,
             startReadyOnly = startReadyOnly,
             confirmUnverified = confirmIndices,
+            selection = overlaps.selection,
             manager = host.manager,
         )
     }
@@ -245,8 +282,11 @@ internal class PlanPermissionController(
 
 @Composable
 internal fun rememberPlanPermissionController(plan: TaskPlan, host: AssistantTaskHost): PlanPermissionController {
-    val controller = remember(plan.id, plan.state, plan.tasks, host.tasks.supportsPlanPermissionPreview) {
+    val controller = remember(plan.id, plan.state, plan.tasks, host.tasks, host.tasks.supportsPlanPermissionPreview) {
         PlanPermissionController(plan, host)
+    }
+    LaunchedEffect(controller, plan.start?.overlaps) {
+        controller.refreshOverlaps(plan.start?.overlaps.orEmpty())
     }
     LaunchedEffect(controller, controller.key) {
         if (controller.enabled) controller.loadPreview()
@@ -257,7 +297,7 @@ internal fun rememberPlanPermissionController(plan: TaskPlan, host: AssistantTas
 /** Status banner above the plan tasks when preview is loading, failed, or invalidated by a 409 conflict. */
 @Composable
 internal fun PlanPermissionBanner(controller: PlanPermissionController) {
-    if (!controller.enabled) return
+    if (!controller.enabled || controller.overlaps.active.isEmpty()) return
     val retryLabel = stringResource(R.string.chat_plan_perm_retry)
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
         if (controller.plan.hasDeferredTasks) {
@@ -299,6 +339,7 @@ internal fun PlanTaskPermissionSection(
     index: Int,
     enabled: Boolean,
 ) {
+    PlanOverlapRow(controller, index, enabled)
     val choice = controller.choiceFor(index) ?: return
     ExecutionPermissionBox(
         choice = choice,

@@ -15,6 +15,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import persona.core.contracts.PlanOverlapSelection
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.PlanTask
@@ -132,7 +133,7 @@ class TaskDockTest {
         override suspend fun unlinkTodoSpace(todoId: String, machineId: String, space: String) { calls += "unlink $todoId $machineId/$space" }
         override suspend fun feed(conversation: String, since: String?) = FeedResponse(emptyList())
         override suspend fun startPlan(id: String, remember: Boolean): TaskPlan { calls += "start $id"; return TaskPlan(id, state = "started") }
-        override suspend fun startPlan(id: String, remember: Boolean, tasks: List<PlanTask>?): TaskPlan {
+        override suspend fun startPlan(id: String, remember: Boolean, tasks: List<PlanTask>?, selection: PlanOverlapSelection): TaskPlan {
             calls += "start $id ${tasks?.joinToString { it.title }}"; return TaskPlan(id, state = "started")
         }
         override suspend fun dismissPlan(id: String): TaskPlan = error("unused")

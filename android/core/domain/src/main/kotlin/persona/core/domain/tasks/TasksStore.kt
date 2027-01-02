@@ -35,6 +35,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import persona.core.contracts.PlanOverlapSelection
 import persona.core.contracts.AgentState
 import persona.core.contracts.Interaction
 import persona.core.contracts.AssistantFeedEvent
@@ -2624,14 +2625,19 @@ class TasksStore(
         plan: TaskPlan,
         edits: List<PlanTask>? = null,
         manager: String? = null,
+        selection: PlanOverlapSelection = PlanOverlapSelection(),
     ): persona.core.contracts.generated.PlanPermissionReview =
-        withContext(planOwner(plan, manager)) { api.previewPlanPermissions(plan.id, edits) }
+        withContext(planOwner(plan, manager)) { api.previewPlanPermissions(plan.id, edits, selection) }
 
     /** [edits] is "Edit": the plan's tasks as the user changed them, by index (null: as planned). */
-    fun startPlan(plan: TaskPlan, remember: Boolean, onError: (Throwable) -> Unit, edits: List<PlanTask>? = null, manager: String? = null) = act(plan.id, onError) {
-        val p = withContext(planOwner(plan, manager)) { if (edits == null) api.startPlan(plan.id, remember) else api.startPlan(plan.id, remember, edits) }
-        changedPlan(p); reloadTodos()
-    }
+    fun startPlan(
+        plan: TaskPlan,
+        remember: Boolean,
+        onError: (Throwable) -> Unit,
+        edits: List<PlanTask>? = null,
+        manager: String? = null,
+        selection: PlanOverlapSelection = PlanOverlapSelection(),
+    ) = startPlanWithPermissions(plan, remember, onError, edits, manager = manager, selection = selection)
 
     /** Starts [plan] (or resumes deferred tasks) with a reviewed permission snapshot from [previewPlanPermissions]. */
     fun startPlanWithPermissions(
@@ -2643,14 +2649,15 @@ class TasksStore(
         startReadyOnly: Boolean = false,
         confirmUnverified: List<Int> = emptyList(),
         manager: String? = null,
+        selection: PlanOverlapSelection = PlanOverlapSelection(),
     ) = act(plan.id, onError) {
         val p = withContext(planOwner(plan, manager)) {
             if (supportsPlanPermissionPreview && permissions.isNotEmpty()) {
-                api.startPlanWithPermissions(plan.id, remember, edits, permissions, startReadyOnly, confirmUnverified)
-            } else if (edits == null) {
+                api.startPlanWithPermissions(plan.id, remember, edits, permissions, startReadyOnly, confirmUnverified, selection)
+            } else if (edits == null && selection == PlanOverlapSelection()) {
                 api.startPlan(plan.id, remember)
             } else {
-                api.startPlan(plan.id, remember, edits)
+                api.startPlan(plan.id, remember, edits, selection)
             }
         }
         changedPlan(p); reloadTodos()

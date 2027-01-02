@@ -6,6 +6,7 @@
   "x-out": {
     "go": "server/internal/assistantwire/plan_start_gen.go",
     "swift": "apple/Packages/PersonaWire/Sources/PersonaWire/PlanStartWire.swift",
+    "kotlin": "android/core/contracts/src/main/kotlin/persona/core/contracts/generated/PlanStartWire.kt",
     "ts": "web/src/lib/plan-start-wire.ts"
   },
   "$defs": {
@@ -74,6 +75,10 @@
         "todo_state": {
           "$ref": "#/$defs/PlanOverlapTodoState",
           "description": "Current semantic state of the existing to-do."
+        },
+        "hard_identity": {
+          "type": "boolean",
+          "description": "True when the hub forbids a separate start for this match. A suspected match with this flag must stay skipped, with the original task accessible. Absence preserves ordinary overlap behavior."
         }
       }
     },

@@ -2,6 +2,7 @@ package persona.core.contracts.api
 
 import java.io.IOException
 import java.time.ZoneId
+import persona.core.contracts.PlanOverlapSelection
 import persona.core.contracts.FeedItem
 import persona.core.contracts.LnModeResponse
 import persona.core.contracts.PushInterceptsResponse
@@ -232,11 +233,17 @@ interface TasksApi {
     fun feedPages(conversation: String): FeedPageReader = FeedPageReader { since, _ -> feed(conversation, since) }
     suspend fun startPlan(id: String, remember: Boolean): TaskPlan
     /** "Start" after "Edit": [tasks] replaces the plan's tasks by index with what the user changed (null: as planned). */
-    suspend fun startPlan(id: String, remember: Boolean, tasks: List<persona.core.contracts.PlanTask>?): TaskPlan = startPlan(id, remember)
+    suspend fun startPlan(
+        id: String,
+        remember: Boolean,
+        tasks: List<persona.core.contracts.PlanTask>?,
+        selection: PlanOverlapSelection = PlanOverlapSelection(),
+    ): TaskPlan = startPlan(id, remember)
     /** Previews resolved per-task execution permissions before starting a plan or resuming deferred tasks. */
     suspend fun previewPlanPermissions(
         id: String,
         tasks: List<persona.core.contracts.PlanTask>? = null,
+        selection: PlanOverlapSelection = PlanOverlapSelection(),
     ): persona.core.contracts.generated.PlanPermissionReview =
         throw UnsupportedOperationException("Plan permission preview unavailable")
     /**
@@ -251,7 +258,8 @@ interface TasksApi {
         permissions: List<persona.core.contracts.generated.TaskPermissionPreview> = emptyList(),
         startReadyOnly: Boolean = false,
         confirmUnverified: List<Int> = emptyList(),
-    ): TaskPlan = if (tasks == null) startPlan(id, remember) else startPlan(id, remember, tasks)
+        selection: PlanOverlapSelection = PlanOverlapSelection(),
+    ): TaskPlan = startPlan(id, remember, tasks, selection)
     suspend fun dismissPlan(id: String): TaskPlan
     /**
      * "Retry" on a task whose agent did not start (#1396): the hub starts the same task again in the same todo and answers

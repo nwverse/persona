@@ -4,7 +4,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -39,6 +43,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import persona.core.contracts.PlanOverlapSelection
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.JsonCodec
@@ -51,9 +56,13 @@ import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubCodedFailure
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.TasksApi
+import persona.core.contracts.generated.PlanOverlapCertainty
 import persona.core.contracts.generated.PlanPermissionReview
+import persona.core.contracts.generated.PlanStartView
+import persona.core.contracts.generated.PlanTaskOverlap
 import persona.core.contracts.generated.PlanUnverifiedCause
 import persona.core.contracts.generated.TaskPermissionPreview
+import persona.core.contracts.generated.TodoID
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
@@ -116,7 +125,7 @@ class UxInvariantsU1UiTest {
         override suspend fun mainConversation(): String? = null
         override suspend fun inboxReply(itemId: String, text: String, card: String?) = Unit
 
-        override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?): PlanPermissionReview {
+        override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?, selection: PlanOverlapSelection): PlanPermissionReview {
             previewCalls++
             return fresh
         }
@@ -128,6 +137,7 @@ class UxInvariantsU1UiTest {
             permissions: List<TaskPermissionPreview>,
             startReadyOnly: Boolean,
             confirmUnverified: List<Int>,
+            selection: PlanOverlapSelection,
         ): TaskPlan {
             startCalls++
             submitted += permissions
@@ -194,6 +204,79 @@ class UxInvariantsU1UiTest {
         host = "herdr",
         agent = "Claude Code",
     )
+
+    @Test fun overlapRefreshRetainsDraftAndOnlyCompatibleDecisions() {
+        val row = TaskPermissionPreview(requested = "auto", effective = "auto", revision = "ready")
+        val unverified = row.copy(reason = "unverified", ownerConfirmable = true, revision = "review")
+        val api = UiPlanApi(PlanPermissionReview(permissions = listOf(unverified, row, row)))
+        val host = AssistantTaskHost(TasksStore(api, connection, scope), "main", emptyList(), { it }, {}, { throw it }, {})
+        val original = PlanTaskOverlap(1, PlanOverlapCertainty.Suspected, TodoID("research"))
+        val findings = mutableStateOf(listOf(original))
+        val plan = TaskPlan(id = "plan", state = "open", tasks = List(3) { PlanTask("Task $it") })
+        lateinit var controller: PlanPermissionController
+        rule.setContent {
+            controller = rememberPlanPermissionController(plan.copy(start = PlanStartView(overlaps = findings.value)), host)
+        }
+        rule.runOnIdle {
+            controller.applyEdits(plan.tasks.mapIndexed { i, task -> if (i == 0) task.copy(prompt = "Revised") else task })
+            controller.selectMode(0, "default")
+            controller.setOverlapAllowed(1, true)
+        }
+        rule.runOnIdle {
+            controller.confirmOwner(0)
+            assertTrue(controller.isOwnerConfirmed(0))
+            findings.value = listOf(original.copy(todoTitle = "Updated"), original.copy(taskIndex = 2))
+        }
+        rule.runOnIdle {
+            assertEquals("Revised", controller.edits?.first()?.prompt)
+            assertEquals("default", controller.overrideFor(0))
+            assertTrue(controller.isOwnerConfirmed(0))
+            assertEquals(PlanOverlapSelection(listOf(2), listOf(1)), controller.overlaps.selection)
+            api.fresh = api.fresh.copy(permissions = listOf(unverified.copy(revision = "changed"), row, row))
+            findings.value = listOf(original.copy(todoId = TodoID("other")))
+        }
+        rule.runOnIdle {
+            assertEquals(PlanOverlapSelection(skipIndices = listOf(1)), controller.overlaps.selection)
+            assertTrue(!controller.isOwnerConfirmed(0))
+            assertEquals(0, api.startCalls)
+        }
+    }
+
+    @Test fun urlOnlyOverlapOpensLocalTaskOrValidatedWebLink() {
+        val api = UiPlanApi(readyReview("ready"))
+        val host = AssistantTaskHost(TasksStore(api, connection, scope), "main", emptyList(), { it }, {}, { throw it }, {})
+        val plan = TaskPlan(id = "plan", state = "open", tasks = listOf(PlanTask("Follow up")))
+        val link = mutableStateOf("/todos/research")
+        val opened = mutableListOf<String>()
+        val handler = object : UriHandler {
+            override fun openUri(uri: String) { opened += uri }
+        }
+        rule.setContent {
+            val finding = PlanTaskOverlap(0, PlanOverlapCertainty.Suspected, todoUrl = link.value)
+            val controller = rememberPlanPermissionController(plan.copy(start = PlanStartView(overlaps = listOf(finding))), host)
+            CompositionLocalProvider(LocalUriHandler provides handler) {
+                PersonaTheme(style = AppStyle.Glass, darkTheme = false, reduceMotion = true) {
+                    PlanOverlapRow(controller, 0, enabled = true)
+                }
+            }
+        }
+        rule.onNodeWithText("Open task").performClick()
+        rule.runOnIdle {
+            assertEquals(TaskSheet.Task("research"), host.sheet.value)
+            link.value = "persona://task/review"
+        }
+        rule.onNodeWithText("Open task").performClick()
+        rule.runOnIdle {
+            assertEquals(TaskSheet.Task("review"), host.sheet.value)
+            link.value = "https://example.org/todos/other"
+        }
+        rule.onNodeWithText("Open task").performClick()
+        rule.runOnIdle {
+            assertEquals(listOf(link.value), opened)
+            link.value = "data:text/plain,invalid"
+        }
+        rule.onNodeWithText("Open task").assertDoesNotExist()
+    }
 
     private fun mount(api: UiPlanApi, plan: TaskPlan) {
         val store = TasksStore(api, connection, scope)

@@ -371,6 +371,13 @@
         <item quantity="one">Start %1$d task</item>
         <item quantity="other">Start %1$d tasks</item>
     </plurals>
+    <string name="chat_plan_overlap_match">Existing task: %1$s</string>
+    <string name="chat_plan_overlap_covered">Already covered by another task</string>
+    <string name="chat_plan_overlap_separate">Will start separately</string>
+    <string name="chat_plan_overlap_cannot_start">This task can’t start separately. Open the existing task to review it.</string>
+    <string name="chat_plan_overlap_skipped">Will be skipped</string>
+    <string name="chat_plan_overlap_skip">Skip this task</string>
+    <string name="chat_plan_overlap_allow">Start anyway</string>
     <string name="chat_tasks_plan_start">Start</string>
     <string name="chat_tasks_plan_dismiss">Don\'t start</string>
     <string name="chat_tasks_now_needs_you">Waiting for your answer</string>

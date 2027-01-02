@@ -2,6 +2,9 @@ package persona.core.contracts
 
 import persona.core.contracts.generated.PendingCard
 import persona.core.contracts.generated.PlanPermissionReview
+import persona.core.contracts.generated.PlanStartView
+import persona.core.contracts.generated.PlanTaskCoveredBy
+import persona.core.contracts.generated.PlanTaskOverlap
 import persona.core.contracts.generated.TaskPermissionPreview
 import persona.core.contracts.generated.TodoCardLink
 import java.time.Instant
@@ -92,6 +95,7 @@ data class PlanTask(
     /** Read-only role pipeline spec proposed by the assistant (#35771). */
     @SerialName("role_pipeline") val rolePipeline: PlanRolePipelineSpec? = null,
     val prerequisites: List<TaskPrerequisite>? = null,
+    @SerialName("covered_by") val coveredBy: PlanTaskCoveredBy? = null,
 ) {
     val placementWait get() = queue?.takeIf { it.key == "pending_placement" }?.reason?.takeIf(String::isNotBlank)
     /** The directory's last part: how the user names a project. */
@@ -146,6 +150,7 @@ data class TaskPlan(
     val suggestion: RuleSuggestion? = null,
     /** The assistant space the plan's conversation runs in (e.g. `"health"`); null or blank for the assistant's own or older hubs. */
     val space: String? = null,
+    val start: PlanStartView? = null,
 ) {
     /** True when this plan belongs to the Health space (excluded from Main's `pending_plan_ids`). */
     val isHealth: Boolean
@@ -167,6 +172,18 @@ data class TaskPlan(
     val dispatchedTasks: List<PlanTask>
         get() = tasks.filter { it.permissionDeferred != true && it.skipped != true }
 }
+
+/** Original task indices selected on one Start card, shared by preview and both Start requests. */
+data class PlanOverlapSelection(
+    val skipIndices: List<Int> = emptyList(),
+    val allowOverlapIndices: List<Int> = emptyList(),
+)
+
+@Serializable
+data class PlanOverlapResponse(
+    val conflicts: List<PlanTaskOverlap> = emptyList(),
+    val plan: TaskPlan? = null,
+)
 
 /** A message card's reply that went out: when, and what it said. */
 data class SentReply(val at: String, val text: String)
@@ -968,6 +985,7 @@ object PlanTaskSerializer : WireSerializer<PlanTask>(PlanTask.generatedSerialize
             prerequisites = null,
             permissionDeferred = null,
             skipped = null,
+            coveredBy = null,
             permissionConfirmation = null,
             nativePermission = null,
             rolePipeline = null,

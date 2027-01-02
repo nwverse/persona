@@ -350,6 +350,13 @@
     <plurals name="chat_tasks_plan_start_count">
         <item quantity="other">开始 %1$d 个任务</item>
     </plurals>
+    <string name="chat_plan_overlap_match">已有任务：%1$s</string>
+    <string name="chat_plan_overlap_covered">已有任务处理此项</string>
+    <string name="chat_plan_overlap_separate">将单独启动</string>
+    <string name="chat_plan_overlap_cannot_start">此任务无法单独启动。请打开原任务查看。</string>
+    <string name="chat_plan_overlap_skipped">将跳过此任务</string>
+    <string name="chat_plan_overlap_skip">跳过此任务</string>
+    <string name="chat_plan_overlap_allow">仍要开始</string>
     <string name="chat_tasks_plan_start">开始</string>
     <string name="chat_tasks_plan_dismiss">暂不启动</string>
     <string name="chat_tasks_now_needs_you">有事等你回答</string>

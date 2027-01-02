@@ -25,6 +25,10 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.*
 import persona.core.contracts.api.*
+import persona.core.contracts.generated.PlanOverlapCertainty
+import persona.core.contracts.generated.PlanStartView
+import persona.core.contracts.generated.PlanTaskOverlap
+import persona.core.contracts.generated.TodoID
 import persona.core.designsystem.*
 import persona.core.domain.tasks.*
 import java.io.File
@@ -57,6 +61,13 @@ class PlanCardConversationTest {
     /** What the hub is asked, and how it answers: Start comes back started with its to-dos made, Don't start dismissed. */
     private class Api(val plans: List<TaskPlan>) : TasksApi {
         var started: Pair<String, Boolean>? = null
+        var selection: PlanOverlapSelection? = null
+        override suspend fun startPlan(
+            id: String, remember: Boolean, tasks: List<PlanTask>?, selection: PlanOverlapSelection,
+        ): TaskPlan {
+            this.selection = selection
+            return startPlan(id, remember)
+        }
         var dismissed: String? = null
         var made = emptyList<Todo>()
         override suspend fun todos() = made
@@ -155,6 +166,45 @@ class PlanCardConversationTest {
         File(directory, "$name.png").outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
         return bitmap.getPixel(2, 2)
     }
+
+    private fun overlapCard(style: AppStyle, name: String) {
+        val dark = mutableStateOf(false)
+        val pending = plan.copy(
+            tasks = listOf(
+                PlanTask("Prepare a draft", machine = "mac", cwd = "Project"),
+                PlanTask("Check the result", machine = "box", cwd = "Project"),
+            ),
+            start = PlanStartView(overlaps = listOf(0, 1).map {
+                PlanTaskOverlap(it, PlanOverlapCertainty.Suspected, TodoID("research"), "Review the options")
+            }),
+        )
+        show(style, dark, listOf(pending), alone = pending)
+        rule.onNodeWithTag("plan-start-plan").assertIsNotEnabled()
+        rule.onNodeWithTag("plan-overlap-notice-0").assertIsDisplayed()
+        rule.onNodeWithTag("plan-overlap-toggle-1").performClick()
+        settle()
+        rule.onNodeWithTag("plan-start-plan").assertIsEnabled()
+        capture("overlap-$name-light")
+        dark.value = true
+        settle()
+        capture("overlap-$name-dark")
+        rule.onNodeWithTag("plan-overlap-toggle-1").performClick()
+        settle()
+        rule.onNodeWithTag("plan-start-plan").assertIsNotEnabled()
+        rule.onNodeWithTag("plan-overlap-toggle-1").performClick()
+        settle()
+        rule.onNodeWithTag("plan-start-plan").performClick()
+        settle()
+        assertEquals(PlanOverlapSelection(listOf(0), listOf(1)), api.selection)
+    }
+
+    @Test fun glassRequiresAnExplicitSeparateStart() = overlapCard(AppStyle.Glass, "glass")
+
+    @Test @Config(qualifiers = "zh-rCN-w400dp-h1200dp-xhdpi")
+    fun briefRequiresAnExplicitSeparateStart() = overlapCard(AppStyle.Brief, "brief")
+
+    @Test @Config(qualifiers = "ja-w400dp-h1200dp-xhdpi")
+    fun boardRequiresAnExplicitSeparateStart() = overlapCard(AppStyle.Board, "board")
 
     @Test fun glassDrawsTheOpenPlanAsIOSDoesLightAndDark() {
         val dark = mutableStateOf(false)

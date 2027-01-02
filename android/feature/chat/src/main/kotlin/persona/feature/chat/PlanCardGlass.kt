@@ -58,16 +58,10 @@ internal fun GlassPlanCard(
     onDirectly: (Boolean) -> Unit,
     busy: Boolean,
     onEdit: () -> Unit,
-    perm: PlanPermissionController? = null,
+    perm: PlanPermissionController,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
-    val counts = perm?.counts
-    val readyCount = counts?.first ?: plan.pendingTaskCount
-    val blockedCount = counts?.second ?: 0
-    val partialMode = perm?.enabled == true && perm.review != null && readyCount > 0 && blockedCount > 0
-    val allBlocked = perm?.enabled == true && perm.review != null && readyCount == 0 && blockedCount > 0
-    val previewReady = perm == null || !perm.enabled || (!perm.loading && perm.review != null && !perm.loadError && !perm.changedNotice)
     JCard(Modifier.testTag("plan-card-${plan.id}"), padding = Tokens.Space.l) {
         Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
@@ -82,13 +76,13 @@ internal fun GlassPlanCard(
                     style = type.caption.copy(fontWeight = FontWeight.SemiBold), color = palette.ink2, maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (perm != null) PlanPermissionBanner(perm)
-            plan.tasks.forEachIndexed { n, task ->
+            PlanPermissionBanner(perm)
+            (perm.edits ?: plan.tasks).forEachIndexed { n, task ->
                 if (plan.hasDeferredTasks && task.permissionDeferred != true) return@forEachIndexed
                 if (n > 0) HorizontalDivider(color = palette.line)
                 GlassPlanTask(n + 1, task, numbered = plan.tasks.size > 1, host, perm, n, enabled = !busy)
             }
-            if (allBlocked) {
+            if (perm.allBlocked) {
                 Text(
                     stringResource(R.string.chat_plan_perm_all_blocked),
                     style = type.caption,
@@ -97,23 +91,14 @@ internal fun GlassPlanCard(
                 )
             }
             StartDirectly(directly, enabled = !busy, onDirectly)
-            val startLabel = when {
-                partialMode -> stringResource(R.string.chat_plan_perm_start_ready_only, readyCount)
-                plan.hasDeferredTasks -> stringResource(R.string.chat_plan_perm_resume_button, plan.pendingTaskCount)
-                plan.tasks.size > 1 -> pluralStringResource(R.plurals.chat_tasks_plan_start_count, plan.tasks.size, plan.tasks.size)
-                else -> stringResource(R.string.chat_tasks_plan_start)
-            }
             PlanActions(
                 start = {
                     JButton(
-                        startLabel,
-                        {
-                            if (perm != null) perm.start(directly, startReadyOnly = partialMode)
-                            else host.tasks.startPlan(plan, directly, host.onError, manager = host.manager)
-                        },
+                        planStartLabel(perm),
+                        { perm.start(directly, startReadyOnly = perm.partialMode) },
                         Modifier.fillMaxWidth().testTag("plan-start-${plan.id}"),
                         size = JButtonSize.Medium,
-                        enabled = !busy && previewReady && !allBlocked,
+                        enabled = !busy && perm.canStart,
                         loading = busy,
                     )
                 },
@@ -190,7 +175,7 @@ private fun GlassPlanTask(
     task: PlanTask,
     numbered: Boolean,
     host: AssistantTaskHost,
-    perm: PlanPermissionController?,
+    perm: PlanPermissionController,
     index: Int,
     enabled: Boolean,
 ) {
@@ -205,7 +190,7 @@ private fun GlassPlanTask(
             JChip(host.machineName(task.machine), icon = PersonaIcons.laptop)
             JChip(task.project, icon = PersonaIcons.folder)
             JChip(planModelLabel(task), icon = PersonaIcons.cpu)
-            if (perm?.choiceFor(index) == null) {
+            if (perm.choiceFor(index) == null) {
                 // iOS: a read-only task says so, in the accent; else the permission it starts with, when one is set.
                 if (task.readonly == true) JChip(stringResource(R.string.chat_tasks_read_only), icon = PersonaIcons.view, accent = true)
                 else task.permission?.takeIf(String::isNotEmpty)?.let { JChip(permissionLabel(it)) }
@@ -229,7 +214,7 @@ private fun GlassPlanTask(
         }
         task.why?.takeIf(String::isNotBlank)?.let { Text(it, style = type.caption, color = palette.ink2) }
         task.brief?.let { PlanTaskBrief(it, task.title) }
-        if (perm != null) PlanTaskPermissionSection(perm, index, enabled = enabled)
+        PlanTaskPermissionSection(perm, index, enabled = enabled)
     }
 }
 

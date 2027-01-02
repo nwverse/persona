@@ -10,6 +10,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.PlanOverlapSelection
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.generated.PlanPermissionReview
@@ -75,7 +76,7 @@ class TasksStorePermissionConfirmTest {
                 capturedAskAnswers += answer
                 throw conflict
             }
-            override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?): PlanPermissionReview =
+            override suspend fun previewPlanPermissions(id: String, tasks: List<PlanTask>?, selection: PlanOverlapSelection): PlanPermissionReview =
                 PlanPermissionReview(readyCount = 1, permissions = listOf(TaskPermissionPreview(effective = "auto", revision = "r1")))
             override suspend fun startPlanWithPermissions(
                 id: String,
@@ -84,6 +85,7 @@ class TasksStorePermissionConfirmTest {
                 permissions: List<TaskPermissionPreview>,
                 startReadyOnly: Boolean,
                 confirmUnverified: List<Int>,
+                selection: PlanOverlapSelection,
             ): TaskPlan = TaskPlan(id = id, state = "started", tasks = listOf(PlanTask(title = "T1", permissionDeferred = true)))
         }
         val store = TasksStore(api, connection, backgroundScope)
@@ -130,6 +132,7 @@ class TasksStorePermissionConfirmTest {
                 permissions: List<TaskPermissionPreview>,
                 startReadyOnly: Boolean,
                 confirmUnverified: List<Int>,
+                selection: PlanOverlapSelection,
             ): TaskPlan {
                 usedPermissionStart = true
                 sentReadyOnly = startReadyOnly

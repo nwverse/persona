@@ -558,10 +558,6 @@ internal fun PlanCard(given: TaskPlan, host: AssistantTaskHost) {
     var editing by remember(plan.id) { mutableStateOf(false) }
     val perm = rememberPlanPermissionController(plan, host)
     val isBusy = plan.id in busy
-    val (readyCount, blockedCount) = perm.counts
-    val partialMode = perm.enabled && perm.review != null && readyCount > 0 && blockedCount > 0
-    val allBlocked = perm.enabled && perm.review != null && readyCount == 0 && blockedCount > 0
-    val previewReady = !perm.enabled || (!perm.loading && perm.review != null && !perm.loadError && !perm.changedNotice)
     // Glass draws iOS's `PlanCard` (#4339 C13, `GlassPlanCard`); Brief and Board keep their card.
     val glass = PersonaTheme.style == persona.core.designsystem.AppStyle.Glass
     if (!plan.isPendingStart) {
@@ -598,7 +594,7 @@ internal fun PlanCard(given: TaskPlan, host: AssistantTaskHost) {
                     color = PersonaTheme.palette.ink2,
                 )
                 PlanPermissionBanner(perm)
-                plan.tasks.forEachIndexed { n, t ->
+                (perm.edits ?: plan.tasks).forEachIndexed { n, t ->
                     if (plan.hasDeferredTasks && t.permissionDeferred != true) return@forEachIndexed
                     if (n > 0) HorizontalDivider(color = PersonaTheme.palette.line)
                     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
@@ -632,7 +628,7 @@ internal fun PlanCard(given: TaskPlan, host: AssistantTaskHost) {
                         PlanTaskPermissionSection(perm, n, enabled = !isBusy)
                     }
                 }
-                if (allBlocked) {
+                if (perm.allBlocked) {
                     Text(
                         stringResource(R.string.chat_plan_perm_all_blocked),
                         style = PersonaTheme.type.caption,
@@ -644,19 +640,13 @@ internal fun PlanCard(given: TaskPlan, host: AssistantTaskHost) {
                     Checkbox(remember, { remember = it })
                     Text(stringResource(R.string.chat_tasks_plan_remember), style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
                 }
-                val startText = when {
-                    partialMode -> stringResource(R.string.chat_plan_perm_start_ready_only, readyCount)
-                    plan.hasDeferredTasks -> stringResource(R.string.chat_plan_perm_resume_button, plan.pendingTaskCount)
-                    plan.tasks.size > 1 -> pluralStringResource(R.plurals.chat_tasks_plan_start_count, plan.tasks.size, plan.tasks.size)
-                    else -> stringResource(R.string.chat_tasks_plan_start)
-                }
                 Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                     JButton(
-                        startText,
-                        { perm.start(remember, startReadyOnly = partialMode) },
+                        planStartLabel(perm),
+                        { perm.start(remember, startReadyOnly = perm.partialMode) },
                         Modifier.weight(1f).testTag("plan-start-${plan.id}"),
                         size = JButtonSize.Medium,
-                        enabled = !isBusy && previewReady && !allBlocked,
+                        enabled = !isBusy && perm.canStart,
                         loading = isBusy,
                     )
                     JButton(stringResource(R.string.chat_plan_edit), { editing = true }, kind = JButtonKind.Secondary, size = JButtonSize.Medium,
@@ -675,19 +665,33 @@ internal fun PlanCard(given: TaskPlan, host: AssistantTaskHost) {
         RuleSuggestionLine("plan:${plan.id}", plan.suggestion, host.tasks, host.onError, host.manager, enabled = !isBusy)
     }
     // The sheet closes when the started plan comes back; a failed start leaves it open with its edits (#5312).
+    val reviewEdits = perm.enabled || perm.overlaps.matches.isNotEmpty()
     if (editing) PlanEditSheet(
-        plan = plan,
+        plan = perm.edits?.let { plan.copy(tasks = it) } ?: plan,
         host = host,
         onDismiss = { editing = false },
         starting = isBusy,
-        previewOnly = perm.enabled,
+        previewOnly = reviewEdits,
     ) { edits ->
-        if (perm.enabled) {
+        if (reviewEdits) {
             perm.applyEdits(edits)
             editing = false
         } else {
-            host.tasks.startPlan(plan, remember, host.onError, edits, host.manager)
+            perm.start(remember, startReadyOnly = false, overrideEdits = edits)
         }
+    }
+}
+
+/** Keep the label aligned with the exact task indices in the preview and the Start request. */
+@Composable
+internal fun planStartLabel(perm: PlanPermissionController): String {
+    val count = perm.overlaps.active.size
+    return when {
+        count == 0 -> stringResource(R.string.chat_tasks_plan_start)
+        perm.partialMode -> stringResource(R.string.chat_plan_perm_start_ready_only, perm.counts.first)
+        perm.plan.hasDeferredTasks -> stringResource(R.string.chat_plan_perm_resume_button, count)
+        count > 1 -> pluralStringResource(R.plurals.chat_tasks_plan_start_count, count, count)
+        else -> stringResource(R.string.chat_tasks_plan_start)
     }
 }
 

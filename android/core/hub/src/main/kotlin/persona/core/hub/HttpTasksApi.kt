@@ -26,6 +26,7 @@ import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import persona.core.contracts.PlanOverlapSelection
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.LnModeResponse
@@ -3224,10 +3225,16 @@ class HttpTasksApi internal constructor(
         return response
     }
 
+    private fun kotlinx.serialization.json.JsonObjectBuilder.putOverlapSelection(selection: PlanOverlapSelection) {
+        if (selection.skipIndices.isNotEmpty()) put("skip_indices", JsonArray(selection.skipIndices.map(::JsonPrimitive)))
+        if (selection.allowOverlapIndices.isNotEmpty()) put("allow_overlap_indices", JsonArray(selection.allowOverlapIndices.map(::JsonPrimitive)))
+    }
+
     override suspend fun startPlan(id: String, remember: Boolean): TaskPlan = startPlan(id, remember, null)
 
-    override suspend fun startPlan(id: String, remember: Boolean, tasks: List<PlanTask>?): TaskPlan {
+    override suspend fun startPlan(id: String, remember: Boolean, tasks: List<PlanTask>?, selection: PlanOverlapSelection): TaskPlan {
         val result = plan(call(path("task-plans", id, "start"), "POST", buildJsonObject {
+            putOverlapSelection(selection)
             tasks?.let { put("tasks", JsonCodec.encodeToJsonElement(ListSerializer(PlanTask.serializer()), it)) }
             put("remember", remember)
         }))
@@ -3242,10 +3249,12 @@ class HttpTasksApi internal constructor(
     override suspend fun previewPlanPermissions(
         id: String,
         tasks: List<PlanTask>?,
+        selection: PlanOverlapSelection,
     ): persona.core.contracts.generated.PlanPermissionReview =
         JsonCodec.decodeFromJsonElement(
             persona.core.contracts.generated.PlanPermissionReview.serializer(),
             call(path("task-plans", id, "permission-preview"), "POST", buildJsonObject {
+                putOverlapSelection(selection)
                 tasks?.let { put("tasks", JsonCodec.encodeToJsonElement(ListSerializer(PlanTask.serializer()), it)) }
             }),
         )
@@ -3257,8 +3266,10 @@ class HttpTasksApi internal constructor(
         permissions: List<persona.core.contracts.generated.TaskPermissionPreview>,
         startReadyOnly: Boolean,
         confirmUnverified: List<Int>,
+        selection: PlanOverlapSelection,
     ): TaskPlan {
         val result = plan(call(path("task-plans", id, "permission-start"), "POST", buildJsonObject {
+            putOverlapSelection(selection)
             tasks?.let { put("tasks", JsonCodec.encodeToJsonElement(ListSerializer(PlanTask.serializer()), it)) }
             put("remember", remember)
             put("permissions", JsonCodec.encodeToJsonElement(ListSerializer(persona.core.contracts.generated.TaskPermissionPreview.serializer()), permissions))
