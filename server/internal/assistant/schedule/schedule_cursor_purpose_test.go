@@ -150,4 +150,16 @@ func TestScheduledFallbackFiltersFailedRouteModel(t *testing.T) {
 	if !slices.Equal(modelsFound, []string{"launcher.codex/model-s"}) {
 		t.Fatalf("scheduled fallbacks = %v, want only healthy sibling model-s", modelsFound)
 	}
+	// An unattributed route failure must not reject explicit sibling models.
+	c.host.Models().RecordHealth(t.Context(), "server", "codex", models.HealthResult{
+		Agent: "codex", Kind: models.ErrKindModelRoute, Err: "model route failed", Source: models.HealthSourceCheck,
+	})
+	got = c.FallbackLaunchers(t.Context(), "dev", "server")
+	modelsFound = nil
+	for _, b := range got {
+		modelsFound = append(modelsFound, b.Provider+"/"+b.Model)
+	}
+	if !slices.Equal(modelsFound, []string{"launcher.codex/model-m", "launcher.codex/model-s"}) {
+		t.Fatalf("scheduled fallbacks under unattributed route failure = %v, want both explicit models", modelsFound)
+	}
 }

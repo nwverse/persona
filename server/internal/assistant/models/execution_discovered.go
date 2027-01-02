@@ -468,6 +468,33 @@ func (s *Component) discoveredReferencesKnown(ctx context.Context) (map[string][
 		}
 	}
 
+	if st != nil {
+		var roles modelRoleSettings
+		if found, err := MemoSetting(ctx, st, modelRolesKey, &roles); err != nil {
+			known = false
+		} else if found {
+			for _, id := range slices.Sorted(maps.Keys(roles.Tiers)) {
+				for _, cand := range roles.Tiers[id].List() {
+					addTierCandidateRefs(cand, "model_tiers:"+id, addRef)
+				}
+			}
+		}
+		var raw json.RawMessage
+		if found, err := MemoSetting(ctx, st, settings.ProfileKey, &raw); err != nil {
+			known = false
+		} else if found {
+			addRef(decodeRawStringField(raw, "launcher"), "assistant.settings")
+			var profile struct {
+				LimitFallbacks []string `json:"limit_fallbacks"`
+			}
+			if json.Unmarshal(raw, &profile) == nil {
+				for _, name := range CleanLimitFallbacks(profile.LimitFallbacks) {
+					addRef(name, "assistant.limit_fallbacks")
+				}
+			}
+		}
+	}
+
 	launcher, saved := s.savedLauncher(ctx)
 	if saved {
 		addRef(launcher, "assistant.settings")

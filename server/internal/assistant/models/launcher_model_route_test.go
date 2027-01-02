@@ -12,6 +12,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -805,4 +806,103 @@ func TestPurposeFallbackSelectorScopesRouteFailure(t *testing.T) {
 	if !ok || provider != "launcher.spare-conn" {
 		t.Fatalf("healthy sibling fallback = %q ok=%v, want launcher.spare-conn", provider, ok)
 	}
+}
+
+func TestHealthReferencesIncludeStandaloneRolesAndLimitFallbacks(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, s *Component)
+	}{
+		{
+			name: "standalone model_tiers",
+			setup: func(t *testing.T, s *Component) {
+				t.Helper()
+				if err := s.PutSetting(t.Context(), modelRolesKey, modelRoleSettings{
+					Revision: 1,
+					Tiers:    map[string]ModelTier{"dev": {Candidates: []TierCandidate{{Launcher: "codex"}}}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "assistant limit_fallbacks",
+			setup: func(t *testing.T, s *Component) {
+				t.Helper()
+				if err := s.PutSetting(t.Context(), settings.ProfileKey, map[string]any{
+					"limit_fallbacks": []string{"codex"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "supervision role fallbacks",
+			setup: func(t *testing.T, s *Component) {
+				t.Helper()
+				if err := s.PutSetting(t.Context(), ModelRecordKey(PurposeSupervise), ModelRecord{
+					Revision: 1,
+					Role:     &supervisionRole{Fallbacks: []TierCandidate{{Launcher: "codex"}}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := launcherHealthHub(t)
+			ctx := t.Context()
+			f.launcherList = append(f.launcherList, proto.Launcher{Name: "codex", Source: "zshrc", Agent: "codex"})
+			tc.setup(t, s)
+			refs, known := s.healthReferences(ctx)
+			if !known || len(refs["codex"]) == 0 {
+				t.Fatalf("codex reference missing: known=%v refs=%v", known, refs)
+			}
+			target := s.ResolveHealthTarget(ctx, "l4", "codex")
+			if !s.nativeAccountProbeAdmitted(ctx, "l4", "codex", target, proto.Launcher{Name: "codex"}) {
+				t.Fatal("referenced native account was not admitted")
+			}
+		})
+	}
+}
+
+func TestUnattributedRouteFailureSparesExplicitSiblingInFallbackGates(t *testing.T) {
+	t.Run("purpose circuit direct API fallback", func(t *testing.T) {
+		r := newTriageRig(t)
+		ctx := t.Context()
+		machine := r.s.host.Settings(ctx).machineID
+		primary, err := r.s.ResolveModel(ctx, "inbox.triage")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := r.s.ApiConfig(ctx, primary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.s.RecordHealth(ctx, machine, "spare-conn", HealthResult{
+			Agent: "claude", Kind: ErrKindModelRoute, Err: "model route failed", Source: HealthSourceCheck,
+		})
+		if err := r.s.PutSetting(ctx, PurposeFallbacksKey, map[string][]assistantwire.PurposeFallbackBinding{
+			"inbox.triage": {{Provider: "launcher.spare-conn", Model: "model-s"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		provider, _, _, _, ok := r.s.resolveHealthyPurposeFallback(ctx, "inbox.triage", primary, cfg, false)
+		if !ok || provider != "launcher.spare-conn" {
+			t.Fatalf("unattributed route failure rejected explicit sibling: %q ok=%v", provider, ok)
+		}
+	})
+
+	t.Run("inbox backup ready", func(t *testing.T) {
+		component, hub, _ := modelService(t)
+		ctx := t.Context()
+		hub.launcherList = []proto.Launcher{{Name: "work", Agent: "claude", Source: "zshrc", InboxPolicy: true}}
+		setModel(t, component, "agent.new", assistantwire.ModelBinding{Provider: "launcher.work", Model: "model-s"})
+		component.RecordHealth(ctx, "server", "work", HealthResult{
+			Agent: "claude", Kind: ErrKindModelRoute, Err: "model route failed", Source: HealthSourceCheck,
+		})
+		if !component.inboxBackupReady(ctx, "server") {
+			t.Fatal("unattributed route failure rejected explicit sibling in inbox backup readiness")
+		}
+	})
 }
