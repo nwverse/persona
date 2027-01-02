@@ -324,17 +324,15 @@ func patternIsUntrustedAgentOnly(st *store.State, p *Pattern) bool {
 	if p.Facet != string(entry.Persona) && !p.IsProfileCore() {
 		return false
 	}
-	liveBacked := 0
+	liveBacked := false
 	for _, id := range p.EvidenceIDs {
-		e := st.Entries[id]
-		if e == nil || (e.Live() && !st.EntryIsUntrustedAgentOnly(e)) {
+		if e := st.Entries[id]; e == nil || (e.Live() && !st.EntryIsUntrustedAgentOnly(e)) {
 			return false
-		}
-		if e.Live() {
-			liveBacked++
+		} else if e.Live() {
+			liveBacked = true
 		}
 	}
-	return liveBacked > 0
+	return liveBacked
 }
 
 // exitIsGuardrailExempt reports whether p is an explicit v0.5 anti-misread guardrail eligible for Band 1A [界]

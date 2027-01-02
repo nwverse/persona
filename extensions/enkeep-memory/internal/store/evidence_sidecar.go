@@ -1777,32 +1777,35 @@ func (s *State) EntryIsUntrustedAgentOnly(e *entry.Entry) bool {
 	return entry.IsUntrustedAgentOnly(e)
 }
 
-// EntryAllDefiniteAI and BackingAllDefiniteAI report whether hot work-method/persona entries are 100% definite AI.
-func (s *State) EntryAllDefiniteAI(e *entry.Entry) bool { return s.entryAllDefiniteAI(e, 0) }
+// EntryAllDefiniteAI reports whether a hot work-method/persona entry is 100% definite AI.
+func (s *State) EntryAllDefiniteAI(e *entry.Entry) bool {
+	return s.entryAllDefiniteAI(e, 0)
+}
 
-func (s *State) BackingAllDefiniteAI(idGroups ...[]string) bool { return s.allDefiniteAIIDs(0, idGroups...) }
+// BackingAllDefiniteAI reports whether every backing ID is hot and 100% definite AI.
+func (s *State) BackingAllDefiniteAI(idGroups ...[]string) bool {
+	return s.allDefiniteAIIDs(0, idGroups...)
+}
 
 func (s *State) allDefiniteAIIDs(depth int, idGroups ...[]string) bool {
 	if s == nil {
 		return false
 	}
-	live := 0
+	live := false
 	for _, ids := range idGroups {
 		for _, raw := range ids {
 			id, _, _ := strings.Cut(raw, "@")
 			if id = strings.TrimSpace(id); id == "" {
 				continue
 			}
-			m := s.Entries[id]
-			if m == nil || !s.entryAllDefiniteAI(m, depth) {
+			if m := s.Entries[id]; m == nil || !s.entryAllDefiniteAI(m, depth) {
 				return false
-			}
-			if m.Live() {
-				live++
+			} else if m.Live() {
+				live = true
 			}
 		}
 	}
-	return live > 0
+	return live
 }
 
 func (s *State) entryAllDefiniteAI(e *entry.Entry, depth int) bool {
