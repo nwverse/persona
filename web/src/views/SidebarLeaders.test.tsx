@@ -351,13 +351,15 @@ describe("the leader conversations in the sidebar", () => {
     leaders = undefined;
     await renderSidebar();
     expect(rowIds()).toEqual(["newest", "lead-a", "lead-b", "mine"]);
-    // with no 常驻 there is no 最近 heading to tell the two apart: the chats sit on one group's fill, All chats its last row
+    // with no 常驻 there is no 最近 heading to tell the two apart: the chats sit in one flat list with no filled box, All chats its last row
     expect(headings()).toEqual([]);
     const allChats = host.querySelector<HTMLAnchorElement>('a[href="/history"]')!;
     expect(allChats).not.toBeNull();
-    const fill = allChats.closest<HTMLElement>(".bg-surface")!;
-    expect(fill).not.toBeNull();
-    const links = [...fill.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+    const list = allChats.closest<HTMLElement>("[data-arrange-group]")!;
+    expect(list).not.toBeNull();
+    expect(allChats.closest(".bg-surface")).toBeNull();
+    expect(list.classList.contains("rounded-row-group")).toBe(false);
+    const links = [...list.querySelectorAll("a")].map((a) => a.getAttribute("href"));
     expect(links).toEqual([...["newest", "lead-a", "lead-b", "mine"].map((id) => `/persona/${id}`), "/history"]);
   });
 

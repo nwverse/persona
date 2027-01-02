@@ -129,7 +129,7 @@ import { BADGE_CLASS, DOT_CLASS, type GoFn, GroupCount, HISTORY_ICON, holdsRow, 
 import { NavPageIcon } from "../../extensions/NavPageIcon";
 import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SidebarConversationsPlacementContext, SidebarFooterLink, SubHeading, UnreadTally, unreadShown, unreadShown as conversationUnread } from "./SidebarRows";
 import { SnapshotMenu, SnapshotNote } from "../../SidebarSnapshot";
-import { GROUP_FILL, groupFill } from "../../SidebarTreeLazy";
+import { groupFill } from "../../SidebarTreeLazy";
 import { GroupBranch, LooseSection, MachineSection, OtherConversationsSection, RepoMachineSection, SessionTally, ShellSpaceSection, type SpaceMenuFn, type WorkspaceTreeActions, SpaceSection, TodoTreeView, useSidebarTreeModule } from "../../SidebarTreeLazy";
 import { CollapseButton, PagesTally } from "./SidebarRail";
 import type { PageSection } from "../../../lib/sidebar-pages";
@@ -1052,11 +1052,9 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
                   if (recent.length > 0) {
                     return (
                       <div key={sectionId} data-ui-placement={sectionId}>
-                        <InGroupFill.Provider value>
-                          <div className={GROUP_FILL} data-conv-rows={customIndent ? "" : undefined} data-arrange-group="">
-                            {recentContent}
-                          </div>
-                        </InGroupFill.Provider>
+                        <div className="flex flex-col gap-px" data-conv-rows={customIndent ? "" : undefined} data-arrange-group="">
+                          {recentContent}
+                        </div>
                       </div>
                     );
                   }

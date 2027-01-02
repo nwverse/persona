@@ -545,4 +545,37 @@ describe("Sidebar real conversation indent grid DOM & CSS contract", () => {
     }
     localStorage.clear();
   });
+
+  it("renders ungrouped recent conversations without a filled surface box and aligned with the main chat row", () => {
+    state.assistant = {
+      machine_id: "m1",
+      main: "main-chat",
+      leaders: [],
+      conversations: [
+        { machine_id: "m1", session_id: "main-chat", title: "Main", status: "idle", state: "idle", assistant: true, updated_at: "2026-12-13T10:00:00Z" },
+        { machine_id: "m1", session_id: "rec-1", title: "Recent Chat", status: "idle", state: "idle", assistant: true, updated_at: "2026-12-13T09:20:00Z" },
+        { machine_id: "m1", session_id: "rec-2", title: "Second Recent", status: "idle", state: "idle", assistant: true, updated_at: "2026-12-13T09:10:00Z" },
+      ],
+    };
+    state.directionTree = normalizeTree({ directions: [] });
+
+    act(() => {
+      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+
+    const recentSection = host.querySelector<HTMLElement>(`[data-ui-placement="${NAV_CONVERSATION_RECENT_SECTION}"]`)!;
+    expect(recentSection).not.toBeNull();
+    const listBox = recentSection.querySelector<HTMLElement>("[data-arrange-group]")!;
+    expect(listBox).not.toBeNull();
+    expect(listBox.classList.contains("bg-surface")).toBe(false);
+    expect(listBox.classList.contains("rounded-row-group")).toBe(false);
+    expect(listBox.classList.contains("p-1")).toBe(false);
+
+    const mainRow = host.querySelector<HTMLElement>("[data-main-chat-row]")!;
+    const recentRow = recentSection.querySelector<HTMLElement>('a[href="/persona/rec-1"]')!;
+    expect(mainRow).not.toBeNull();
+    expect(recentRow).not.toBeNull();
+    expect(mainRow.classList.contains("px-2")).toBe(true);
+    expect(recentRow.classList.contains("px-2")).toBe(true);
+  });
 });

@@ -336,4 +336,38 @@ describe("hovering sidebar rows", () => {
       vi.useRealTimers();
     }
   });
+
+  it("shows the gliding hover highlight on flat ungrouped recent rows and View all chats", async () => {
+    await act(() => refresh());
+    act(() =>
+      root.render(
+        <Sidebar route={{ name: "persona", sid: "main" }} onSearch={() => {}} onNewAgent={() => {}} />,
+      ),
+    );
+    await flush();
+
+    const list = host.querySelector<HTMLElement>("[data-sidebar-rows]")!;
+    const glide = list.querySelector<HTMLElement>("[data-glide]")!;
+    const recentRow = list.querySelector<HTMLAnchorElement>('a[href="/persona/trip"]')!;
+    const allChats = list.querySelector<HTMLAnchorElement>('a[href="/history"]')!;
+    expect(recentRow).toBeTruthy();
+    expect(allChats).toBeTruthy();
+
+    // Ungrouped recent list has no filled surface box; GlideHighlight paints hover instead of row-level hover:bg-hover.
+    const recentGroup = allChats.closest<HTMLElement>("[data-arrange-group]")!;
+    expect(recentGroup).toBeTruthy();
+    expect(recentGroup.contains(recentRow)).toBe(true);
+    expect(recentGroup.className).not.toContain("bg-surface");
+
+    act(() => void recentRow.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: null })));
+    expect(glide.style.opacity).toBe("1");
+    const recentTransform = glide.style.transform;
+
+    act(() => void allChats.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: recentRow })));
+    expect(glide.style.opacity).toBe("1");
+    expect(glide.style.transform).not.toBe(recentTransform);
+
+    act(() => void allChats.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body })));
+    expect(glide.style.opacity).toBe("0");
+  });
 });

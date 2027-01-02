@@ -65,6 +65,7 @@ import {
 } from "../chat/composer-saved-prompt-placements";
 import { CONVERSATION_CHROME_REGION } from "../chat/conversation-chrome-placements";
 import {
+  BUNDLED_HEADER_ORDER,
   CONVERSATION_HEADER_REGION, CONVERSATION_TASKS, projectHeaderBucket, type ProjectedConversationHeader,
 } from "../chat/conversation-header-placements";
 import { MESSAGE_BACKGROUND_ACTIVITY, MESSAGE_PROCESS_BLOCKS_REGION } from "../chat/message-process-blocks-placements";
@@ -633,7 +634,13 @@ function workbenchOrderGroups(regionId: string, ids: string[]): string[][] {
   }
 }
 
-function orderWorkbenchCatalog(regionId: string, items: WorkbenchItemDef[], liveById: ReadonlyMap<string, unknown>) {
+const BUNDLED_HEADER_ORDER_SET: ReadonlySet<string> = new Set(BUNDLED_HEADER_ORDER);
+
+function orderWorkbenchCatalog(
+  regionId: string,
+  items: WorkbenchItemDef[],
+  liveById: ReadonlyMap<string, unknown> | ReadonlySet<string>,
+) {
   const catalog = new Map<string, WorkbenchItemDef>();
   for (const item of items) if (!item.hostProtected && !item.unordered) catalog.set(item.id, item);
   const replacements = new Map<string, WorkbenchItemDef>();
@@ -714,10 +721,15 @@ export function resolveWorkbenchRegion(
       (!item.formFactors || item.formFactors.includes(formFactor)) &&
       (item.hostProtected || !isEntryAvailable || isEntryAvailable(item.id)),
   );
+  // Keep conversation header entries in their single drawn-order source (`BUNDLED_HEADER_ORDER`)
+  // before applying any older-hub baseline or live overrides.
+  const baseItems = regionId === CONVERSATION_HEADER_REGION
+    ? orderWorkbenchCatalog(region.id, offeredItems, BUNDLED_HEADER_ORDER_SET)
+    : offeredItems;
   const olderOrder = olderHub?.find((bucket) => bucket.scope === scope && bucket.region_id === regionId)?.entries;
   const applicableItems = olderOrder
-    ? orderWorkbenchCatalog(region.id, offeredItems, new Map(olderOrder.map((entry) => [entry.id, entry])))
-    : offeredItems;
+    ? orderWorkbenchCatalog(region.id, baseItems, new Map(olderOrder.map((entry) => [entry.id, entry])))
+    : baseItems;
   const availableIds = new Set<string>(applicableItems.filter((item) => !item.hostProtected).map((item) => item.id));
 
   const fromStandard = countsFromStandard(snapshot, scope);
