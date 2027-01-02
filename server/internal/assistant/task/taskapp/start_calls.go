@@ -14,11 +14,10 @@ type startCall struct {
 	review  time.Time
 }
 
-// Calling records that the start of to-do id has its session.start (params) out with machine until the returned func
-// runs, and tells the node how long ctx still waits for the reply (WithReplyBudget). Only while the call is out can a
-// card from that machine say the start waits for the owner (NoteHooksReview).
-func (b *StartClaims) Calling(ctx context.Context, id, machine string, params map[string]any) func() {
-	WithReplyBudget(ctx, params)
+// Calling records that the start of to-do id has its session.start out with machine until the returned func runs.
+// Only while the call is out can a card from that machine say the start waits for the owner (NoteHooksReview). The
+// caller stamps the reply budget on the context that bounds the call itself (WithReplyBudget).
+func (b *StartClaims) Calling(id, machine string) func() {
 	if id == "" || machine == "" {
 		return func() {}
 	}
@@ -74,9 +73,11 @@ func (b *StartClaims) HooksReviewSince(id string) time.Time {
 }
 
 // WithReplyBudget tells the node how long ctx still waits for the reply to the session.start in params, so that a wait
-// for a person there ends in a refusal this caller still reads (sessionexec.StartCaller on the node).
-func WithReplyBudget(ctx context.Context, params map[string]any) {
+// for a person there ends in a refusal this caller still reads (sessionexec.StartCaller on the node). ctx must be the
+// context the call itself is sent on: an outer one can outlast a shorter wait inside it.
+func WithReplyBudget(ctx context.Context, params map[string]any) map[string]any {
 	if deadline, ok := ctx.Deadline(); ok {
 		params["reply_within_ms"] = max(time.Until(deadline).Milliseconds(), 1)
 	}
+	return params
 }

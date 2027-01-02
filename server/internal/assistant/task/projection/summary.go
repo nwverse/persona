@@ -243,7 +243,11 @@ func workingOf(f *todoview.Facts, view assistantwire.TodoSummary) *assistantwire
 	}
 	switch {
 	case view.Reason == assistantwire.TodoReasonStarting:
-		return working(assistantwire.CoreTaskWorkingReasonStarting, view.Since)
+		w := working(assistantwire.CoreTaskWorkingReasonStarting, view.Since)
+		if view.Line != nil {
+			w.On = view.Line.Args["on"] // the start's own wait, as the To-dos view says it (hooks_review)
+		}
+		return w
 	case view.Reason == assistantwire.TodoReasonBackground:
 		return working(assistantwire.CoreTaskWorkingReasonBackground, view.Since)
 	case view.Reason != assistantwire.TodoReasonAgentRunning && f.Supervision != nil && f.Supervision.State == "pending_review":

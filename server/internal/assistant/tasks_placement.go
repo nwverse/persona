@@ -992,12 +992,12 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			}
 		}
 		launchTried = true
-		defer s.tasks.starts.Calling(bindCtx, t.TodoID, m.ID, params)()
+		defer s.tasks.starts.Calling(t.TodoID, m.ID)()
 		if !t.usesPreparedWorkspace() {
 			if t.launchAttempted != nil {
 				bindCtx = context.WithValue(bindCtx, launchAttemptedKey{}, t.launchAttempted)
 			}
-			return s.call(bindCtx, m.ID, DeviceSessionStart, params, &res)
+			return s.call(bindCtx, m.ID, DeviceSessionStart, taskapp.WithReplyBudget(bindCtx, params), &res)
 		}
 		return s.startBackendTask(bindCtx, t, params, &res)
 	}

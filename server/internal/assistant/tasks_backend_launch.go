@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -308,7 +309,7 @@ func (s *Service) startBackendTask(ctx context.Context, t *PlanTask, params map[
 	if t.launchAttempted != nil {
 		t.launchAttempted.Store(true)
 	}
-	err := s.call(ctx, t.Machine, DeviceSessionStart, params, &result)
+	err := s.call(ctx, t.Machine, DeviceSessionStart, taskapp.WithReplyBudget(ctx, params), &result) // this call's own wait
 	if err != nil {
 		// A lost reply may hide a committed Node receipt. Reconcile the exact use.
 		if startResultUnknown(err) {

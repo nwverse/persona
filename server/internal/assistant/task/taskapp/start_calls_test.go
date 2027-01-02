@@ -26,7 +26,7 @@ func TestHooksReviewClaimNeedsTheStartCallOutWithThatComputer(t *testing.T) {
 	if ix := b.NoteHooksReview(hooksCard("todo_a", "m1", at)); ix.StartTodo != "" || !b.HooksReviewSince("todo_a").IsZero() {
 		t.Fatalf("a claim with no call out: %+v", ix)
 	}
-	done := b.Calling(context.Background(), "todo_a", "m1", map[string]any{})
+	done := b.Calling("todo_a", "m1")
 	for name, ix := range map[string]proto.Interaction{
 		"another computer": hooksCard("todo_a", "m2", at),
 		"another to-do":    hooksCard("todo_b", "m1", at),
@@ -51,7 +51,7 @@ func TestHooksReviewClaimNeedsTheStartCallOutWithThatComputer(t *testing.T) {
 		t.Fatalf("resent card moved the mark: %v", b.HooksReviewSince("todo_a"))
 	}
 	// A later call for the same to-do replaces this one: the earlier call's end leaves it alone.
-	next := b.Calling(context.Background(), "todo_a", "m1", map[string]any{})
+	next := b.Calling("todo_a", "m1")
 	done()
 	if !b.HooksReviewSince("todo_a").IsZero() {
 		t.Fatal("a new call inherited the old mark")
@@ -63,16 +63,15 @@ func TestHooksReviewClaimNeedsTheStartCallOutWithThatComputer(t *testing.T) {
 	}
 }
 
-func TestCallingSendsTheReplyBudget(t *testing.T) {
-	b := NewStartClaims()
+func TestWithReplyBudgetSendsTheCallsOwnWait(t *testing.T) {
 	params := map[string]any{}
-	b.Calling(context.Background(), "todo_a", "m1", params)()
+	WithReplyBudget(context.Background(), params)
 	if _, ok := params["reply_within_ms"]; ok {
 		t.Fatalf("no deadline, yet a budget: %v", params)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	b.Calling(ctx, "todo_a", "m1", params)()
+	WithReplyBudget(ctx, params)
 	ms, _ := params["reply_within_ms"].(int64)
 	if ms <= (4*time.Minute+50*time.Second).Milliseconds() || ms > (5*time.Minute).Milliseconds() {
 		t.Fatalf("reply_within_ms = %v", params["reply_within_ms"])

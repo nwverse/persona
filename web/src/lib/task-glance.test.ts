@@ -663,15 +663,17 @@ describe("planned role, runtime, model, and reasoning effort on unstarted tasks 
 });
 
 describe("a start that waits for the owner's Codex hooks review", () => {
-  it("says so in the side panel and counts the wait from the review card", () => {
-    const g = panel(view("starting", { since: iso(3), line: { key: "starting", args: { on: "hooks_review" } } }), { starting: true });
-    expect(g.status.text).toBe(t("task-glance.starting_hooks_review"));
-    expect(g.status.text).not.toBe(t("task-glance.starting"));
-    expect(g.status.detail).toBe(t("task-wait.waiting_age", { age: t("task-wait.minutes", { count: 3 }) }));
+  it("says so the same way in the side panel and on the Tasks page, counting the wait from the review card", () => {
+    const side = panel(view("starting", { since: iso(3), line: { key: "starting", args: { on: "hooks_review" } } }), { starting: true });
+    const tasks = page({ phase: "working", working: { reason: "starting", since: iso(3), on: "hooks_review" } });
+    expect(side.status.text).toBe(t("task-glance.starting_hooks_review"));
+    expect(side.status.text).not.toBe(t("task-glance.starting"));
+    expect(side.status.detail).toBe(t("task-wait.waiting_age", { age: t("task-wait.minutes", { count: 3 }) }));
+    expect(tasks.status).toEqual(side.status);
   });
 
   it("stays a plain start without the server's word", () => {
-    const g = panel(view("starting", { since: iso(3), line: { key: "starting" } }), { starting: true });
-    expect(g.status.text).toBe(t("task-glance.starting"));
+    expect(panel(view("starting", { since: iso(3), line: { key: "starting" } }), { starting: true }).status.text).toBe(t("task-glance.starting"));
+    expect(page({ phase: "working", working: { reason: "starting", since: iso(3) } }).status.text).toBe(t("task-glance.starting"));
   });
 });

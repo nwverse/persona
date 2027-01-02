@@ -167,6 +167,13 @@ func TestWorkingAndNeedsSayWhy(t *testing.T) {
 	}{
 		{name: "starting", facts: todoview.Facts{Agents: linked}, view: working(assistantwire.TodoReasonStarting),
 			working: &assistantwire.CoreTaskWorking{Reason: assistantwire.CoreTaskWorkingReasonStarting, Since: at.UTC()}},
+		{name: "starting, waiting for the hooks review", facts: todoview.Facts{Agents: linked},
+			view: func() assistantwire.TodoSummary {
+				v := working(assistantwire.TodoReasonStarting)
+				v.Line = &assistantwire.TodoLine{Key: string(assistantwire.TodoLineKeyStarting), Args: map[string]string{"on": "hooks_review"}}
+				return v
+			}(),
+			working: &assistantwire.CoreTaskWorking{Reason: assistantwire.CoreTaskWorkingReasonStarting, Since: at.UTC(), On: "hooks_review"}},
 		{name: "background", facts: todoview.Facts{Agents: linked}, view: working(assistantwire.TodoReasonBackground),
 			working: &assistantwire.CoreTaskWorking{Reason: assistantwire.CoreTaskWorkingReasonBackground, Since: at.UTC()}},
 		{name: "running, no moment", facts: todoview.Facts{Agents: linked}, view: working(assistantwire.TodoReasonAgentRunning),

@@ -216,7 +216,6 @@ func (r *reading) supervised() bool {
 	return r.f.Supervision != nil && r.f.Supervision.Supervisor != ""
 }
 
-// line is a line 2 with the arguments that have a value (name, value pairs); an empty args map is left out.
 // startingLine is the line and since of a start in flight: while it waits for the owner to review Codex's hooks, the
 // line says so (on: hooks_review) and the wait counts from the review card.
 func (r *reading) startingLine() (*assistantwire.TodoLine, time.Time) {
@@ -226,6 +225,7 @@ func (r *reading) startingLine() (*assistantwire.TodoLine, time.Time) {
 	return line(assistantwire.TodoLineKeyStarting), utc(cmp.Or(r.f.StartQueuedAt, r.f.UpdatedAt))
 }
 
+// line is a line 2 with the arguments that have a value (name, value pairs); an empty args map is left out.
 func line(key assistantwire.TodoLineKey, args ...string) *assistantwire.TodoLine {
 	l := &assistantwire.TodoLine{Key: string(key)}
 	for i := 0; i+1 < len(args); i += 2 {

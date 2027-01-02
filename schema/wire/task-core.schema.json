@@ -73,7 +73,8 @@
       "required": ["reason"],
       "properties": {
         "reason": {"$ref": "#/$defs/CoreTaskWorkingReason"},
-        "since": {"type": "string", "format": "date-time", "description": "Since when: when the Agent began starting or went to the background, or when its report came in for review. Absent while it runs (what it last did is its session's own activity) and when nothing says."}
+        "since": {"type": "string", "format": "date-time", "description": "Since when: when the Agent began starting or went to the background, or when its report came in for review. Absent while it runs (what it last did is its session's own activity) and when nothing says."},
+        "on": {"type": "string", "description": "What a starting task waits on, as the To-dos view's starting line says it (its on argument): hooks_review while its computer waits for the owner to review Codex's hooks. Absent otherwise; a client that does not know the value says the plain starting state."}
       },
       "description": "Why a working task is working, worked out by the manager from the same view as the phase."
     },

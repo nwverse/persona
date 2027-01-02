@@ -171,6 +171,10 @@ type CoreTaskWorking struct {
 	// Since when: when the Agent began starting or went to the background, or when its report came in for review. Absent
 	// while it runs (what it last did is its session's own activity) and when nothing says.
 	Since time.Time `json:"since,omitzero"`
+	// What a starting task waits on, as the To-dos view's starting line says it (its on argument): hooks_review while
+	// its computer waits for the owner to review Codex's hooks. Absent otherwise; a client that does not know the value
+	// says the plain starting state.
+	On string `json:"on,omitempty"`
 }
 
 // CoreTaskNeedsKind: what a needs_you task asks of the owner (#38669), the kinds of the To-dos view's asks
