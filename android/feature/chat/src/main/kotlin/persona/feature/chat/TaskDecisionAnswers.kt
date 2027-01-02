@@ -89,6 +89,8 @@ internal fun TaskDecisionAnswers(
     enabled: Boolean = true,
     onOpen: (() -> Unit)? = null,
     onExpandedChange: ((Boolean) -> Unit)? = null,
+    time: NeedsYouTime? = null,
+    timeTag: String? = null,
 ) {
     val options = ask.decisionOptions
     val busy by host.tasks.busy.collectAsStateWithLifecycle()
@@ -362,6 +364,9 @@ internal fun TaskDecisionAnswers(
                 overflow = TextOverflow.Ellipsis,
                 onTextLayout = { if (!expanded) questionOverflow = it.hasVisualOverflow },
             )
+            if (time != null) {
+                NeedsYouTimeLine(time = time, testTag = timeTag)
+            }
             ask.background?.takeIf(String::isNotBlank)?.let {
                 Text(
                     cardLinkAnnotatedString(it),

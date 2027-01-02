@@ -166,4 +166,29 @@
     <string name="chat_tray_hint_finished">最近完成的工作，点击查看</string>
     <string name="chat_tray_hint_held">开启推送分级后被拦截的 P1 / P2 推送，点击查看</string>
     <string name="chat_tray_hint_to_decide">这段对话中待确认的问题和审批，点击展开</string>
+    <string name="chat_tray_needs_time_asked">%1$s问的</string>
+    <string name="chat_tray_needs_time_just_now">刚刚</string>
+    <plurals name="chat_tray_needs_time_minutes_ago">
+        <item quantity="other">%1$d 分钟前</item>
+    </plurals>
+    <plurals name="chat_tray_needs_time_hours_ago">
+        <item quantity="other">%1$d 小时前</item>
+    </plurals>
+    <string name="chat_tray_needs_time_due">截止 %1$s</string>
+    <string name="chat_tray_needs_time_left">还剩 %1$s</string>
+    <string name="chat_tray_needs_time_left_under_minute">不到 1 分钟</string>
+    <string name="chat_tray_needs_time_overdue">已过截止 %1$s</string>
+    <string name="chat_tray_needs_time_just_overdue">刚过截止</string>
+    <string name="chat_tray_needs_time_still_waiting">仍在等你</string>
+    <plurals name="chat_tray_needs_time_span_minutes">
+        <item quantity="other">%1$d 分钟</item>
+    </plurals>
+    <plurals name="chat_tray_needs_time_span_hours">
+        <item quantity="other">%1$d 小时</item>
+    </plurals>
+    <plurals name="chat_tray_needs_time_span_days">
+        <item quantity="other">%1$d 天</item>
+    </plurals>
+    <string name="chat_tray_needs_time_date_time">%1$s %2$s</string>
+    <string name="chat_tray_needs_time_show_exact">查看完整时间</string>
 </resources>

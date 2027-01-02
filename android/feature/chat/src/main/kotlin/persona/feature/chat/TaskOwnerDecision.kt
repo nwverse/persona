@@ -53,14 +53,16 @@ internal fun TaskOwnerDecision(
     prUrl: String? = null,
     enabled: Boolean = true,
     onOpen: (() -> Unit)? = null,
+    time: NeedsYouTime? = null,
+    timeTag: String? = null,
 ) {
     if (todo.isBlockedDecision) {
-        TaskDecisionCard(todo, host, enabled, onOpen)
+        TaskDecisionCard(todo, host, enabled, onOpen, time = time, timeTag = timeTag)
         return
     }
     val ask = todo.ask ?: return
     if (ask.outcome == "decide") {
-        TaskDecisionCard(todo, host, enabled, onOpen)
+        TaskDecisionCard(todo, host, enabled, onOpen, time = time, timeTag = timeTag)
         return
     }
     val busy by host.tasks.busy.collectAsStateWithLifecycle()
@@ -106,6 +108,9 @@ internal fun TaskOwnerDecision(
                     )
                     ask.summary?.takeIf(String::isNotBlank)?.let { summary ->
                         CardLinkText(summary, style = PersonaTheme.type.caption.copy(color = palette.ink2))
+                    }
+                    if (time != null) {
+                        NeedsYouTimeLine(time = time, testTag = timeTag)
                     }
                     ask.recommend?.takeIf(String::isNotBlank)?.let { recommendation ->
                         CardLinkText(
@@ -189,6 +194,8 @@ internal fun TaskDecisionCard(
     enabled: Boolean = true,
     onOpen: (() -> Unit)? = null,
     onExpandedChange: ((Boolean) -> Unit)? = null,
+    time: NeedsYouTime? = null,
+    timeTag: String? = null,
 ) {
     if (todo.isDone || todo.cancelledAt != null) return
     val viewBlocked = todo.blockedViewAsk()
@@ -206,9 +213,9 @@ internal fun TaskDecisionCard(
         ?: return
     Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
         if (todo.isBlockedDecision || ask.decisionOptions.isNotEmpty() || ask.hasExecutionOffer) {
-            TaskDecisionAnswers(todo, ask, host, enabled, onOpen, onExpandedChange)
+            TaskDecisionAnswers(todo, ask, host, enabled, onOpen, onExpandedChange, time = time, timeTag = timeTag)
         } else {
-            TaskDecisionRecommendation(todo, ask, host, enabled, onOpen)
+            TaskDecisionRecommendation(todo, ask, host, enabled, onOpen, time = time, timeTag = timeTag)
         }
         RuleSuggestionLine(todoRuleCard(todo.id, ask.askedAt), ask.suggestion, host.tasks, host.onError, todo.manager, enabled)
     }
@@ -230,7 +237,15 @@ internal fun ForBriefingMark(modifier: Modifier = Modifier) {
 
 /** The owner's decision keeps direct completion separate from following Persona's recommendation. */
 @Composable
-private fun TaskDecisionRecommendation(todo: Todo, ask: TodoAsk, host: AssistantTaskHost, enabled: Boolean, onOpen: (() -> Unit)?) {
+private fun TaskDecisionRecommendation(
+    todo: Todo,
+    ask: TodoAsk,
+    host: AssistantTaskHost,
+    enabled: Boolean,
+    onOpen: (() -> Unit)?,
+    time: NeedsYouTime? = null,
+    timeTag: String? = null,
+) {
     val busy by host.tasks.busy.collectAsStateWithLifecycle()
     val deliveries by host.tasks.todoAnswerDeliveries.collectAsStateWithLifecycle()
     val trackedDelivery = deliveries[TodoAnswerDeliveryRecord.roundKeyOf(todo.id, ask.askedAt)]
@@ -252,6 +267,7 @@ private fun TaskDecisionRecommendation(todo: Todo, ask: TodoAsk, host: Assistant
         Column(verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
             if (onOpen != null) Text(todo.title, style = PersonaTheme.type.bodyStrong, color = PersonaTheme.palette.ink)
             CardLinkText(parsed.text, style = PersonaTheme.type.callout.copy(color = PersonaTheme.palette.ink), inlineCodeStyle = true)
+            if (time != null) NeedsYouTimeLine(time = time, testTag = timeTag)
             TodoCardLinks(ask.links, ask.link)
             DecisionVisualEvidenceSection(
                 todoId = todo.id,
