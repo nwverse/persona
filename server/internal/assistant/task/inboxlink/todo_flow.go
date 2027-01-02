@@ -48,14 +48,14 @@ func (t TodoTarget) ID() string      { return t.id }
 func (t TodoTarget) Version() string { return t.version }
 func (t TodoTarget) Title() string   { return t.title }
 
-// TodoResult is a created todo that was successfully filed.
-type TodoResult struct {
+// TodoFlowResult is a created todo that was successfully filed.
+type TodoFlowResult struct {
 	itemID string
 	todo   todobook.Todo
 }
 
-func (r TodoResult) ItemID() string      { return r.itemID }
-func (r TodoResult) Todo() todobook.Todo { return r.todo }
+func (r TodoFlowResult) ItemID() string      { return r.itemID }
+func (r TodoFlowResult) Todo() todobook.Todo { return r.todo }
 
 // TodoUndo identifies one item/todo pair to undo, in response order.
 type TodoUndo struct {
@@ -81,7 +81,7 @@ func TodoFromItem(it *record.InboxItem, title string) (string, string) {
 
 // AddTodos creates one todo for each open target and files the rows. It returns only the todos that remain after
 // filing, in the order the file result lists changed items, plus matching undo items in that same order.
-func (b *Bridge) AddTodos(ctx context.Context, targets []TodoTarget, plan db.TodoEdit, fields db.PersonalTodoFieldsEdit, now time.Time) (FileResult, []TodoResult, []TodoUndo, error) {
+func (b *Bridge) AddTodos(ctx context.Context, targets []TodoTarget, plan db.TodoEdit, fields db.PersonalTodoFieldsEdit, now time.Time) (FileResult, []TodoFlowResult, []TodoUndo, error) {
 	made := map[string]todobook.Todo{}
 	created := map[string]todobook.Todo{}
 	var fileTargets []ledger.BulkTarget
@@ -120,14 +120,14 @@ func (b *Bridge) AddTodos(ctx context.Context, targets []TodoTarget, plan db.Tod
 		fileTargets = append(fileTargets, ledger.NewBulkTarget(id, target.Version()))
 	}
 	file := b.host.FileItems(ctx, FileTodo, fileTargets, nil, time.Time{}, now, todoOf)
-	var results []TodoResult
+	var results []TodoFlowResult
 	var undo []TodoUndo
 	for _, changed := range file.Changed() {
 		td, ok := made[changed.ID]
 		if !ok {
 			continue
 		}
-		results = append(results, TodoResult{itemID: changed.ID, todo: td})
+		results = append(results, TodoFlowResult{itemID: changed.ID, todo: td})
 		undo = append(undo, TodoUndo{itemID: changed.ID, todoID: td.ID})
 		delete(created, changed.ID)
 	}
