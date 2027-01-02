@@ -1178,7 +1178,7 @@ func (sw *Component) AdvanceLogicalSwitch(ctx context.Context, st LogicalSwitchS
 			defer sw.ResumeDirectionClearDeliveries(c.MachineID, c.SessionID)
 			sw.ClearSignedOutNotice(ctx, c, op.OperationID, clear)
 		}
-		if c != nil && sw.host.Supervises(ctx, c.SessionID) {
+		if c != nil && sw.supervises(ctx, c.SessionID) {
 			sw.spaces.SyncAgyIdleCompactionToNodes(ctx)
 		}
 	}

@@ -368,7 +368,7 @@ func (c *Component) machineUsageMatchers(ctx context.Context, machine string) (i
 	addID(machine)
 	if c.host.DeviceLayer() != nil {
 		addID(c.host.DeviceLayer().Canonical(machine))
-		if target, canonical, redirected := c.host.LogicalLiveTarget(machine); redirected {
+		if target, canonical, redirected := c.logicalLiveTarget(machine); redirected {
 			addID(target)
 			addID(canonical)
 		}

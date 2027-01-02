@@ -527,5 +527,20 @@ func (b *Book) Now(id string) (Todo, bool) {
 	return b.Resident(id)
 }
 
+// ClosedForGoodNow is Now(id).ClosedForGood() without the copy: a list build asks it for every row. ok reports whether
+// Now would have found the row.
+func (b *Book) ClosedForGoodNow(id string) (closed, ok bool) {
+	if err := b.Ensure(context.Background(), id); err != nil {
+		return false, false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	t, ok := b.rows[id]
+	if !ok {
+		return false, false
+	}
+	return t.ClosedForGood(), true
+}
+
 // WindowPin holds the read-view pin for the caller's multi-step read. It is not the row lock; callers must release it.
 func (b *Book) WindowPin() func() { return b.window.Pin() }

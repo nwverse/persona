@@ -82,7 +82,10 @@ func (h *topicsLifecycleHost) SetAuto(v bool) {
 }
 
 func (h *topicsLifecycleHost) newComponent() *Component {
-	c := New(h)
+	c := New(h,
+		WithBoardPolicy(h.RequestMachine, h.Persistent),
+		WithTodoProjections(h.TodoOpen, nil, h.TodoViews),
+	)
 	c.knowledgeHook = func() JSONModel {
 		h.mu.Lock()
 		defer h.mu.Unlock()

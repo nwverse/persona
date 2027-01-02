@@ -292,3 +292,43 @@ func TestLookupDismissedAgentsFallsBackToStore(t *testing.T) {
 		t.Fatalf("no-lookup calls=%d got=%v, want 0 [true false]", calls, got)
 	}
 }
+
+// A snapshot pinned again with the same content (dedup key) keeps its token after its entry expired, so the page that
+// carries the token in next_cursor keeps its bytes and ETag; other content, queries and languages get other tokens,
+// and the expired entry still serves no continuation.
+func TestCursorSnapshotTokenStableAcrossExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	version := projectionVersion("v1")
+	source := todolist.NewSource(&version, false, clock, func() todolist.Version { return todolist.NewVersion(1, 1, 1, "") })
+	var proj todolist.Projection[string]
+	en, ja := i18n.With(t.Context(), i18n.En), i18n.With(t.Context(), i18n.Ja)
+
+	first := proj.PinCursor(en, source, "owner_rows", "rev-1", "snap", 1024)
+	if first == "" {
+		t.Fatal("no token")
+	}
+	now = now.Add(todolist.CursorSnapshotTTL + time.Second)
+	if _, ok := proj.ReadCursor(en, source, first, "owner_rows", nil); ok {
+		t.Fatal("an expired snapshot served a continuation")
+	}
+	if again := proj.PinCursor(en, source, "owner_rows", "rev-1", "snap", 1024); again != first {
+		t.Fatalf("re-pinned token = %q, want %q", again, first)
+	}
+	if got, ok := proj.ReadCursor(en, source, first, "owner_rows", nil); !ok || got != "snap" {
+		t.Fatalf("re-pinned snapshot = %q %v", got, ok)
+	}
+	for name, token := range map[string]string{
+		"content":  proj.PinCursor(en, source, "owner_rows", "rev-2", "snap2", 1024),
+		"query":    proj.PinCursor(en, source, "default", "rev-1", "snap", 1024),
+		"language": proj.PinCursor(ja, source, "owner_rows", "rev-1", "snap", 1024),
+	} {
+		if token == "" || token == first {
+			t.Errorf("%s: token %q, want a new one", name, token)
+		}
+	}
+	// Without a dedup key every pin is a snapshot of its own.
+	if a, b := proj.PinCursor(en, source, "q", "", "x", 10), proj.PinCursor(en, source, "q", "", "x", 10); a == "" || a == b {
+		t.Fatalf("undeduplicated pins = %q, %q", a, b)
+	}
+}

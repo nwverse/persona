@@ -16,7 +16,6 @@ import (
 	larkgate "github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	toolgate "github.com/nwverse/persona/server/internal/node/secgate/tools"
-	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -114,7 +113,7 @@ func (n Launch) prepare(cwd, session string, sessionScoped bool) (env []string, 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cfg := n.link.Config(ctx)
-	basePath := workspace.NodePath.Current()
+	basePath := os.Getenv("PATH")
 	if secgate.OpGuardActive(n.dir) {
 		_ = secgate.EnsureOpGuard(n.dir)
 		basePath = secgate.PrependPathList(basePath, secgate.OpGuardBinDir(n.dir))

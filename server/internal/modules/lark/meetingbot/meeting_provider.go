@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/meetingcore"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/larkmeetingwire"
 	"github.com/nwverse/persona/server/internal/meetingwire"
@@ -199,11 +200,7 @@ func groupDigits(no string) string {
 // goneCode reports whether Feishu said an event or series is not (or no longer) the owner's: not found (193001), not
 // theirs to read (193002: they left it) or deleted (193003).
 func goneCode(err error) bool {
-	switch botcard.ErrorCode(err) {
-	case 193001, 193002, 193003:
-		return true
-	}
-	return false
+	return meetingcore.IsCalendarGoneCode(botcard.ErrorCode(err))
 }
 
 // Event reads one occurrence of account's calendar by its id, wherever it is now: gone when Feishu says it was
@@ -248,23 +245,9 @@ func (p feishuProvider) Event(ctx context.Context, account string, id meetingwir
 	return o, meetingwire.EventFound, nil
 }
 
-// seriesOf is the repeating event an occurrence id names ("" for one that does not repeat): Feishu names an occurrence
-// "<uid>_<original start>" and the event itself "<uid>_0" (feishubot's seriesOf reads the calendar view's).
+// seriesOf is the repeating event an occurrence id names ("" for one that does not repeat).
 func seriesOf(eventID string) string {
-	i := strings.LastIndexByte(eventID, '_')
-	if i <= 0 || i == len(eventID)-1 {
-		return ""
-	}
-	suffix := eventID[i+1:]
-	for _, r := range suffix {
-		if r < '0' || r > '9' {
-			return ""
-		}
-	}
-	if strings.TrimLeft(suffix, "0") == "" || len(suffix) < 9 {
-		return ""
-	}
-	return eventID[:i] + "_0"
+	return meetingcore.SeriesOf(eventID, "")
 }
 
 // Series reads a repeating event's occurrences from..to (its instances), page after page until one ahead of from is

@@ -173,7 +173,52 @@ func (e modelEvaluator) taskBaseline(parent, machine string, path []string) (ass
 	if err != nil || e.persisted != nil {
 		return b, err // persisted tasks can outlive their execution machines
 	}
-	return e.c.host.TaskModelOn(e.ctx, machine, b)
+	return e.c.TaskModelOn(e.ctx, machine, b)
+}
+
+// TaskModelOn projects an inherited binding onto the execution machine. A local alias on another computer is a
+// different provider even when its name matches Main chat's. The caller applies any explicit task choice afterward.
+func (c *Component) TaskModelOn(ctx context.Context, machine string, b assistantwire.ModelBinding) (assistantwire.ModelBinding, error) {
+	defaultMachine := c.host.Settings(ctx).machineID
+	if machine == "" || machine == defaultMachine {
+		return b, nil
+	}
+	name := strings.TrimPrefix(b.Provider, "launcher.")
+	if managed, ok := c.ManagedOn(ctx, machine, name); ok && (managed.Local || c.UsableOn(ctx, managed, machine)) {
+		// A managed provider retains its identity across computers in its scope. A local launcher registered there does
+		// even when the computer's Persona is too old: the start says to update it, and no other launcher runs.
+		return b, nil
+	}
+	local := assistantwire.ModelBinding{Provider: b.Provider}
+	r := c.MainChatFitState(ctx, machine, name, false)
+	wait, fallbacks := c.LauncherRecovery(ctx, machine, name)
+	// A task view can use today's fallback as soon as discovery answers (#22219).
+	recovered := r.Fit == MainChatGone && r.Transient && wait > 0 && TaskViewMemoFrom(ctx) == nil
+	if recovered {
+		r = c.WaitMainChatLauncher(ctx, machine, name, wait)
+	}
+	if ctx.Err() != nil {
+		return local, ctx.Err()
+	}
+	if r.Fit == MainChatFits {
+		return local, nil
+	}
+	if !recovered && r.Launchers == nil && r.DiscoveryErr == nil {
+		// A managed provider outside this machine's scope has no picker snapshot and is not a transient shell miss.
+		r.Launchers, r.DiscoveryErr = c.AssistantLaunchers(ctx, machine)
+	}
+	if r.DiscoveryErr != nil {
+		return local, nil // unknown discovery is not proof that an exact launcher is absent
+	}
+	d, _ := c.host.Device(ctx, machine)
+	kind := c.MainChatLauncherKind(ctx, defaultMachine, name)
+	if replacement := c.MainChatInstead(ctx, d, name, kind, r.Launchers, fallbacks); replacement != "" {
+		local.Provider = LauncherProvider(replacement)
+		return local, nil
+	}
+	// An inherited launcher is still the user's resolved backend. Never replace it with an arbitrary local default;
+	// normal validation reports the authoritative unavailable configuration when no explicit substitute fits.
+	return local, nil
 }
 
 func (e modelEvaluator) rootBaseline(p ModelPurpose) (assistantwire.ModelBinding, string, error) {

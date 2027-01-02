@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -171,9 +172,22 @@ func (e *Engine) ModelChatCompressor() ChatCompressor {
 // while it ran counts its line threshold from there and is due again once the chat is quiet (CompressRaced): a chat in
 // the middle of a burst is not compressed again at every round only to lose the race again.
 func (e *Engine) DueForCompression(now time.Time) []*Chat {
+	out, _ := e.DueForCompressionContext(context.Background(), now)
+	return out
+}
+
+// DueForCompressionContext bounds the disk scan and leaves incomplete work due.
+func (e *Engine) DueForCompressionContext(ctx context.Context, now time.Time) ([]*Chat, error) {
+	chats, _, scanErr := scanCandidatePage(ctx, e.Store, KindChat, &e.compressionScan, func(_ context.Context, id string) (*Chat, bool, error) {
+		c, ok := e.Store.Chat(id)
+		return c, ok, nil
+	})
+	if !usableCandidatePage(ctx, scanErr, len(chats)) {
+		return nil, scanErr
+	}
 	pace := e.pacing()
 	var out []*Chat
-	for _, c := range e.Store.Chats() {
+	for _, c := range chats {
 		if c.Pending == 0 || now.Before(c.CompressRetryAt) {
 			continue
 		}
@@ -189,7 +203,10 @@ func (e *Engine) DueForCompression(now time.Time) []*Chat {
 		}
 		return out[i].Pending > out[j].Pending
 	})
-	return out
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+	return out, scanErr
 }
 
 func samePendingWork(current, snapshot *Chat) bool {
@@ -240,7 +257,7 @@ func (e *Engine) compressFailed(ctx context.Context, c *Chat, w compressWindow, 
 	if deferred(ctx, err) {
 		return err
 	}
-	return e.commitCompression(ctx, epoch, func() error {
+	return e.commitCompression(ctx, epoch, func(func()) error {
 		return e.recordCompressionFailure(c, w, err)
 	})
 }
@@ -280,7 +297,7 @@ func (e *Engine) recordCompressionFailure(c *Chat, w compressWindow, err error) 
 // ClearStaleCompressBackoff clears persisted compression backoff once on startup for pending chats whose backoff
 // predates compressBackoffRev or was caused by output truncation or a JSON/format decode failure, so backlog chats
 // re-run immediately after a fix or restart.
-func (e *Engine) ClearStaleCompressBackoff() int {
+func (e *Engine) ClearStaleCompressBackoff(callCtx ...context.Context) int {
 	if e.Store.ReadOnly() {
 		return 0
 	}
@@ -309,7 +326,7 @@ func (e *Engine) ClearStaleCompressBackoff() int {
 		cur.CompressRetryAt = time.Time{}
 		cur.CompressFailReason = ""
 		cur.CompressBackoffRev = compressBackoffRev
-		if err := e.Store.putChatCompression(cur); err == nil {
+		if err := e.Store.putChatCompression(cur, callCtx...); err == nil {
 			cleared++
 		}
 		e.Store.chatMu.Unlock()
@@ -321,15 +338,15 @@ func (e *Engine) ClearStaleCompressBackoff() int {
 // putCompressed writes what compression decided for c: the chat is read again under chatMu and only set changes it,
 // so the messages, people and history mode that archiving or a history import (WriteHistory) wrote while the model
 // was called stay. c gets the chat as written. A chat forgotten meanwhile is not written back (false).
-func (e *Engine) putCompressed(c *Chat, set func(cur *Chat)) (bool, error) {
+func (e *Engine) putCompressed(c *Chat, set func(cur *Chat), callCtx ...context.Context) (bool, error) {
 	e.Store.enterContextDefer()
 	defer e.Store.leaveContextDefer()
 	e.Store.chatMu.Lock()
 	defer e.Store.chatMu.Unlock()
-	return e.putCompressedLocked(c, set)
+	return e.putCompressedLocked(c, set, callCtx...)
 }
 
-func (e *Engine) putCompressedLocked(c *Chat, set func(cur *Chat)) (bool, error) {
+func (e *Engine) putCompressedLocked(c *Chat, set func(cur *Chat), callCtx ...context.Context) (bool, error) {
 	if err := e.Store.recoverIngest(c.ID); err != nil {
 		return false, err
 	}
@@ -338,7 +355,7 @@ func (e *Engine) putCompressedLocked(c *Chat, set func(cur *Chat)) (bool, error)
 		return false, nil
 	}
 	set(cur)
-	if err := e.Store.putChatCompression(cur); err != nil {
+	if err := e.Store.putChatCompression(cur, callCtx...); err != nil {
 		return false, err
 	}
 	*c = *cur
@@ -407,7 +424,7 @@ func (e *Engine) CompressWith(ctx context.Context, c *Chat, compressor ChatCompr
 		return e.compressFailed(ctx, c, w, epoch, err)
 	}
 	if strings.TrimSpace(news) == "" {
-		return e.commitCompression(ctx, epoch, func() error {
+		return e.commitCompression(ctx, epoch, func(func()) error {
 			_, err := e.putCompressedLocked(c, func(cur *Chat) {
 				switch {
 				case w.after > 0: // the rest of the backlog is gone (removed meanwhile): what came after it waits
@@ -445,9 +462,8 @@ func (e *Engine) CompressWith(ctx context.Context, c *Chat, compressor ChatCompr
 }
 
 // Acquire chatMu before the durable policy lock, as live ingestion does.
-func (e *Engine) commitCompression(ctx context.Context, epoch uint64, write func() error) error {
-	e.Store.enterContextDefer()
-	defer e.Store.leaveContextDefer()
+func (e *Engine) commitCompression(ctx context.Context, epoch uint64, write func(func()) error) error {
+	defer e.Store.DeferContextCallbacks()()
 	e.Store.chatMu.Lock()
 	defer e.Store.chatMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -457,26 +473,36 @@ func (e *Engine) commitCompression(ctx context.Context, epoch uint64, write func
 		if epoch != e.Store.purgeEpoch.Load() {
 			return memorypurge.ErrRevoked
 		}
-		return write()
+		_, end, err := heavydisk.BeginPhase(ctx)
+		if err != nil {
+			return err
+		}
+		defer end()
+		return write(end)
 	})
 }
 
 func (e *Engine) publishChatDigest(ctx context.Context, c *Chat, w compressWindow, d kbwire.ChatDigest, epoch uint64) error {
 	// Serialize publication with manual edits, project merges and source removal.
 	// Model calls and archive collection stay outside this lock.
-	e.Store.enterContextDefer()
-	defer e.Store.leaveContextDefer()
+	var mirrors []func()
+	defer func() {
+		for _, mirror := range mirrors {
+			mirror()
+		}
+	}()
+	defer e.Store.DeferContextCallbacks()()
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
 	if _, ok := e.Store.Chat(c.ID); !ok {
 		return nil // The forgotten chat has no result to publish.
 	}
-	return e.commitCompression(ctx, epoch, func() error {
-		return e.writeChatDigest(c, w, d)
+	return e.commitCompression(ctx, epoch, func(releaseDisk func()) error {
+		return e.writeChatDigest(ctx, releaseDisk, &mirrors, c, w, d)
 	})
 }
 
-func (e *Engine) writeChatDigest(c *Chat, w compressWindow, d kbwire.ChatDigest) error {
+func (e *Engine) writeChatDigest(ctx context.Context, releaseDisk func(), mirrors *[]func(), c *Chat, w compressWindow, d kbwire.ChatDigest) error {
 	fresh, ok := e.Store.Chat(c.ID)
 	if !ok || !sameChatArchive(fresh, c) {
 		return nil
@@ -486,7 +512,7 @@ func (e *Engine) writeChatDigest(c *Chat, w compressWindow, d kbwire.ChatDigest)
 	started := *c // the chat as the model read it; c gets what compression decides, and only that is written back
 	now := e.now().UTC()
 	if strings.TrimSpace(d.Summary) != "" {
-		if err := e.Store.PutSummary(KindChat, c.ID, "# "+fresh.Name+"\n\n"+d.Summary); err != nil {
+		if err := e.Store.PutSummary(KindChat, c.ID, "# "+fresh.Name+"\n\n"+d.Summary, ctx); err != nil {
 			return err
 		}
 	}
@@ -507,8 +533,9 @@ func (e *Engine) writeChatDigest(c *Chat, w compressWindow, d kbwire.ChatDigest)
 		}
 	}
 	for _, p := range d.People {
-		if pid, noteWritten := e.notePersonNoteWritten(c, p.Name, p.Note); noteWritten {
-			dirtyPeople[pid] = true
+		if person, noteWritten := e.notePersonNoteWritten(c, p.Name, p.Note); noteWritten {
+			dirtyPeople[person.ID] = true
+			e.queueIndex(mirrors, ctx, KindPerson, person.ID, person.Name, person.Tagging, person.Note, person.LastSeen)
 		}
 	}
 	var prevImp string
@@ -539,11 +566,13 @@ func (e *Engine) writeChatDigest(c *Chat, w compressWindow, d kbwire.ChatDigest)
 		}
 		cur.CompressFailures, cur.CompressRetryAt, cur.CompressFailReason = 0, time.Time{}, ""
 		cur.CompressBackoffRev = compressBackoffRev
-	})
+	}, ctx)
 	if err != nil || !written {
 		return err
 	}
-	e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
+	// The remaining derived writes and remote index callbacks need no disk exclusivity.
+	releaseDisk()
+	e.queueIndex(mirrors, ctx, KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
 	// A DM is mostly about the other person: their profile follows it. Group-only contacts inherit a bounded derived
 	// signal from their scored chats and live projects so they do not stay at relevance=0 indefinitely.
 	if c.Kind == "dm" || c.Kind == "mail" {
@@ -561,7 +590,7 @@ func (e *Engine) writeChatDigest(c *Chat, w compressWindow, d kbwire.ChatDigest)
 				return true
 			})
 			if personWritten && p != nil {
-				e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+				e.queueIndex(mirrors, ctx, KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
 			}
 		}
 	} else if c.Importance != "" || c.Relevance > 0 {
@@ -570,7 +599,7 @@ func (e *Engine) writeChatDigest(c *Chat, w compressWindow, d kbwire.ChatDigest)
 			if !scoreInputChanged && !projectLinked[pid] && fileExists(e.Store.path(KindPerson, pid, "summary.md")) {
 				continue
 			}
-			if e.syncDerivedPersonScore(pid, now) {
+			if e.syncDerivedPersonScoreQueued(ctx, pid, now, mirrors) {
 				dirtyPeople[pid] = true
 			}
 		}
@@ -601,7 +630,11 @@ func shouldUpdateDerivedPersonScore(p *Person, imp string, rel int) bool {
 
 // syncDerivedPersonScore updates an unlocked group-only person's importance/relevance from their linked scored chats
 // and live projects when no direct DM/mail chat sets their score. It reports whether meta.json was written.
-func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) bool {
+func (e *Engine) syncDerivedPersonScore(ctx context.Context, pid string, now time.Time) bool {
+	return e.syncDerivedPersonScoreQueued(ctx, pid, now, nil)
+}
+
+func (e *Engine) syncDerivedPersonScoreQueued(ctx context.Context, pid string, now time.Time, mirrors *[]func()) bool {
 	p, written, _ := e.Store.updatePerson(pid, false, nil, func(p *Person) bool {
 		if p.Locked || p.Status == "ignored" {
 			return false
@@ -617,7 +650,7 @@ func (e *Engine) syncDerivedPersonScore(pid string, now time.Time) bool {
 		return true
 	})
 	if written && p != nil {
-		e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+		e.queueIndex(mirrors, ctx, KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
 		return true
 	}
 	return false
@@ -673,7 +706,7 @@ func AutomatedFeed(c *Chat) bool {
 
 // IgnoreNoiseProjects marks projects that only come from chats without people as ignored (the AI once made a
 // project of every app named in store emails). Hand-tagged ones stay. Returns how many changed.
-func (e *Engine) IgnoreNoiseProjects() int {
+func (e *Engine) IgnoreNoiseProjects(callCtx ...context.Context) int {
 	n := 0
 	for _, p := range e.Store.Projects() {
 		if p.Locked || p.Status == "ignored" || !p.Live() || len(p.Chats) == 0 {
@@ -689,7 +722,7 @@ func (e *Engine) IgnoreNoiseProjects() int {
 		if !people {
 			p.Status = "ignored"
 			p.Dirty = false
-			if e.Store.PutProject(p) == nil {
+			if e.Store.PutProject(p, callCtx...) == nil {
 				e.index(KindProject, p.Slug, p.Name, p.Tagging, p.OneLine, p.Updated)
 				n++
 			}
@@ -705,7 +738,7 @@ const tagRev = 1
 // RetagMail queues mail the owner never replied to, tagged under older rules, for one more compression, so the rules
 // reach what is already there (receipts and promotions had come out at relevance 60–75, some from addresses that
 // passed for people). Hand-tagged ones stay. Returns how many were queued.
-func (e *Engine) RetagMail() int {
+func (e *Engine) RetagMail(callCtx ...context.Context) int {
 	n := 0
 	for _, c := range e.Store.Chats() {
 		if c.Kind != "mail" || c.Mine || c.Locked || c.TagRev >= tagRev || c.CompressedAt.IsZero() {
@@ -714,7 +747,7 @@ func (e *Engine) RetagMail() int {
 		written, err := e.putCompressed(c, func(cur *Chat) {
 			cur.CoveredUntil = time.Time{} // read its messages again; the old summary goes in as context
 			cur.Pending = max(cur.Pending, 1)
-		})
+		}, callCtx...)
 		if written && err == nil {
 			n++
 		}

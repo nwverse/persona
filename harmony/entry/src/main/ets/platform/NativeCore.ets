@@ -53,6 +53,12 @@ import { bindFileTypesCore, clearFileTypesCore } from '../core/FileTypesProjecti
 import { bindBackgroundFoldCore, clearBackgroundFoldCore } from '../core/BackgroundFoldProjection';
 import { bindCardActionsCore, clearCardActionsCore } from '../core/CardActionsProjection';
 import { bindTriageCore, clearTriageCore } from '../core/TriageProjection';
+import { bindScreenTierLadderCore, clearScreenTierLadderCore } from '../core/ScreenTierLadderProjection';
+import { bindScreenVideoCore, clearScreenVideoCore } from '../core/ScreenVideoProjection';
+import { bindSessionInfoCore, clearSessionInfoCore } from '../core/SessionInfoProjection';
+import { bindMainChatBackgroundCore, clearMainChatBackgroundCore } from '../core/MainChatBackgroundProjection';
+import { bindDeepLinksCore, clearDeepLinksCore } from '../core/DeepLinksProjection';
+import { bindInjectedCore, clearInjectedCore } from '../core/InjectedProjection';
 import { bindChatExportCore, clearChatExportCore } from '../core/ChatExportProjection';
 import { bindDueGroupsCore, clearDueGroupsCore } from '../core/DueGroupsProjection';
 import { bindGraphLayoutCore, clearGraphLayoutCore } from '../core/GraphLayoutProjection';
@@ -252,6 +258,60 @@ function projectTriage(input: string): string {
 }
 
 @Concurrent
+function projectScreenTierLadder(input: string): string {
+  try {
+    return native.coreProjectScreenTierLadder(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectScreenVideo(input: string): string {
+  try {
+    return native.coreProjectScreenVideo(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectSessionInfo(input: string): string {
+  try {
+    return native.coreProjectSessionInfo(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectMainChatBackground(input: string): string {
+  try {
+    return native.coreProjectMainChatBackground(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectDeepLinks(input: string): string {
+  try {
+    return native.coreProjectDeepLinks(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
+function projectInjected(input: string): string {
+  try {
+    return native.coreProjectInjected(input);
+  } catch (_) {
+    return '';
+  }
+}
+
+@Concurrent
 function projectChatExport(input: string): string {
   try {
     return native.coreProjectChatExport(input);
@@ -389,6 +449,12 @@ function ensureProjectionTargetsAttached(): void {
     bindBackgroundFoldCore(projectionWorker(hooks.coreProjectBackgroundFold));
     bindCardActionsCore(projectionWorker(hooks.coreProjectCardActions));
     bindTriageCore(projectionWorker(hooks.coreProjectTriage));
+    bindScreenTierLadderCore(projectionWorker(hooks.coreProjectScreenTierLadder));
+    bindScreenVideoCore(projectionWorker(hooks.coreProjectScreenVideo));
+    bindSessionInfoCore(projectionWorker(hooks.coreProjectSessionInfo));
+    bindMainChatBackgroundCore(projectionWorker(hooks.coreProjectMainChatBackground));
+    bindDeepLinksCore(projectionWorker(hooks.coreProjectDeepLinks));
+    bindInjectedCore(projectionWorker(hooks.coreProjectInjected));
     bindChatExportCore(projectionWorker(hooks.coreProjectChatExport));
     bindDueGroupsCore(projectionWorker(hooks.coreProjectDueGroups));
     bindGraphLayoutCore(projectionWorker(hooks.coreProjectGraphLayout));
@@ -422,6 +488,12 @@ function ensureProjectionTargetsAttached(): void {
     clearBackgroundFoldCore();
     clearCardActionsCore();
     clearTriageCore();
+    clearScreenTierLadderCore();
+    clearScreenVideoCore();
+    clearSessionInfoCore();
+    clearMainChatBackgroundCore();
+    clearDeepLinksCore();
+    clearInjectedCore();
     clearChatExportCore();
     clearDueGroupsCore();
     clearGraphLayoutCore();
@@ -460,8 +532,9 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   hooks.coreProjectToolNames = optionalWorker(() => typeof native.coreProjectToolNames === 'function', projectToolNames);
   hooks.coreProjectSideFold = optionalWorker(() => typeof native.coreProjectSideFold === 'function', projectSideFold);
   hooks.coreProjectModelNames = optionalWorker(() => typeof native.coreProjectModelNames === 'function', projectModelNames);
-  hooks.coreProjectInjected = displayReplay(() => typeof native.coreProjectInjected === 'function',
-    (input: string): string => native.coreProjectInjected(input));
+  hooks.coreProjectMainChatBackground = optionalWorker(() => typeof native.coreProjectMainChatBackground === 'function', projectMainChatBackground);
+  hooks.coreProjectDeepLinks = optionalWorker(() => typeof native.coreProjectDeepLinks === 'function', projectDeepLinks);
+  hooks.coreProjectInjected = optionalWorker(() => typeof native.coreProjectInjected === 'function', projectInjected);
   hooks.coreProjectStarPrompt = displayReplay(() => typeof native.coreProjectStarPrompt === 'function',
     (input: string): string => native.coreProjectStarPrompt(input));
   hooks.coreProjectFileKinds = optionalWorker(() => typeof native.coreProjectFileKinds === 'function', projectFileKinds);
@@ -481,8 +554,7 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
   hooks.coreProjectMinutesWait = optionalWorker(() => typeof native.coreProjectMinutesWait === 'function', projectMinutesWait);
   hooks.coreProjectPromptCache = displayReplay(() => typeof native.coreProjectPromptCache === 'function',
     (input: string): string => native.coreProjectPromptCache(input));
-  hooks.coreProjectSessionInfo = displayReplay(() => typeof native.coreProjectSessionInfo === 'function',
-    (input: string): string => native.coreProjectSessionInfo(input));
+  hooks.coreProjectSessionInfo = optionalWorker(() => typeof native.coreProjectSessionInfo === 'function', projectSessionInfo);
   hooks.coreProjectProviderImportLink = displayReplay(() => typeof native.coreProjectProviderImportLink === 'function',
     (input: string): string => native.coreProjectProviderImportLink(input));
   hooks.coreProjectInboxSources = optionalWorker(() => typeof native.coreProjectInboxSources === 'function', projectInboxSources);
@@ -500,10 +572,8 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     (input: string): string => native.coreProjectApprovalPolicy(input));
   hooks.coreProjectScreenLink = displayReplay(() => typeof native.coreProjectScreenLink === 'function',
     (input: string): string => native.coreProjectScreenLink(input));
-  hooks.coreProjectScreenVideo = displayReplay(() => typeof native.coreProjectScreenVideo === 'function',
-    (input: string): string => native.coreProjectScreenVideo(input));
-  hooks.coreProjectScreenTierLadder = displayReplay(() => typeof native.coreProjectScreenTierLadder === 'function',
-    (input: string): string => native.coreProjectScreenTierLadder(input));
+  hooks.coreProjectScreenVideo = optionalWorker(() => typeof native.coreProjectScreenVideo === 'function', projectScreenVideo);
+  hooks.coreProjectScreenTierLadder = optionalWorker(() => typeof native.coreProjectScreenTierLadder === 'function', projectScreenTierLadder);
   hooks.coreProjectScreenTierSignals = displayReplay(() => typeof native.coreProjectScreenTierSignals === 'function',
     (input: string): string => native.coreProjectScreenTierSignals(input));
   hooks.coreProjectScreenTierPolicy = displayReplay(() => typeof native.coreProjectScreenTierPolicy === 'function',
@@ -612,16 +682,6 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
-    if (typeof native.coreProjectDeepLinks === 'function') {
-      hooks.coreProjectDeepLinks = (input: string): string => {
-        try {
-          return native.coreProjectDeepLinks(input);
-        } catch (_) {
-          // Unavailable is distinct from a JSON refusal. This replay never navigates.
-          return '';
-        }
-      };
-    }
   } catch (_) {
     return hooks;
   }
@@ -680,6 +740,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectFoldChanges) names.push('coreProjectFoldChanges');
   if (hooks.coreProjectFoldSources) names.push('coreProjectFoldSources');
   if (hooks.coreProjectBackgroundFold) names.push('coreProjectBackgroundFold');
+  if (hooks.coreProjectMainChatBackground) names.push('coreProjectMainChatBackground');
   if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
   if (hooks.coreProjectChatSearch) names.push('coreProjectChatSearch');
   if (hooks.coreProjectInbox) names.push('coreProjectInbox');

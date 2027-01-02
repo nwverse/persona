@@ -15,10 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/agentref"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
+	"github.com/nwverse/persona/server/internal/assistant/overviewoutline/outlinestore"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -218,7 +218,7 @@ func logDirection(direction string) string {
 // or the turn the last run merged).
 func (t *Trigger) extract(ctx context.Context, turn triggerTurn, d *triggerDirection) (assistantwire.OutlineIngestResult, bool, error) {
 	var res assistantwire.OutlineIngestResult
-	st, _ := t.base.Store().(Store)
+	st, _ := outlinestore.Resolve[Store](t.base.Store())
 	if st == nil {
 		return res, true, nil
 	}
@@ -333,18 +333,18 @@ type extractItem struct {
 
 // extractInput is the model's user message: the outline as it stands (newest items first) and the settled turn, as
 // one JSON document.
-func extractInput(rows []db.OutlineNodeRow, turn triggerTurn, ask, answer, anchor string) (string, error) {
-	byID := make(map[string]db.OutlineNodeRow, len(rows))
+func extractInput(rows []outlinestore.OutlineNodeRow, turn triggerTurn, ask, answer, anchor string) (string, error) {
+	byID := make(map[string]outlinestore.OutlineNodeRow, len(rows))
 	for _, r := range rows {
 		byID[r.ID] = r
 	}
-	var leaves []db.OutlineNodeRow
+	var leaves []outlinestore.OutlineNodeRow
 	for _, r := range rows {
 		if isLeaf(r.Kind) && r.ClearedAt == nil {
 			leaves = append(leaves, r)
 		}
 	}
-	slices.SortStableFunc(leaves, func(a, b db.OutlineNodeRow) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
+	slices.SortStableFunc(leaves, func(a, b outlinestore.OutlineNodeRow) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
 	if len(leaves) > triggerOutlineItems {
 		leaves = leaves[:triggerOutlineItems]
 	}
@@ -383,7 +383,7 @@ func extractInput(rows []db.OutlineNodeRow, turn triggerTurn, ask, answer, ancho
 // sanitize keeps the model's candidates Ingest may merge: a key, a title and known vocabulary, at most
 // triggerMaxCandidates, and never one aimed at an item the owner added or edited (Ingest and the store refuse those
 // too). A candidate without a source conversation links the turn's.
-func sanitize(in []assistantwire.OutlineCandidate, rows []db.OutlineNodeRow, turn triggerTurn) []assistantwire.OutlineCandidate {
+func sanitize(in []assistantwire.OutlineCandidate, rows []outlinestore.OutlineNodeRow, turn triggerTurn) []assistantwire.OutlineCandidate {
 	locked := map[string]bool{}
 	for _, r := range rows {
 		if r.SourceKey != "" && (r.UserAdded || r.UserLocked) {

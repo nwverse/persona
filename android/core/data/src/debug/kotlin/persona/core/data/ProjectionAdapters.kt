@@ -29,7 +29,15 @@ import persona.core.contracts.api.TasksApi
 import persona.core.contracts.api.TodoAnswerDeliveryRecord
 import persona.core.contracts.generated.TodoAskAnswered
 import persona.core.contracts.generated.TodoBoardDue
+import persona.core.domain.answer.AnswerAction
+import persona.core.domain.answer.AnswerContext
+import persona.core.domain.answer.AnswerDraft
 import persona.core.domain.answer.AnswerEntry
+import persona.core.domain.answer.AnswerResult
+import persona.core.domain.lines.ChatSnapshot
+import persona.core.domain.sort.AgentListResult
+import persona.core.domain.tasks.AssistantConversation
+import persona.core.domain.tasks.BackgroundFolding
 import persona.core.domain.answer.AvailableAction
 import persona.core.domain.sort.AgentBotLine
 import persona.core.domain.tasks.PassedUpFrom
@@ -94,6 +102,26 @@ object ProjectionAdapters {
     private val approvals = ShadowApprovalPolicyAdapter(worker)
     private val writes = ShadowTodoWritesAdapter(worker)
     private val tokens = ShadowTokenCountAdapter(worker)
+    private val sidebar = ShadowSidebarChatsAdapter(worker)
+    private val fields = ShadowChatSearchAdapter(worker)
+    private val icons = ShadowFileKindsAdapter(worker)
+    private val answers = ShadowAnswerStepAdapter(worker)
+    private val rounds = ShadowBackgroundFoldAdapter(worker)
+    private val sort = ShadowSortOrderAdapter(worker)
+
+    fun answerStep(card: Interaction, action: AnswerAction, draft: AnswerDraft, context: AnswerContext, local: AnswerResult) =
+        answers.observe(card, action, draft, context, local)
+    fun backgroundFold(snapshot: persona.core.contracts.api.ChatSnapshot, projection: ChatSnapshot,
+        folding: BackgroundFolding, collaborationRoles: Boolean, local: AssistantConversation) =
+        rounds.observe(snapshot, projection, folding, collaborationRoles, local)
+    fun sortOrder(input: AgentListAdapter.Input, local: AgentListResult) = sort.observe(input, local)
+
+    fun sidebarChats(snapshot: persona.core.contracts.api.AssistantSnapshot, filtered: Boolean, orthogonal: Boolean,
+        main: Session?, directions: List<Session>, pinned: List<Session>, others: List<Session>,
+        groups: List<persona.core.domain.ConversationGroupSection<Session>>, recent: List<Session>, limit: Int) =
+        sidebar.observe(snapshot, filtered, orthogonal, main, directions, pinned, others, groups, recent, limit)
+    fun chatSearch(item: Item, local: List<Pair<String, String>>) = fields.observe(item, local)
+    fun fileIcon(name: String, attachment: Boolean, icon: String) = icons.sample(name, attachment, icon)
 
     fun approvalPolicy(entry: AnswerEntry, kind: String, locked: Boolean, actions: List<AvailableAction>) =
         approvals.observe(entry, kind, locked, actions)

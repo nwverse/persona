@@ -8,8 +8,10 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 FIXTURES = HERE.parents[2] / 'spec/fixtures'
+decisions = runpy.run_path(str(HERE / 'hotpath_decisions.py'))
 COUNTS = dict(approval_policy=80, screen_link=17, screen_video=20, todo_writes=27, comments=14,
-              map_tiles=20, screen_tier_ladder=13, screen_tier_signals=14, screen_tier_policy=29)
+              map_tiles=20, screen_tier_ladder=13, screen_tier_signals=14, screen_tier_policy=29,
+              **decisions['COUNTS'])
 
 
 def encode(value):
@@ -55,6 +57,7 @@ def fixtures():
                 rows.append(dict(input=dict(init=case['init'], steps=steps),
                                  expected=dict(start=case['start'], changes=answers)))
         suites['screen_tier_' + kind] = rows
+    suites.update(decisions['fixtures'](FIXTURES))
     assert {name: len(rows) for name, rows in suites.items()} == COUNTS
     return suites
 
@@ -216,6 +219,7 @@ def batches(suites):
     yield 'screen_tier_policy.cases', inputs('screen_tier_policy')
     yield 'screen_tier_policy.steps512', [policy(512)]
     yield 'screen_tier_policy.rebuild512', [policy(512, rebuild=True)]
+    yield from decisions['batches'](suites)
 
 
 if __name__ == '__main__':

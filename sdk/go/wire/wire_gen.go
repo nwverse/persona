@@ -12068,6 +12068,8 @@ type AssistantMemoryDelivery struct {
 	Space          string                        `json:"space"`
 	Project        string                        `json:"project"`
 	Scene          string                        `json:"scene"`
+	// Rendered entry-line bytes attributable to the ids in this delivery chunk; zero for rows written by older binaries.
+	TotalBytes int `json:"total_bytes,omitempty"`
 }
 
 type AssistantMemoryDeliveriesResult struct {

@@ -484,6 +484,37 @@ fn c_abi_snapshots_distinguish_empty_success_and_preserve_legacy_decision_bytes(
     assert_eq!(call(push, raw).unwrap(), expected);
 }
 
+#[cfg(all(feature = "handoff-replay", not(feature = "release-android")))]
+#[test]
+fn c_abi_handoff_refusal_is_not_a_negative_decision_or_an_empty_inventory() {
+    use persona_core::{
+        persona_core_project_persona_cards as cards, persona_core_project_plan_continuation as plans,
+        persona_core_project_preview_handoff as preview,
+    };
+    use serde_json::json;
+
+    for f in [preview, plans, cards] {
+        assert_replay_refuses_malformed(f);
+        assert!(call(f, b"{").is_none());
+        assert!(call(f, b"{}").is_none());
+    }
+    assert_eq!(
+        project(
+            preview,
+            &json!({"kind":"page", "url":"file:///a", "allow_private":true})
+        ),
+        json!({"handoff_eligible":false,"handoff_reason":"","handoff_url":"","handoff_host":""})
+    );
+    assert_eq!(
+        project(plans, &json!({"conversation":"c","plans":[],"todos":[]})),
+        json!({})
+    );
+    assert_eq!(
+        project(cards, &json!({"sessions":[],"interactions":[]})),
+        json!({"card_ids":[]})
+    );
+}
+
 #[cfg(all(feature = "frame-replay", not(feature = "release-android")))]
 #[test]
 fn c_abi_lock_and_frame_replays_preserve_nulls_and_unsigned_numbers() {

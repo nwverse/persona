@@ -5,6 +5,7 @@
  */
 
 import { canonicalPersonaLink } from './WireCompatibility.ts';
+import { projectedExtensionTarget } from './DeepLinksProjection.ts';
 
 export type ExtensionOpenTarget =
   | {
@@ -64,6 +65,10 @@ function hasLoneSurrogate(value: string): boolean {
  * matching `sdk/go/wire/assistantview.go:CheckExtensionOpen`.
  */
 export function parseExtensionOpenTarget(raw: string): ExtensionOpenTarget | undefined {
+  return projectedExtensionTarget(raw, () => parseExtensionOpenTargetTS(raw));
+}
+
+function parseExtensionOpenTargetTS(raw: string): ExtensionOpenTarget | undefined {
   if (!raw || raw.length > 4096 || hasControlChar(raw) || raw.includes('\\') || raw.includes('?') || raw.includes('#')) {
     return undefined;
   }

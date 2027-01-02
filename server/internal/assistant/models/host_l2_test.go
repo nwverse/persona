@@ -46,8 +46,6 @@ func withRootHostL2(f *serviceHost) {
 	defer f.mu.Unlock()
 	switch inner := f.serviceHostStub.Host.(type) {
 	case rootHostL2:
-	case nil:
-		f.serviceHostStub.Host = rootHostL2{Host: deviceSessionsHostT5{h: f}, h: f}
 	default:
 		f.serviceHostStub.Host = rootHostL2{Host: inner, h: f}
 	}

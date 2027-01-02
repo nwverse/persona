@@ -123,6 +123,12 @@ func countersConsistent(c Counters) bool {
 	if c.VisibleN > c.Steps || c.Visible > c.VisibleN {
 		return false
 	}
+	if c.ReasonEstN > c.Steps || (c.ReasonEstN > 0 && c.ReasonEst <= 0) || (c.ReasonEstN == 0 && c.ReasonEst != 0) {
+		return false
+	}
+	if c.ThinkMsN > c.Steps || (c.ThinkMsN > 0 && c.ThinkMs <= 0) || (c.ThinkMsN == 0 && c.ThinkMs != 0) {
+		return false
+	}
 	if c.ToolN > c.Steps || c.ToolSteps > c.ToolN || c.Multi > c.ToolSteps || c.TimedMulti > c.Multi || c.Overlap > c.TimedMulti {
 		return false
 	}
@@ -526,9 +532,13 @@ type reasoningExplicitMetrics struct {
 }
 
 type visibleThinkingProxyMetrics struct {
-	SampledSteps int64    `json:"sampled_steps"`
-	VisibleSteps int64    `json:"visible_steps"`
-	Rate         *float64 `json:"rate"`
+	SampledSteps         int64    `json:"sampled_steps"`
+	VisibleSteps         int64    `json:"visible_steps"`
+	Rate                 *float64 `json:"rate"`
+	EstTokenSamples      int64    `json:"est_token_samples,omitempty"`
+	EstMeanTokens        *float64 `json:"est_mean_tokens,omitempty"`
+	ThinkDurationSamples int64    `json:"think_duration_samples,omitempty"`
+	ThinkMeanMs          *float64 `json:"think_mean_ms,omitempty"`
 }
 
 type coreMetrics struct {
@@ -572,9 +582,13 @@ func buildCoreMetrics(agg aggregateMetrics) coreMetrics {
 			Long8kSteps:      c.Long8,
 		},
 		VisibleThinking: visibleThinkingProxyMetrics{
-			SampledSteps: c.VisibleN,
-			VisibleSteps: c.Visible,
-			Rate:         ratioPtr(float64(c.Visible), float64(c.VisibleN), 4),
+			SampledSteps:         c.VisibleN,
+			VisibleSteps:         c.Visible,
+			Rate:                 ratioPtr(float64(c.Visible), float64(c.VisibleN), 4),
+			EstTokenSamples:      c.ReasonEstN,
+			EstMeanTokens:        ratioPtr(float64(c.ReasonEst), float64(c.ReasonEstN), 1),
+			ThinkDurationSamples: c.ThinkMsN,
+			ThinkMeanMs:          ratioPtr(float64(c.ThinkMs), float64(c.ThinkMsN), 1),
 		},
 		ToolTelemetrySteps:  c.ToolN,
 		ToolSteps:           c.ToolSteps,

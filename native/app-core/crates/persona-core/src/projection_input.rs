@@ -24,9 +24,14 @@ macro_rules! pattern {
 /// Embedded messages use Go struct decoding, not the item's own wire decoder. Validate every
 /// occurrence in wire order, including mixed-case keys. A map would discard a previous type
 /// error or sort aliases. The last non-null scalar wins, and trailing data invalidates the record.
-pub(super) fn embedded_fields(raw: &str, visit: impl FnMut(&str, &Value) -> Option<()>) -> Option<()> {
+pub(super) fn embedded_fields(raw: &str, mut visit: impl FnMut(&str, &Value) -> Option<()>) -> Option<()> {
+    embedded_values(raw, |name, value| visit(&name, &value))
+}
+
+// Keep the same validation and folding when a reader needs to retain the decoded fields.
+pub(super) fn embedded_values(raw: &str, visit: impl FnMut(String, Value) -> Option<()>) -> Option<()> {
     struct Fields<F>(F);
-    impl<'de, F: FnMut(&str, &Value) -> Option<()>> Visitor<'de> for Fields<F> {
+    impl<'de, F: FnMut(String, Value) -> Option<()>> Visitor<'de> for Fields<F> {
         type Value = Option<()>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -40,7 +45,7 @@ pub(super) fn embedded_fields(raw: &str, visit: impl FnMut(&str, &Value) -> Opti
                     name = name.replace('ſ', "s").replace('K', "k");
                 }
                 name.make_ascii_lowercase();
-                if (self.0)(&name, &value).is_none() {
+                if (self.0)(name, value).is_none() {
                     return Ok(None);
                 }
             }
@@ -182,14 +187,25 @@ impl SessionKey {
 
 /// Match Go's encoding/json escaping for exact wire metadata and session identity comparisons.
 pub(crate) fn escape_json(json: String) -> String {
-    if !json.contains(['<', '>', '&', '\u{2028}', '\u{2029}']) {
+    let mut matches = json.match_indices(['<', '>', '&', '\u{2028}', '\u{2029}']).peekable();
+    if matches.peek().is_none() {
         return json;
     }
-    json.replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    let mut escaped = String::with_capacity(json.len() + 16);
+    let mut start = 0;
+    for (pos, c) in matches {
+        escaped.push_str(&json[start..pos]);
+        escaped.push_str(match c {
+            "<" => "\\u003c",
+            ">" => "\\u003e",
+            "&" => "\\u0026",
+            "\u{2028}" => "\\u2028",
+            _ => "\\u2029",
+        });
+        start = pos + c.len();
+    }
+    escaped.push_str(&json[start..]);
+    escaped
 }
 
 // ECMAScript trim and /\s+/ include the byte-order mark but not NEXT LINE.
@@ -232,12 +248,12 @@ pub(super) fn go_timestamp(raw: &str) -> Option<(Time, String)> {
     if raw.as_bytes().get(10) != Some(&b'T') || raw.ends_with('z') {
         return None;
     }
-    let mut text = raw.to_owned();
+    let mut text = std::borrow::Cow::Borrowed(raw);
     if text.as_bytes().get(12) == Some(&b':') {
-        text.insert(11, '0');
+        text.to_mut().insert(11, '0');
     }
     if text.as_bytes().get(19) == Some(&b',') {
-        text.replace_range(19..20, ".");
+        text.to_mut().replace_range(19..20, ".");
     }
     let at = Time(crate::state::utc_timestamp(&text)?);
     let zone = if text.ends_with('Z') {
@@ -246,7 +262,8 @@ pub(super) fn go_timestamp(raw: &str) -> Option<(Time, String)> {
         &text[text.len() - 6..]
     };
     let zone = if matches!(zone, "+00:00" | "-00:00") { "Z" } else { zone };
-    let mut canonical = text[..19].to_owned();
+    let mut canonical = String::with_capacity(text.len().min(35));
+    canonical.push_str(&text[..19]);
     if text.as_bytes()[19] == b'.' {
         let digits = text[20..].split(['Z', '+', '-']).next()?;
         let fraction = digits[..digits.len().min(9)].trim_end_matches('0');
@@ -348,6 +365,14 @@ impl CardDelivery {
 /// Off-thread, single-operation replays. Keep the original input until the selected
 /// reader can reject duplicate fields and distinguish objects from positional arrays.
 pub const REPLAY_LIMIT: usize = 512 * 1024;
+
+// Bound the initial reservation, not the response. Serde can grow it for escaping or expanded output.
+#[cfg(any(feature = "meeting-echo", feature = "status-replay", feature = "snapshot-replay"))]
+pub(super) fn encode_sized(value: &impl Serialize, estimate: usize) -> Option<String> {
+    let mut bytes = Vec::with_capacity(estimate.min(REPLAY_LIMIT));
+    serde_json::to_writer(&mut bytes, value).ok()?;
+    String::from_utf8(bytes).ok()
+}
 
 pub(super) fn replay_request<O: DeserializeOwned>(json: &str) -> Option<(O, &str)> {
     #[derive(Deserialize)]
