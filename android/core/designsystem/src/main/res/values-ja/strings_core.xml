@@ -456,16 +456,16 @@
     <string name="designsystem_core_hub_backing_up">バックアップ中…</string>
     <string name="designsystem_core_hub_applying_backup">バックアップのプログラムを準備中…</string>
     <string name="designsystem_core_hub_downloading">ダウンロード中</string>
-    <string name="designsystem_core_hub_waiting_idle">アシスタントとエージェントのアイドル待ち</string>
+    <string name="designsystem_core_hub_waiting_idle">再起動の影響を確認中</string>
     <plurals name="designsystem_core_hub_waiting_busy">
-        <item quantity="other">作業中の%1$d件の終了待ち</item>
+        <item quantity="other">再起動前に%1$d件を確認中</item>
     </plurals>
     <string name="designsystem_core_hub_restarting">再起動中です。しばらく切断されます</string>
     <string name="designsystem_core_hub_confirming">新しいバージョンを確認中</string>
     <string name="designsystem_core_hub_app_too_old">アプリが古いため、このハブでは使えません。Android アプリを更新してください</string>
     <string name="designsystem_core_hub_too_old">ハブが古いため、一部の機能が使えません</string>
     <string name="designsystem_core_hub_updating">ハブを更新中：%1$s</string>
-    <string name="designsystem_core_hub_auto_on">ハブはアイドル時に自動更新されます</string>
+    <string name="designsystem_core_hub_auto_on">Persona サーバーは自動で更新されます</string>
     <string name="designsystem_core_hub_upgrade_blocked">ハブ %1$s への更新がブロックされています：更新前に詳細を確認してください</string>
     <string name="designsystem_core_hub_auto_paused">ハブ %1$s の自動更新を一時停止しました：一部端末でアプリの更新が必要です</string>
     <string name="designsystem_core_hub_client_compat_warning">ハブ %1$s への更新前に一部端末でアプリの更新が必要です</string>

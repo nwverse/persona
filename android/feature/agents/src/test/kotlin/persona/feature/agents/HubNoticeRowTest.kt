@@ -167,7 +167,7 @@ class HubNoticeRowTest {
         assertEquals("hub 版本太旧，部分功能用不了", HubNotice.text(HubNotice.HubTooOld).shown)
         assertEquals("hub 正在更新：正在下载", HubNotice.text(HubNotice.Updating(persona.core.contracts.CoreText.of(persona.core.contracts.CoreText.Key.HubDownloading))).shown)
         assertEquals("起不来", HubNotice.text(HubNotice.RolledBack("起不来", 123)).shown)
-        assertEquals("hub 会在空闲时自动更新", HubNotice.text(HubNotice.AutoOn).shown)
+        assertEquals("Persona 服务器会自动更新", HubNotice.text(HubNotice.AutoOn).shown)
         assertEquals("hub 1.5.0 更新受阻：请先查看阻断详情", HubNotice.text(HubNotice.UpgradeBlocked("1.5.0", 150)).shown)
         assertEquals("hub 1.5.0 自动更新已暂停：部分设备需要先更新 App", HubNotice.text(HubNotice.AutoPaused("1.5.0", 150)).shown)
         assertEquals("升级 hub 1.5.0 前，有 2 台设备需要先更新 App", HubNotice.text(HubNotice.ClientCompatWarning("1.5.0", 150, count = 2)).shown)

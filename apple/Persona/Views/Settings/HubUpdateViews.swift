@@ -605,11 +605,11 @@ enum HubUpdatePresentation {
 
     static func autoSectionFooter(_ status: HubUpdateStatus) -> String {
         guard showsSourcePicker(status) else {
-            return String(localized: "When on, new versions install themselves once the assistant and all agents are idle, and you get a notification afterward.")
+            return String(localized: "New versions install automatically. You’ll get a notification when the update finishes.")
         }
         switch status.updateSource {
         case .release:
-            return String(localized: "Tracks stable releases. When auto-update is on, new versions install once the assistant and all agents are idle. An update in progress must finish before switching sources.")
+            return String(localized: "Tracks stable releases. When auto-update is on, new versions install automatically and you’ll get a notification when the update finishes. An update in progress must finish before switching sources.")
         case .beta:
             return String(localized: "Tracks prereleases from the beta channel. Choose Release to return to stable updates. An update in progress must finish before switching sources.")
         case .webDev:
@@ -941,7 +941,7 @@ struct HubSettingsPage: View {
             SettingsHeading(String(localized: "Update [Hub Update Views 3055a0]"))
         } footer: {
             if s.canUpdate && !s.isHardBlocked {
-                Text("Updates wait until the assistant and all agents are idle before restarting the hub; if the new version doesn't start, it rolls back automatically. Connections drop briefly during the restart.")
+                Text("For regular updates, the Persona server waits up to 30 seconds for work that a restart could interrupt. Time spent backing up counts toward those 30 seconds. Connections drop briefly. If the new version fails to start, the previous version is restored automatically.")
             }
         }
     }
@@ -1543,7 +1543,7 @@ struct HubNoticeRow: View {
         case .hubTooOld: String(localized: "The hub is out of date; some features won't work")
         case .updating(let what): String(localized: "Hub updating: \(what)")
         case .rolledBack(let why, _): why
-        case .autoOn: String(localized: "The hub updates itself when idle")
+        case .autoOn: String(localized: "The Persona server updates automatically")
         case .upgradeBlocked(let v, _):
             v.isEmpty
                 ? String(localized: "Persona server update blocked")

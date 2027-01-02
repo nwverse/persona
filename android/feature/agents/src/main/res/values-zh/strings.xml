@@ -254,7 +254,7 @@
     <string name="agents_hub_notice_app_too_old">App 版本太旧，配不上这个 Persona 服务器：请更新 Android App</string>
     <string name="agents_hub_notice_hub_too_old">Persona 服务器版本太旧，部分功能用不了</string>
     <string name="agents_hub_notice_updating">Persona 服务器正在更新：%1$s</string>
-    <string name="agents_hub_notice_auto_on">Persona 服务器会在空闲时自动更新</string>
+    <string name="agents_hub_notice_auto_on">Persona 服务器会自动更新</string>
     <string name="agents_hub_notice_upgrade_blocked">Persona 服务器 %1$s 更新受阻：请查看阻断详情</string>
     <string name="agents_hub_notice_auto_paused">Persona 服务器 %1$s 自动更新已暂停：部分设备需要先更新 App</string>
     <string name="agents_hub_notice_client_compat_warning">升级 Persona 服务器 %1$s 前，部分设备需要先更新 App</string>

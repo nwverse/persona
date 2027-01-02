@@ -191,10 +191,10 @@
     <string name="settings_hub_update_channel_dev">Development</string>
     <string name="settings_hub_update_state_checking">Checking</string>
     <string name="settings_hub_update_state_downloading">Downloading</string>
-    <string name="settings_hub_update_state_waiting_idle">Waiting for the assistant and agents to be idle</string>
+    <string name="settings_hub_update_state_waiting_idle">Checking before restart</string>
     <plurals name="settings_hub_update_state_waiting_busy">
-        <item quantity="one">Waiting for %1$d busy task to finish</item>
-        <item quantity="other">Waiting for %1$d busy tasks to finish</item>
+        <item quantity="one">Checking %1$d item before restart</item>
+        <item quantity="other">Checking %1$d items before restart</item>
     </plurals>
     <string name="settings_hub_update_state_restarting">Restarting, briefly disconnected</string>
     <string name="settings_hub_update_state_confirming">Confirming the new version</string>
@@ -237,9 +237,9 @@
     <string name="settings_hub_update_docker_new_image">New image %1$s</string>
     <string name="settings_hub_update_record_held">Not installed automatically</string>
     <string name="settings_hub_update_released">Released %1$s</string>
-    <string name="settings_hub_update_footer">Updates wait until the assistant and all agents are idle before restarting the hub. If the new version doesn\'t start, it goes back to the previous one. The connection drops briefly while restarting.</string>
-    <string name="settings_hub_update_auto_notice">The hub updates itself when idle.</string>
-    <string name="settings_hub_update_auto_footer">When on, new versions install themselves once the assistant and all agents are idle, and you get a notification afterwards.</string>
+    <string name="settings_hub_update_footer">For regular updates, the Persona server waits up to 30 seconds for work that a restart could interrupt. Time spent backing up counts toward those 30 seconds. Connections drop briefly. If the new version fails to start, the previous version is restored automatically.</string>
+    <string name="settings_hub_update_auto_notice">The Persona server updates automatically.</string>
+    <string name="settings_hub_update_auto_footer">New versions install automatically. You’ll get a notification when the update finishes.</string>
     <string name="settings_hub_update_hide_notice">Hide server update notices</string>
     <string name="settings_hub_update_hide_notice_footer">Hides routine update and new-image banners across clients. Compatibility alerts, active updates, and rollback notices still appear.</string>
     <string name="settings_hub_update_nodes_footer">After the hub updates, your computers keep their personad version unless auto_update_nodes is on in hub.json. To update one, open it and choose Redeploy.</string>

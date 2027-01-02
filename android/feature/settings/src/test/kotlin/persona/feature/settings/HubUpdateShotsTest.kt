@@ -154,7 +154,7 @@ class HubUpdateShotsTest {
         rule.onNodeWithText("新版本 1.43.0").assertIsDisplayed()
         rule.onNode(hasText("更新 Hub") and hasClickAction()).performClick()
         rule.waitForIdle()
-        rule.onNodeWithText("等 2 个在忙的结束").assertIsDisplayed()
+        rule.onNodeWithText("重启前正在检查 2 项").assertIsDisplayed()
         rule.onNode(hasText("现在就更新…") and hasClickAction()).performClick()
         rule.waitForIdle()
         rule.onNode(hasText("现在就更新") and hasClickAction()).performClick()
@@ -259,7 +259,7 @@ class HubUpdateShotsTest {
         rule.onNode(hasText("仍要升级 Hub") and hasClickAction()).performClick()
         rule.waitForIdle()
         assertEquals(listOf("start now=false", "start now=false confirm=confirm-token-xyz"), calls)
-        rule.onNodeWithText("等 2 个在忙的结束").assertIsDisplayed()
+        rule.onNodeWithText("重启前正在检查 2 项").assertIsDisplayed()
 
         // Hard block displays error and provides NO update button.
         showHardBlock = true

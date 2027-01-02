@@ -251238,28 +251238,13 @@
         }
       }
     },
-    "The hub updates itself when idle": {
+    "The Persona server updates automatically": {
+      "extractionState": "manual",
       "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The Persona server updates itself when idle"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Persona サーバーはアイドル時に自動で更新されます"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Persona 服务器会在空闲时自动更新"
-          }
-        }
-      },
-      "extractionState": "manual"
+        "en": { "stringUnit": { "state": "translated", "value": "The Persona server updates automatically" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Persona 服务器会自动更新" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "Persona サーバーは自動で更新されます" } }
+      }
     },
     "The hub won't connect to this screen (the extension is off, or this device can view but not control)": {
       "localizations": {
@@ -273063,28 +273048,13 @@
       },
       "extractionState": "manual"
     },
-    "Tracks stable releases. When auto-update is on, new versions install once the assistant and all agents are idle. An update in progress must finish before switching sources.": {
+    "Tracks stable releases. When auto-update is on, new versions install automatically and you’ll get a notification when the update finishes. An update in progress must finish before switching sources.": {
+      "extractionState": "manual",
       "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tracks stable releases. When auto-update is on, new versions install once the assistant and all agents are idle. An update in progress must finish before switching sources."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "安定リリースを追跡します。自動アップデートがオンのとき、新しいバージョンはアシスタントとすべてのエージェントがアイドルになるとインストールされます。進行中のアップデートが完了するまで更新元は切り替えられません。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "跟踪稳定发布版。开启自动更新后，有新版本会在助手和所有 Agent 空闲时自动安装。正在进行的更新完成后才能切换来源。"
-          }
-        }
-      },
-      "extractionState": "manual"
+        "en": { "stringUnit": { "state": "translated", "value": "Tracks stable releases. When auto-update is on, new versions install automatically and you’ll get a notification when the update finishes. An update in progress must finish before switching sources." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "跟踪稳定发布版。开启自动更新后，有新版本会自动安装，完成后会发送通知。正在进行的更新完成后才能切换来源。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "安定リリースを追跡します。自動アップデートがオンのとき、新しいバージョンは自動でインストールされ、完了時に通知します。進行中のアップデートが完了するまで更新元は切り替えられません。" } }
+      }
     },
     "Transcribe Meetings": {
       "extractionState": "manual",
@@ -282106,28 +282076,13 @@
         }
       }
     },
-    "Updates wait until the assistant and all agents are idle before restarting the hub; if the new version doesn't start, it rolls back automatically. Connections drop briefly during the restart.": {
+    "For regular updates, the Persona server waits up to 30 seconds for work that a restart could interrupt. Time spent backing up counts toward those 30 seconds. Connections drop briefly. If the new version fails to start, the previous version is restored automatically.": {
+      "extractionState": "manual",
       "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Updates wait until the assistant and all agents are idle before restarting the Persona server; if the new version doesn't start, it rolls back automatically. Connections drop briefly during the restart."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "アップデートは、アシスタントとすべてのエージェントがアイドルになってから Persona サーバーを再起動します。新しいバージョンが起動しない場合は自動で前のバージョンに戻ります。再起動中は接続が一時的に切れます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "更新会等助手和所有 Agent 都空闲时再重启 Persona 服务器；新版本起不来会自动回到上一版。重启期间连接会断开一会儿。"
-          }
-        }
-      },
-      "extractionState": "manual"
+        "en": { "stringUnit": { "state": "translated", "value": "For regular updates, the Persona server waits up to 30 seconds for work that a restart could interrupt. Time spent backing up counts toward those 30 seconds. Connections drop briefly. If the new version fails to start, the previous version is restored automatically." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "普通更新只等重启可能打断的任务，最多等 30 秒，备份时间也算在内。Persona 服务器重启时连接会短暂断开。若新版本无法启动，会自动恢复到上一版本。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "通常の更新では、再起動で中断される可能性がある作業を最長 30 秒待ちます。バックアップの時間も含みます。Persona サーバーの再起動中は接続が一時的に切れます。新しいバージョンが起動しない場合は自動で元に戻ります。" } }
+      }
     },
     "Updating Agent switch status…": {
       "extractionState": "manual",
@@ -287318,40 +287273,20 @@
       },
       "extractionState": "manual"
     },
-    "Waiting for %lld busy sessions to finish": {
+    "Checking %lld items before restart": {
+      "extractionState": "manual",
       "localizations": {
         "en": {
           "variations": {
             "plural": {
-              "one": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "Waiting for %1$lld busy session to finish"
-                }
-              },
-              "other": {
-                "stringUnit": {
-                  "state": "translated",
-                  "value": "Waiting for %1$lld busy sessions to finish"
-                }
-              }
+              "one": { "stringUnit": { "state": "translated", "value": "Checking %1$lld item before restart" } },
+              "other": { "stringUnit": { "state": "translated", "value": "Checking %1$lld items before restart" } }
             }
           }
         },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "作業中の%1$lld件の終了を待っています"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "等 %1$lld 个在忙的结束"
-          }
-        }
-      },
-      "extractionState": "manual"
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "重启前正在检查 %1$lld 项" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "再起動前に%1$lld件を確認中" } }
+      }
     },
     "soon. [Reply Preview]": {
       "extractionState": "manual",
@@ -287975,28 +287910,13 @@
         }
       }
     },
-    "Waiting for the assistant and agents to go idle": {
+    "Checking before restart": {
+      "extractionState": "manual",
       "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Waiting for the assistant and agents to go idle"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "アシスタントとエージェントが空くのを待っています"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "等助手和 Agent 空闲"
-          }
-        }
-      },
-      "extractionState": "manual"
+        "en": { "stringUnit": { "state": "translated", "value": "Checking before restart" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在检查重启影响" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "再起動の影響を確認中" } }
+      }
     },
     "Waiting for the browser…": {
       "localizations": {
@@ -292593,28 +292513,13 @@
       },
       "extractionState": "manual"
     },
-    "When on, new versions install themselves once the assistant and all agents are idle, and you get a notification afterward.": {
+    "New versions install automatically. You’ll get a notification when the update finishes.": {
+      "extractionState": "manual",
       "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "When on, new versions install themselves once the assistant and all agents are idle, and you get a notification afterward."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "オンにすると、新しいバージョンはアシスタントとすべてのエージェントがアイドルのときに自動でインストールされ、完了後に通知が届きます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "开着时，有新版本就在助手和所有 Agent 都空闲时自己装上，装完推一条通知。"
-          }
-        }
-      },
-      "extractionState": "manual"
+        "en": { "stringUnit": { "state": "translated", "value": "New versions install automatically. You’ll get a notification when the update finishes." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "开启后，有新版本时会自动安装，完成后会发送通知。" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "新しいバージョンを自動でインストールし、完了時に通知します。" } }
+      }
     },
     "When on, the Claude Code sessions Persona starts on this computer send their replies while Claude writes them, so this app and the web show the text sooner. The cost: in this computer's terminal, replies appear a few lines at a time instead of word by word. The hub keeps this switch, not ~/.claude/settings.json; with “Apply to All Online Machines” on above, the other online computers change too. A change applies to sessions started after it; a session that is already running changes once Claude restarts.": {
       "extractionState": "manual",

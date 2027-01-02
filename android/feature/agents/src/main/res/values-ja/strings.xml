@@ -254,7 +254,7 @@
     <string name="agents_hub_notice_app_too_old">このアプリはこの Persona サーバーには古すぎます。Android アプリを更新してください</string>
     <string name="agents_hub_notice_hub_too_old">Persona サーバーのバージョンが古く、一部の機能が使えません</string>
     <string name="agents_hub_notice_updating">Persona サーバーを更新中：%1$s</string>
-    <string name="agents_hub_notice_auto_on">Persona サーバーはアイドル時に自動で更新されます</string>
+    <string name="agents_hub_notice_auto_on">Persona サーバーは自動で更新されます</string>
     <string name="agents_hub_notice_upgrade_blocked">Persona サーバー %1$s への更新がブロックされています：詳細を確認してください</string>
     <string name="agents_hub_notice_auto_paused">Persona サーバー %1$s の自動更新を一時停止しました：一部端末でアプリの更新が必要です</string>
     <string name="agents_hub_notice_client_compat_warning">Persona サーバー %1$s への更新前に一部端末でアプリの更新が必要です</string>

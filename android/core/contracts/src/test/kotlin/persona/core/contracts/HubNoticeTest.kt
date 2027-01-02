@@ -235,7 +235,7 @@ class HubNoticeTest {
         // 3. Updating: stateTitle mapping
         val updating = base.copy(state = "waiting_idle", busy = listOf(HubUpdateBusy(), HubUpdateBusy()))
         val noticeUpdating = HubNotice.of(updating)
-        assertEquals("等 2 个在忙的结束", ((noticeUpdating as HubNotice.Updating).what.zh()).zhAny())
+        assertEquals("重启前正在检查 2 项", ((noticeUpdating as HubNotice.Updating).what.zh()).zhAny())
         assertNull(noticeUpdating?.dismissKey)
 
         // 4. Rolled back: needs error and latest.build

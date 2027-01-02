@@ -452,7 +452,7 @@ nonisolated struct HubUpdateStatus: Codable, Equatable, Sendable {
         case "backing_up": String(localized: "Backing up…")
         case "applying_backup": String(localized: "Preparing backup programs…")
         case "downloading": String(localized: "Downloading")
-        case "waiting_idle": busy.isEmpty ? String(localized: "Waiting for the assistant and agents to go idle") : String(localized: "Waiting for \(busy.count) busy sessions to finish")
+        case "waiting_idle": busy.isEmpty ? String(localized: "Checking before restart") : String(localized: "Checking \(busy.count) items before restart")
         case "installing", "restarting": String(localized: "Restarting; you'll be disconnected briefly")
         case "confirming": String(localized: "Confirming the new version")
         case "updated": String(localized: "Updated [Hub Update 434203]")

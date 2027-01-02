@@ -187,9 +187,9 @@
     <string name="settings_hub_update_channel_dev">開発版</string>
     <string name="settings_hub_update_state_checking">確認中</string>
     <string name="settings_hub_update_state_downloading">ダウンロード中</string>
-    <string name="settings_hub_update_state_waiting_idle">アシスタントとエージェントのアイドル待ち</string>
+    <string name="settings_hub_update_state_waiting_idle">再起動の影響を確認中</string>
     <plurals name="settings_hub_update_state_waiting_busy">
-        <item quantity="other">作業中の%1$d件の終了待ち</item>
+        <item quantity="other">再起動前に%1$d件を確認中</item>
     </plurals>
     <string name="settings_hub_update_state_restarting">再起動中（しばらく切断されます）</string>
     <string name="settings_hub_update_state_confirming">新しいバージョンを確認中</string>
@@ -229,9 +229,9 @@
     <string name="settings_hub_update_docker_new_image">新しいイメージ%1$s</string>
     <string name="settings_hub_update_record_held">自動インストールせず</string>
     <string name="settings_hub_update_released">%1$sにリリース</string>
-    <string name="settings_hub_update_footer">更新はアシスタントとすべてのエージェントがアイドルになってからハブを再起動します。新しいバージョンが起動しない場合は自動で前のバージョンに戻ります。再起動中は接続がしばらく切れます。</string>
-    <string name="settings_hub_update_auto_notice">ハブはアイドル時に自動で更新されます。</string>
-    <string name="settings_hub_update_auto_footer">オンにすると、新しいバージョンがあればアシスタントとすべてのエージェントがアイドルのときに自動でインストールし、完了後に通知します。</string>
+    <string name="settings_hub_update_footer">通常の更新では、再起動で中断される可能性がある作業を最長 30 秒待ちます。バックアップの時間も含みます。Persona サーバーの再起動中は接続が一時的に切れます。新しいバージョンが起動しない場合は自動で元に戻ります。</string>
+    <string name="settings_hub_update_auto_notice">Persona サーバーは自動で更新されます。</string>
+    <string name="settings_hub_update_auto_footer">新しいバージョンを自動でインストールし、完了時に通知します。</string>
     <string name="settings_hub_update_hide_notice">サーバー更新の通知を隠す</string>
     <string name="settings_hub_update_hide_notice_footer">各クライアントで通常の新バージョン・新しいイメージ・自動更新の通知バナーを非表示にします。互換性の警告、進行中の更新、ロールバック通知は引き続き表示されます。</string>
     <string name="settings_hub_update_nodes_footer">ハブを更新しても、各コンピューターのpersonadは元のバージョンのままです（hub.jsonでauto_update_nodesがオンの場合を除く）。更新するには、開いて「再デプロイ」してください。</string>
