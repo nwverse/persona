@@ -52,7 +52,7 @@ type hooksOrchDeps struct {
 
 	// Cleared is a copy of the conversations left behind in pane.
 	Cleared           func(pane string) map[string]bool
-	SubagentOfCleared func(conversation string, unchecked map[string]bool) bool
+	SubagentOfCleared func(pane, conversation string, unchecked map[string]bool) bool
 
 	// Hooks file/plugin reconciliation.
 	SessionScope   bool
@@ -219,7 +219,7 @@ func HooksOrchCleared(d HooksOrchDeps, pane, conversation, extraParent string, c
 		if len(cleared) == 0 {
 			return false
 		}
-		if d.SubagentOfCleared(conversation, cleared) {
+		if d.SubagentOfCleared(pane, conversation, cleared) {
 			return true
 		}
 		maps.Copy(checked, cleared)

@@ -161,9 +161,10 @@ type resolvedReport struct {
 
 // Env supplies host lookups needed for disk probing without coupling this library to Node state.
 type Env struct {
-	rootFor         func(conversation string) string
-	parentSubagents func(dir, parent string) (hasInvoke bool, children map[string]bool)
-	openBrain       func(dir, id string) (*os.Root, error)
+	rootFor          func(conversation string) string
+	parentSubagents  func(dir, parent string) (hasInvoke bool, children map[string]bool)
+	openBrain        func(dir, id string) (*os.Root, error)
+	directForeground func(dir, conversation string) bool
 }
 
 // NewEnv builds a probing environment from host callbacks.
@@ -173,6 +174,20 @@ func NewEnv(
 	openBrain func(dir, id string) (*os.Root, error),
 ) Env {
 	return Env{rootFor: rootFor, parentSubagents: parentSubagents, openBrain: openBrain}
+}
+
+// WithDirectForeground returns a copy of e that treats a subagent-headed conversation as a
+// standalone foreground session whenever fn reports that it is directly open in the pane's TUI.
+func (e Env) WithDirectForeground(fn func(dir, conversation string) bool) Env {
+	e.directForeground = fn
+	return e
+}
+
+func (e Env) isDirectForeground(dir, conversation string) bool {
+	if e.directForeground == nil || dir == "" || conversation == "" {
+		return false
+	}
+	return e.directForeground(dir, conversation)
 }
 
 func (e Env) dirFor(conversation, fallback string) string {
@@ -304,8 +319,11 @@ func (e Env) ProbeConversationWithSender(dir, conversation string) (TranscriptKi
 	kind, sender := ProbeTranscriptFile(root, TranscriptPath)
 	if kind == TranscriptMissing || kind == TranscriptEmpty {
 		if full, fullSender := ProbeTranscriptFile(root, FullTranscriptPath); full == TranscriptSubagent || full == TranscriptNormal {
-			return full, fullSender
+			kind, sender = full, fullSender
 		}
+	}
+	if kind == TranscriptSubagent && e.isDirectForeground(dir, conversation) {
+		return TranscriptNormal, ""
 	}
 	return kind, sender
 }
@@ -385,7 +403,7 @@ func (e Env) ClassifyCandidate(dir, parent, candidate string) CandidateDecision 
 		return CandidateSubagent
 	}
 	hasInvoke, children := e.parentInfo(e.dirFor(parent, dir), parent)
-	if hasFoldKey(children, candidate) {
+	if hasFoldKey(children, candidate) && !(kind == TranscriptNormal && e.isDirectForeground(dir, candidate)) {
 		return CandidateSubagent
 	}
 	switch kind {
