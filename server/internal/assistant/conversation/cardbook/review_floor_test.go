@@ -481,42 +481,77 @@ func TestSyncListedSavesTheFloorALiveReviewCardLacksInTheStore(t *testing.T) {
 		{"row with the floor", &db.InteractionRecord{Interaction: live, Status: "pending"}, loose, false},
 		{"row that ended", &db.InteractionRecord{Interaction: loose, Status: "resolved"}, loose, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var b Book
-			b.Register(NewDraft(live, created), nil)
-			st := &floorStore{rows: map[string]db.InteractionRecord{}}
-			if tc.row != nil {
-				st.rows[live.ID] = *tc.row
-			}
-			if got := st.list(&b, created, tc.listed); len(got.Added) != 0 {
-				t.Fatalf("the live card was added again: %+v", got.Added)
-			}
-			if n := len(b.unsettledReviews("mac")); (n == 1) != tc.saves {
-				t.Fatalf("unsettled = %d, want saves=%v", n, tc.saves)
-			}
-			if v, _ := b.View(live.ID); v.Unpublished() || !v.Display().RequiresReview {
-				t.Fatalf("the live card must stay published with its review: %+v", v)
-			}
-			if !tc.saves {
-				return
-			}
+		for _, source := range []string{"asked by its hook", "listed"} {
+			t.Run(source+"/"+tc.name, func(t *testing.T) {
+				var b Book
+				st := &floorStore{rows: map[string]db.InteractionRecord{}}
+				if source == "listed" {
+					if got := st.list(&b, created, live); len(got.Added) != 1 || len(b.unsettledReviews("mac")) != 0 {
+						t.Fatalf("added = %+v, want the live card without a pending floor", got.Added)
+					}
+				} else {
+					b.Register(NewDraft(live, created), nil)
+				}
+				if tc.row != nil {
+					st.rows[live.ID] = *tc.row
+				}
+				if got := st.list(&b, created, tc.listed); len(got.Added) != 0 {
+					t.Fatalf("the live card was added again: %+v", got.Added)
+				}
+				if n := len(b.unsettledReviews("mac")); (n == 1) != tc.saves {
+					t.Fatalf("unsettled = %d, want saves=%v", n, tc.saves)
+				}
+				if v, _ := b.View(live.ID); v.Unpublished() || !v.Display().RequiresReview {
+					t.Fatalf("the live card must stay published with its review: %+v", v)
+				}
+				if !tc.saves {
+					return
+				}
 
-			st.down = true
-			if shown, published := settle(&b, st); len(shown)+len(published) != 0 || len(b.unsettledReviews("mac")) != 1 {
-				t.Fatalf("a failed write must keep the floor pending: shown=%+v published=%+v", shown, published)
-			}
-			st.down = false
-			if shown, published := settle(&b, st); len(shown) != 1 || !shown[0].RequiresReview || len(published) != 0 {
-				t.Fatalf("shown=%+v published=%+v", shown, published)
-			}
-			if rec := st.rows[live.ID]; rec.Status != "pending" || !rec.Interaction.RequiresReview || !rec.Interaction.CreatedAt.Equal(created) {
-				t.Fatalf("row = %+v", rec)
-			}
-			st.list(&b, created, tc.listed)
-			if n := len(b.unsettledReviews("mac")); n != 0 {
-				t.Fatalf("a saved floor is pending again: %d", n)
-			}
-		})
+				st.down = true
+				if shown, published := settle(&b, st); len(shown)+len(published) != 0 || len(b.unsettledReviews("mac")) != 1 {
+					t.Fatalf("a failed write must keep the floor pending: shown=%+v published=%+v", shown, published)
+				}
+				st.down = false
+				if shown, published := settle(&b, st); len(shown) != 1 || !shown[0].RequiresReview || len(published) != 0 {
+					t.Fatalf("shown=%+v published=%+v", shown, published)
+				}
+				if rec := st.rows[live.ID]; rec.Status != "pending" || !rec.Interaction.RequiresReview || !rec.Interaction.CreatedAt.Equal(created) {
+					t.Fatalf("row = %+v", rec)
+				}
+				st.list(&b, created, tc.listed)
+				if n := len(b.unsettledReviews("mac")); n != 0 {
+					t.Fatalf("a saved floor is pending again: %d", n)
+				}
+			})
+		}
+	}
+}
+
+// A card that is not resumable has its row cancelled when the manager starts. Listed again, its first save reopens that
+// row; when the save fails, the next pass must, or it would be retried until the card ends.
+func TestSettleReviewsReopensTheRowStartupCancelled(t *testing.T) {
+	created := time.Now().UTC().Truncate(time.Millisecond)
+	ix := reviewPermission("ix_cancelled_at_startup", created, true)
+	ix.Resumable = false
+	st := &floorStore{rows: map[string]db.InteractionRecord{ix.ID: {Interaction: ix, Status: "cancelled"}}}
+	var b Book
+	if got := st.list(&b, created, ix); len(got.Added) != 1 {
+		t.Fatalf("added = %+v, want the card", got.Added)
+	}
+	st.down = true
+	if err := b.Save(t.Context(), st.InsertInteraction, ix); !errors.Is(err, errFloorStoreDown) {
+		t.Fatalf("Save = %v", err)
+	}
+	st.down = false
+	if shown, published := settle(&b, st); len(shown) != 1 || !shown[0].RequiresReview || len(published) != 0 {
+		t.Fatalf("shown=%+v published=%+v, want the card shown once with its review", shown, published)
+	}
+	if rec := st.rows[ix.ID]; rec.Status != "pending" || !rec.Interaction.RequiresReview {
+		t.Fatalf("row = %+v", rec)
+	}
+	if n := len(b.unsettledReviews("")); n != 0 {
+		t.Fatalf("still retried: %d", n)
 	}
 }
 

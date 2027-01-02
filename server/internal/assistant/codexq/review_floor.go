@@ -78,8 +78,8 @@ func PersistRequiresReview(ctx context.Context, timeout time.Duration, updater R
 }
 
 // RecordRequiresReview sets requires_review=true on ix's pending row. When this occurrence has no row at all, because
-// its first save failed, it saves ix first. A row of this occurrence that already ended is left alone and answers
-// ErrReviewFloorNotRecorded.
+// its first save failed, or one that startup cancelled and InsertInteraction reopens, it saves ix first. Any other row of
+// this occurrence that already ended is left alone and answers ErrReviewFloorNotRecorded.
 func RecordRequiresReview(ctx context.Context, updater ReviewFloorUpdater, ix proto.Interaction) error {
 	err := updater.SetInteractionRequiresReview(ctx, ix)
 	if !errors.Is(err, ErrReviewFloorNotRecorded) {
@@ -90,13 +90,18 @@ func RecordRequiresReview(ctx context.Context, updater ReviewFloorUpdater, ix pr
 		return readErr
 	}
 	if rec != nil && rec.Interaction.MachineID == ix.MachineID && rec.Interaction.SessionID == ix.SessionID &&
-		rec.Interaction.CreatedAt.Equal(ix.CreatedAt) {
+		rec.Interaction.CreatedAt.Equal(ix.CreatedAt) && !cancelledAtStartup(rec, ix) {
 		return err
 	}
 	if insertErr := updater.InsertInteraction(ctx, ix); insertErr != nil {
 		return insertErr
 	}
 	return updater.SetInteractionRequiresReview(ctx, ix)
+}
+
+// cancelledAtStartup reports whether rec, a row of ix's occurrence, is one db.InsertInteraction reopens for ix.
+func cancelledAtStartup(rec *db.InteractionRecord, ix proto.Interaction) bool {
+	return rec.Status == "cancelled" && rec.Resolution == nil && !ix.Resumable
 }
 
 // PersistHandoffReview monotonically persists requires_review=true when handoff tightened prev to next.

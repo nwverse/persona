@@ -61,6 +61,11 @@ func (b *Book) SyncListed(l NodeList, now time.Time) Listed {
 		}
 		return "", false
 	}, l.Record)
+	for id, ix := range l.Cards { // before ReconcileExisting, which takes the cards that are already pending out of l.Cards
+		if unsaved[id] {
+			b.holdReviewLocked(ix) // a pending card that already needed a review, whose floor the store lacks
+		}
+	}
 	existing := make([]codexq.ExistingCard, 0, len(b.cards))
 	for id, c := range b.cards {
 		// Each snapshot replaces its machine's archive evidence. A receipt in this one
@@ -80,11 +85,6 @@ func (b *Book) SyncListed(l NodeList, now time.Time) Listed {
 		c := b.cards[id]
 		c.ix.RequiresReview, c.reviewPersistPending = true, true
 	})
-	for id, ix := range l.Cards {
-		if unsaved[id] {
-			b.holdReviewLocked(ix) // a pending card that already needed a review, whose first save failed
-		}
-	}
 	diff.EachCompleted(func(id string, end codexq.Outcome) { out.Settled[b.cards[id]] = end })
 	diff.EachListing(func(id string, unlisted bool) {
 		c := b.cards[id]

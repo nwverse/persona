@@ -190,22 +190,32 @@ func TestRecordRequiresReviewSavesAMissingRowFirst(t *testing.T) {
 	ix := proto.Interaction{ID: "ix_1", MachineID: "mac", SessionID: "s1", CreatedAt: at, RequiresReview: true}
 	older := ix
 	older.CreatedAt = at.Add(-time.Minute)
+	resumable := ix
+	resumable.Resumable = true
+	ended := func(status string, res *proto.Resolution) fakeReviewUpdater {
+		return fakeReviewUpdater{err: ErrReviewFloorNotRecorded, row: &db.InteractionRecord{Interaction: ix, Status: status, Resolution: res}}
+	}
 	down := errors.New("db down")
 	for _, tc := range []struct {
 		name     string
+		card     proto.Interaction
 		updater  fakeReviewUpdater
 		want     error
 		inserted int
 	}{
-		{"row updated", fakeReviewUpdater{}, nil, 0},
-		{"no row: its first save failed", fakeReviewUpdater{err: ErrReviewFloorNotRecorded}, nil, 1},
-		{"only an older occurrence's row", fakeReviewUpdater{err: ErrReviewFloorNotRecorded, row: &db.InteractionRecord{Interaction: older, Status: "pending"}}, nil, 1},
-		{"this occurrence ended", fakeReviewUpdater{err: ErrReviewFloorNotRecorded, row: &db.InteractionRecord{Interaction: ix, Status: "resolved"}}, ErrReviewFloorNotRecorded, 0},
-		{"row unreadable", fakeReviewUpdater{err: ErrReviewFloorNotRecorded, readErr: down}, down, 0},
-		{"store down", fakeReviewUpdater{err: down}, down, 0},
+		{"row updated", ix, fakeReviewUpdater{}, nil, 0},
+		{"no row: its first save failed", ix, fakeReviewUpdater{err: ErrReviewFloorNotRecorded}, nil, 1},
+		{"only an older occurrence's row", ix, fakeReviewUpdater{err: ErrReviewFloorNotRecorded, row: &db.InteractionRecord{Interaction: older, Status: "pending"}}, nil, 1},
+		{"cancelled at startup", ix, ended("cancelled", nil), nil, 1},
+		{"cancelled at startup, but resumable", resumable, ended("cancelled", nil), ErrReviewFloorNotRecorded, 0},
+		{"cancelled with a resolution", ix, ended("cancelled", &proto.Resolution{Dismiss: true}), ErrReviewFloorNotRecorded, 0},
+		{"resolved", ix, ended("resolved", nil), ErrReviewFloorNotRecorded, 0},
+		{"expired", ix, ended("expired", nil), ErrReviewFloorNotRecorded, 0},
+		{"row unreadable", ix, fakeReviewUpdater{err: ErrReviewFloorNotRecorded, readErr: down}, down, 0},
+		{"store down", ix, fakeReviewUpdater{err: down}, down, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := RecordRequiresReview(t.Context(), &tc.updater, ix); !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
+			if err := RecordRequiresReview(t.Context(), &tc.updater, tc.card); !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
 			if len(tc.updater.inserted) != tc.inserted || tc.inserted == 1 && !tc.updater.inserted[0].RequiresReview {

@@ -2718,3 +2718,120 @@ func TestFailedFirstSaveOfAReviewCardIsRetriedAndSurvivesRestart(t *testing.T) {
 		})
 	}
 }
+
+// A card the node lists is live with its review saved, but the store later lacks that floor. Listing the card again must
+// save the floor, so a restarted manager with inline preview back on still waits for the review.
+func TestRelistedReviewCardSavesTheFloorTheStoreLacksAndSurvivesRestart(t *testing.T) {
+	for _, row := range []bool{true, false} {
+		t.Run(fmt.Sprintf("row_exists_%v", row), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, _, st := seedPreviewOutwardService(t, false)
+				hub := newPreviewTestHub()
+				svc := newPreviewService(t, hub, st)
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				svc.FleetUp(ctx)
+				ix := settleCard("ix_relisted", "main-sess", time.Now().UTC())
+				ix.WriteOperation, ix.EditableText = true, ix.MessagePreview.Body
+				sendCodexListed(t, svc, "mac", ix)
+				requireStoredReview(t, st, ix.ID)
+
+				st.fmu.Lock()
+				if row {
+					st.recs[0].Interaction.RequiresReview = false
+				} else {
+					st.recs = nil
+					delete(st.status, ix.ID)
+				}
+				st.fmu.Unlock()
+				synctest.Sleep(time.Minute)
+				if rec, _ := st.InteractionRecord(ctx, ix.ID); rec != nil && rec.Interaction.RequiresReview {
+					t.Fatal("the floor was saved without another list, so this test does not cover the list")
+				}
+				setInlinePreview(t, svc, true)
+				sendCodexListed(t, svc, "mac", ix)
+				requireStoredReview(t, st, ix.ID)
+				stop()
+				synctest.Wait()
+
+				hub2 := newPreviewTestHub()
+				svc2 := newPreviewService(t, hub2, st)
+				ctx2, stop2 := context.WithCancel(t.Context())
+				defer stop2()
+				svc2.RestoreInteractions(ctx2)
+				done := make(chan proto.Resolution, 1)
+				go func() {
+					r, _ := sendNodeInteraction(ctx2, svc2, ix)
+					done <- r
+				}()
+				synctest.Wait()
+				select {
+				case r := <-done:
+					t.Fatalf("the restarted manager answered without a review: %+v", r)
+				default:
+				}
+				svc2.FleetUp(ctx2)
+				got, ok := findCard(latestReconnectSnapshot(t, hub2).Interactions, ix.ID)
+				if !ok || !got.RequiresReview || proto.AutonomousApprovalEligible(got) {
+					t.Fatalf("the restarted manager lost the review: ok=%v %+v", ok, got)
+				}
+				stop2()
+				synctest.Wait()
+			})
+		})
+	}
+}
+
+// The real store reopens a row startup cancelled for a card that is not resumable, and no row that ended otherwise.
+func TestReviewFloorReopensOnlyARowStartupCancelledPostgres(t *testing.T) {
+	url := os.Getenv(dbtest.Env)
+	if url == "" {
+		t.Skip(dbtest.Env + " not set")
+	}
+	database, err := db.Open(t.Context(), url, db.AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(database.Close)
+	if err := database.TruncateForTest(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	st := repositorystore.New(database)
+	for _, tc := range []struct {
+		name string
+		end  func(proto.Interaction) error
+		want error
+	}{
+		{"startup", func(proto.Interaction) error { _, _, err := st.ExpireStaleInteractions(t.Context()); return err }, nil},
+		{"dismissed", func(ix proto.Interaction) error {
+			return st.FinishInteraction(t.Context(), ix.ID, "cancelled", &proto.Resolution{Dismiss: true})
+		}, codexq.ErrReviewFloorNotRecorded},
+		{"resolved", func(ix proto.Interaction) error { return st.FinishInteraction(t.Context(), ix.ID, "resolved", nil) }, codexq.ErrReviewFloorNotRecorded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ix := settleCard("ix_"+tc.name, "codex-sess", time.Now().UTC().Truncate(time.Microsecond))
+			ix.Resumable = false
+			if err := st.InsertInteraction(t.Context(), ix); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.end(ix); err != nil {
+				t.Fatal(err)
+			}
+			before, err := st.InteractionRecord(t.Context(), ix.ID)
+			if err != nil || before == nil || before.Status == "pending" {
+				t.Fatalf("row = %+v, %v; want it ended", before, err)
+			}
+			ix.RequiresReview = true
+			if err := codexq.RecordRequiresReview(t.Context(), st, ix); !errors.Is(err, tc.want) {
+				t.Fatalf("RecordRequiresReview = %v, want %v", err, tc.want)
+			}
+			rec, err := st.InteractionRecord(t.Context(), ix.ID)
+			if err != nil || rec == nil {
+				t.Fatalf("row = %+v, %v", rec, err)
+			}
+			if reopened := rec.Status == "pending" && rec.Interaction.RequiresReview; reopened != (tc.want == nil) {
+				t.Fatalf("row = %+v, want reopened=%v", rec, tc.want == nil)
+			}
+		})
+	}
+}
