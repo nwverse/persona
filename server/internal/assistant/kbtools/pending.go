@@ -50,14 +50,17 @@ type pendingWrite struct {
 	// Sidecars fingerprints whole-value files that an update can replace without
 	// touching the primary metadata file (chat summary, person profile).
 	Sidecars map[string]int64 `json:"sidecars,omitempty"`
-	Args     json.RawMessage  `json:"args"`
+	// Endpoints pins relation source and target incarnations (kind/id -> generation).
+	Endpoints map[string]string `json:"endpoints,omitempty"`
+	Args      json.RawMessage   `json:"args"`
 }
 
 type pendingFingerprint struct {
-	target   string
-	stamp    int64
-	gen      string
-	sidecars map[string]int64
+	target    string
+	stamp     int64
+	gen       string
+	sidecars  map[string]int64
+	endpoints map[string]string
 }
 
 // capturePendingFingerprint pins the destination before classification starts,
@@ -69,12 +72,12 @@ func capturePendingFingerprint(e *kb.Engine, tool string, args json.RawMessage) 
 	var fp pendingFingerprint
 	var err error
 	e.WithApplyLock(func() {
-		id, stamp, gen, sidecars, targetErr := p.target(e)
+		id, stamp, gen, sidecars, endpoints, targetErr := p.target(e)
 		if targetErr != nil {
 			err = targetErr
 			return
 		}
-		fp = pendingFingerprint{target: id, stamp: stamp, gen: gen, sidecars: sidecars}
+		fp = pendingFingerprint{target: id, stamp: stamp, gen: gen, sidecars: sidecars, endpoints: endpoints}
 	})
 	return fp, err
 }
@@ -95,7 +98,7 @@ func (c *Component) savePending(ctx context.Context, e *kb.Engine, tool string, 
 	p := pendingWrite{Category: "unknown", Tool: tool, Space: caller.Space, Args: args,
 		NotOwner: caller.Guest || c.host.OutwardReader(ctx) || requestrole.NotOwner(ctx),
 		Retain:   canRetainSummary(ctx),
-		Target:   fp.target, Stamp: fp.stamp, Gen: fp.gen, Sidecars: fp.sidecars}
+		Target:   fp.target, Stamp: fp.stamp, Gen: fp.gen, Sidecars: fp.sidecars, Endpoints: fp.endpoints}
 	if err := p.store(e.Store.Dir); err != nil {
 		return "", errors.New("could not save the private pending knowledge write")
 	}
@@ -134,14 +137,14 @@ func pendingCredentials(args json.RawMessage) bool {
 // append-only project log may coexist with other appends to the same project.
 // Sidecar files are included because chat summaries and person profiles are
 // whole-value writes that leave meta.json untouched once origin and locks are set.
-func (p pendingWrite) target(e *kb.Engine) (string, int64, string, map[string]int64, error) {
+func (p pendingWrite) target(e *kb.Engine) (string, int64, string, map[string]int64, map[string]string, error) {
 	var a struct{ Kind, ID string }
 	if json.Unmarshal(p.Args, &a) != nil || !knowledge.RPCKind(a.Kind) || strings.TrimSpace(a.ID) == "" {
-		return "", 0, "", nil, kb.ErrNotFound
+		return "", 0, "", nil, nil, kb.ErrNotFound
 	}
 	id, _ := e.ResolveEntityID(a.Kind, a.ID, nil)
 	if e.ArchiveHidden(a.Kind, id) {
-		return "", 0, "", nil, kb.ErrNotFound
+		return "", 0, "", nil, nil, kb.ErrNotFound
 	}
 	path := e.Store.Path(a.Kind, id, "meta.json")
 	switch a.Kind {
@@ -153,12 +156,12 @@ func (p pendingWrite) target(e *kb.Engine) (string, int64, string, map[string]in
 	}
 	st, err := os.Stat(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", 0, "", nil, kb.ErrNotFound
+		return "", 0, "", nil, nil, kb.ErrNotFound
 	}
 	// A queued create pinned while the entity was absent must not resurrect a
 	// project that was created and then deleted during the classification wait.
 	if errors.Is(err, os.ErrNotExist) && a.Kind == kb.KindProject && e.TrashedProject(id) {
-		return "", 0, "", nil, kb.ErrNotFound
+		return "", 0, "", nil, nil, kb.ErrNotFound
 	}
 	var stamp int64
 	var gen string
@@ -174,13 +177,54 @@ func (p pendingWrite) target(e *kb.Engine) (string, int64, string, map[string]in
 			case errors.Is(statErr, os.ErrNotExist):
 				sidecars[name] = -1
 			case statErr != nil:
-				return "", 0, "", nil, kb.ErrNotFound
+				return "", 0, "", nil, nil, kb.ErrNotFound
 			default:
 				sidecars[name] = info.ModTime().UnixNano()
 			}
 		}
 	}
-	return id, stamp, gen, sidecars, nil
+	var endpoints map[string]string
+	if p.Tool == "kb_relations" {
+		endpoints = relationEndpointGenerations(e, p.Args)
+	}
+	return id, stamp, gen, sidecars, endpoints, nil
+}
+
+// relationEndpointGenerations pins the source and every relation target to
+// its current creation incarnation so a delete/recreate cannot receive a
+// stale deferred edge.
+func relationEndpointGenerations(e *kb.Engine, raw json.RawMessage) map[string]string {
+	var a relationArgs
+	if json.Unmarshal(raw, &a) != nil {
+		return nil
+	}
+	out := map[string]string{}
+	add := func(kind, ref string) {
+		if kind == "" || ref == "" {
+			return
+		}
+		resolved, _ := e.ResolveEntityID(kind, ref, nil)
+		out[kind+"/"+resolved] = entityGeneration(primaryEntityPath(e, kind, resolved))
+	}
+	add(a.Kind, a.ID)
+	for _, arg := range a.RelationsAdd {
+		if kind, id, ok := kbrel.SplitRef(arg.To); ok {
+			add(kind, id)
+		}
+	}
+	for _, arg := range a.RelationsRemove {
+		if kind, id, ok := kbrel.SplitRef(arg.To); ok {
+			add(kind, id)
+		}
+	}
+	return out
+}
+
+func primaryEntityPath(e *kb.Engine, kind, id string) string {
+	if kind == kb.KindDoc || kind == kb.KindMeeting || kind == kb.KindEvent {
+		return e.Store.Path(kind, id) + ".json"
+	}
+	return e.Store.Path(kind, id, "meta.json")
 }
 
 // entityGeneration reads the stable creation marker from the primary entity
@@ -218,11 +262,11 @@ func sidecarFiles(kind string) []string {
 }
 
 func (p pendingWrite) unchanged(e *kb.Engine) bool {
-	id, stamp, gen, sidecars, err := p.target(e)
+	id, stamp, gen, sidecars, endpoints, err := p.target(e)
 	if err != nil || p.Target != id {
 		return false
 	}
-	if stamp == p.Stamp && gen == p.Gen && maps.Equal(sidecars, p.Sidecars) {
+	if stamp == p.Stamp && gen == p.Gen && maps.Equal(sidecars, p.Sidecars) && maps.Equal(endpoints, p.Endpoints) {
 		return true
 	}
 	// An append-only project log never replaces a sidecar, but it may only

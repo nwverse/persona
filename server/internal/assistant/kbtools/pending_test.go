@@ -306,6 +306,32 @@ func TestPendingFingerprintCapturedBeforeClassificationWait(t *testing.T) {
 	}
 }
 
+func TestPendingRelationsDoNotCrossEndpointReincarnation(t *testing.T) {
+	h := newHost(t)
+	seedRelationToolEntities(t, h)
+	ctx := failedInspection(relationToolContext(), errors.New("unavailable"))
+	if _, err := callKBRelations(h, ctx, `{"kind":"people","id":"alice","relations_add":[{"kind":"owns","to":"projects/atlas","basis":"Queued basis"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	RetryPendingWrites(t.Context(), h.e, pendingTables, writableTrack,
+		func(context.Context, string, string, time.Duration) ([]string, error) {
+			if _, err := h.e.DeleteProject("atlas", time.Now()); err != nil {
+				t.Error(err)
+			}
+			if _, err := callKBUpdate(h, relationToolContext(), `{"kind":"projects","id":"atlas","note":"Recreated project"}`); err != nil {
+				t.Error(err)
+			}
+			return nil, nil
+		}, time.Second)
+	paths := pendingFiles(t, h.e, 1)
+	if !strings.HasSuffix(paths[0], ".held") {
+		t.Fatalf("endpoint incarnation change did not hold the relation replay: %s", paths[0])
+	}
+	if edges := h.e.Store.Relations(); len(edges) != 0 {
+		t.Fatalf("stale relation crossed the endpoint incarnation: %+v", edges)
+	}
+}
+
 func TestPendingReceiptReportsUnsupportedFields(t *testing.T) {
 	h := newHost(t)
 	if err := h.e.Store.PutPerson(&kb.Person{ID: "alice", Name: "Alice"}); err != nil {
