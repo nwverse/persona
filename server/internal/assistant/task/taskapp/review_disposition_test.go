@@ -291,19 +291,16 @@ func TestValidateFollowUpDisposition(t *testing.T) {
 }
 
 func TestFollowUpDecisionPieceAllowed(t *testing.T) {
-	if !taskapp.FollowUpDecisionPieceAllowed(true, false, false, true, true, false, false, true) {
-		t.Fatal("ordinary open supervised parent with authorized supervisor should allow child decision piece")
+	if !taskapp.FollowUpDecisionPieceAllowed(true, false, true, true, false, false, true) {
+		t.Fatal("open supervised parent with authorized supervisor should allow child decision piece")
 	}
-	if taskapp.FollowUpDecisionPieceAllowed(true, false, true, true, true, false, false, true) {
-		t.Fatal("multi-issue investigation parent must keep its stricter findings decision piece rule")
-	}
-	if taskapp.FollowUpDecisionPieceAllowed(true, false, false, true, false, false, false, true) {
+	if taskapp.FollowUpDecisionPieceAllowed(true, false, true, false, false, false, true) {
 		t.Fatal("unauthorized cross-conversation reviewer must not open a child decision piece")
 	}
-	if taskapp.FollowUpDecisionPieceAllowed(true, true, false, true, true, false, false, true) {
+	if taskapp.FollowUpDecisionPieceAllowed(true, true, true, true, false, false, true) {
 		t.Fatal("closed parent must not mint an unsupervised child decision piece")
 	}
-	if taskapp.FollowUpDecisionPieceAllowed(true, false, false, true, true, false, true, true) {
+	if taskapp.FollowUpDecisionPieceAllowed(true, false, true, true, false, true, true) {
 		t.Fatal("already-supervised child uses its own ledger, not decision piece")
 	}
 }
@@ -333,5 +330,17 @@ func TestMovedReviewHelpers(t *testing.T) {
 	}
 	if !taskapp.HasScheduleTime(nil, nil, "2026-12-20", nil) || taskapp.HasScheduleTime(nil, nil, "", nil) {
 		t.Fatal("HasScheduleTime mismatch")
+	}
+}
+
+// The findings verdict went with the investigation gate. A caller with an older tool schema must not store it as a state.
+func TestRetiredFindingsVerdictIsRefused(t *testing.T) {
+	for name, err := range map[string]error{
+		"supervisor": taskapp.ValidateVerdict("findings", "", "", "", false, false, false),
+		"leader":     taskapp.ValidateLeaderVerdict("findings", "", "", false, false),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "verdict must be accepted") || strings.Contains(err.Error(), "findings") {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

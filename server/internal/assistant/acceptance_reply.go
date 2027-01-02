@@ -127,10 +127,6 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
 		return true
 	}
-	if ask.IsFindingDrop() && ask.OutsideID == "" {
-		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(errFindingDropOwnerRequired, l))
-		return true
-	}
 	explicitIdx, explicitStatus := -1, decisionformat.MatchNone
 	if ask.IsDecision() {
 		explicitIdx, explicitStatus = decisionformat.MatchExplicitOptionStatus(text, ask.Options)
@@ -530,12 +526,6 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 			return acceptResult{}, err
 		}
 	}
-	// A finding can refer to another card from the same acceptance book.
-	var findingErr error
-	if t.Supervision != nil && (t.Supervision.State == todobook.ReviewUserCheck ||
-		t.Supervision.State == todobook.ReviewAccepted && t.DoneAt != nil && !t.StageVerified) {
-		findingErr = s.investigationCloseError(ctx, t)
-	}
 	a, ok, err := s.accept.Passable(ctx, id, askedAt, card, byDefault, taskFacts(t))
 	if err != nil || !ok {
 		return acceptResult{}, err
@@ -569,12 +559,6 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 			}
 		}
 	}
-	if findingErr != nil && ownerCheck() {
-		if !byDefault {
-			s.notifySupervisorInvestigationReviewBlocked(ctx, t, findingErr)
-		}
-		return acceptResult{}, findingErr
-	}
 	if a.OutsideID != "" {
 		return s.answerOutside(ctx, id, a.AskedAt.UTC().Format(timeKeyLayout), assistantwire.OutsideDecisionAnswer{Option: a.Recommend}, byDefault)
 	}
@@ -588,16 +572,6 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 	}
 	if manualTerminalRecommendation(&a, t.Agents) {
 		return acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
-	}
-	if a.IsDecision() && a.IsFindingDrop() {
-		if t.ID == "" {
-			return acceptResult{}, db.ErrTodoNotFound
-		}
-		leadsTo := ""
-		if option := slices.IndexFunc(a.Options, func(o todobook.DecisionOption) bool { return o.Label == a.Recommend }); option >= 0 {
-			leadsTo = fullOptionLeadsTo(&a, option)
-		}
-		return s.settleFindingDrop(ctx, t, &a, a.Recommend, leadsTo, false)
 	}
 	if a.PassPending(taskFacts(t)) {
 		// The accepted ask already records the owner's approval. Recovery may
@@ -691,21 +665,7 @@ func (s *Service) passRound(ctx context.Context, id string, t todobook.Todo, a a
 				s.logf("task %s: owner verification: commit reviewed todo: %v", id, err)
 				s.accept.TakePassBack(ctx, id, a.AskedAt, before)
 				s.askChanged(ctx)
-				if isInvestigationGuardError(err) {
-					if cur, ok := s.book().Now(id); ok {
-						s.notifySupervisorInvestigationReviewBlocked(ctx, cur, err)
-					}
-					return acceptResult{}, err
-				}
 				return acceptResult{}, fmt.Errorf("%w: %w", acceptance.ErrStore, err)
-			}
-		} else if cur, ok := s.book().Now(id); ok {
-			if err := s.investigationCloseError(ctx, cur); err != nil {
-				if before.IsZero() {
-					s.accept.TakePassBack(ctx, id, a.AskedAt, before)
-					s.askChanged(ctx)
-				}
-				return acceptResult{}, err
 			}
 		}
 		out, changed, err := s.book().AcceptRound(ctx, id, s.supervisionDB(), s.todoDB() != nil)

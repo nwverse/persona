@@ -60,8 +60,6 @@ func writeTopologyError(w http.ResponseWriter, err error) {
 		apierr.Write(w, http.StatusBadRequest, err)
 	case errors.As(err, &conflict), errors.Is(err, db.ErrTodoCompleted), errors.Is(err, db.ErrCatchupInProgress):
 		apierr.Write(w, http.StatusConflict, err)
-	case isInvestigationGuardError(err):
-		apierr.WriteCode(w, http.StatusConflict, "outside_decision_pending", err)
 	case errors.Is(err, db.ErrTodoNotFound), errors.Is(err, topology.ErrBlockerNotFound):
 		apierr.Write(w, http.StatusNotFound, err)
 	case errors.Is(err, errTodosUnavailable):
@@ -289,12 +287,6 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 
 	s.fleet.list.LoadSeen(ctx, activityHost{s})
 	_ = s.loadTaskActivity(ctx)
-	var cancelChecked, staleChecked []todobook.TodoAgent
-	var cancelGone, staleGone bool
-	if pre, ok := s.book().Now(sourceID); ok && pre.DoneAt == nil {
-		cancelChecked, cancelGone = s.checkStaleInvestigationCancelWorkers(ctx, pre)
-		staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, pre)
-	}
 	var source, target todobook.Todo
 	var replay bool
 	result := empty
@@ -325,7 +317,7 @@ func (s *Service) mergeTodos(ctx context.Context, targetID string, in todoMergeR
 		if err := s.taskCloseSnapshotError(source, time.Now()); err != nil {
 			return err
 		}
-		return s.reviewInvestigationCloseErrorLocked(ctx, source, true, cancelChecked, cancelGone, staleChecked, staleGone)
+		return nil
 	}
 	_, err := s.writeTodoTopology(ctx, []string{sourceID, targetID}, prepare, func(w *todoTopologyWrite) error {
 		if replay {

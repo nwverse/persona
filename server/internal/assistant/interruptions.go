@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/feed"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/ports"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -406,25 +407,26 @@ func feedOf(s *Service) *feed.Component {
 		ConversationMachine: s.conversationMachine,
 		ConversationSpace:   s.feedConversationSpace,
 		EnsureTodosLoaded:   s.ensureTodosLoaded,
-		InteractionStore:    s.feedInteractionStore,
 		LaterTodos:          s.feedLaterTodos,
-		MachineAllowed: func(ctx context.Context, machine string, id string) bool {
-			return s.spaceMachineAllowed(ctx, s.settings(ctx), machine, id)
-		},
 		PendingInteractions: s.pendingInteractions,
 		PresentItem: func(ctx context.Context, it assistantwire.FeedItem) assistantwire.FeedItem {
 			return s.presentFeedItem(ctx, it, nil)
 		},
-		SessionTodos: s.feedSessionTodos,
-		Todo:         s.feedTodo,
 	}, feed.WithCollaborators(
 		feedVisibility{s: s},
 		s.logicalHistory,
 		s.schedule,
+		s.book,
+		func() ports.Devices { return s.devs },
 		&s.tasks.memory,
 		&s.tasks.planBook,
 		s.isAssistantRow,
 		s.inboxCardDoneAt,
+		func(ctx context.Context, machine string, id string) bool {
+			return s.spaceMachineAllowed(ctx, s.settings(ctx), machine, id)
+		},
+		func() feed.InteractionStore { return s.fleetStore() },
+		s.outgoing,
 	))
 }
 
@@ -526,18 +528,6 @@ type (
 	extBriefAcceptRow = feed.ExtBriefAcceptRow
 )
 
-// feedInteractionStore is the fleet's store, guarded (fleetStore), and machine as the fleet names it (fleetMachine).
-func (s *Service) feedInteractionStore(machine string) (feed.InteractionStore, string) {
-	st := s.fleetStore()
-	if st == nil {
-		return nil, machine
-	}
-	if m, ok := s.fleetMachineByID(machine, false); ok {
-		machine = m.ID
-	}
-	return feed.WithoutWords(st, s.outgoing), machine
-}
-
 func (s *Service) feedLaterTodos(ctx context.Context) (map[string]string, bool) {
 	todos := map[string]string{}
 	b := &s.later
@@ -552,15 +542,6 @@ func (s *Service) feedLaterTodos(ctx context.Context) (map[string]string, bool) 
 		}
 	}
 	return todos, true
-}
-
-func (s *Service) feedSessionTodos(want map[[2]string]bool) map[[2]string][]string {
-	return s.book().FeedSessionTodos(want)
-}
-
-func (s *Service) feedTodo(id string) (kept, open bool) {
-	todo, kept := s.book().Now(id)
-	return kept, kept && todo.DoneAt == nil
 }
 
 func (s *Service) todosSaid(texts []string) [][]string {

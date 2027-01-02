@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"slices"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
@@ -14,9 +13,6 @@ import (
 )
 
 type starHost struct{ onStore }
-
-func (starHost) PendingInteractionsForSession(string, string) []proto.Interaction { return nil }
-func (starHost) OpenTaskPlansForSession(context.Context, string) []time.Time      { return nil }
 
 func (starHost) timelineHistory(context.Context) TimelineHistoryStore {
 	history := "h"

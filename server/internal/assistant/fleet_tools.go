@@ -742,11 +742,6 @@ func (s *Service) externalSources() *externalsources.Component {
 		InternalFleetAutonomyCallerOK: s.internalFleetAutonomyCallerOK,
 		KnownSpace:                    s.knownSpace,
 		SourceRequiresChosenSender:    s.inboxAccess().RequiresChosenSender,
-		SavedLeaders:                  s.externalSourceLeaders,
-		MainOn:                        s.externalSourceMainOn,
-		TodoTitle:                     s.externalSourceTodoTitle,
-		TodosChanged:                  s.todosChanged,
-		TrackTitle:                    s.externalSourceTrackTitle,
 	},
 		externalsources.WithCardWait(func() time.Duration { return settingCardWait }),
 		externalsources.WithDirections(func() externalsources.DirectionSnapshotter { return s.directions() }),
@@ -754,6 +749,24 @@ func (s *Service) externalSources() *externalsources.Component {
 		externalsources.WithGuests(func() *meetingbook.Port { p := s.guestBook(); return &p }),
 		externalsources.WithPageRoutine(func() externalsources.PageRoutineChecker { return s.pageRoutine() }),
 		externalsources.WithPreparedCard(func() externalsources.PreparedCardWaiter { return preparedFor(s) }),
+		externalsources.WithTodoBook(s.book),
+		externalsources.WithTrackTitle(func(ctx context.Context, slug string) (string, bool) {
+			e, ok := s.trackEntryOf(ctx, slug)
+			return e.Title, ok
+		}),
+		externalsources.WithMainOn(func(ctx context.Context, machine, session string) bool {
+			saved, ok := s.savedSettings(ctx)
+			return ok && saved.Main == session && s.sameMachine(machine, s.effective(ctx, saved).mainRouteMachine())
+		}),
+		externalsources.WithSavedLeaders(func(ctx context.Context) ([]string, bool) {
+			saved, ok := s.savedSettings(ctx)
+			if !ok {
+				return nil, false
+			}
+			_, leaders := saved.hasTaskWorkspaceSettings()
+			return leaders, true
+		}),
+		externalsources.WithTodosChanged(s.todosChanged),
 		externalsources.WithWatchesChanged(s.broadcastWatchesChanged),
 	).WithSendFactNotifier(s.Durable().NotifySentRow).
 		WithLeaderCaller(s.externalSourceLeaderCaller)
@@ -803,35 +816,6 @@ func (s *Service) externalDirectionExists(ctx context.Context, id assistantwire.
 // broadcastWatchesChanged tells the apps that the watch rules changed.
 func (s *Service) broadcastWatchesChanged(ctx context.Context) {
 	s.broadcastEvent(ctx, assistantwire.ExternalWatchesChangedEvent{Type: assistantwire.EventExternalWatchesChanged})
-}
-
-// externalSourceLeaders are the saved settings' Leaders, read through the task-workspace projection that already
-// counts them.
-func (s *Service) externalSourceLeaders(ctx context.Context) ([]string, bool) {
-	saved, ok := s.savedSettings(ctx)
-	if !ok {
-		return nil, false
-	}
-	_, leaders := saved.hasTaskWorkspaceSettings()
-	return leaders, true
-}
-
-// externalSourceMainOn compares with the saved settings' Main and the machine their route runs it on.
-func (s *Service) externalSourceMainOn(ctx context.Context, machine string, session string) bool {
-	saved, ok := s.savedSettings(ctx)
-	return ok && saved.Main == session && s.sameMachine(machine, s.effective(ctx, saved).mainRouteMachine())
-}
-
-// externalSourceTodoTitle is the title of the to-do as it is now (the book's Now read).
-func (s *Service) externalSourceTodoTitle(id string) (string, bool) {
-	t, ok := s.book().Now(id)
-	return t.Title, ok
-}
-
-// externalSourceTrackTitle is the registered track's title (Service.trackEntryOf).
-func (s *Service) externalSourceTrackTitle(ctx context.Context, slug string) (string, bool) {
-	entry, ok := s.trackEntryOf(ctx, slug)
-	return entry.Title, ok
 }
 
 func (s *Service) todoBoundaryConstraints(todoID string, confirmed *PlanTask) *proto.BoundaryConstraints {

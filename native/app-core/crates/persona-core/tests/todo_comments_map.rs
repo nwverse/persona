@@ -191,6 +191,64 @@ fn only_the_first_matching_terminal_notification_settles_a_pending_write() {
 }
 
 #[test]
+fn escaped_settlements_validate_even_the_suffix_after_a_terminal_event() {
+    for length in [1, 4, 257] {
+        let mut events = vec![delivery("pending", false); length];
+        events.push(delivery("none", true));
+        events.push(delivery("none", false));
+        let mut request = json!({"operation":"settle","input":{
+            "write":{"op_id":ID,"route":"answer","status":202,"delivered":"pending"},
+            "manager":"m","todo_id":"t","delivery_ref":"r","events":events
+        }});
+        let raw = request
+            .to_string()
+            .replace("ABCDEF", r"\u0041BCDEF")
+            .replace(r#""m""#, r#""\u006d""#)
+            .replacen(r#""r""#, r#""\u0072""#, 1);
+        let result: Value = serde_json::from_str(&todo_writes::project_json(&raw).unwrap()).unwrap();
+        assert_eq!(result["settled_at"], length);
+        assert_eq!(result["op_id"], ID.to_ascii_lowercase());
+        assert_eq!(result["state"], "delivered");
+        request["input"]["events"][length + 1]["handed"] = json!(0);
+        assert!(todo_writes::project_json(&request.to_string()).is_err());
+    }
+}
+
+#[test]
+fn comment_scratch_preserves_blank_lines_metadata_and_unconsumed_quotes() {
+    for n in 0..=8 {
+        let quoted = format!("{}é\n{}\n", "\n".repeat(n), "`".repeat(n));
+        let comments = json!([
+            {"code":{"file":"s.rs","from":9,"to":9},"quoted":quoted,"note":"note"},
+            {"quoted":"short","note":""},
+            {"element":{"url":"/","selector":".item","text":" a\r\n b "},"quoted":"","note":"X"}
+        ]);
+        let result = run(
+            "write",
+            json!({"comments":comments,"text":"> leave this quote\n\ntail"}),
+        );
+        let split = run("read", result);
+        assert_eq!(split["comments"][0]["quoted"], quoted);
+        assert_eq!(split["comments"][1], comments[1]);
+        assert_eq!(split["comments"][2]["quoted"], "");
+        assert_eq!(split["comments"][2]["element"]["text"], " a b ");
+        assert_eq!(split["rest"], "> leave this quote\n\ntail");
+    }
+    let message = "> Code comment 1\n> File: s:1\n> ```rs\n> a\n> ````\n> b";
+    assert_eq!(
+        run("read", json!({"message":message}))["comments"][0]["quoted"],
+        "a\n````\nb"
+    );
+    let draft = json!({"comments":[{"quoted":"a","note":"","code":{"file":"x\ny","from":1,"to":1}}],"text":""});
+    assert!(
+        run("write", draft)["message"]
+            .as_str()
+            .unwrap()
+            .contains("\n> File: x\n> y:1\n")
+    );
+}
+
+#[test]
 fn nested_quotes_fences_ranges_and_note_limits() {
     for length in 0..=16 {
         let run_of_ticks = "`".repeat(length);
@@ -302,6 +360,30 @@ fn descriptor_config_follows_go_but_zoom_hints_follow_web() {
     assert_eq!(result["maxZoom"], 18);
     let raw = json!({"tiles":"/api/{x}/{z}/{y}","max_zoom":0});
     assert_eq!(run("read_base", json!({"map_tiles":raw}))["maxZoom"], 0);
+}
+
+#[test]
+fn base_reads_only_last_fields_and_keeps_sorted_wire_spelling() {
+    for stale in ["null", "[]", "1e400", r#""wrong""#, "{}"] {
+        let raw = format!(
+            r#"{{"operation":"read_base","input":{{"map_tiles":{{"tiles":{stale},"min_zoom":{stale},"coords":{stale},"attribution":{stale},"\u0074iles":"/api/{{x}}/{{y}}/{{z}}","coords":"gcj02","min_zoom":2,"attribution":" \u00e9 "}}}}}}"#
+        );
+        assert_eq!(
+            map_tiles::project_json(&raw).unwrap(),
+            r#"{"attribution":"é","coords":"gcj02","maxZoom":18,"minZoom":2,"tiles":"/api/{x}/{y}/{z}"}"#
+        );
+        let invalid = raw.replacen(r#""coords":"gcj02""#, r#""coords":"gcj02","tiles":null"#, 1);
+        assert_eq!(map_tiles::project_json(&invalid).unwrap(), "null");
+    }
+    for piece in ["{x}", "{z}", "{y}", "{", "é", "%2{x}", "#a%zz"] {
+        let template = format!("https://tiles.example.com/{{z}}/{piece}/{{x}}/{{y}}/{{x}}");
+        let value = descriptor(json!({"url":template}));
+        if piece.contains("%zz") {
+            assert_eq!(value["refused"], true);
+        } else {
+            assert_eq!(value["source"], template);
+        }
+    }
 }
 
 #[test]

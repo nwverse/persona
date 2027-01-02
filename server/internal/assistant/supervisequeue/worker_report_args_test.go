@@ -48,59 +48,6 @@ func TestWorkerWatchPlaceholders(t *testing.T) {
 	}
 }
 
-func TestWorkerReportFindingsAdmission(t *testing.T) {
-	for _, tc := range []struct {
-		name, fields       string
-		preserve, rejected bool
-	}{
-		{"done omitted", `"kind":"done"`, false, false},
-		{"done null", `"kind":"done","findings":null`, false, false},
-		{"done with empty findings", `"kind":"done","findings":[]`, true, false},
-		{"blocked with empty findings", `"kind":"blocked","findings":[]`, true, false},
-		{"done declares no findings", `"kind":"done","findings":[],"handoff_receipt":{}`, true, false},
-		{"blocked with findings", `"kind":"blocked","findings":[{"id":"finding-1"}],"handoff_receipt":{}`, true, false},
-		{"progress with empty findings", `"kind":"progress","findings":[]`, false, false},
-		{"progress with nonempty findings", `"kind":"progress","findings":[{"id":"finding-1"}]`, true, true},
-		{"handoff with empty findings", `"kind":"blocked","findings":[],"handoff_receipt":{"id":"example"}`, false, false},
-		{"handoff with nonempty findings", `"kind":"blocked","findings":[{"id":"finding-1"}],"handoff_receipt":{"id":"example"}`, true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			args, err := DecodeWorkerReport(json.RawMessage(`{` + tc.fields + `}`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := AdmitReportFindings(&args); (err != nil) != tc.rejected {
-				t.Fatalf("findings admission = %v, want rejected: %t", err, tc.rejected)
-			}
-			if (args.Findings != nil) != tc.preserve {
-				t.Fatalf("decoded findings = %v, want present: %t", args.Findings, tc.preserve)
-			}
-		})
-	}
-}
-
-func TestAdmitInvestigationOptIn(t *testing.T) {
-	args, err := DecodeWorkerReport(json.RawMessage(`{"kind":"done","findings":[{"id":"f1"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name            string
-		readonly, optIn bool
-		wantErr         bool
-	}{
-		{"writable without opt-in rejects", false, false, true},
-		{"writable with opt-in allows", false, true, false},
-		{"readonly without opt-in allows", true, false, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := AdmitInvestigationOptIn(args, tc.readonly, tc.optIn); (err != nil) != tc.wantErr {
-				t.Fatalf("AdmitInvestigationOptIn = %v, wantErr %t", err, tc.wantErr)
-			}
-		})
-	}
-}
-
 func TestDecodeWorkerReportNormalization(t *testing.T) {
 	raw := json.RawMessage(`{
 		"kind": " DONE ",
@@ -148,24 +95,6 @@ func TestDecodeWorkerReportNormalization(t *testing.T) {
 }
 
 func TestWorkerReportActionableErrors(t *testing.T) {
-	// Ordinary writable task passing findings stays rejected with explicit omit guidance.
-	args, err := DecodeWorkerReport(json.RawMessage(`{"kind":"done","text":"finished","findings":[{"id":"f1"}]}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = AdmitInvestigationOptIn(args, false, false)
-	if err == nil {
-		t.Fatal("expected ordinary writable task with findings to be rejected")
-	}
-	for _, want := range []string{"multi_issue_report", "omit", `"findings"`, `"text"`} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("opt-in error %q missing %q", err.Error(), want)
-		}
-	}
-	if args.Findings == nil || len(*args.Findings) != 1 {
-		t.Fatalf("findings must not be silently dropped on refusal, got %v", args.Findings)
-	}
-
 	if err := ValidateReportKind("invalid"); err == nil || !strings.Contains(err.Error(), "kind must be progress, question, blocked or done") {
 		t.Fatalf("ValidateReportKind = %v, want actionable enum hint", err)
 	}

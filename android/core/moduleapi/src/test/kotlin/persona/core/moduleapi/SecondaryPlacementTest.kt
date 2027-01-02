@@ -28,7 +28,7 @@ import persona.core.contracts.generated.UIPlacementVisibility.Pinned
 class SecondaryPlacementTest {
     // Android-specific defaults in the Hub's Phase 6-0 recommendation.
     private val defaults = listOf(
-        "navigation.sidebar-conversations" to "|| conversation-row-direction-badge",
+        "navigation.sidebar-conversations" to "|| conversation-row-direction-badge conversation-row-origin",
         "navigation.sidebar-header" to "|| search-chats",
         "navigation.sidebar-conversation-menu" to "|| main-edit-tags",
         "inbox.list-toolbar" to "filters search source-scopes selection-actions || collaboration-groups",
@@ -93,8 +93,11 @@ class SecondaryPlacementTest {
         SecondaryAction.SidebarSearch, SecondaryAction.MainEditTags,
     )
 
-    @Test fun directionBadgeRequiresAnAcceptedPinInTheCurrentWindow() {
-        val badge = SecondaryAction.ConversationDirectionMark
+    @Test fun conversationRowMarksRequireAnAcceptedPinInTheCurrentWindow() {
+        listOf(SecondaryAction.ConversationDirectionMark, SecondaryAction.ConversationOriginMark).forEach(::assertNeedsAcceptedPin)
+    }
+
+    private fun assertNeedsAcceptedPin(badge: SecondaryAction) {
         val region = badge.surface.region
         val compact = UIPlacementFormFactor.Compact
         val pin = UIPlacementBucket(compact.clientScope, region.id, entries = listOf(UIPlacementEntry(badge.id, visibility = Pinned)))

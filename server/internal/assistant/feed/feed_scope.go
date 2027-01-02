@@ -54,7 +54,7 @@ func (s *Component) HiddenFromExtension(ctx context.Context, id string) bool {
 				}
 				assistant, offline := s.assistantRow(c)
 				if assistant && !(offline && c.Space == "" && c.Cwd == "") &&
-					s.host.MachineAllowed(ctx, m, id) {
+					s.machineAllowed(ctx, m, id) {
 					return false
 				}
 			}
@@ -323,8 +323,9 @@ type extFeedDigestFilter struct {
 	scheduleOK      bool
 	routineSessions map[string]string
 
-	sessionRefs  [][2]string
-	sessionTodos map[[2]string][]string
+	sessionRefs    [][2]string
+	sessionTodos   map[[2]string][]string
+	sessionTodosOK bool
 
 	dirHidden     map[string]bool
 	routineHidden map[string]bool
@@ -414,13 +415,19 @@ func (f *extFeedDigestFilter) collectBriefTodos(b ExtBriefBody, ids *[]string) {
 
 func (f *extFeedDigestFilter) collectSessionHolders(ids *[]string) {
 	if len(f.sessionRefs) == 0 {
+		f.sessionTodosOK = true
 		return
 	}
 	want := make(map[[2]string]bool, len(f.sessionRefs))
 	for _, ref := range f.sessionRefs {
 		want[ref] = true
 	}
-	for ref, held := range f.s.host.SessionTodos(want) {
+	heldByRef, ok := f.s.sessionTodos(want)
+	if !ok {
+		return
+	}
+	f.sessionTodosOK = true
+	for ref, held := range heldByRef {
 		f.sessionTodos[ref] = held
 		*ids = append(*ids, held...)
 	}
@@ -473,7 +480,7 @@ func (f *extFeedDigestFilter) lookupInteraction(id string) *db.InteractionRecord
 }
 
 func (f *extFeedDigestFilter) sessionShown(machine, session string) bool {
-	if machine == "" || session == "" || !f.todosLoaded {
+	if machine == "" || session == "" || !f.todosLoaded || !f.sessionTodosOK {
 		return false
 	}
 	for _, tid := range f.sessionTodos[[2]string{machine, session}] {

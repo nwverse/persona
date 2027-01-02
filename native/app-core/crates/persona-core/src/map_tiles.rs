@@ -6,13 +6,12 @@
 mod coordinates;
 mod version;
 
-use std::collections::BTreeMap;
-
 use crate::hub_url::{hub_host, split_authority, valid_escapes};
-use crate::projection_input::{Record, embedded_fields, record, replay_request, web_whitespace, word};
+use crate::projection_input::{Record, Text, embedded_fields, record, replay_request, web_whitespace, word};
 use coordinates::Point;
-use serde::Deserialize;
-use serde_json::{Value, json, value::RawValue};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 
 const INVALID: &str = "map_tiles: invalid input";
 const PLACEHOLDERS: [&str; 3] = ["{z}", "{x}", "{y}"];
@@ -71,12 +70,15 @@ enum Language {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Defaults {
-    url: String,
-    en: String,
-    ja: String,
-    #[serde(rename = "zh-Hans")]
-    zh: String,
+struct Defaults<'a> {
+    #[serde(borrow)]
+    url: Text<'a>,
+    #[serde(borrow)]
+    en: Text<'a>,
+    #[serde(borrow)]
+    ja: Text<'a>,
+    #[serde(borrow, rename = "zh-Hans")]
+    zh: Text<'a>,
 }
 
 #[derive(Default)]
@@ -118,7 +120,8 @@ impl Config {
 struct DescriptorRequest<'a> {
     #[serde(borrow)]
     config: &'a RawValue,
-    defaults: Record<Defaults>,
+    #[serde(borrow)]
+    defaults: Record<Defaults<'a>>,
     #[serde(deserialize_with = "word")]
     lang: Language,
 }
@@ -129,7 +132,19 @@ fn valid_template(template: &str) -> bool {
     if !PLACEHOLDERS.iter().all(|p| template.contains(p)) {
         return false;
     }
-    let url = PLACEHOLDERS.iter().fold(template.to_owned(), |s, p| s.replace(p, "0"));
+    let mut url = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once('{') {
+        url.push_str(before);
+        if matches!(after.as_bytes(), [b'z' | b'x' | b'y', b'}', ..]) {
+            url.push('0');
+            rest = &after[2..];
+        } else {
+            url.push('{');
+            rest = after;
+        }
+    }
+    url.push_str(rest);
     // Go net/url.Parse splits off #fragment before parse calls stringContainsCTLByte on the base.
     // Match server/internal/extmgr/map_tiles.go: raw control bytes are allowed after #, not in the base.
     let (base, fragment) = url.split_once('#').unwrap_or((&url, ""));
@@ -152,23 +167,23 @@ fn valid_template(template: &str) -> bool {
 impl DescriptorRequest<'_> {
     fn credit(&self) -> &str {
         match self.lang {
-            Language::English => &self.defaults.en,
-            Language::Japanese => &self.defaults.ja,
-            Language::SimplifiedChinese | Language::Unknown => &self.defaults.zh,
+            Language::English => &self.defaults.en.0,
+            Language::Japanese => &self.defaults.ja.0,
+            Language::SimplifiedChinese | Language::Unknown => &self.defaults.zh.0,
         }
     }
 
-    fn project(&self) -> Result<Value, &'static str> {
+    fn project(&self) -> Result<String, &'static str> {
         let config = Config::parse(self.config.get()).ok_or(INVALID)?;
         let (source, coords, min, max, credit) = match &config.url {
             None => (
-                self.defaults.url.as_str(),
+                self.defaults.url.0.as_ref(),
                 MapTileCoordSystem::Gcj02,
                 3,
                 DEFAULT_MAX,
                 self.credit(),
             ),
-            Some(url) if url.trim().is_empty() => return Ok(json!({"map_tiles": {}})),
+            Some(url) if url.trim().is_empty() => return Ok(r#"{"map_tiles":{}}"#.into()),
             Some(url) => {
                 let coords = match config.coords {
                     MapTileCoordSystem::Unspecified => MapTileCoordSystem::Wgs84,
@@ -188,20 +203,35 @@ impl DescriptorRequest<'_> {
             .name()
             .filter(|_| min >= 0 && min <= max && max <= MAX_ZOOM && valid_template(source))
         else {
-            return Ok(json!({"map_tiles": {}, "refused": true}));
+            return Ok(r#"{"map_tiles":{},"refused":true}"#.into());
         };
         let version = version::cache_tag(format!("{source}\0{coords}\0{min}\0{max}").into_bytes());
         let path = format!("/api/v1/map-tiles/{{z}}/{{x}}/{{y}}?v={version}");
-        // Keep Go's omitempty spelling; the source belongs to the offline trace,
-        // never to the descriptor a client uses to address its hub.
-        let mut answer = json!({"tiles": path, "coords": coords, "max_zoom": max});
-        if min != 0 {
-            answer["min_zoom"] = json!(min);
+        // Match the previous sorted object order and Go's omitempty spelling. The source
+        // belongs to the offline trace, never to the descriptor used to address the hub.
+        #[derive(Serialize)]
+        struct Tiles<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            attribution: Option<&'a str>,
+            coords: &'static str,
+            max_zoom: i64,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            min_zoom: Option<i64>,
+            tiles: &'a str,
         }
-        if !credit.is_empty() {
-            answer["attribution"] = json!(credit);
+        #[derive(Serialize)]
+        struct Descriptor<'a> {
+            map_tiles: Tiles<'a>,
+            source: &'a str,
         }
-        Ok(json!({"source": source, "map_tiles": answer}))
+        let map_tiles = Tiles {
+            attribution: (!credit.is_empty()).then_some(credit),
+            coords,
+            max_zoom: max,
+            min_zoom: (min != 0).then_some(min),
+            tiles: &path,
+        };
+        serde_json::to_string(&Descriptor { map_tiles, source }).map_err(|_| INVALID)
     }
 }
 
@@ -212,30 +242,81 @@ struct BaseRequest<'a> {
     map_tiles: &'a RawValue,
 }
 
+// Read every raw value, retaining just the last occurrence of each relevant key. In particular,
+// a duplicate can replace an ill-typed value. Deriving Deserialize for this record would reject it.
+#[derive(Default)]
+struct BaseFields<'a> {
+    tiles: Option<&'a RawValue>,
+    coords: Option<&'a RawValue>,
+    attribution: Option<&'a RawValue>,
+    min_zoom: Option<&'a RawValue>,
+    max_zoom: Option<&'a RawValue>,
+}
+
+impl<'de> Visitor<'de> for BaseFields<'de> {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a map descriptor")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self, A::Error> {
+        while let Some((Text(key), value)) = map.next_entry::<Text, &RawValue>()? {
+            match key.as_ref() {
+                "tiles" => self.tiles = Some(value),
+                "coords" => self.coords = Some(value),
+                "attribution" => self.attribution = Some(value),
+                "min_zoom" => self.min_zoom = Some(value),
+                "max_zoom" => self.max_zoom = Some(value),
+                _ => (),
+            }
+        }
+        Ok(self)
+    }
+}
+
 // A client reads the hub path, not a manager URL. Check the original zoom
 // numbers: rounding 0.9999999999999999 to 1 would turn a bad hint into a zoom.
-fn read_base(raw: &RawValue) -> Option<Value> {
-    let fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw.get()).ok()?;
-    let string = |key: &str| serde_json::from_str::<String>(fields.get(key)?.get()).ok();
-    let tiles = string("tiles")?;
+fn read_base(raw: &RawValue) -> Option<String> {
+    fn string(value: Option<&RawValue>) -> Option<std::borrow::Cow<'_, str>> {
+        Some(serde_json::from_str::<Text>(value?.get()).ok()?.0)
+    }
+    let mut de = serde_json::Deserializer::from_str(raw.get());
+    let fields = de.deserialize_map(BaseFields::default()).ok()?;
+    de.end().ok()?;
+    let tiles = string(fields.tiles)?;
     if !tiles.starts_with("/api/") || !PLACEHOLDERS.iter().all(|p| tiles.contains(p)) {
         return None;
     }
-    let coords = MapTileCoordSystem::parse(string("coords").as_deref().unwrap_or("wgs84"));
-    let zoom = |key, fallback| {
-        fields
-            .get(key)
+    let coords = MapTileCoordSystem::parse(string(fields.coords).as_deref().unwrap_or("wgs84"));
+    let zoom = |value: Option<&RawValue>, fallback| {
+        value
             .and_then(|raw| raw.get().parse::<f64>().ok())
             .filter(|n| n.fract() == 0.0 && (0.0..=MAX_ZOOM as f64).contains(n))
             .map_or(fallback, |n| n as i64)
     };
-    let (min, max) = (zoom("min_zoom", 0), zoom("max_zoom", DEFAULT_MAX));
+    let (min, max) = (zoom(fields.min_zoom, 0), zoom(fields.max_zoom, DEFAULT_MAX));
     if min > max {
         return None;
     }
-    let credit = string("attribution").unwrap_or_default();
-    let attribution = credit.trim_matches(web_whitespace);
-    Some(json!({"tiles": tiles, "coords": coords.name()?, "attribution": attribution, "minZoom": min, "maxZoom": max}))
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Base<'a> {
+        attribution: &'a str,
+        coords: &'static str,
+        max_zoom: i64,
+        min_zoom: i64,
+        tiles: &'a str,
+    }
+    let credit = string(fields.attribution).unwrap_or_default();
+    serde_json::to_string(&Base {
+        attribution: credit.trim_matches(web_whitespace),
+        coords: coords.name()?,
+        max_zoom: max,
+        min_zoom: min,
+        tiles: &tiles,
+    })
+    .ok()
 }
 
 /// Project one source, read its hub descriptor, or transform a point in degrees.
@@ -243,8 +324,11 @@ pub fn project_json(json: &str) -> Result<String, &'static str> {
     let (operation, raw) = replay_request(json).ok_or(INVALID)?;
     let point = || record::<Point>(raw).ok_or(INVALID);
     match operation {
-        Operation::Descriptor => serde_json::to_string(&record::<DescriptorRequest>(raw).ok_or(INVALID)?.project()?),
-        Operation::ReadBase => serde_json::to_string(&read_base(record::<BaseRequest>(raw).ok_or(INVALID)?.map_tiles)),
+        Operation::Descriptor => return record::<DescriptorRequest>(raw).ok_or(INVALID)?.project(),
+        Operation::ReadBase => {
+            let base = record::<BaseRequest>(raw).ok_or(INVALID)?;
+            return Ok(read_base(base.map_tiles).unwrap_or_else(|| "null".into()));
+        }
         Operation::Gcj02 => serde_json::to_string(&point()?.shift()),
         Operation::FromGcj02 => serde_json::to_string(&point()?.unshift()),
         Operation::IsShifted => serde_json::to_string(&point()?.is_shifted()),

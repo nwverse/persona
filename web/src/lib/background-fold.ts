@@ -2,21 +2,18 @@ import type { TimelineEntryClass, TimelineEntryMeta } from "./assistant-timeline
 import type { AssistantInfo, Item, Session } from "./types";
 
 /**
- * Whether a chat folds its background rounds (#4314, #6595, #36137): the main conversation and the leader
- * conversations (`AssistantInfo.leaders`, docs/assistant/unified-entry.md "Leader conversations") while folding is on.
- * When `placementFolded` is supplied from `core/message.background-activity`, it wins; when absent (older Hub),
- * `main_background_folded` is used (omitted means on). Other side conversations keep showing every round.
+ * Whether an assistant conversation folds its background rounds (#4314, #6595, #36137, #53150): every assistant
+ * conversation shares the same fold rule while folding is on. When `placementFolded` is supplied from
+ * `core/message.background-activity`, it wins; when absent (older Hub), `main_background_folded` is used
+ * (omitted means on).
  */
 export function foldsBackgroundRounds(
   sessionId: string,
   assistant: Pick<AssistantInfo, "main" | "leaders" | "main_background_folded"> | null | undefined,
   placementFolded?: boolean,
 ): boolean {
-  if (!assistant) return false;
-  const folded = placementFolded ?? (assistant.main_background_folded !== false);
-  if (!folded) return false;
-  if (assistant.main && sessionId === assistant.main) return true;
-  return assistant.leaders?.includes(sessionId) ?? false;
+  if (!assistant || !sessionId) return false;
+  return placementFolded ?? (assistant.main_background_folded !== false);
 }
 
 /** The rounds the hub keeps out of every background group: each round's first seq, with the last seq it was judged on. */

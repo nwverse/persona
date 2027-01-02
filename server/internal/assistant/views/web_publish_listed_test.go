@@ -70,7 +70,6 @@ func (r webPublishPageRoutines) Of(context.Context, string, string) (string, str
 func (r webPublishPageRoutines) Grant(context.Context, string, string, string, string, string, string, bool) (*db.AssistantPageRow, string, string, string, error) {
 	return nil, "", "", "", errors.New("denied")
 }
-func (h webPublishViewsHost) SameMachine(a, b string) bool { return a == b }
 
 func hasToolNamed(tools []proto.Tool, name string) bool {
 	return slices.ContainsFunc(tools, func(t proto.Tool) bool { return t.Name == name })
