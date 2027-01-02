@@ -1,6 +1,7 @@
 package update
 
 import (
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
@@ -69,6 +70,12 @@ type Manifest struct {
 	// a hub can say before it updates which features in use the release no longer carries. Only a reminder: it never
 	// holds an update. Absent (nil) from releases that do not say; empty when the release carries none.
 	BuiltinExtensions []string `json:"builtin_extensions,omitzero"`
+	// DeployedCommits describes the deployed-commits.txt history file published beside the release archives
+	// (size and sha256; plus served name for the core edition). Older releases omit it; older hubs ignore it.
+	DeployedCommits *File `json:"deployed_commits,omitempty"`
+	// deployedCommitsErr records a malformed deployed_commits JSON field seen during unmarshaling. Client feeds
+	// ignore it so binary updates stay installable; strict publisher verification rejects it.
+	deployedCommitsErr error
 }
 
 // NodePrograms are the programs in Manifest.Nodes, each built from server/cmd/<name>.
@@ -159,7 +166,7 @@ type File struct {
 	Name         string `json:"name"`   // personad-linux-amd64.gz, next to latest.json
 	Size         int64  `json:"size"`   // of the .gz
 	SHA256       string `json:"sha256"` // of the .gz
-	BinarySHA256 string `json:"binary_sha256"`
+	BinarySHA256 string `json:"binary_sha256,omitempty"`
 	// Served is the name the download is fetched under when that is not Name (Remote): the core edition's
 	// core-personad-linux-amd64.gz. Left out in a full release's manifest.
 	Served string `json:"served,omitempty"`
@@ -175,6 +182,9 @@ func ParseReleaseManifest(b []byte) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	if manifest.deployedCommitsErr != nil {
+		return nil, manifest.deployedCommitsErr
+	}
 	if manifest.Protocol <= 0 || manifest.MinAppBuild < 0 || manifest.MinClientProtocol < 0 || len(manifest.HubPreflight) == 0 {
 		return nil, errors.New("latest.json is missing a valid Hub compatibility declaration")
 	}
@@ -182,8 +192,27 @@ func ParseReleaseManifest(b []byte) (*Manifest, error) {
 }
 
 func parseManifest(b []byte, m Manifest) (*Manifest, error) {
-	if err := json.Unmarshal(b, &m); err != nil {
+	type manifestAlias Manifest
+	aux := struct {
+		*manifestAlias
+		DeployedCommits json.RawMessage `json:"deployed_commits,omitempty"`
+	}{manifestAlias: (*manifestAlias)(&m)}
+	if err := json.Unmarshal(b, &aux); err != nil {
 		return nil, fmt.Errorf("latest.json: %w", err)
+	}
+	if raw := bytes.TrimSpace(aux.DeployedCommits); len(raw) > 0 {
+		if bytes.Equal(raw, []byte("null")) {
+			m.DeployedCommits = nil
+			m.deployedCommitsErr = errors.New("latest.json: deployed_commits must not be null")
+		} else {
+			var dc File
+			if err := json.Unmarshal(raw, &dc); err != nil {
+				m.DeployedCommits = nil
+				m.deployedCommitsErr = fmt.Errorf("latest.json: invalid deployed_commits: %w", err)
+			} else {
+				m.DeployedCommits = &dc
+			}
+		}
 	}
 	if m.Build <= 0 || m.Version == "" || len(m.Files) == 0 {
 		return nil, fmt.Errorf("latest.json is missing its version, build or files")
@@ -285,6 +314,15 @@ func BuildManifest(dir string, m Manifest) (*Manifest, error) {
 	if len(m.Files) == 0 {
 		return nil, fmt.Errorf("no personad-*.gz in %s", dir)
 	}
+	dc, hasDC, err := describeDeployedCommits(dir, m.Commit)
+	if err != nil {
+		return nil, err
+	}
+	if hasDC {
+		m.DeployedCommits = &dc
+	} else {
+		m.DeployedCommits = nil
+	}
 	compatiblePrograms(&m)
 	edition, ok := nodeproto.ParseEdition(m.Edition)
 	if !ok {
@@ -311,6 +349,11 @@ func (m *Manifest) serveAs(e nodeproto.Edition) {
 	for _, group := range []map[string]map[string]File{m.Programs, m.Nodes, m.Helpers} {
 		for _, files := range group {
 			each(files)
+		}
+	}
+	if m.DeployedCommits != nil {
+		if m.DeployedCommits.Served = e.Served(m.DeployedCommits.Name); m.DeployedCommits.Served == m.DeployedCommits.Name {
+			m.DeployedCommits.Served = ""
 		}
 	}
 }

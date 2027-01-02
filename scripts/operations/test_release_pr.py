@@ -111,11 +111,13 @@ class ReleasePRTests(unittest.TestCase):
             release.write_plan(plan_path, "nwverse/persona", "beta", "0.9.1-beta.3", COMMIT, 12, COMMIT, build=202611191200)
             manifest = {"version": "0.9.1-beta.3", "commit": COMMIT, "build": release.load_plan(plan_path, "nwverse/persona", "beta", COMMIT)["build"],
                         "channel": "beta", "files": {}, "links": {}, "nodes": {}}
+            sums = []
             for group, name in (("files", "personad-linux-amd64.gz"), ("links", "persona-link-windows-amd64.exe.gz"),
                                 ("nodes", "persona-node-windows-amd64.exe.gz")):
                 raw = name.encode()
                 packed = gzip.compress(raw, mtime=0)
-                entry = {"name": name, "size": len(packed), "sha256": hashlib.sha256(packed).hexdigest(),
+                sha = hashlib.sha256(packed).hexdigest()
+                entry = {"name": name, "size": len(packed), "sha256": sha,
                          "binary_sha256": hashlib.sha256(raw).hexdigest()}
                 if group == "files":
                     manifest[group]["linux-amd64"] = entry
@@ -124,10 +126,18 @@ class ReleasePRTests(unittest.TestCase):
                 else:
                     manifest[group].setdefault("persona-node", {})["windows-amd64"] = entry
                 (downloads / name).write_bytes(packed)
+                sums.append(f"{sha}  {name}\n")
+            dc_bytes = (f"{release.DEPLOYED_COMMITS_HEADER}\n# repo: nwverse/persona\n"
+                        f"{COMMIT} feat: Publish release history (#28238)\n").encode("utf-8")
+            dc_sha = hashlib.sha256(dc_bytes).hexdigest()
+            (downloads / "deployed-commits.txt").write_bytes(dc_bytes)
+            manifest["deployed_commits"] = {"name": "deployed-commits.txt", "size": len(dc_bytes), "sha256": dc_sha}
+            sums.append(f"{dc_sha}  deployed-commits.txt\n")
             (downloads / "latest.json").write_text(json.dumps(manifest), encoding="utf-8")
-            for name in ("install.sh", "VERSION", "SHA256SUMS"):
+            (downloads / "SHA256SUMS").write_text("".join(sorted(sums, key=lambda line: line.split("  ", 1)[1])), encoding="utf-8")
+            for name in ("install.sh", "VERSION"):
                 (downloads / name).write_text(name, encoding="utf-8")
-            for name in ("install.sh", "VERSION", "SHA256SUMS", "latest.json"):
+            for name in ("install.sh", "VERSION", "SHA256SUMS", "latest.json", "deployed-commits.txt"):
                 path = downloads / name
                 content = path.read_bytes()
                 for kind in ("missing", "empty", "symlink"):
@@ -143,15 +153,28 @@ class ReleasePRTests(unittest.TestCase):
                     if path.is_symlink() or path.exists():
                         path.unlink()
                     path.write_bytes(content)
+            # Wrong head commit in deployed-commits.txt must fail closed.
+            bad_dc = (f"{release.DEPLOYED_COMMITS_HEADER}\n# repo: nwverse/persona\n"
+                      f"{OTHER} feat: Wrong commit (#1)\n").encode("utf-8")
+            (downloads / "deployed-commits.txt").write_bytes(bad_dc)
+            with self.assertRaisesRegex(release.ReleaseError, "head commit"):
+                release.bind_cli_web(plan_path, downloads)
+            (downloads / "deployed-commits.txt").write_bytes(dc_bytes)
+            # Unexpected served field on full release deployed_commits must fail closed.
+            bad_manifest = dict(manifest, deployed_commits=dict(manifest["deployed_commits"], served="core-deployed-commits.txt"))
+            (downloads / "latest.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+            with self.assertRaisesRegex(release.ReleaseError, "unexpected served"):
+                release.bind_cli_web(plan_path, downloads)
+            (downloads / "latest.json").write_text(json.dumps(manifest), encoding="utf-8")
             data = release.bind_cli_web(plan_path, downloads)
-            self.assertEqual(len(data["artifacts"]), 7)
+            self.assertEqual(len(data["artifacts"]), 8)
             release.verify_artifacts(plan_path, "nwverse/persona", "beta", COMMIT)
             android = root / "android"
             android.mkdir()
             (android / "Persona-test.apk").write_bytes(b"signed fixture")
             (android / "android.json").write_text('{"version":"0.9.1-beta.3"}', encoding="utf-8")
             data = release.verify_artifacts(plan_path, "nwverse/persona", "beta", COMMIT, (android,))
-            self.assertEqual(len(data["artifacts"]), 9)
+            self.assertEqual(len(data["artifacts"]), 10)
             self.assertIn("android.json", {item["name"] for item in data["artifacts"]})
             # A platform job sees the CLI/Web install.sh in its download directory as well as in the plan. Presenting
             # the same bytes again is idempotent, not an ownership conflict; changed bytes still fail closed.
@@ -812,6 +835,10 @@ class ReleasePRTests(unittest.TestCase):
             build = 202611301200
             release.write_plan(plan_path, "nwverse/persona", "release", "0.9.2", COMMIT, 103, OTHER, build=build)
 
+            dc_bytes = (f"{release.DEPLOYED_COMMITS_HEADER}\n# repo: nwverse/persona\n"
+                        f"{COMMIT} feat: Publish release history (#28238)\n").encode("utf-8")
+            dc_sha = hashlib.sha256(dc_bytes).hexdigest()
+
             def build_manifest(raw_map):
                 m = {
                     "version": "0.9.2",
@@ -823,7 +850,9 @@ class ReleasePRTests(unittest.TestCase):
                     "links": {},
                     "nodes": {},
                     "programs": {},
+                    "deployed_commits": {"name": "deployed-commits.txt", "size": len(dc_bytes), "sha256": dc_sha},
                 }
+                (downloads / "deployed-commits.txt").write_bytes(dc_bytes)
                 sums = []
                 for name, raw in sorted(raw_map.items()):
                     packed = gzip.compress(raw, mtime=0)
@@ -846,7 +875,8 @@ class ReleasePRTests(unittest.TestCase):
                         m["nodes"].setdefault(prog, {})[plat] = entry
                     else:
                         m["programs"].setdefault(prog, {})[plat] = entry
-                (downloads / "SHA256SUMS").write_text("".join(sums), encoding="utf-8")
+                sums.append(f"{dc_sha}  deployed-commits.txt\n")
+                (downloads / "SHA256SUMS").write_text("".join(sorted(sums, key=lambda line: line.split("  ", 1)[1])), encoding="utf-8")
                 (downloads / "latest.json").write_text(json.dumps(m), encoding="utf-8")
 
             raw_files = {}
@@ -920,6 +950,12 @@ class ReleasePRTests(unittest.TestCase):
             with self.assertRaisesRegex(release.ReleaseError, "differ from the verified plan"):
                 release.rebind_signed_darwin(plan_path, downloads, "nwverse/persona", "release", COMMIT, OTHER)
             (downloads / "rogue.txt").unlink()
+
+            # Tampering with deployed-commits.txt during Darwin signing fails closed.
+            (downloads / "deployed-commits.txt").write_bytes(dc_bytes + b"# tampered\n")
+            with self.assertRaisesRegex(release.ReleaseError, "non-darwin artifact changed"):
+                release.rebind_signed_darwin(plan_path, downloads, "nwverse/persona", "release", COMMIT, OTHER)
+            (downloads / "deployed-commits.txt").write_bytes(dc_bytes)
 
             # Tampering with latest.json channel fails closed.
             bad_manifest = json.loads((downloads / "latest.json").read_text(encoding="utf-8"))

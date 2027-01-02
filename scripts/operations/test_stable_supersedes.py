@@ -414,11 +414,17 @@ class StableSupersedesTests(unittest.TestCase):
                 "sha256": hashlib.sha256(packed).hexdigest(),
                 "binary_sha256": hashlib.sha256(raw).hexdigest(),
             }
-            for name in ("install.sh", "VERSION", "SHA256SUMS"):
+            for name in ("install.sh", "VERSION"):
                 (downloads / name).write_text(name, encoding="utf-8")
+            history = f"{release.DEPLOYED_COMMITS_HEADER}\n# repo: nwverse/persona\n{c2} build\n".encode("utf-8")
+            history_sha = hashlib.sha256(history).hexdigest()
+            (downloads / release.DEPLOYED_COMMITS_NAME).write_bytes(history)
+            (downloads / "SHA256SUMS").write_text(
+                f"{history_sha}  {release.DEPLOYED_COMMITS_NAME}\n{entry['sha256']}  {entry['name']}\n", encoding="utf-8")
             manifest = {
                 "version": "0.31.0", "commit": c2, "build": 202701011200,
                 "channel": "release", "files": {"linux-amd64": entry}, "links": {}, "nodes": {},
+                "deployed_commits": {"name": release.DEPLOYED_COMMITS_NAME, "size": len(history), "sha256": history_sha},
             }
             (downloads / "latest.json").write_text(json.dumps(manifest), encoding="utf-8")
             with self.assertRaisesRegex(release.ReleaseError, "missing required supersedes"):

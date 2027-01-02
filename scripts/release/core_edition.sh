@@ -69,7 +69,7 @@ pack)
   tag_pids=()
   tag_files=()
   for f in "$out/bin"/*; do
-    case "$f" in *.gz | *.json) continue ;; esac
+    case "$f" in *.gz | *.json | */deployed-commits.txt) continue ;; esac
     built_with_core "$f" &
     tag_pids+=($!)
     tag_files+=("$f")
@@ -88,7 +88,7 @@ pack)
   for i in "${!ver_pids[@]}"; do
     wait "${ver_pids[$i]}" || { echo "the core edition's ${ver_names[$i]} is not the same build as its personad" >&2; exit 1; }
   done
-  rm -f "$out/bin"/*.gz "$out/bin/latest.json"
+  rm -f "$out/bin"/*.gz "$out/bin/latest.json" "$out/bin/deployed-commits.txt"
   gzip_level="${PERSONA_CORE_GZIP_LEVEL:--9}"
   # Level 0 / -0 writes RFC 1952 stored-deflate .gz streams (disposable loopback CI harness only; default stays -9).
   if [ "$gzip_level" = "0" ] || [ "$gzip_level" = "-0" ]; then
@@ -111,6 +111,15 @@ PY
     for pid in "${gz_pids[@]}"; do
       wait "$pid"
     done
+  fi
+  if [ -n "$full" ] && [ -f "$full/deployed-commits.txt" ]; then
+    cp "$full/deployed-commits.txt" "$out/bin/deployed-commits.txt"
+  elif git rev-parse --verify "${commit}^{commit}" >/dev/null 2>&1; then
+    core_repo="${PERSONA_RELEASE_REPOSITORY:-${GITHUB_REPOSITORY:-}}"
+    if [ -z "$core_repo" ] && [[ "${PERSONA_UPDATE_URL:-}" =~ ^https://github\.com/([^/]+/[^/]+)/releases/ ]]; then
+      core_repo="${BASH_REMATCH[1]}"
+    fi
+    python3 scripts/deploy/deployed_commits.py --commit "$commit" ${core_repo:+--repo "$core_repo"} --no-open-prs --out "$out/bin/deployed-commits.txt" || true
   fi
   notes=""
   if [ -n "${PERSONA_RELEASE_PLAN:-}" ]; then
@@ -153,6 +162,9 @@ PY
   mkdir -p "$out/dl"
   for f in "$out/bin"/*.gz; do ln "$f" "$out/dl/core-${f##*/}" 2>/dev/null || cp "$f" "$out/dl/core-${f##*/}"; done
   cp "$out/bin/latest.json" "$out/dl/core-latest.json"
+  if [ -f "$out/bin/deployed-commits.txt" ]; then
+    cp "$out/bin/deployed-commits.txt" "$out/dl/core-deployed-commits.txt"
+  fi
   (
     cd "$out/dl"
     # Hash core-*.gz files in parallel while preserving sorted core-SHA256SUMS output order.
@@ -169,6 +181,9 @@ PY
       wait "$pid"
     done
     cat "$sha_dir"/* > core-SHA256SUMS
+    if [ -f core-deployed-commits.txt ]; then
+      shasum -a 256 core-deployed-commits.txt >> core-SHA256SUMS
+    fi
     printf '%s\n' "$version" > core-VERSION
   )
   echo "core edition $version: $(ls "$out/dl"/core-*.gz | wc -l | tr -d ' ') downloads in $out/dl"

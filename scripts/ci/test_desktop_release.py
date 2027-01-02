@@ -228,6 +228,8 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
     def test_prerelease_cli_path_signs_verifies_rehashes_and_uploads_all_downloads(self):
         job = self.jobs["darwin-cli-sign"]
         steps = job["steps"]
+        checkout = next(step for step in steps if step.get("uses") == "actions/checkout@v4")
+        self.assertEqual(checkout["with"].get("fetch-depth"), "0")
         build = next(step for step in steps if "scripts/release/publish.sh" in step.get("run", ""))
         install = next(step for step in steps if "security import" in step.get("run", ""))
         sign = next(step for step in steps if "sign_darwin_cli.py" in step.get("run", ""))
@@ -240,7 +242,13 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("Developer ID Application", install["run"])
         self.assertIn("Darwin CLI signing blocked", install["run"])
         self.assertIn("sign_darwin_cli.py build-publish/bin --identity", sign["run"])
-        self.assertIn("shasum -a 256 -- *.gz > ci-SHA256SUMS", manifest["run"])
+        self.assertIn("resume_github_release.py restore", manifest["run"])
+        self.assertIn("shasum -a 256 -- *.gz deployed-commits.txt > ci-SHA256SUMS", manifest["run"])
+        self.assertIn("shasum -a 256 -c -", manifest["run"])
+        self.assertLess(
+            manifest["run"].index("resume_github_release.py restore"),
+            manifest["run"].index("shasum -a 256 -- *.gz deployed-commits.txt > ci-SHA256SUMS"),
+        )
         self.assertIn("release manifest", manifest["run"])
         self.assertIn("release verify", manifest["run"])
         patterns = re.findall(r'build-publish/bin/[^\s";]+', upload["run"])
@@ -249,7 +257,7 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
                 archive = f"build-publish/bin/{program}-darwin-{architecture}.gz"
                 with self.subTest(archive=archive):
                     self.assertTrue(any(fnmatch.fnmatchcase(archive, pattern) for pattern in patterns), archive)
-        for metadata in ("ci-latest.json", "ci-SHA256SUMS", "VERSION"):
+        for metadata in ("deployed-commits.txt", "ci-latest.json", "ci-SHA256SUMS", "VERSION"):
             self.assertIn(f"build-publish/bin/{metadata}", upload["run"])
         self.assertIn(".digest", upload["run"])
         # A missing certificate makes the whole build/sign/upload job skip; there is no ad-hoc upload fallback.
@@ -259,7 +267,7 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         manifest = next(step for step in self.jobs["darwin-cli-sign"]["steps"] if "release manifest" in step.get("run", ""))
         script = manifest["run"]
         self.assertIn("for program in personad persona-node persona-link persona-hub persona-manager; do", script)
-        compress = "for program in " + script.split("for program in ", 1)[1].split("(cd build-publish/bin", 1)[0]
+        compress = "for program in " + script.split("for program in ", 1)[1].split("rm -f build-publish/bin/ci-SHA256SUMS", 1)[0]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binaries = root / "build-publish/bin"

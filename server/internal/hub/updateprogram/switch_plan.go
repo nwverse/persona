@@ -45,7 +45,7 @@ func (p SwitchPlan) pausesWriters() bool {
 func (p SwitchPlan) record(from update.Pending) update.Pending {
 	r := p.release()
 	from.ToVersion, from.ToBuild, from.HubPreflight, from.Development = r.Manifest.Version, r.Manifest.Build, r.Manifest.HubPreflight, r.Development
-	from.Target, from.Nodes, from.Backup = p.target, p.artifacts.nodes, p.backup
+	from.Target, from.Nodes, from.DeployedCommits, from.DeployedCommitsSHA256, from.DeployedCommitsHandled, from.Backup = p.target, p.artifacts.nodes, p.artifacts.deployedCommits, p.artifacts.deployedCommitsSHA256, p.artifacts.deployedCommitsHandled, p.backup
 	from.PID, from.Args = os.Getpid(), os.Args
 	return from
 }
