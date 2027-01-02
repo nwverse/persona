@@ -2,10 +2,13 @@ package kb
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 func TestPersonSummaryIgnoresGroupProgress(t *testing.T) {
@@ -92,6 +95,131 @@ func TestPersonSummaryIgnoresGroupProgress(t *testing.T) {
 	settle(st.path(KindChat, dm.ID, "summary.md"), path)
 	if stats := updateIndex(t, e); stats.Read != 2 || stats.Waiting != 0 {
 		t.Errorf("the new direct chat and person summaries should both be indexed: %+v", stats)
+	}
+}
+
+func TestPersonSummaryBoundsNoisyChatsAndKeepsPrivateChats(t *testing.T) {
+	e := testEngine(t, nil)
+	e.OwnerLanguage = func() i18n.Lang { return i18n.En }
+	st := e.Store
+	pid := "review-bot"
+	base := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+
+	const oldPRs = 120
+	chatIDs := make([]string, 0, oldPRs+3)
+	for i := 0; i < oldPRs; i++ {
+		id := fmt.Sprintf("github-pr-%04d", i)
+		chatIDs = append(chatIDs, id)
+		c := &Chat{
+			ID: id, Name: fmt.Sprintf("PR #%d old review thread", i), Kind: "pr",
+			OneLine: strings.Repeat("review comment with high-noise detail ", 10),
+			LastAt:  base.Add(time.Duration(i) * time.Hour),
+			Created: base.Add(time.Duration(i) * time.Hour),
+		}
+		if err := st.PutChat(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The newest PR must survive even though the list is capped.
+	latestPR := &Chat{
+		ID: "github-pr-latest", Name: "Latest PR title", Kind: "pr",
+		OneLine: "latest review detail", LastAt: base.Add(30 * 24 * time.Hour), Created: base,
+	}
+	if err := st.PutChat(latestPR); err != nil {
+		t.Fatal(err)
+	}
+	chatIDs = append(chatIDs, latestPR.ID)
+
+	dm := &Chat{ID: "direct-owner", Name: "Owner DM", Kind: "dm", OneLine: "DM headline"}
+	mail := &Chat{ID: "mail-owner", Name: "Owner Mail", Kind: "mail", OneLine: "Mail headline"}
+	for _, c := range []*Chat{dm, mail} {
+		if err := st.PutChat(c); err != nil {
+			t.Fatal(err)
+		}
+		chatIDs = append(chatIDs, c.ID)
+	}
+	if err := st.PutSummary(KindChat, dm.ID, "Private DM context marker"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutSummary(KindChat, mail.ID, "Private mail context marker"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutPerson(&Person{ID: pid, Name: "Review Bot", Chats: chatIDs}); err != nil {
+		t.Fatal(err)
+	}
+
+	e.WritePersonSummary(pid)
+	summary := st.Summary(KindPerson, pid)
+	if len(summary) >= SummaryMaxBytes {
+		t.Fatalf("person summary is %d bytes, want well under %d:\n%s", len(summary), SummaryMaxBytes, summary)
+	}
+	if strings.Contains(summary, summaryClampMarker) {
+		t.Fatalf("person summary was clipped:\n%s", summary)
+	}
+	for _, want := range []string{
+		latestPR.ID, latestPR.Name,
+		"## Private chats with 我",
+		"Private DM context marker", "Private mail context marker",
+		"earlier chats omitted",
+	} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("person summary missing %q:\n%s", want, summary)
+		}
+	}
+	// The oldest PRs, rendered first under the old oldest-first traversal, must not fill the file.
+	if strings.Contains(summary, "github-pr-0000") {
+		t.Fatalf("oldest PR still listed and crowded out newer content:\n%s", summary)
+	}
+}
+
+func TestPersonSummaryBoundedChatsRenderIdempotent(t *testing.T) {
+	e := testEngine(t, nil)
+	e.OwnerLanguage = func() i18n.Lang { return i18n.En }
+	st := e.Store
+	pid := "noisy-person"
+	base := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+
+	chatIDs := make([]string, 0, 60)
+	for i := 0; i < 60; i++ {
+		id := fmt.Sprintf("github-issue-%03d", i)
+		chatIDs = append(chatIDs, id)
+		kind := "issue"
+		if i%2 == 0 {
+			kind = "pr"
+		}
+		c := &Chat{
+			ID: id, Name: fmt.Sprintf("Thread %d", i), Kind: kind,
+			OneLine: strings.Repeat("noise ", 20),
+			LastAt:  base.Add(time.Duration(i) * time.Hour), Created: base,
+		}
+		if err := st.PutChat(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dm := &Chat{ID: "dm-1", Name: "Direct", Kind: "dm"}
+	if err := st.PutChat(dm); err != nil {
+		t.Fatal(err)
+	}
+	chatIDs = append(chatIDs, dm.ID)
+	if err := st.PutSummary(KindChat, dm.ID, "Stable private context"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutPerson(&Person{ID: pid, Name: "Noisy Person", Chats: chatIDs}); err != nil {
+		t.Fatal(err)
+	}
+
+	e.WritePersonSummary(pid)
+	first := st.Summary(KindPerson, pid)
+	path := st.path(KindPerson, pid, "summary.md")
+	before := statFile(path)
+
+	e.WritePersonSummary(pid)
+	if got := st.Summary(KindPerson, pid); got != first {
+		t.Fatalf("repeated render changed the summary:\nfirst:\n%s\nafter:\n%s", first, got)
+	}
+	if after := statFile(path); after != before {
+		t.Fatalf("repeated render rewrote summary.md: before=%+v after=%+v", before, after)
 	}
 }
 

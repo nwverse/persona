@@ -718,6 +718,15 @@ func (s *Store) Chat(id string) (*Chat, bool) {
 	return c, ok
 }
 
+// ChatKind resolves a chat's kind for person-summary redaction when the chat is capped out of the rendered list.
+func (s *Store) ChatKind(id string) (string, bool) {
+	c, ok := s.Chat(id)
+	if !ok {
+		return "", false
+	}
+	return c.Kind, true
+}
+
 // ChatStrict reads chat id distinguishing missing files (nil, false, nil) from symlink,
 // non-regular file, I/O, or JSON decode errors so security/privacy callers can fail closed.
 func (s *Store) ChatStrict(id string) (*Chat, bool, error) {

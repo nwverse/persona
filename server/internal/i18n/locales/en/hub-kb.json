@@ -8,5 +8,6 @@
   "person_private_chats": "## Private chats with {owner}",
   "person_confirmed_facts": "## Confirmed facts",
   "person_projects": "## Projects",
-  "person_chats": "## Chats"
+  "person_chats": "## Chats",
+  "person_chats_omitted": "- … {count} earlier chats omitted"
 }

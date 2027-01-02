@@ -45,7 +45,7 @@ func RenderScopedKBGetTool(
 	if err != nil {
 		return "", fmt.Errorf("%s/%s: %w", kind, id, kb.ErrNotFound)
 	}
-	kb.FilterDetail(d, hideForGrant(e, nil))
+	kb.FilterDetailWithChatKinds(d, hideForGrant(e, nil), e.Store.ChatKind)
 	kb.ScrubDetailForScope(d, scopeAllow)
 	scopeHidden := func(k, eid string) bool {
 		return hideForGrant(e, nil)(k, eid) || !scopeAllow(k, eid)
@@ -124,7 +124,7 @@ func RenderKBGetTool(
 		return "", fmt.Errorf("%s/%s: %w", kind, id, err)
 	}
 	if outward {
-		kb.FilterDetail(d, hideForGrant(e, nil))
+		kb.FilterDetailWithChatKinds(d, hideForGrant(e, nil), e.Store.ChatKind)
 	}
 	var chatDay *chatDayView
 	if day != "" && (section == "" || section == "all" || section == "messages") {

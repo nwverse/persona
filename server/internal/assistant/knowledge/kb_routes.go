@@ -152,7 +152,7 @@ func (s *Component) routes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		kb.FilterDetail(d, hidden)
+		kb.FilterDetailWithChatKinds(d, hidden, e.Store.ChatKind)
 		var detailPayload any = d
 		if d.Kind == kb.KindProject && s.full(r) && r.Header.Get(assistantwire.ExtensionHeader) == "" {
 			if rows := projectContext(r.Context(), s.workspaces, d.ID); len(rows) > 0 {

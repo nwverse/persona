@@ -1143,10 +1143,13 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 		replay.summary = u.Summary
 		// The chat is read again under chatMu and only the user's fields change: what an ingest wrote meanwhile stays.
 		var prevName string
+		sensitiveAdded := false
 		c, ok, err := e.Store.editChatAs(id, true, func(c *Chat) {
 			prevName = c.Name
+			prevSensitive := len(c.SensitiveCategories)
 			tagUpdate(u, &c.Tagging)
 			applySensitiveCategories(uu.SensitiveCategories, &c.Tagging)
+			sensitiveAdded = len(c.SensitiveCategories) > prevSensitive
 			protectUpdate(u, &c.Tagging, le)
 			if u.Name != "" {
 				c.Name = u.Name
@@ -1197,7 +1200,9 @@ func (e *Engine) apply(kind, id string, uu UserUpdate, le linkEdit, writer strin
 			}
 		}
 		e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
-		if c.Kind == "group" && c.Name != "" && c.Name != prevName {
+		if (c.Kind == "group" && c.Name != "" && c.Name != prevName) || sensitiveAdded {
+			// A new sensitivity category changes what older managers must redact from linked person summaries;
+			// rewrite them so the compact chat refs keep the rollback invariant (#51528 ma-review P1).
 			e.refreshGroupMemberSummaries(c.People)
 		}
 		return c.ID, nil

@@ -8,5 +8,6 @@
   "person_private_chats": "## 和 {owner} 的私聊",
   "person_confirmed_facts": "## 已确认的事实",
   "person_projects": "## 项目",
-  "person_chats": "## 会话"
+  "person_chats": "## 会话",
+  "person_chats_omitted": "- … 另有 {count} 个较早会话未列出"
 }

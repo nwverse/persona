@@ -2,7 +2,9 @@ package kb
 
 import (
 	"fmt"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -165,18 +167,58 @@ func (e *Engine) renderPersonSummary(p *Person, profiles map[string]storedProfil
 		}
 		b.WriteString("\n")
 	}
-	if len(p.Chats) > 0 {
+	chats, totalChats := e.personSummaryChats(p)
+	if totalChats > 0 {
 		b.WriteString(i18n.T(lang, "hub-kb.person_chats"))
 		b.WriteString("\n")
-		for _, cid := range p.Chats {
-			if c, ok := e.Store.Chat(cid); ok {
-				oneLine := c.OneLine
-				if c.Kind == "group" {
-					// Keep the group's current progress on the chat so it does not rewrite every participant's summary.
-					oneLine = ""
-				}
-				fmt.Fprintf(&b, "- %s（chats/%s，%s）%s\n", c.Name, c.ID, c.Kind, prefixed(" — ", oneLine))
+		shown, usedBytes := 0, 0
+		listed := make(map[string]bool, len(chats))
+		for _, c := range chats {
+			if shown >= personChatListLimit {
+				break
 			}
+			oneLine := c.OneLine
+			if c.Kind == "group" || c.Kind == "pr" || c.Kind == "issue" {
+				// Group progress and PR/issue review threads are high-churn and high-noise: keep their current
+				// state on the chat itself so listing them here does not rewrite every participant's summary
+				// or flood the 14 KB cap on automated review accounts (#51528).
+				oneLine = ""
+			}
+			line := fmt.Sprintf("- %s（chats/%s，%s）%s\n", clip(c.Name, personChatNameMaxRunes), c.ID, c.Kind, prefixed(" — ", oneLine))
+			// Keep the whole chat list well below the 14 KB summary cap even when names/one-lines are long.
+			if shown > 0 && usedBytes+len(line) > personChatsSectionMaxBytes {
+				break
+			}
+			b.WriteString(line)
+			usedBytes += len(line)
+			shown++
+			listed[c.ID] = true
+		}
+		// Older managers redact private chats from the rendered refs alone (their retention recheck passes no
+		// raw metadata, and only kind "group" is exempt). Keep a compact ref for capped-out dm/mail unconditionally
+		// (the private-chat section only renders those, and their count per person is small). Groups get a compact
+		// ref only once they are sensitive or archived; chat classification rewrites linked person summaries, so a
+		// later classification still adds the ref. Ordinary groups stay capped to protect the 14 KB bound (#51528).
+		compact := 0
+		for _, c := range chats {
+			if listed[c.ID] {
+				continue
+			}
+			switch c.Kind {
+			case "dm", "mail":
+			case "group":
+				if len(c.SensitiveCategories) == 0 && !e.ArchiveHidden(KindChat, c.ID) {
+					continue
+				}
+			default:
+				continue
+			}
+			fmt.Fprintf(&b, "- （chats/%s，%s）\n", c.ID, c.Kind)
+			listed[c.ID] = true
+			compact++
+		}
+		if omitted := totalChats - shown - compact; omitted > 0 {
+			fmt.Fprintf(&b, "%s\n", i18n.T(lang, "hub-kb.person_chats_omitted", i18n.Args{"count": omitted}))
 		}
 		b.WriteString("\n")
 	}
@@ -188,6 +230,72 @@ func (e *Engine) renderPersonSummary(p *Person, profiles map[string]storedProfil
 		}
 	}
 	return b.String()
+}
+
+// personChatNameMaxRunes bounds a chat name in the person summary's chat list; source names can be long PR titles.
+const personChatNameMaxRunes = 80
+
+// personChatListLimit caps how many chats the person summary lists. A review bot can accumulate hundreds of PR/issue
+// sessions; rendering every one oldest-first pushed the latest sessions and the private-chat section past the 14 KB
+// summary cap (#51528).
+const personChatListLimit = 30
+
+// personChatsSectionMaxBytes caps the rendered chat-list section itself, so even long names or one-lines cannot crowd
+// the private-chat section out of the 14 KB summary.
+const personChatsSectionMaxBytes = 3072
+
+// personSummaryChats returns every existing chat sorted for the summary list: private/group conversations first,
+// newest activity first, with high-noise pr/issue threads last. The rich bullets are capped by the caller; dm/mail/group
+// chats beyond the cap still get compact refs for redaction compatibility. The second value is how many of p.Chats
+// exist in the store. The selection is deterministic so repeated renders do not churn the summary.
+func (e *Engine) personSummaryChats(p *Person) ([]*Chat, int) {
+	type ranked struct {
+		c    *Chat
+		at   time.Time
+		rank int
+	}
+	all := make([]ranked, 0, len(p.Chats))
+	for _, cid := range p.Chats {
+		c, ok := e.Store.Chat(cid)
+		if !ok {
+			continue
+		}
+		at := c.LastAt
+		if at.IsZero() {
+			at = c.Created
+		}
+		all = append(all, ranked{c: c, at: at, rank: personChatRank(c.Kind)})
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].rank != all[j].rank {
+			return all[i].rank < all[j].rank
+		}
+		if !all[i].at.Equal(all[j].at) {
+			return all[i].at.After(all[j].at)
+		}
+		return all[i].c.ID < all[j].c.ID
+	})
+	total := len(all)
+	out := make([]*Chat, len(all))
+	for i, r := range all {
+		out[i] = r.c
+	}
+	return out, total
+}
+
+// personChatRank orders chat kinds for the summary list: private and group conversations first, then other sessions,
+// with pr/issue review threads last because they are the high-noise bulk on automated accounts.
+func personChatRank(kind string) int {
+	switch kind {
+	case "dm", "mail":
+		return 0
+	case "group", "channel", "bot":
+		return 1
+	case "pr", "issue":
+		return 3
+	default:
+		return 2
+	}
 }
 
 func prefixed(p, s string) string {

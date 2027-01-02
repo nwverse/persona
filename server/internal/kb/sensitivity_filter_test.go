@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -551,6 +552,299 @@ func TestFilterDetailScrubsPersonSummaryProfileSourcesAndLinkedEntities(t *testi
 	})
 }
 
+func TestFilterDetailPersonSummaryOmitsCappedGroupWithoutHidingDM(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{
+		Store:         st,
+		OwnerLanguage: func() i18n.Lang { return i18n.En },
+		Owner:         "Example Owner",
+	}
+	const pid = "person-capped-groups"
+	base := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+
+	// More groups than the person-summary chat cap; the oldest one is omitted from the rich list.
+	chatIDs := make([]string, 0, 32)
+	for i := 0; i < 31; i++ {
+		id := fmt.Sprintf("grp-%02d", i)
+		chatIDs = append(chatIDs, id)
+		c := &Chat{ID: id, Name: fmt.Sprintf("Group %02d", i), Kind: "group",
+			LastAt: base.Add(time.Duration(i) * time.Hour)}
+		if i == 0 {
+			c.People = []string{pid}
+		}
+		if err := st.PutChat(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PutChat(&Chat{ID: "dm-public", Name: "Visible DM", Kind: "dm", OneLine: "Public DM headline"}); err != nil {
+		t.Fatal(err)
+	}
+	chatIDs = append(chatIDs, "dm-public")
+	if err := st.PutSummary(KindChat, "dm-public", "# Visible DM\n\nVisible direct context\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutPerson(&Person{ID: pid, Name: "Example Contact", Chats: chatIDs}); err != nil {
+		t.Fatal(err)
+	}
+	e.WritePersonSummary(pid)
+	// Classification arrives after the summary was rendered; the update must rewrite linked summaries.
+	if _, err := e.ApplyUser(KindChat, "grp-00", UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	summary := st.Summary(KindPerson, pid)
+	if !strings.Contains(summary, "（chats/grp-00，group）") {
+		t.Fatalf("capped group lost its compact chat ref for older managers:\n%s", summary)
+	}
+
+	d, err := e.Get(KindPerson, pid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hideGrp00 := func(kind, id string) bool {
+		return kind == KindChat && id == "grp-00"
+	}
+	// New manager: resolve the capped group's kind from the store.
+	FilterDetailWithChatKinds(d, hideGrp00, st.ChatKind)
+	for _, want := range []string{"dm-public", "Public DM headline", "Visible direct context"} {
+		if !strings.Contains(d.Summary, want) {
+			t.Fatalf("capped hidden group removed visible DM content %q:\n%s", want, d.Summary)
+		}
+	}
+	if strings.Contains(d.Summary, "grp-00") {
+		t.Fatalf("summary leaked the hidden capped group id:\n%s", d.Summary)
+	}
+
+	// N-1 read filtering has raw meta but no chat-kind resolver; the compact ref must classify the group.
+	n1 := filterPersonSummary(summary, d.Meta, hideGrp00, nil)
+	for _, want := range []string{"dm-public", "Public DM headline", "Visible direct context"} {
+		if !strings.Contains(n1, want) {
+			t.Fatalf("N-1 filter treated capped hidden group as private and removed DM content %q:\n%s", want, n1)
+		}
+	}
+	if strings.Contains(n1, "grp-00") {
+		t.Fatalf("N-1 filter leaked the hidden capped group id:\n%s", n1)
+	}
+}
+
+func TestFilterDetailPersonSummaryCappedHiddenDMStillRedactsPrivateSection(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{
+		Store:         st,
+		OwnerLanguage: func() i18n.Lang { return i18n.En },
+		Owner:         "Example Owner",
+	}
+	const pid = "person-capped-dms"
+	base := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+
+	// 31 DMs: the oldest is omitted by the 30-chat cap, but its private summary is still rendered.
+	chatIDs := make([]string, 0, 31)
+	for i := 0; i < 31; i++ {
+		id := fmt.Sprintf("dm-%02d", i)
+		chatIDs = append(chatIDs, id)
+		if err := st.PutChat(&Chat{ID: id, Name: fmt.Sprintf("Direct %02d", i), Kind: "dm",
+			LastAt: base.Add(time.Duration(i) * time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutSummary(KindChat, id, fmt.Sprintf("Private body marker %02d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PutPerson(&Person{ID: pid, Name: "Example Contact", Chats: chatIDs}); err != nil {
+		t.Fatal(err)
+	}
+	e.WritePersonSummary(pid)
+
+	d, err := e.Get(KindPerson, pid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hide the oldest DM, which the cap leaves out of the rendered chat bullets.
+	FilterDetailWithChatKinds(d, func(kind, id string) bool {
+		return kind == KindChat && id == "dm-00"
+	}, st.ChatKind)
+	if strings.Contains(d.Summary, "## Private chats") {
+		t.Fatalf("hidden capped DM did not remove the private-chats section:\n%s", d.Summary)
+	}
+	for _, want := range []string{"Private body marker 00", "Private body marker 30"} {
+		if strings.Contains(d.Summary, want) {
+			t.Fatalf("hidden capped DM leaked private content %q:\n%s", want, d.Summary)
+		}
+	}
+}
+
+func TestFilterDetailPersonSummaryRemovesStaleOmittedMarker(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{
+		Store:         st,
+		OwnerLanguage: func() i18n.Lang { return i18n.En },
+		Owner:         "Example Owner",
+	}
+	const pid = "person-marker"
+	base := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	chatIDs := make([]string, 0, 32)
+	for i := 0; i < 31; i++ {
+		id := fmt.Sprintf("grp-%02d", i)
+		chatIDs = append(chatIDs, id)
+		if err := st.PutChat(&Chat{ID: id, Name: fmt.Sprintf("Group %02d", i), Kind: "group",
+			LastAt: base.Add(time.Duration(i) * time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PutPerson(&Person{ID: pid, Name: "Example Contact", Chats: chatIDs}); err != nil {
+		t.Fatal(err)
+	}
+	e.WritePersonSummary(pid)
+
+	d, err := e.Get(KindPerson, pid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hide a group that is rendered in the list (the newest); the stale omitted-count marker must go too.
+	FilterDetailWithChatKinds(d, func(kind, id string) bool {
+		return kind == KindChat && id == "grp-30"
+	}, st.ChatKind)
+	if strings.Contains(d.Summary, "earlier chats omitted") {
+		t.Fatalf("stale omitted marker survived hidden-chat filtering:\n%s", d.Summary)
+	}
+	if !strings.Contains(d.Summary, "## Chats") || !strings.Contains(d.Summary, "grp-01") {
+		t.Fatalf("visible chat section should remain:\n%s", d.Summary)
+	}
+}
+
+func TestCurrentSummaryLockedRejectsCappedHiddenDMChat(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{Store: st, Owner: "Example Owner", OwnerLanguage: func() i18n.Lang { return i18n.En }}
+	const pid = "person-retention"
+	base := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	chatIDs := make([]string, 0, 31)
+	for i := 0; i < 31; i++ {
+		id := fmt.Sprintf("dm-%02d", i)
+		chatIDs = append(chatIDs, id)
+		c := &Chat{ID: id, Name: fmt.Sprintf("Direct %02d", i), Kind: "dm",
+			LastAt: base.Add(time.Duration(i) * time.Hour)}
+		if i == 0 {
+			// The oldest DM is capped out of the rendered bullets but carries a sensitive category.
+			c.SensitiveCategories = []string{"health"}
+		}
+		if err := st.PutChat(c); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutSummary(KindChat, id, fmt.Sprintf("Private body marker %02d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PutPerson(&Person{ID: pid, Name: "Example Contact", Chats: chatIDs}); err != nil {
+		t.Fatal(err)
+	}
+	e.WritePersonSummary(pid)
+
+	ref := kbwire.DurableSourceRef{SourceID: kbwire.SourceID("person:" + pid)}
+	st.metaMu.Lock()
+	mat, err := st.currentSummaryLocked(ref)
+	st.metaMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mat.Content != "" {
+		t.Fatalf("retention gate leaked a person summary with a capped hidden DM: %q", mat.Content)
+	}
+}
+
+// TestFilterPersonSummaryRollbackRefsDetectCappedHiddenDM simulates an N-1 manager: its retention
+// recheck passes nil raw metadata and no chat-kind resolver, relying only on rendered chat refs.
+// The compact refs emitted for capped-out DM/mail chats must still trigger private-section redaction.
+func TestFilterPersonSummaryRollbackRefsDetectCappedHiddenDM(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{Store: st, Owner: "Example Owner", OwnerLanguage: func() i18n.Lang { return i18n.En }}
+	const pid = "person-rollback-dm"
+	base := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	chatIDs := make([]string, 0, 31)
+	for i := 0; i < 31; i++ {
+		id := fmt.Sprintf("dm-%02d", i)
+		chatIDs = append(chatIDs, id)
+		if err := st.PutChat(&Chat{ID: id, Name: fmt.Sprintf("Direct %02d", i), Kind: "dm",
+			LastAt: base.Add(time.Duration(i) * time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.PutSummary(KindChat, id, fmt.Sprintf("Private body marker %02d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PutPerson(&Person{ID: pid, Name: "Example Contact", Chats: chatIDs}); err != nil {
+		t.Fatal(err)
+	}
+	e.WritePersonSummary(pid)
+	// Sensitivity is classified after rendering and does not rewrite the summary.
+	if err := st.PutChat(&Chat{ID: "dm-00", Name: "Direct 00", Kind: "dm", SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	summary := st.Summary(KindPerson, pid)
+	if !strings.Contains(summary, "（chats/dm-00，dm）") {
+		t.Fatalf("capped DM lost its compact chat ref for older managers:\n%s", summary)
+	}
+
+	filtered := filterPersonSummary(summary, nil, func(kind, id string) bool {
+		return kind == KindChat && id == "dm-00"
+	}, nil)
+	if strings.Contains(filtered, "## Private chats") || strings.Contains(filtered, "Private body marker 00") {
+		t.Fatalf("N-1-style retention recheck failed to redact capped hidden DM:\n%s", filtered)
+	}
+}
+
+// TestFilterDetailPersonSummaryCappedHiddenPRDropsOmittedMarker covers the hiddenCapped path:
+// pr/issue chats get no compact ref, so a hidden capped PR is only discoverable via stored meta.
+func TestFilterDetailPersonSummaryCappedHiddenPRDropsOmittedMarker(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{Store: st, Owner: "Example Owner", OwnerLanguage: func() i18n.Lang { return i18n.En }}
+	const pid = "person-capped-pr"
+	base := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	chatIDs := make([]string, 0, 31)
+	for i := 0; i < 31; i++ {
+		id := fmt.Sprintf("pr-%02d", i)
+		chatIDs = append(chatIDs, id)
+		if err := st.PutChat(&Chat{ID: id, Name: fmt.Sprintf("Pull %02d", i), Kind: "pr",
+			LastAt: base.Add(time.Duration(i) * time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PutPerson(&Person{ID: pid, Name: "Review Bot", Chats: chatIDs}); err != nil {
+		t.Fatal(err)
+	}
+	e.WritePersonSummary(pid)
+
+	d, err := e.Get(KindPerson, pid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	FilterDetailWithChatKinds(d, func(kind, id string) bool {
+		return kind == KindChat && id == "pr-00"
+	}, st.ChatKind)
+	if strings.Contains(d.Summary, "earlier chats omitted") {
+		t.Fatalf("omitted marker survived a hidden capped PR:\n%s", d.Summary)
+	}
+	if !strings.Contains(d.Summary, "## Chats") || !strings.Contains(d.Summary, "pr-30") {
+		t.Fatalf("visible chat section should remain:\n%s", d.Summary)
+	}
+}
+
 func TestFilterDetailPersonSummarySensitivityRapid(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		st, err := NewStore(t.TempDir())
@@ -733,6 +1027,155 @@ func TestFilterDetailPersonSummarySensitivityRapid(t *testing.T) {
 		FilterDetail(d, hidden)
 		if d.Summary != summaryOnce || string(d.Meta) != metaOnce {
 			rt.Fatalf("FilterDetail is not idempotent:\nonce=%q\ntwice=%q", summaryOnce, d.Summary)
+		}
+	})
+}
+
+// TestFilterDetailPersonSummaryCappedChatsRapid property-checks the chat cap (30 entries and the
+// 3072-byte section budget) across mixed kinds, long names/one-lines and arbitrary hiding. Every
+// hidden chat id/name/body must be absent, the private section must be removed for hidden dm/mail,
+// the omitted marker must disappear after any hiding, and filtering must be idempotent.
+func TestFilterDetailPersonSummaryCappedChatsRapid(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		st, err := NewStore(t.TempDir())
+		if err != nil {
+			rt.Fatal(err)
+		}
+		lang := rapid.SampledFrom([]i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja}).Draw(rt, "lang")
+		e := &Engine{
+			Store:         st,
+			OwnerLanguage: func() i18n.Lang { return lang },
+			Owner:         "Owner",
+		}
+		const pid = "person-capped-rapid"
+		base := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+
+		nChat := rapid.IntRange(0, 80).Draw(rt, "n_chat")
+		chatIDs := make([]string, 0, nChat)
+		type chatInfo struct {
+			id, name, kind, oneLine, body string
+			hidden                        bool
+		}
+		chats := make([]chatInfo, 0, nChat)
+		var hiddenIDs, hiddenNames, hiddenBodies []string
+		hasHiddenPrivate := false
+		for i := range nChat {
+			cid := fmt.Sprintf("chat-%02d-%s", i, rapid.StringMatching(`[a-z0-9]{4}`).Draw(rt, fmt.Sprintf("cid_%d", i)))
+			longName := strings.Repeat("n", rapid.IntRange(0, 120).Draw(rt, fmt.Sprintf("nlen_%d", i)))
+			cname := fmt.Sprintf("Name-%02d-%s", i, longName)
+			ckind := rapid.SampledFrom([]string{"group", "dm", "mail", "pr", "issue", "bot"}).Draw(rt, fmt.Sprintf("ckind_%d", i))
+			oneLine := ""
+			if ckind != "group" && ckind != "pr" && ckind != "issue" {
+				oneLine = fmt.Sprintf("OL-%02d-%s", i, strings.Repeat("o", rapid.IntRange(0, 160).Draw(rt, fmt.Sprintf("ollen_%d", i))))
+			}
+			hidden := rapid.Bool().Draw(rt, fmt.Sprintf("hide_%d", i))
+			body := ""
+			if ckind == "dm" || ckind == "mail" {
+				body = fmt.Sprintf("PrivateBody-%02d-%s", i, rapid.StringMatching(`[a-z0-9]{6}`).Draw(rt, fmt.Sprintf("body_%d", i)))
+				if err := st.PutSummary(KindChat, cid, "# "+cname+"\n\n"+body+"\n"); err != nil {
+					rt.Fatal(err)
+				}
+			}
+			c := &Chat{ID: cid, Name: cname, Kind: ckind, OneLine: oneLine,
+				LastAt: base.Add(time.Duration(i) * time.Hour)}
+			if hidden && (ckind == "group" || ckind == "dm" || ckind == "mail") {
+				// Match the production visibility rule: hidden chats carry sensitivity.
+				c.SensitiveCategories = []string{"health"}
+			}
+			if err := st.PutChat(c); err != nil {
+				rt.Fatal(err)
+			}
+			chatIDs = append(chatIDs, cid)
+			chats = append(chats, chatInfo{id: cid, name: cname, kind: ckind, oneLine: oneLine, body: body, hidden: hidden})
+			if hidden {
+				hiddenIDs = append(hiddenIDs, cid)
+				hiddenNames = append(hiddenNames, cname)
+				if ckind == "dm" || ckind == "mail" {
+					hasHiddenPrivate = true
+					if body != "" {
+						hiddenBodies = append(hiddenBodies, body)
+					}
+				}
+			}
+		}
+		if err := st.PutPerson(&Person{ID: pid, Name: "Capped Rapid", Chats: chatIDs}); err != nil {
+			rt.Fatal(err)
+		}
+		e.WritePersonSummary(pid)
+		raw := st.Summary(KindPerson, pid)
+		if len(raw) >= SummaryMaxBytes {
+			rt.Fatalf("rendered summary reached the 14 KB cap: %d bytes", len(raw))
+		}
+		if strings.Contains(raw, summaryClampMarker) {
+			rt.Fatalf("rendered summary was clamped:\n%s", raw)
+		}
+
+		// Every dm/mail ref must survive the cap so older managers can redact private chats.
+		for _, ch := range chats {
+			if ch.kind == "dm" || ch.kind == "mail" {
+				if !strings.Contains(raw, "chats/"+ch.id) {
+					rt.Fatalf("capped dm/mail %q lost its ref:\n%s", ch.id, raw)
+				}
+			}
+		}
+
+		d, err := e.Get(KindPerson, pid, 0)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		hiddenSet := map[string]bool{}
+		for _, id := range hiddenIDs {
+			hiddenSet[KindChat+"/"+id] = true
+		}
+		hidden := func(kind, id string) bool { return hiddenSet[kind+"/"+id] }
+
+		// New-manager gate: resolve capped group kinds from the store.
+		FilterDetailWithChatKinds(d, hidden, st.ChatKind)
+		for _, id := range hiddenIDs {
+			if strings.Contains(d.Summary, "chats/"+id) {
+				rt.Fatalf("filtered summary leaked hidden chat id %q:\n%s", id, d.Summary)
+			}
+		}
+		for _, name := range hiddenNames {
+			if strings.Contains(d.Summary, name) {
+				rt.Fatalf("filtered summary leaked hidden chat name %q:\n%s", name, d.Summary)
+			}
+		}
+		for _, body := range hiddenBodies {
+			if strings.Contains(d.Summary, body) {
+				rt.Fatalf("filtered summary leaked hidden private body %q:\n%s", body, d.Summary)
+			}
+		}
+		if hasHiddenPrivate && strings.Contains(d.Summary, "## Private chats") {
+			rt.Fatalf("hidden dm/mail did not remove the private section:\n%s", d.Summary)
+		}
+		if len(hiddenIDs) > 0 {
+			for _, line := range strings.Split(d.Summary, "\n") {
+				if isPersonChatsOmittedLine(line) {
+					rt.Fatalf("omitted marker survived filtering:\n%s", d.Summary)
+				}
+			}
+		}
+		once := d.Summary
+		FilterDetailWithChatKinds(d, hidden, st.ChatKind)
+		if d.Summary != once {
+			rt.Fatalf("filtering is not idempotent:\n%s\n---\n%s", once, d.Summary)
+		}
+
+		// N-1-style gate: raw meta but no kind resolver, like the read path of an older manager.
+		n1 := filterPersonSummary(raw, d.Meta, hidden, nil)
+		for _, id := range hiddenIDs {
+			if strings.Contains(n1, "chats/"+id) {
+				rt.Fatalf("N-1-style filter leaked hidden chat id %q:\n%s", id, n1)
+			}
+		}
+		for _, body := range hiddenBodies {
+			if strings.Contains(n1, body) {
+				rt.Fatalf("N-1-style filter leaked hidden private body %q:\n%s", body, n1)
+			}
+		}
+		if hasHiddenPrivate && strings.Contains(n1, "## Private chats") {
+			rt.Fatalf("N-1-style filter did not remove the private section:\n%s", n1)
 		}
 	})
 }

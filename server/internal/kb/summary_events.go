@@ -2,6 +2,7 @@ package kb
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -320,9 +321,30 @@ func (s *Store) currentSummaryLocked(ref kbwire.DurableSourceRef) (kbwire.Retain
 	text := material.Content
 	// Keep a journal coordinate even when the replacement cannot be sent.
 	// Recheck embedded links before dispatch without rewriting the digest.
-	kind, _, _ := SummarySourceEntity(string(ref.SourceID))
+	kind, id, _ := SummarySourceEntity(string(ref.SourceID))
+	var personMeta json.RawMessage
+	var chatKind func(id string) (string, bool)
+	if kind == KindPerson {
+		// The person summary caps its chat list, so a sensitive DM/mail can be absent from the rendered bullets.
+		// Load the stored chat list and resolve kinds so the same redaction gate as read paths applies.
+		p, ok, err := s.PersonStrict(id)
+		if err != nil {
+			// A transient read error must propagate so the retain event is retried, not superseded.
+			return kbwire.RetainMaterial{}, err
+		}
+		if !ok {
+			// A genuinely missing person fails closed: without metadata the link check cannot see capped chats.
+			return kbwire.RetainMaterial{}, nil
+		}
+		if raw, mErr := json.Marshal(struct {
+			Chats []string `json:"chats"`
+		}{p.Chats}); mErr == nil {
+			personMeta = raw
+		}
+		chatKind = s.ChatKind
+	}
 	if len(text) > kbwire.RetainContentMost || !utf8.ValidString(text) || strings.TrimSpace(text) == "" ||
-		kind == KindPerson && filterPersonSummary(text, nil, s.hiddenSummaryLink) != text {
+		kind == KindPerson && filterPersonSummary(text, personMeta, s.hiddenSummaryLink, chatKind) != text {
 		return kbwire.RetainMaterial{}, nil
 	}
 	return material, nil

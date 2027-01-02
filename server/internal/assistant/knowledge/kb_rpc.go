@@ -429,7 +429,7 @@ func (c *Component) kbGetRPC(ctx context.Context, get assistantwire.KBGetParams)
 		if getErr != nil {
 			return nil, kbRPCError(getErr)
 		}
-		kb.FilterDetail(detail, hideForGrant(e, grant))
+		kb.FilterDetailWithChatKinds(detail, hideForGrant(e, grant), e.Store.ChatKind)
 		return &assistantwire.KBGetResult{Detail: detail}, nil
 	}
 	if strings.TrimSpace(assistantwire.EntriesReader(ctx)) == "" {
