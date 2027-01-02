@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/federation/voice"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/httpauth/keptanswers"
 	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 	"github.com/nwverse/persona/server/internal/hub/push"
@@ -70,8 +71,7 @@ type extLink struct {
 	// reports are the other managers' (manager_state.go).
 	reportsMu sync.Mutex
 	reports   map[string]*extwire.Report
-	keptMu    sync.Mutex
-	kept      map[string]keptAnswer // GET path?query → its last answer
+	kept      keptanswers.Answers // what the apps get while their manager is away
 	// calls are the requests being relayed, by caller, so a revoked device's end (extension_calls.go).
 	calls relayedCalls
 	// voiceCalls tracks active live voice WebSockets per (manager, extension, paired device); the
@@ -83,10 +83,6 @@ type extLink struct {
 	looks                personas.LookCache[*personaPackage]
 	// Hub.mu serializes this event with phone registration and disconnect.
 	phoneReady taskcaps.PhoneReadiness[*client]
-}
-type keptAnswer struct {
-	header http.Header
-	body   []byte
 }
 
 // keptMost bounds a kept answer.
@@ -666,12 +662,11 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	if !ok {
 		return
 	}
-	keep := r.Method == http.MethodGet && slices.Contains(extwire.KeptRoutes, r.URL.Path)
 	platform := relayedUIPlatform(r)
 	caps := extwire.ParseUICapabilities(r.Header.Values(extwire.HeaderUICapabilities))
-	key := keptAnswerKey(r, id, platform, caps)
+	kept := h.ext.kept.Of(r, id, platform, caps)
 	if _, err := h.bus.handover.Wait(r.Context(), id); err != nil {
-		if keep && h.writeKept(w, key) {
+		if kept.Replay(w) {
 			return
 		}
 		h.writeHandoverHoldErr(w, r, false, err)
@@ -679,7 +674,7 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	}
 	conn := h.busConnOf(id)
 	if conn == nil && (id != assistantwire.AssistantID || !h.awaitManagerFor(r.Context(), id, linkManagerWait)) {
-		if keep && h.writeKept(w, key) {
+		if kept.Replay(w) {
 			return
 		}
 		if errors.Is(r.Context().Err(), context.Canceled) {
@@ -739,7 +734,7 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		defer doneVoice()
 	}
 	var rec *keptRecorder
-	if keep {
+	if kept != nil {
 		rec = &keptRecorder{ResponseWriter: w, status: http.StatusOK}
 		w = rec
 	}
@@ -775,7 +770,7 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 			}
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("Cookie")
-			if keep {
+			if kept != nil {
 				// Kept replies are replayed to both gzip and identity clients; let Transport negotiate and decode gzip into identity bytes.
 				pr.Out.Header.Del("Accept-Encoding")
 			}
@@ -826,26 +821,8 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	_ = http.NewResponseController(w).EnableFullDuplex()
 	httpauth.ServeRelay(w, r, proxy, relayWriteIdleTimeout)
 	if rec != nil && rec.wroteHeader && rec.status == http.StatusOK && !rec.over && rec.header.Get("Content-Encoding") == "" {
-		h.ext.keptMu.Lock()
-		if h.ext.kept == nil {
-			h.ext.kept = map[string]keptAnswer{}
-		}
-		h.ext.kept[key] = keptAnswer{header: rec.header, body: rec.body}
-		h.ext.keptMu.Unlock()
+		kept.Keep(rec.header, rec.body)
 	}
-}
-func keptAnswerKey(r *http.Request, manager, platform string, caps extwire.UICapabilities) string {
-	key := r.URL.Path + "?" + r.URL.RawQuery
-	if manager != assistantwire.AssistantID {
-		key = manager + " " + key
-	}
-	if platform != "" {
-		key = platform + " " + key
-	}
-	if caps != "" {
-		key = string(caps) + "\x00" + key
-	}
-	return key
 }
 
 // The kept key and the relay must name the same renderer. Older hubs forward
@@ -862,18 +839,6 @@ func relayedUIPlatform(r *http.Request) string {
 // fromThisMachine supplies the credential and observed connection address to the relay policy.
 func (h *Hub) fromThisMachine(r *http.Request) bool {
 	return h.cfg != nil && httpauth.RelayLocalOwner(r, h.cfg.Token, remoteIP(r).IsLoopback())
-}
-
-// writeKept answers with the last answer kept for key; false when there is none.
-func (h *Hub) writeKept(w http.ResponseWriter, key string) bool {
-	h.ext.keptMu.Lock()
-	k, ok := h.ext.kept[key]
-	h.ext.keptMu.Unlock()
-	if !ok {
-		return false
-	}
-	httpauth.WriteKeptResponse(w, k.header, k.body)
-	return true
 }
 
 // keptRecorder copies what it writes, to keep it.

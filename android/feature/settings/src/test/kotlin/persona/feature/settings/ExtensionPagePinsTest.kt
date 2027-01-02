@@ -47,6 +47,7 @@ class ExtensionPagePinsTest {
         rule.waitUntil { api.seen.isNotEmpty() }
         rule.runOnIdle {
             assertEquals("m-3", api.seen.first()?.manager(listOf("extensions", "voice", "-", "config")))
+            assertEquals("m-3", api.seen.first()?.manager(listOf("extensions", "voice", "-", "nav-badge")))
             assertEquals("m-3", api.seen.first()?.manager(listOf("plugins", "voice")))
             assertNull(api.seen.first()?.manager(listOf("extensions", "notes")))
             runBlocking { api.extension("voice") }

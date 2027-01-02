@@ -340,6 +340,8 @@ struct ExtensionDetailView: View {
                                  clear: { await page.clearSecret(editing.secret.name) }, close: { editingSecret = nil })
         }
         .task { await page.load() }
+        .onAppear { page.onScreen = true }
+        .onDisappear { page.onScreen = false }
         // A launcher field's choices (format launcher): the hub asks every machine for them, so apart from the page.
         .task(id: page.detail?.plugin.id) { await page.loadLaunchersIfNeeded() }
         // The model lists the model and effort fields read (#26266), again whenever a launcher or computer changes.

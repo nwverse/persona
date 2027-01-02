@@ -6,7 +6,7 @@ import type { Machine } from "./types";
 import { placeOf, type UIPlace } from "./extension-ui";
 import { extRoot, listOf } from "./extension-api";
 import type { ExtensionSignature } from "./extension-market";
-import { refreshExtensionPlaces } from "./extension-slots";
+import { chooseNavBadge, refreshExtensionPlaces } from "./extension-slots";
 import { EXTENSIONS_CHANGED } from "./extension-prompts";
 import type { Contribution, DependencyState, PackMember } from "./extension-model";
 import type { ExtensionAuth, ExtensionTool } from "./extension-auth";
@@ -58,6 +58,8 @@ export interface HubExtension {
   /** Owner opt-in to skip per-call approval cards for this extension's non-outward write tools; absent when the extension
    *  declares no eligible write tools (docs/extensions/extensions.md "Serving the write tools"). */
   skip_write_approval?: boolean;
+  /** Whether its badge shows in navigation (#53043); absent when it has no navigation page or the hub no such preference. */
+  nav_badge?: boolean;
   /** The market it upgrades from, kept after that market is removed (a hub from before it: none, though `auto_upgrade` is set). */
   market?: string;
   /** How an installed market extension was verified by the hub (ExtensionView.market_signature). */
@@ -393,6 +395,20 @@ export const setExtensionAutoUpgrade = (id: string, auto: boolean, client?: Scop
   extensionWrite(id, "auto-upgrade", { method: "PUT", json: { auto } }, client);
 export const setExtensionWriteApproval = (id: string, skip: boolean, client?: ScopedAssistantClient) =>
   extensionWrite(id, "write-approval", { method: "PUT", json: { skip } }, client);
+/** Navigation follows at once, and the save settles there even when the page that asked has closed meanwhile. */
+export async function setExtensionNavBadge(id: string, on: boolean, client: ScopedAssistantClient) {
+  const settle = chooseNavBadge(client.managerId, id, on);
+  try {
+    const saved = await extensionWrite(id, "nav-badge", { method: "PUT", json: { enabled: on } }, client);
+    // a manager that took it says so
+    if (typeof saved.nav_badge !== "boolean") throw new Error(t("settings-configuration.error_invalid_document"));
+    settle(true);
+    return saved;
+  } catch (error) {
+    settle(false);
+    throw error;
+  }
+}
 /** The auto-upgrade switch for all market extensions; a hub from before it has no route (null). */
 export const extensionUpgrades = (manager?: string) =>
   api<{ auto: boolean; upgrades?: ExtensionUpgrade[] }>(`${extRoot()}/-/upgrades`, { headers: itemHeaders(manager) }).then((r) => r.auto, () => null);

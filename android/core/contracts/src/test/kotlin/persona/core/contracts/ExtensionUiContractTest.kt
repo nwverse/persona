@@ -67,6 +67,15 @@ class ExtensionUiContractTest {
         assertNull(view.sections.last().items.single().bind)
     }
 
+    /** "Show badge in navigation" (#53043): no word of it (an older hub) is not the same as "it counts". */
+    @Test fun aBadgeEventSaysWhetherNavigationCountsIt() {
+        for ((field, off) in listOf(""","badge_off":true""" to true, ""","badge_off":false""" to false, "" to null)) {
+            val event = ServerEvent.decode("""{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"12"}$field}""") as ExtensionUiEvent
+            assertEquals(field, off, event.badgeOff)
+            assertEquals(field, "12", event.badge?.text)
+        }
+    }
+
     @Test fun aBadgeEventDecodes() {
         val event = ServerEvent.decode("""{"type":"extension_ui","extension":"example-gateway","id":"usage","badge":{"text":"3","tone":"danger"}}""")
         assertEquals(ExtensionUiEvent("example-gateway", "usage", persona.core.contracts.api.ExtensionViewBadge("3", "danger")), event)

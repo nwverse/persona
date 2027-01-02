@@ -1,0 +1,17 @@
+{
+  "ui": [
+    {
+      "extension": "example-calendar",
+      "extension_name": "Example Calendar",
+      "id": "agenda",
+      "title": "Agenda",
+      "placement": "nav_page",
+      "size": "full",
+      "icon": "calendar",
+      "badge": {
+        "text": "12"
+      },
+      "badge_off": true
+    }
+  ]
+}

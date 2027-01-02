@@ -36,6 +36,8 @@ data class HubExtension(
     @SerialName("auto_upgrade") val autoUpgrade: Boolean? = null,
     /** Why its own switch does not apply now: "disabled" while the extension is off (the hub keeps the switch for when it is on). */
     @SerialName("auto_upgrade_paused") val autoUpgradePaused: String? = null,
+    /** Navigation counts its pages' badges (#53043); null: it has no navigation page, or an older hub. */
+    @SerialName("nav_badge") val navBadge: Boolean? = null,
     /** The market it upgrades from, retained after that market is removed (null: a hub from before this field). */
     val market: String? = null,
     val upgrade: ExtensionUpgrade? = null,

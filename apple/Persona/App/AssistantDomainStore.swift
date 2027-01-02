@@ -1124,8 +1124,9 @@ final class AssistantDomainStore {
         if assistantConfig?.leaders != order { assistantConfig?.leaders = order }
     }
 
-    func extensionPlacesChanged(in model: AppModel) {
-        guard model.assistantManagerID == nil else { return }
+    /// `assistant_pages` is about the default assistant's places, a reconnect (`missed`) about those of the one shown.
+    func extensionPlacesChanged(in model: AppModel, missed: Bool = false) {
+        guard missed || model.assistantManagerID == nil else { return }
         pendingExtensionPlaces = ExtensionSlots.source(model)
         guard !extensionPlacesReading else { return }
         extensionPlacesReading = true

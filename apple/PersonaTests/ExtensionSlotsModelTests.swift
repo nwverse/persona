@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import Testing
+import os
 @testable import Persona
 import PersonaWire
 import PersonaExtensionWire
@@ -154,7 +155,7 @@ import PersonaExtensionWire
         #expect(s.cards.map(\.id) == ["today", "plain"])
         #expect(hub.sent("GET", "/api/v1/extensions/-/ui").count == 1)
         let data = Data(#"{"type":"extension_ui","extension":"example-gateway","id":"usage","badge":{"text":"4","tone":"positive"}}"#.utf8)
-        guard case .pluginBadge(let owner, let id, let badge, _)? = ServerEvent.decode(data) else {
+        guard case .pluginBadge(let owner, let id, let badge, _, _)? = ServerEvent.decode(data) else {
             Issue.record("The extension badge event was not decoded"); return
         }
         s.received(plugin: owner, id: id, badge: badge, group: "", manager: nil)
@@ -397,11 +398,12 @@ import PersonaExtensionWire
 
     @Test func theExtensionUIEvent() throws {
         let set = ServerEvent.decode(Data(#"{"type":"plugin_ui","plugin":"example-gateway","id":"usage","badge":{"text":"3","tone":"danger"}}"#.utf8))
-        guard case .pluginBadge(let plugin, let id, let badge, _)? = set else { Issue.record("not decoded"); return }
+        guard case .pluginBadge(let plugin, let id, let badge, let absent, _)? = set else { Issue.record("not decoded"); return }
         #expect(plugin == "example-gateway" && id == "usage" && badge == ExtensionBadge(text: "3", tone: "danger"))
-        let cleared = ServerEvent.decode(Data(#"{"type":"plugin_ui","plugin":"example-gateway","id":"usage","badge":null}"#.utf8))
-        guard case .pluginBadge(_, _, let none, _)? = cleared else { Issue.record("not decoded"); return }
-        #expect(none == nil)
+        #expect(absent == nil, "an older hub says nothing of the preference, which is not the same as on")
+        let cleared = ServerEvent.decode(Data(#"{"type":"plugin_ui","plugin":"example-gateway","id":"usage","badge":null,"badge_off":false}"#.utf8))
+        guard case .pluginBadge(_, _, let none, let off, _)? = cleared else { Issue.record("not decoded"); return }
+        #expect(none == nil && off == false)
     }
 
     @Test func compactNumbers() {
@@ -472,5 +474,355 @@ import PersonaExtensionWire
         await slots.reload()
         #expect(slots.loadedCatalog?.defaultManagerID == "mgr-c")
         #expect(slots.pages.isEmpty == false)
+    }
+
+    // MARK: Badges the owner leaves out of navigation (#53043)
+
+    private struct BadgeCases: Decodable {
+        struct Case: Decodable {
+            struct Input: Decodable { var places: [JSONValue]; var events: [JSONValue]? }
+            struct Total: Decodable { var count: Int; var dot: Bool }
+            struct Expected: Decodable { var total: Total; var entries: [String: String] }
+            var name: String
+            var input: Input
+            var expected: Expected
+        }
+        var cases: [Case]
+    }
+
+    /// A badge event as the socket brings it, handed on as `AppModel` does.
+    private func hear(_ json: String, _ s: ExtensionSlots, group: String = "", manager: String? = nil) {
+        guard case .pluginBadge(let owner, let id, let badge, let badgeOff, _)? = ServerEvent.decode(Data(json.utf8)) else {
+            Issue.record("not decoded: \(json)"); return
+        }
+        s.received(plugin: owner, id: id, badge: badge, badgeOff: badgeOff, group: group, manager: manager)
+    }
+
+    /// Every case all clients share, from the list and the events as the hub sends them.
+    @Test func navigationCountsWhatTheSharedCasesSay() async throws {
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: repo.appending(path: "spec/fixtures/navigation/extension-badges.json"))
+        let cases = try JSON.decoder.decode(BadgeCases.self, from: data).cases
+        #expect(!cases.isEmpty)
+        for c in cases {
+            let hub = FakeHub()
+            let list = try JSONEncoder().encode(["ui": c.input.places])
+            hub.on("GET", Self.currentPath) { _ in list }
+            let s = ExtensionSlots(deps: .init(api: { hub.client }), features: { ["extension_ui_slots"] })
+            await s.reload()
+            for event in c.input.events ?? [] { hear(String(decoding: try JSONEncoder().encode(event), as: UTF8.self), s) }
+            #expect(s.total.count == c.expected.total.count && s.total.dot == c.expected.total.dot, "\(c.name)")
+            let entries = Dictionary(uniqueKeysWithValues: s.pages.map { ($0.scopedID, s.navigationBadge($0)?.text ?? "") })
+            #expect(entries == c.expected.entries, "\(c.name)")
+            #expect(hub.sent("GET", Self.currentPath).count == 1, "\(c.name): an event does not read the list again")
+        }
+    }
+
+    /// A calendar with two pages and a tracker, all with a badge: 12 + 2 + 1.
+    private static func badgeList(calendarOff: Bool = false, agenda: String = "12") -> String {
+        let off = calendarOff ? #","badge_off":true"# : ""
+        return #"""
+        {"ui":[{"extension":"calendar","id":"agenda","title":"Agenda","placement":"nav_page","badge":{"text":"\#(agenda)"}\#(off)},
+               {"extension":"calendar","id":"invites","title":"Invites","placement":"nav_page","badge":{"text":"2"}\#(off)},
+               {"extension":"tracker","id":"open","title":"Open","placement":"nav_page","badge":{"text":"1"}}]}
+        """#
+    }
+
+    private static func calendar(_ navBadge: Bool?) -> String {
+        let field = navBadge.map { #","nav_badge":\#($0)"# } ?? ""
+        return #"{"id":"calendar","name":"Calendar","kind":"ui","status":"running"\#(field)}"#
+    }
+
+    private static let badgeSwitch = "/api/v1/extensions/calendar/-/nav-badge"
+
+    /// Navigation and the calendar's page in Settings, on a hub that lists and details the calendar as on.
+    private func calendarPage(_ hub: FakeHub, manager: String? = nil, api: (() -> APIClient?)? = nil,
+                              toast: @escaping (Toast) -> Void = { _ in }) async -> (slots: ExtensionSlots, page: ExtensionModel) {
+        let api = api ?? { hub.client }
+        hub.on("GET", Self.currentPath, json: Self.badgeList())
+        hub.on("GET", "/api/v1/extensions/calendar/-/", json: Self.calendar(true))
+        let s = ExtensionSlots(deps: .init(api: api), features: { ["extension_ui_slots"] })
+        let page = ExtensionModel(id: "calendar", manager: manager, deps: .init(api: api, slots: s, toast: toast))
+        await s.reload()
+        await page.load()
+        return (s, page)
+    }
+
+    @Test func aListReadFromBeforeAnEventTakesTheEvent() async throws {
+        let hub = FakeHub(), late = PendingReply()
+        hub.on("GET", Self.currentPath, json: Self.badgeList())
+        let s = ExtensionSlots(deps: .init(api: { hub.client }), features: { ["extension_ui_slots"] })
+        await s.reload()
+        hub.onAsync("GET", Self.currentPath) { _ in await late.response() }
+        let reading = Task { await s.reload() }
+        await late.waitForRequest()
+        hear(#"{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"15"},"badge_off":true}"#, s)
+        late.finish(Self.badgeList())
+        await reading.value
+        #expect(s.total.count == 1, "the read began before the calendar was turned off")
+        #expect(s.pages[0].badge?.text == "15", "its entry in Settings keeps the newest badge")
+        hear(#"{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"15"},"badge_off":false}"#, s)
+        #expect(s.total.count == 18 && hub.sent("GET", Self.currentPath).count == 2)
+    }
+
+    @Test func anotherAssistantsOrHubsPreferenceIsNotThisOnes() async throws {
+        let hub = FakeHub()
+        hub.on("GET", Self.currentPath, json: Self.badgeList())
+        let s = ExtensionSlots(deps: .init(api: { hub.client }), features: { ["extension_ui_slots"] })
+        await s.reload()
+        let off = #"{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"15"},"badge_off":true}"#
+        hear(off, s, manager: "assistant-b")
+        hear(off, s, group: "second")
+        #expect(s.total.count == 15 && s.pages[0].badge?.text == "12")
+    }
+
+    @Test func aBadgeEventThatSaysNothingNewRedrawsNothing() async throws {
+        let hub = FakeHub()
+        let (s, _) = await calendarPage(hub)
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking { _ = (s.total, s.pages.map(s.navigationBadge)) } onChange: { changes.withLock { $0 += 1 } }
+        for _ in 0..<3 { hear(#"{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"12"},"badge_off":false}"#, s) }
+        #expect(changes.withLock { $0 } == 0)
+        hear(#"{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"12"},"badge_off":true}"#, s)
+        #expect(changes.withLock { $0 } == 1 && s.total.count == 1)
+    }
+
+    /// The tap shows at once. Events meanwhile, still with the old preference, change the badge and not the choice, and then the
+    /// list, read once after the answer, has the word.
+    @Test func turningABadgeOffShowsAtOnceAndThenWhatTheListSays() async throws {
+        let hub = FakeHub(), put = PendingReply(), list = PendingReply()
+        let (s, page) = await calendarPage(hub)
+        #expect(s.total.count == 15 && page.navBadge == true, "on until the owner says otherwise")
+        hub.onAsync("PUT", Self.badgeSwitch) { _ in await put.response() }
+        hub.onAsync("GET", Self.currentPath) { _ in await list.response() }
+
+        let saving = Task { await page.setNavBadge(false) }
+        await put.waitForRequest()
+        #expect(page.navBadge == false && page.changingNavBadge && s.total.count == 1)
+        for text in ["13", "14"] {
+            hear(#"{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"\#(text)"},"badge_off":false}"#, s)
+            #expect(page.navBadge == false && s.total.count == 1 && s.pages[0].badge?.text == text)
+        }
+        await page.setNavBadge(true)
+        #expect(hub.sent("PUT", Self.badgeSwitch).count == 1, "one save at a time")
+
+        put.finish(Self.calendar(false))
+        await list.waitForRequest()
+        #expect(!page.changingNavBadge && page.navBadge == false && s.total.count == 1, "drawn until the list is in")
+        list.finish(Self.badgeList(calendarOff: true, agenda: "14"))
+        await saving.value
+        #expect(page.navBadge == false && s.total.count == 1 && page.navBadgeError == nil)
+        #expect(s.pages.map(\.badge?.text) == ["14", "2", "1"], "Settings' entries keep their badges")
+        #expect(hub.sent("GET", Self.currentPath).count == 2)
+    }
+
+    /// The answer and the events come on different ways: another device's change right after this one may be here first.
+    @Test func anotherDevicesNewerChoiceStandsOverALateAnswer() async throws {
+        let hub = FakeHub(), put = PendingReply(), list = PendingReply()
+        let (s, page) = await calendarPage(hub)
+        hub.onAsync("PUT", Self.badgeSwitch) { _ in await put.response() }
+        hub.onAsync("GET", Self.currentPath) { _ in await list.response() }
+        let saving = Task { await page.setNavBadge(false) }
+        await put.waitForRequest()
+        hear(#"{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"12"},"badge_off":true}"#, s)
+        hear(#"{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"12"},"badge_off":false}"#, s)
+        put.finish(Self.calendar(false))
+        await list.waitForRequest()
+        list.finish(Self.badgeList())
+        await saving.value
+        #expect(page.navBadge == true && s.total.count == 15, "the answer, older than the event, is not taken for the state")
+    }
+
+    /// The hub took it but the list could not be read: the choice stays until the hub says something newer.
+    @Test(arguments: [true, false])
+    func aFailedListReadKeepsTheChoiceUntilTheHubSpeaks(byEvent: Bool) async throws {
+        let hub = FakeHub()
+        let (s, page) = await calendarPage(hub)
+        hub.on("PUT", Self.badgeSwitch, json: Self.calendar(false))
+        hub.on("GET", Self.currentPath) { _ in throw APIError(status: 502, message: "bad gateway") }
+        await page.setNavBadge(false)
+        #expect(hub.sent("GET", Self.currentPath).count == 2 && page.navBadgeError == nil)
+        #expect(page.navBadge == false && !page.changingNavBadge && s.total.count == 1)
+        hear(#"{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"13"}}"#, s)
+        #expect(page.navBadge == false, "an event without the preference says nothing of it")
+        if byEvent {
+            hear(#"{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"12"},"badge_off":false}"#, s)
+        } else {
+            hub.on("GET", Self.currentPath, json: Self.badgeList())
+            await s.reload()
+        }
+        #expect(page.navBadge == true && s.total.count == 15)
+    }
+
+    @Test func aFailedSaveShowsWhatTheHubSaidMeanwhile() async throws {
+        let hub = FakeHub(), put = PendingReply()
+        let (s, page) = await calendarPage(hub)
+        hub.onAsync("PUT", Self.badgeSwitch) { _ in
+            _ = await put.response()
+            throw APIError(status: 500, message: "internal")
+        }
+        let first = Task { await page.setNavBadge(false) }
+        await put.waitForRequest()
+        #expect(s.total.count == 1)
+        put.finish("")
+        await first.value
+        #expect(page.navBadge == true && s.total.count == 15 && !page.changingNavBadge)
+        #expect(page.navBadgeError?.hasPrefix(String(localized: "Couldn't turn off the navigation badge")) == true)
+        hear(#"{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"13"},"badge_off":false}"#, s)
+        #expect(page.navBadgeError != nil, "still on")
+
+        // Another device turns it off while the next try is on its way.
+        let second = Task { await page.setNavBadge(false) }
+        await put.waitForRequest()
+        #expect(page.navBadgeError == nil)
+        hear(#"{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"12"},"badge_off":true}"#, s)
+        put.finish("")
+        await second.value
+        #expect(page.navBadge == false && s.total.count == 1, "not what it was before the tap")
+        #expect(page.navBadgeError == nil, "off, as wanted")
+        #expect(hub.sent("GET", Self.currentPath).count == 1, "nothing to read the list for")
+    }
+
+    /// A later tap has its own answer to wait for: the list read for an earlier one does not end it.
+    @Test func anEarlierSaveDoesNotEndALaterChoice() async throws {
+        let hub = FakeHub(), list = PendingReply(), put = PendingReply()
+        let (s, page) = await calendarPage(hub)
+        hub.on("PUT", Self.badgeSwitch, json: Self.calendar(false))
+        hub.onAsync("GET", Self.currentPath) { _ in await list.response() }
+        let off = Task { await page.setNavBadge(false) }
+        await list.waitForRequest()
+        hub.onAsync("PUT", Self.badgeSwitch) { _ in await put.response() }
+        let on = Task { await page.setNavBadge(true) }
+        await put.waitForRequest()
+        list.finish(Self.badgeList(calendarOff: true))
+        await off.value
+        #expect(page.navBadge == true && page.changingNavBadge && s.total.count == 15)
+        put.finish(Self.calendar(true))
+        await list.waitForRequest()
+        list.finish(Self.badgeList())
+        await on.value
+        #expect(page.navBadge == true && !page.changingNavBadge && s.total.count == 15)
+    }
+
+    /// When the later one fails, the earlier one, which the hub took, shows again, and not what was there before both.
+    @Test func aLaterSaveThatFailsLeavesTheEarlierOne() async throws {
+        let hub = FakeHub(), list = PendingReply()
+        let (s, page) = await calendarPage(hub)
+        hub.on("PUT", Self.badgeSwitch, json: Self.calendar(false))
+        hub.onAsync("GET", Self.currentPath) { _ in await list.response() }
+        let off = Task { await page.setNavBadge(false) }
+        await list.waitForRequest()
+        hub.on("PUT", Self.badgeSwitch) { _ in throw APIError(status: 500, message: "internal") }
+        await page.setNavBadge(true)
+        #expect(page.navBadge == false && s.total.count == 1 && page.navBadgeError != nil)
+        list.finish(Self.badgeList(calendarOff: true))
+        await off.value
+        #expect(page.navBadge == false && s.total.count == 1)
+    }
+
+    /// The list could not be read after the first save, and the hub did not take the second one.
+    @Test func twoFailuresInARowLeaveWhatTheHubTook() async throws {
+        let hub = FakeHub()
+        let (s, page) = await calendarPage(hub)
+        hub.on("PUT", Self.badgeSwitch, json: Self.calendar(false))
+        hub.on("GET", Self.currentPath) { _ in throw APIError(status: 502, message: "bad gateway") }
+        await page.setNavBadge(false)
+        hub.on("PUT", Self.badgeSwitch) { _ in throw APIError(status: 500, message: "internal") }
+        await page.setNavBadge(true)
+        #expect(page.navBadge == false && s.total.count == 1 && page.navBadgeError != nil)
+        hear(#"{"type":"extension_ui","extension":"calendar","id":"agenda","badge":{"text":"12"},"badge_off":false}"#, s)
+        #expect(page.navBadge == true && s.total.count == 15, "until the hub says something newer")
+    }
+
+    private static let couldNotTurnOff =
+        String(localized: "Couldn't turn off the navigation badge") + "\n" + APIError(status: 500, message: "internal").localizedDescription
+
+    /// The owner went to look at navigation, and has even opened the page again, when the hub refuses.
+    @Test func aSaveThatFailsAfterThePageWasLeftIsToldOverTheApp() async throws {
+        let hub = FakeHub(), put = PendingReply()
+        var toasts: [Toast] = []
+        let (s, page) = await calendarPage(hub, toast: { toasts.append($0) })
+        hub.onAsync("PUT", Self.badgeSwitch) { _ in
+            _ = await put.response()
+            throw APIError(status: 500, message: "internal")
+        }
+        let saving = Task { await page.setNavBadge(false) }
+        await put.waitForRequest()
+        page.onScreen = false
+        let again = ExtensionModel(id: "calendar", deps: .init(api: { hub.client }, slots: s, toast: { toasts.append($0) }))
+        await again.load()
+        #expect(again.navBadge == false && s.total.count == 1)
+        put.finish("")
+        await saving.value
+        #expect(toasts.map(\.message) == [Self.couldNotTurnOff] && toasts.first?.style == .error)
+        #expect(page.navBadgeError == nil && again.navBadgeError == nil && again.navBadge == true && s.total.count == 15)
+    }
+
+    @Test func aSaveThatSucceedsAfterThePageWasLeftSaysNothing() async throws {
+        let hub = FakeHub()
+        var toasts: [Toast] = []
+        let (s, page) = await calendarPage(hub, toast: { toasts.append($0) })
+        hub.on("PUT", Self.badgeSwitch) { _ in
+            page.onScreen = false
+            return Data(Self.calendar(false).utf8)
+        }
+        hub.on("GET", Self.currentPath, json: Self.badgeList(calendarOff: true))
+        await page.setNavBadge(false)
+        #expect(toasts.isEmpty && page.navBadgeError == nil && s.total.count == 1)
+    }
+
+    /// "moved": the same hub at another address by now, which may be why it failed.
+    @Test(arguments: ["moved", "another hub", "signed out"], [true, false])
+    func aFailedSaveIsToldOnceAndOnlyOnItsOwnHub(now: String, onScreen: Bool) async throws {
+        let hub = FakeHub()
+        var client: APIClient? = hub.client, toasts: [Toast] = []
+        let (_, page) = await calendarPage(hub, api: { client }, toast: { toasts.append($0) })
+        hub.on("PUT", Self.badgeSwitch) { _ in
+            page.onScreen = onScreen
+            let config = ServerConfig(url: URL(string: "https://elsewhere.invalid")!, token: now == "moved" ? hub.client.config.token : "another")
+            client = now == "signed out" ? nil : APIClient(config: config)
+            throw APIError(status: 500, message: "internal")
+        }
+        await page.setNavBadge(false)
+        let told = now == "moved" ? [Self.couldNotTurnOff] : []
+        #expect([page.navBadgeError].compactMap { $0 } == (onScreen ? told : []))
+        #expect(toasts.map(\.message) == (onScreen ? [] : told))
+    }
+
+    /// The owner moves to another assistant while the calendar of the first is being saved.
+    @Test func aLateAnswerStaysWithItsOwnAssistant() async throws {
+        let hub = FakeHub(), put = PendingReply()
+        hub.on("GET", Self.currentPath, json: Self.badgeList())
+        hub.on("GET", "/api/v1/extensions/calendar/-/", json: Self.calendar(true))
+        var defaultManagerID = "assistant-a"
+        let s = ExtensionSlots(deps: .init(api: { hub.client }), source: {
+            .init(scope: .init(hub: hub.url.absoluteString, group: "", manager: nil), defaultManagerID: defaultManagerID, slots: true)
+        })
+        let page = ExtensionModel(id: "calendar", deps: .init(api: { hub.client }, slots: s, defaultManagerID: { defaultManagerID }))
+        await s.reload()
+        await page.load()
+        hub.onAsync("PUT", Self.badgeSwitch) { _ in await put.response() }
+        let saving = Task { await page.setNavBadge(false) }
+        await put.waitForRequest()
+        #expect(s.total.count == 1)
+
+        defaultManagerID = "assistant-b"
+        await s.reload()
+        #expect(s.total.count == 15, "the calendar of the one in front now is on")
+        put.finish(Self.calendar(false))
+        await saving.value
+        #expect(s.total.count == 15 && hub.sent("GET", Self.currentPath).count == 2)
+    }
+
+    /// The page of an assistant navigation does not show: no list or event comes for it, so the answer is its word.
+    @Test func anotherAssistantsPageTakesTheAnswer() async throws {
+        let hub = FakeHub()
+        let (s, page) = await calendarPage(hub, manager: "assistant-b")
+        hub.on("PUT", Self.badgeSwitch, json: Self.calendar(false))
+        await page.setNavBadge(false)
+        #expect(page.navBadge == false && !page.changingNavBadge && page.navBadgeError == nil)
+        #expect(s.total.count == 15, "the calendar of the assistant in front counts")
+        #expect(hub.sent("PUT", Self.badgeSwitch).map { $0.headers[APIClient.managerHeader] } == ["assistant-b"])
+        #expect(hub.sent("GET", Self.currentPath).count == 1)
     }
 }

@@ -647,6 +647,28 @@ class HttpExtensionManagementTest {
         assertEquals("/api/v1/extensions/example-gateway/-/?keep_data=1", (server.takeRequest().path).zhAny())
     }
 
+    /** "Show badge in navigation" (#53043): the write and its answer, and the pages the list then leaves out. */
+    @Test fun turnsAnExtensionsNavigationBadgeOff() = withHub { server, api ->
+        server.enqueue(MockResponse().setBody("""{"id":"calendar","name":"Calendar","kind":"connectors","status":"running","nav_badge":false}"""))
+        assertEquals(false, api.setNavBadge("calendar", false).extension.navBadge)
+        server.takeRequest().let {
+            assertEquals("PUT", it.method)
+            assertEquals("/api/v1/extensions/calendar/-/nav-badge?entry_lists=1&object_lists=1", it.path)
+            assertEquals("""{"enabled":false}""", it.body.readUtf8())
+        }
+        // An older hub's details say nothing of it: no switch.
+        server.enqueue(MockResponse().setBody("""{"id":"calendar","name":"Calendar","kind":"connectors","status":"running"}"""))
+        assertNull(api.extension("calendar").extension.navBadge)
+
+        server.enqueue(MockResponse().setBody("""{"ui":[
+            {"extension":"calendar","id":"agenda","title":"Agenda","placement":"nav_page","badge":{"text":"12"},"badge_off":true},
+            {"extension":"tracker","id":"open","title":"Open","placement":"nav_page","badge":{"text":"1"}}]}"""))
+        val (agenda, open) = api.uiPlaces("")
+        assertEquals("12", agenda.badge?.text)
+        assertNull(agenda.navBadge)
+        assertEquals("1", open.navBadge?.text)
+    }
+
     @Test fun autoUpgradesAndAnExtensionsUpgradeLines() = withHub() { server, api ->
         server.enqueue(MockResponse().setBody("""{"extensions":[{"id":"example-ui","name":"Example UI","status":"running","auto_upgrade":true,
             "upgrade":{"id":"example-ui","market":"m1","from":"1.0.0","to":"1.2.0","state":"needs_permission",

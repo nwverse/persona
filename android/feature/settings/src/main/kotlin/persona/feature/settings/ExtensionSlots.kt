@@ -32,6 +32,7 @@ import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcon
 import persona.core.designsystem.icons.PhIcons
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,6 +46,7 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -73,10 +75,11 @@ internal object ExtensionSlotText {
     fun icon(name: String?): PhIcon = ExtensionIcons.of(name)
 
     /**
-     * The settings tab's badge from the nav pages': the numbers added up; when there are only words ("New"), a dot.
+     * The settings tab's badge from the nav pages' ([ExtensionUiPlace.navBadge]): the numbers added up; when there are
+     * only words ("New"), a dot.
      */
     fun tabBadge(places: List<ExtensionUiPlace>): SlotBadge {
-        val texts = places.filter { it.placement == NavPage }.mapNotNull { it.badge?.text?.trim()?.takeIf(String::isNotEmpty) }
+        val texts = places.filter { it.placement == NavPage }.mapNotNull { it.navBadge?.text?.trim()?.takeIf(String::isNotEmpty) }
         val count = texts.sumOf { it.toIntOrNull()?.coerceAtLeast(0) ?: 0 }
         return SlotBadge(count, dot = count == 0 && texts.any { it.toIntOrNull() == null })
     }
@@ -119,6 +122,12 @@ internal fun webBundleDestination(extensions: ExtensionManagement, slots: Extens
     }
 }
 
+/**
+ * "Show badge in navigation" as the owner chose it and the hub took it, drawn over what the hub says until that is settled.
+ * Each one is its own (no data class), so what settles an earlier choice leaves a later one alone.
+ */
+class NavBadgeChoice internal constructor(val on: Boolean)
+
 data class ExtensionSlotsState(
     /** The hub has UI slots (`extension_ui_slots`) and the list has been read at least once. */
     val available: Boolean = false,
@@ -131,11 +140,26 @@ data class ExtensionSlotsState(
     val webPages: List<ExtensionUiPlace> = emptyList(),
     /** Pages across all placements that declare `upload` (`nav_page`, `extension_page`, `side_panel`). */
     val uploadPages: List<ExtensionUiPlace> = emptyList(),
+    /** The choices not settled yet, by manager and extension, drawn over [places] ([ExtensionSlots.chooseNavBadge]). */
+    val navBadgeChoices: Map<Pair<String, String>, NavBadgeChoice> = emptyMap(),
+    /** The choices still being saved, drawn over those: one that fails leaves the one before it as it was. */
+    val navBadgeSaves: Map<Pair<String, String>, Boolean> = emptyMap(),
 ) {
     val navPages: List<ExtensionUiPlace> get() = places.filter { it.placement == ExtensionSlotText.NavPage }
+        .map { page -> navBadgeChoice(page.manager, page.extension)?.let { page.copy(badgeOff = !it) } ?: page }
+
+    private fun navBadgeChoice(manager: String?, extension: String): Boolean? =
+        (ExtensionOwners.of(manager) to extension).let { navBadgeSaves[it] ?: navBadgeChoices[it]?.on }
+
+    internal fun savesNavBadge(manager: String?, extension: String): Boolean = (ExtensionOwners.of(manager) to extension) in navBadgeSaves
+
+    /** "Show badge in navigation" of [manager]'s [extension] as navigation draws it; null when its pages are not listed here. */
+    fun navBadge(manager: String?, extension: String): Boolean? = navBadgeChoice(manager, extension)
+        ?: navPages.firstOrNull { it.extension == extension && ExtensionOwners.of(it.manager) == ExtensionOwners.of(manager) }?.let { !it.badgeOff }
+
     val cards: List<ExtensionUiPlace> get() = places.filter { it.placement == ExtensionSlotText.Card && !DashboardPages.httpOnly(it.extension) }
     val machineSections: List<ExtensionUiPlace> get() = places.filter { it.placement == ExtensionSlotText.MachineSection }
-    val tabBadge: SlotBadge get() = ExtensionSlotText.tabBadge(places)
+    val tabBadge: SlotBadge get() = ExtensionSlotText.tabBadge(navPages)
 
     fun webPage(extension: String, page: String, manager: String?): ExtensionUiPlace? = webPages.firstOrNull {
         it.extension == extension && it.id == page && ExtensionOwners.of(it.manager) == ExtensionOwners.of(manager)
@@ -163,16 +187,29 @@ class ExtensionSlots internal constructor(
     private val mutable = MutableStateFlow(ExtensionSlotsState())
     val state: StateFlow<ExtensionSlotsState> = mutable.asStateFlow()
     private var supported = false
+    private var shell: Job? = null
+
+    /** The shell these ran for is gone: another hub was selected, or this one signed out. */
+    internal val shellGone: Boolean get() = shell?.isCancelled == true
+
+    /**
+     * A list read under way. Its answer may be from before the badge [events] since it began, so they go on top of it; it
+     * [settles] the choices the hub had taken by then.
+     */
+    private class Read(val settles: List<NavBadgeChoice>) { val events = mutableListOf<ExtensionUiEvent>() }
+    /** In the order they began. */
+    private val reads = mutableListOf<Read>()
 
     /** Runs while the shell does: reads the slots whenever the hub says it has them and is online, applies badges. */
     suspend fun run(online: Flow<Boolean>) = coroutineScope {
+        shell = coroutineContext.job
         launch { events.collect(::badge) }
         // Dashboards (#15017): a page kept, pinned or removed adds or takes away rows, so the list is read again; a
         // burst of these reads it once more after the read under way, not once per event.
         launch { placesChanged.conflate().collect { load() } }
         combine(slotsAvailable, online) { slots, up -> slots to up }.distinctUntilChanged().collectLatest { (slots, up) ->
             supported = slots
-            if (!slots) mutable.value = ExtensionSlotsState()
+            if (!slots) mutable.update { ExtensionSlotsState(navBadgeChoices = it.navBadgeChoices, navBadgeSaves = it.navBadgeSaves) }
             else if (up) load()
         }
     }
@@ -183,14 +220,22 @@ class ExtensionSlots internal constructor(
      */
     suspend fun load() {
         if (!supported) return
+        val read = Read(state.value.navBadgeChoices.values.toList()).also(reads::add)
         try {
             val all = api.uiPlaces("")
-            val places = all.filter(ExtensionSlotText::known)
+            // One that began later has answered already: this list is older than the one shown.
+            if (read !in reads) return
+            while (reads.first() !== read) reads.removeAt(0)
+            val places = read.events.fold(all.filter(ExtensionSlotText::known), ::applied)
             val webPages = all.filter { it.webBundle != null && it.placement in setOf(ExtensionSlotText.NavPage, "extension_page") }
             val uploadPages = all.filter { it.upload != null }
-            mutable.update { it.copy(available = true, places = places, webPages = webPages, uploadPages = uploadPages, error = null) }
+            mutable.update {
+                it.copy(available = true, places = places, webPages = webPages, uploadPages = uploadPages, error = null,
+                    navBadgeChoices = it.navBadgeChoices.filterValues { choice -> choice !in read.settles })
+            }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { mutable.update { it.copy(error = ExtensionFailure(R.string.settings_ext_slots_failed, failureReasonText(error))) } }
+        finally { reads.remove(read) }
         loadInboxItems()
     }
 
@@ -212,11 +257,48 @@ class ExtensionSlots internal constructor(
     val invalidations: Flow<ExtensionUiEvent> get() = events.filter { it.invalidate }
 
     /**
-     * An `extension_ui` event: the nav page's badge changes (none clears it); an invalidation leaves badges alone. These
-     * entries are the default manager's list, so another manager's badge for its own copy is left out (#1834).
+     * An `extension_ui` event: the nav page's badge changes (none clears it), and whether the extension's badges count in
+     * navigation when it says so; an invalidation leaves badges alone. These entries are the default manager's list, so
+     * another manager's badge for its own copy is left out (#1834).
      */
-    fun badge(event: ExtensionUiEvent) = if (event.invalidate || pushManager(event.manager) != ExtensionOwners.default) Unit else mutable.update { s ->
-        s.copy(places = s.places.map { if (it.extension == event.extension && it.id == event.id && it.placement == ExtensionSlotText.NavPage) it.copy(badge = event.badge?.takeIf { b -> b.text.isNotBlank() }) else it })
+    fun badge(event: ExtensionUiEvent) {
+        if (event.invalidate || pushManager(event.manager) != ExtensionOwners.default) return
+        reads.forEach { it.events += event }
+        mutable.update { s ->
+            // A choice the hub took waits for the list read after it. That one failed: this is the hub's word on it.
+            val choice = s.navBadgeChoices[ExtensionOwners.default to event.extension]
+            val settled = event.badgeOff != null && choice != null && reads.none { choice in it.settles }
+            s.copy(places = applied(s.places, event),
+                navBadgeChoices = if (settled) s.navBadgeChoices.filterValues { it !== choice } else s.navBadgeChoices)
+        }
+    }
+
+    private fun applied(places: List<ExtensionUiPlace>, event: ExtensionUiEvent): List<ExtensionUiPlace> = places.map { page ->
+        if (page.extension != event.extension || page.placement != ExtensionSlotText.NavPage) page
+        else page.copy(badge = if (page.id == event.id) event.badge?.takeIf { it.text.isNotBlank() } else page.badge,
+            badgeOff = event.badgeOff ?: page.badgeOff)
+    }
+
+    /**
+     * "Show badge in navigation" of [manager]'s [extension] was turned [on] or off (#53043): navigation shows that at once,
+     * while [save] tells the hub, one at a time for an extension. Its reply can be older than an event already here (another
+     * device changed it right after), so these places never take it: not saved, they show again with what came meanwhile,
+     * under an earlier choice that nothing has settled yet; saved, a list read from after the reply decides.
+     */
+    suspend fun chooseNavBadge(manager: String, extension: String, on: Boolean, save: suspend () -> Boolean): Boolean {
+        if (state.value.savesNavBadge(manager, extension)) return false
+        val key = manager to extension
+        mutable.update { it.copy(navBadgeSaves = it.navBadgeSaves + (key to on)) }
+        var saved = false
+        try { saved = save() } finally {
+            mutable.update {
+                // Another manager's pages are not these places: its settings page shows what the hub answered.
+                val choices = if (saved && manager == ExtensionOwners.default) it.navBadgeChoices + (key to NavBadgeChoice(on)) else it.navBadgeChoices
+                it.copy(navBadgeChoices = choices, navBadgeSaves = it.navBadgeSaves - key)
+            }
+        }
+        if (saved && manager == ExtensionOwners.default) load()
+        return saved
     }
 }
 

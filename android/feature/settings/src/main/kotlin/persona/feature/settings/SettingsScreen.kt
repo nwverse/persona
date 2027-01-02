@@ -628,7 +628,8 @@ private fun SettingsPageContent(
                 launcherModels = services.agentCreation.takeUnless { services.demo }?.let { creation ->
                     { machineId, launcher -> creation.launcherModels(machineId, launcher) }
                 },
-                onModel = onNavigate?.let { navigate -> { id, owner -> navigate(persona.core.navigation.ModelPurposeRoute(id, owner)) } }) }
+                onModel = onNavigate?.let { navigate -> { id, owner -> navigate(persona.core.navigation.ModelPurposeRoute(id, owner)) } },
+                slots = slots) }
             ?: ExtensionsPage(mine.extensions.takeUnless { services.demo }, back,
                 onExtension = { id, manager -> onNavigate?.invoke(persona.core.navigation.ExtensionRoute(id, manager = manager)) ?: run { extension = id; extensionManager = manager } },
                 onMarket = onNavigate?.let { navigate -> { navigate(persona.core.navigation.ExtensionMarketRoute()) } },

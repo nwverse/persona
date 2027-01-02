@@ -2562,6 +2562,10 @@ export interface UIPlace {
   group?: UIGroup;
   /** A nav_page's icon color as its manifest names it, drawn only with Colored sidebar icons (#10822). */
   icon_color?: Color;
+  /**
+   * On a nav_page: navigation leaves the extension's badges out, as the owner chose (#53043). Absent: they count.
+   */
+  badge_off?: boolean;
 }
 
 export interface UIPlaces {

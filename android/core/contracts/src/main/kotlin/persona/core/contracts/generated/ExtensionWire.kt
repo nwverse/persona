@@ -3579,6 +3579,10 @@ data class ExtensionUIPlace(
      * A nav_page's icon color as its manifest names it, drawn only with Colored sidebar icons (#10822).
      */
     @SerialName("icon_color") val iconColor: String? = null,
+    /**
+     * On a nav_page: navigation leaves the extension's badges out, as the owner chose (#53043). Absent: they count.
+     */
+    @SerialName("badge_off") val badgeOff: Boolean? = null,
 )
 
 @Serializable

@@ -106,6 +106,7 @@
 | [passed-up-conversation-cards](#passed-up-conversation-cards) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [machine-work-dir](#machine-work-dir) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 | [hub-update-idle-after-backup](#hub-update-idle-after-backup) | `P2` | `sync-fix` | `shipped` | `shipped` | `n/a` | `n/a` | `n/a` |
+| [extension-nav-badge-preference](#extension-nav-badge-preference) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 
 ## Item profiles
 
@@ -1901,3 +1902,24 @@
 6. **Evidence**:
    - Issues: [#52440](https://github.com/nwverse/persona/issues/52440)
    - Paths: `server/internal/hub/updateprogram/pipeline.go`, `web/src/views/settings/HubUpdatePipeline.tsx`, `apple/Persona/Views/Settings/HubUpdateViews.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/HubUpdateScreen.kt`, `harmony/entry/src/main/ets/core/PhoneSettingsNavigation.ts`
+
+### extension-nav-badge-preference
+
+**Title:** Leave one extension's badges out of navigation · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Offer Show badge in navigation on the extension's settings page when its details carry `nav_badge`, and save it with `PUT /api/v1/extensions/{id}/-/nav-badge`.
+   - Leave a page whose place has `badge_off` out of every navigation badge, total, More or group hint and spoken label. Keep the page, its entry and the badge in Settings.
+   - Take `badge_off` from each `extension_ui` badge event as the extension's state, and never from the reply of the save.
+2. **Impact**: An extension that uses its badge as information, such as a count of upcoming events, no longer hides the numbers that need the owner.
+3. **Rollout**: On for every extension until the owner turns it off. Older servers send no `nav_badge` and clients offer no switch. Older clients ignore the fields and count the badge as before.
+4. **Client status**:
+   - **Server** (`shipped`): The manager that runs the extension stores the choice per extension, every badge event says it, and the hub applies it to the lists it kept while the manager is away.
+   - **Web** (`shipped`): Sidebar row, collapsed rail, phone grid, More and folded groups leave the badge out; desktop uses the same pages.
+   - **iOS** (`shipped`): Settings tab and sidebar totals and the page's own row leave the badge out on iPhone, iPad and Mac.
+   - **Android** (`shipped`): Settings total, the page's sidebar row and More leave the badge out.
+   - **Harmony** (`shipped`): The Apps list leaves the badge out of the page's entry; HarmonyOS has no Settings total.
+5. **Exit bar**: The server and every client replay `spec/fixtures/navigation/extension-badges.json`, and a choice made on one client shows on the others after an event, a reconnect and a restart.
+6. **Evidence**:
+   - Issues: [#53043](https://github.com/nwverse/persona/issues/53043)
+   - Paths: `spec/fixtures/navigation/extension-badges.json`, `server/internal/extmgr/navbadge/navbadge.go`, `server/internal/hub/httpauth/keptanswers/keptanswers.go`, `web/src/lib/extension-slots.ts`, `web/src/views/settings/IntegrationDetail.tsx`, `apple/Persona/Views/Settings/ExtensionSlots.swift`, `apple/Persona/Views/Settings/ExtensionSettingsView.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionSlots.kt`, `android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionSettingsPage.kt`, `harmony/entry/src/main/ets/models/ExtensionNavigation.ets`, `harmony/entry/src/main/ets/components/ExtensionNavigationPage.ets`, `harmony/entry/src/main/ets/components/settings/ExtensionNavBadgeSection.ets`

@@ -255,6 +255,19 @@ describe("UI 插槽", () => {
     expect(applyBadge(list, { extension: "g", id: "usage", badge: { text: "3", tone: "danger" } })).toBe(list);
     expect(applyBadge(list, { extension: "other", id: "usage", badge: { text: "1" } })).toBe(list);
   });
+  it("takes whether badges show in navigation from the event, for all of the extension's nav_pages, and only when it says so", () => {
+    const pages: UIPlace[] = [...list, { extension: "g", id: "cost", title: "费用", placement: "nav_page" }, { extension: "h", id: "usage", title: "用量", placement: "nav_page" }];
+    const usage = { extension: "g", id: "usage", badge: { text: "3", tone: "danger" as const } };
+    const off = applyBadge(pages, { ...usage, badge_off: true });
+    expect(off.filter((u) => u.badge_off).map((u) => `${u.extension}/${u.id}`)).toEqual(["g/usage", "g/cost"]);
+    expect(off[0].badge).toEqual(usage.badge);
+    expect(off[1]).toBe(pages[1]);
+    // an older hub's event changes the badge alone, and the same state again changes nothing
+    expect(applyBadge(off, { extension: "g", id: "usage", badge: { text: "4" } })[0]).toMatchObject({ badge: { text: "4" }, badge_off: true });
+    expect(applyBadge(off, { ...usage, badge_off: true })).toBe(off);
+    expect(applyBadge(pages, { ...usage, badge_off: false })).toBe(pages);
+    expect(applyBadge(off, { ...usage, badge_off: false }).some((u) => u.badge_off)).toBe(false);
+  });
 });
 
 describe("收件箱条目（inbox_item）", () => {

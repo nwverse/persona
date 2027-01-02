@@ -81209,6 +81209,29 @@
         }
       }
     },
+    "Couldn't turn off the navigation badge": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't turn off the navigation badge"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能关闭导航角标"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ナビゲーションのバッジをオフにできませんでした"
+          }
+        }
+      }
+    },
     "Couldn't turn off: %@": {
       "localizations": {
         "en": {
@@ -81274,6 +81297,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "没能开启同步"
+          }
+        }
+      }
+    },
+    "Couldn't turn on the navigation badge": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't turn on the navigation badge"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能打开导航角标"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ナビゲーションのバッジをオンにできませんでした"
           }
         }
       }
@@ -225499,6 +225545,29 @@
         }
       }
     },
+    "Show badge in navigation": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show badge in navigation"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在导航中显示角标"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ナビゲーションにバッジを表示"
+          }
+        }
+      }
+    },
     "Show contents": {
       "localizations": {
         "en": {
@@ -291764,6 +291833,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "When off, navigation no longer shows or counts this extension's numbers and dots. The setting syncs to devices that use this assistant and support this feature. The extension's pages and notifications don't change.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When off, navigation no longer shows or counts this extension's numbers and dots. The setting syncs to devices that use this assistant and support this feature. The extension's pages and notifications don't change."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭后，导航不再显示或统计此扩展的数字和圆点。设置会同步到使用此助手且支持该功能的设备。扩展页面和通知不变。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オフにすると、この拡張機能の数字やドットはナビゲーションに表示されず、集計にも含まれません。設定は、このアシスタントを使用し、この機能に対応しているデバイス間で同期されます。拡張機能のページと通知は変わりません。"
+          }
+        }
+      }
     },
     "When off, the Lock Screen shows only counts and “A permission is waiting”, not agent names or content": {
       "localizations": {

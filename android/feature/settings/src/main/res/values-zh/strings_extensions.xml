@@ -335,6 +335,10 @@
     <string name="settings_ext_auto_upgrade_off">已关掉自动升级</string>
     <string name="settings_ext_auto_upgrade_on_failed">没有打开自动升级：%1$s</string>
     <string name="settings_ext_auto_upgrade_off_failed">没有关掉自动升级：%1$s</string>
+    <string name="settings_ext_nav_badge">在导航中显示角标</string>
+    <string name="settings_ext_nav_badge_footer">关闭后，导航不再显示或统计此扩展的数字和圆点。设置会同步到使用此助手且支持该功能的设备。扩展页面和通知不变。</string>
+    <string name="settings_ext_nav_badge_on_failed">未能打开导航角标：%1$s</string>
+    <string name="settings_ext_nav_badge_off_failed">未能关闭导航角标：%1$s</string>
     <string name="settings_ext_upgrade_waiting_idle">扩展空闲时自动升级</string>
     <string name="settings_ext_upgrade_available">稍后自动升级</string>
     <string name="settings_ext_upgrade_rename">扩展 ID 会从 %1$s 改为 %2$s，需要你确认；设置和数据保持不变。</string>

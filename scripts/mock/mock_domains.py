@@ -190,6 +190,7 @@ DOMAINS = [
     "swarm_mock",  # main Assistant and widget worker Live Swarm Board, MOCK_SWARM
     "big_download_mock",  # downloads of hundreds of MB from disk, Range / If-Range and their faults (#37542), MOCK_BIG_DOWNLOAD
     "skill_catalog_mock",  # a chat's skills for its / and @ lists (#6171), MOCK_SKILL_CATALOG
+    "nav_badge_mock",  # an extension's Show badge in navigation (#53043), MOCK_NAV_BADGE
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")

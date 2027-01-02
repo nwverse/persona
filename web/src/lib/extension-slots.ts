@@ -16,10 +16,21 @@ import { getState, onAppSocket, onHubEvent, useStore } from "./store";
 /** Whether the hub has UI slots: extension_ui_slots (#1844), or plugin_ui_slots before it. */
 export const hasSlots = (features: string[]) => !safeUiPage && hubHasExt(features, "ui_slots");
 
+/** "Show badge in navigation" (#53043) as the owner just set it, drawn over the hub's list and never kept. Once the hub
+ *  took it (`saved`), the next list ends it, or the next event about it when that list could not be read. */
+interface NavBadgeChoice {
+  extension: string;
+  on: boolean;
+  saved?: boolean;
+}
+
 interface SlotSnapshot {
   places: UIPlace[];
   loaded: boolean;
   installation?: number;
+  choices: NavBadgeChoice[];
+  /** The list `retire` dropped, until the next one: an extension's page goes on showing what it said of the preference. */
+  retired?: UIPlace[];
 }
 
 interface Bucket {
@@ -29,7 +40,7 @@ interface Bucket {
   pending?: { badges: BadgeEvent[] };
 }
 
-const EMPTY: SlotSnapshot = { places: [], loaded: false };
+const EMPTY: SlotSnapshot = { places: [], loaded: false, choices: [] };
 const UNSUPPORTED: SlotSnapshot = { ...EMPTY, loaded: true };
 const buckets = new Map<string, Bucket>();
 const listeners = new Set<() => void>();
@@ -43,8 +54,9 @@ let authRequired = false;
 // Discovery carries no installation id. A registry change (assistant_pages) retires the
 // whole manager generation before any replacement read, even for a same-version reinstall.
 function retire(bucket: Bucket) {
+  const { places, loaded, choices, retired } = bucket.snapshot;
   bucket.pending = undefined;
-  bucket.snapshot = { ...EMPTY, installation: ++installation };
+  bucket.snapshot = { ...EMPTY, choices, retired: loaded ? places : retired, installation: ++installation };
   try { if (bucket.key) localStorage.removeItem(bucket.key); } catch { /* storage disabled */ }
 }
 
@@ -69,7 +81,7 @@ function bucketFor(manager: string): Bucket {
   let bucket = buckets.get(manager);
   if (!bucket) {
     const key = scopedKey(feedCacheScope(), `ext-places:${manager}`);
-    bucket = { key, snapshot: { places: keptPlaces(key), loaded: false } };
+    bucket = { key, snapshot: { ...EMPTY, places: keptPlaces(key) } };
     buckets.set(manager, bucket);
   }
   return bucket;
@@ -83,6 +95,41 @@ function publish(bucket: Bucket, snapshot: SlotSnapshot) {
     // The live list still works when storage is full or disabled.
   }
   emit();
+}
+
+function draw(bucket: Bucket, choices: NavBadgeChoice[]) {
+  bucket.snapshot = { ...bucket.snapshot, choices };
+  emit();
+}
+
+/** The choices left by these events: one the hub took ends when an event says its extension's preference. */
+function undecided(choices: NavBadgeChoice[], events: BadgeEvent[]) {
+  const said = (extension: string) => events.some((ev) => ev.extension === extension && typeof ev.badge_off === "boolean");
+  const left = choices.filter((c) => !c.saved || !said(c.extension));
+  return left.length === choices.length ? choices : left;
+}
+
+/** These choices with a new one first, over an earlier one the hub took and nothing has settled: that one shows again when
+ *  the new one fails. */
+function withNewest(choice: NavBadgeChoice, choices: NavBadgeChoice[]) {
+  return [choice, ...choices.filter((c) => c.extension !== choice.extension || c.saved)];
+}
+
+/** Draws an extension's "Show badge in navigation" as chosen, and returns what to call with whether the hub took it. The
+ *  hub's answer can be older than an event that is already here, so it decides nothing itself: a list asked for after it
+ *  does. An answer ends its own choice only, never a later one or, after a new sign-in, one in the new buckets. */
+export function chooseNavBadge(manager: string, extension: string, on: boolean) {
+  const bucket = bucketFor(manager);
+  const choice: NavBadgeChoice = { extension, on };
+  draw(bucket, withNewest(choice, bucket.snapshot.choices));
+  return (saved: boolean) => {
+    // safe mode reads no list: the page's details have the answer
+    if (!saved || safeUiPage) return draw(bucket, bucket.snapshot.choices.filter((c) => c !== choice));
+    choice.saved = true;
+    if (buckets.get(manager) !== bucket) return;
+    bucket.pending = undefined; // a read under way may be older than the answer
+    refreshBucket(manager, bucket);
+  };
 }
 
 function refreshBucket(manager: string, bucket: Bucket, changed = false) {
@@ -111,6 +158,7 @@ function refreshBucket(manager: string, bucket: Bucket, changed = false) {
       bucket.pending = undefined;
       // Pushes received during this read are newer than the list the request started from.
       flushSync(() => publish(bucket, { places: pending.badges.reduce(applyBadge, list), loaded: true,
+        choices: bucket.snapshot.choices.filter((c) => !c.saved),
         installation: bucket.snapshot.installation ?? ++installation }));
     },
     (error) => {
@@ -119,6 +167,8 @@ function refreshBucket(manager: string, bucket: Bucket, changed = false) {
       if (accessLost(error)) {
         retire(bucket);
         flushSync(emit);
+      } else {
+        draw(bucket, undecided(bucket.snapshot.choices, pending.badges));
       }
     },
   );
@@ -180,7 +230,10 @@ function start() {
     const ev = { ...(msg as unknown as BadgeEvent), extension: extIdOf(msg) };
     bucket.pending?.badges.push(ev);
     const places = applyBadge(bucket.snapshot.places, ev);
-    if (places !== bucket.snapshot.places) publish(bucket, { ...bucket.snapshot, places });
+    const choices = bucket.pending ? bucket.snapshot.choices : undecided(bucket.snapshot.choices, [ev]);
+    if (places !== bucket.snapshot.places || choices !== bucket.snapshot.choices) {
+      publish(bucket, { ...bucket.snapshot, places, choices });
+    }
   };
   onHubEvent("extension_ui", badge);
   onHubEvent("assistant_pages", (msg) => {
@@ -225,6 +278,16 @@ const subscribePassive = (listener: () => void) => {
   return () => { listeners.delete(listener); };
 };
 
+/** One slot's places, with a choice just made for an extension's nav_pages in place of the hub's word. */
+function slotPlaces(places: UIPlace[], choices: NavBadgeChoice[], placement: SlotName): UIPlace[] {
+  const list = placesOf(places, placement);
+  if (placement !== "nav_page" || !choices.length) return list;
+  return list.map((u) => {
+    const choice = choices.find((c) => c.extension === u.extension);
+    return choice ? { ...u, badge_off: !choice.on } : u;
+  });
+}
+
 /** Side-effect-free read of already-loaded/cached extension places without starting network refreshes. */
 export function useLoadedExtensionSlot(placement: SlotName, manager?: string): UIPlace[] {
   const defaultId = useKnownDefault();
@@ -235,13 +298,26 @@ export function useLoadedExtensionSlot(placement: SlotName, manager?: string): U
     () => (target ? bucketFor(target).snapshot : EMPTY),
     () => EMPTY,
   );
-  return useMemo(() => (on === false ? [] : placesOf(snapshot.places, placement)), [on, snapshot.places, placement]);
+  const { places, choices } = snapshot;
+  return useMemo(() => (on === false ? [] : slotPlaces(places, choices, placement)), [on, places, choices, placement]);
 }
 
 /** The places of one slot, in the hub's order, for the named manager or the resolved default. */
 export function useExtensionSlot(placement: SlotName, manager?: string): UIPlace[] {
-  const { places } = useSlotSnapshot(manager);
-  return useMemo(() => placesOf(places, placement), [places, placement]);
+  const { places, choices } = useSlotSnapshot(manager);
+  return useMemo(() => slotPlaces(places, choices, placement), [places, choices, placement]);
+}
+
+/** An extension's "Show badge in navigation" as navigation has it, without a request; undefined while the hub's list has
+ *  no page of it (not read yet, or the extension is off). */
+export function useNavBadge(extension: string, manager: string): boolean | undefined {
+  const { places, loaded, choices, retired } = useSyncExternalStore(
+    subscribePassive,
+    () => buckets.get(manager)?.snapshot ?? EMPTY,
+    () => EMPTY,
+  );
+  const page = (loaded ? places : retired)?.find((u) => u.extension === extension && u.placement === "nav_page");
+  return choices.find((c) => c.extension === extension)?.on ?? (page && !page.badge_off);
 }
 
 /** One place by extension and id, for the named manager or the resolved default. */

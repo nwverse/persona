@@ -2,7 +2,7 @@
 // Composes built-in services, standalone channels/connectors, and extensions through the shared
 // capability-section IntegrationDetailShell, mounted stably by canonical resource identity
 // `(manager, kind, id)` so crossing the 740px split breakpoint preserves configuration state.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatList, formatDate, t } from "../../i18n";
 import { ExtensionClientSupport } from "./ExtensionClientSupport";
 import { ConnectedWorkGroup, useExternalBindingSummary } from "../../features/external-sources/ConnectedWorkGroup";
@@ -20,9 +20,10 @@ import { authLogout, authStateText, canSignOut, needsSignIn, shownPages, signInA
 import { marketOf } from "../../lib/extension-market";
 import { dependencyText, dependentError, type Contribution, type Dependent } from "../../lib/extension-model";
 import type { ExtensionScheduleView } from "../../lib/extension-schedules-wire";
+import { useNavBadge } from "../../lib/extension-slots";
 import {
   channelOf, extensionTone, fieldLabel, pointText, revokeImpliedEvents, runNote, sandboxState,
-  saveFooter, secretState, setContribution, setExtensionAutoUpgrade, setExtensionEnabled, setExtensionWriteApproval, setupSecret, stateLine,
+  saveFooter, secretState, setContribution, setExtensionAutoUpgrade, setExtensionEnabled, setExtensionNavBadge, setExtensionWriteApproval, setupSecret, stateLine,
   type ExtensionField, type ExtensionSecret, type ExtensionUpgrade, type JsonObject,
 } from "../../lib/extensions";
 import { ago } from "../../lib/format";
@@ -901,6 +902,9 @@ function ExtensionCapabilityResource({
   // Turning off an extension the hub says something depends on (turn_off_warnings: the Lark bot's tokens) asks first.
   const [confirmOff, setConfirmOff] = useState(false);
   const [confirmSkipWriteApproval, setConfirmSkipWriteApproval] = useState(false);
+  // Navigation's list goes first: it hears of changes the details do not, and a save's answer can be older than those.
+  const navBadge = useNavBadge(id, effectiveManager) ?? detail?.nav_badge;
+  const navBadgeHint = useId();
   const [confirmStopImpliedEvents, setConfirmStopImpliedEvents] = useState(false);
   const [stoppingImpliedEvents, setStoppingImpliedEvents] = useState(false);
   const stoppingImpliedEventsRef = useRef(false);
@@ -1032,6 +1036,15 @@ function ExtensionCapabilityResource({
         setConfirmSkipWriteApproval(false);
         toast(t(skip ? "settings-extensions.write_approval_on_failed" : "settings-extensions.write_approval_off_failed", { error: errorText(error) }), "error");
       }
+    }
+  };
+
+  const toggleNavBadge = async (on: boolean) => {
+    try {
+      // the owner often leaves right away to look at the sidebar: a failure is told there too
+      await mutate("management", (client) => setExtensionNavBadge(id, on, client), true);
+    } catch (error) {
+      if (!isAbort(error)) toast(t(on ? "settings-extensions.nav_badge_on_failed" : "settings-extensions.nav_badge_off_failed", { error: errorText(error) }), "error");
     }
   };
 
@@ -1791,6 +1804,26 @@ function ExtensionCapabilityResource({
               <SettingsHint>{t("settings-extensions.write_approval_footer")}</SettingsHint>
             </div>
           </DisclosureRow>
+        )}
+
+        {typeof p.nav_badge === "boolean" && (
+          <Row
+            icon="sidebar"
+            anchor="nav-badge"
+            label={t("settings-extensions.nav_badge")}
+            hint={t("settings-extensions.nav_badge_hint")}
+            hintId={navBadgeHint}
+            wrapHint
+            wrapLabel
+          >
+            <Switch
+              label={t("settings-extensions.nav_badge")}
+              describedBy={navBadgeHint}
+              on={!!navBadge}
+              disabled={blocked}
+              onChange={(on) => void toggleNavBadge(on)}
+            />
+          </Row>
         )}
 
         {!isBuiltinExtension && (

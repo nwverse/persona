@@ -41,6 +41,8 @@ internal fun ExtensionSettingsPage(
     configuration: LazyListScope.() -> Unit, information: LazyListScope.() -> Unit,
     /** A pack's members by their installed names (#4122). */
     memberNames: Map<String, String> = emptyMap(),
+    /** "Show badge in navigation" (#53043); null for an extension without that switch. */
+    navBadge: Boolean? = null, onNavBadge: (Boolean) -> Unit = {},
 ) {
     JListPage(title = detail?.extension?.name?.ifBlank { null } ?: stringResource(R.string.settings_ext_title),
         onBack = onBack, largeTitle = false, refreshing = refreshing, onRefresh = onRefresh) {
@@ -63,6 +65,14 @@ internal fun ExtensionSettingsPage(
                 else -> stringResource(R.string.settings_extension_unknown)
             }
             HostSettingsNote(text)
+        }
+        if (navBadge != null) {
+            item("nav-badge") {
+                JGroupItem(GroupPosition.Single, Modifier.padding(top = Tokens.Space.s)) {
+                    JSwitchRow(stringResource(R.string.settings_ext_nav_badge), navBadge, onNavBadge, enabled = !busy && !updates.checking)
+                }
+            }
+            item("nav-badge-note") { HostSettingsNote(stringResource(R.string.settings_ext_nav_badge_footer)) }
         }
         item("configuration-title") { JSectionHeader(stringResource(R.string.settings_extension_configuration)) }
         configuration()

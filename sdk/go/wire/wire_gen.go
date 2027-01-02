@@ -2740,6 +2740,8 @@ type UIPlace struct {
 	Group *UIGroup `json:"group,omitempty"`
 	// A nav_page's icon color as its manifest names it, drawn only with Colored sidebar icons (#10822).
 	IconColor string `json:"icon_color,omitempty"`
+	// On a nav_page: navigation leaves the extension's badges out, as the owner chose (#53043). Absent: they count.
+	BadgeOff bool `json:"badge_off,omitempty"`
 }
 
 type UIPlaces struct {

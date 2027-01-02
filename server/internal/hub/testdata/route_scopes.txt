@@ -1637,6 +1637,7 @@ agents.control       PUT /api/v1/entities/resources/{id}
 -                    PUT /api/v1/extensions/{id}/-/config
 -                    PUT /api/v1/extensions/{id}/-/contributions/{point}/{cid}
 -                    PUT /api/v1/extensions/{id}/-/enabled
+-                    PUT /api/v1/extensions/{id}/-/nav-badge
 -                    PUT /api/v1/extensions/{id}/-/sandbox
 -                    PUT /api/v1/extensions/{id}/-/secrets/{name}
 -                    PUT /api/v1/extensions/{id}/-/uploads/{upload}

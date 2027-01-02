@@ -54,8 +54,8 @@ export struct ExtensionNavigationPage {
                 .maxLines(2)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .layoutWeight(1)
-              if (row.item.badge) {
-                Text(row.item.badge)
+              if (row.item.navigationBadge()) {
+                Text(row.item.navigationBadge())
                   .fontSize(Tokens.typeSize('badge', this.isCompact()))
                   .minFontScale(Tokens.typeMinScale('badge'))
                   .maxFontScale(Tokens.typeMaxScale('badge'))
@@ -70,7 +70,7 @@ export struct ExtensionNavigationPage {
               }
             }.width('100%').constraintSize({ minHeight: Tokens.touch }).padding(Tokens.page).alignItems(VerticalAlign.Center)
           }.enabled(this.directory.accepts(row.item)).onClick(() => { if (this.directory.accepts(row.item)) this.onOpen(row.item); })
-            .accessibilityGroup(true).accessibilityText(row.item.title + (row.item.badge ? ', ' + row.item.badge : ''))
+            .accessibilityGroup(true).accessibilityText(row.item.navigationLabel())
             .id('applications.entry.' + row.item.extensionId + '.' + row.item.uiId)
         }).key((entry: ExtensionNavigationEntry): string => entry.key).virtualScroll({ totalCount: this.directory.entries.length })
       }.layoutWeight(1).width('100%').scrollBar(BarState.Auto)

@@ -192,6 +192,23 @@ the hub keeps the arrangement and that a second browser draws the same groups; `
 the browser and the setting says so. Light and dark screenshots of the sidebar (the phone's drawer open) and of the editor
 at 1440 × 900 and 390 × 844, and `results.json`, go to the artifact directory; a 300-second watchdog ends the run.
 
+## An extension's badge in navigation (#53043)
+
+```sh
+MOCK_EXTENSIONS=1 MOCK_NAV_BADGE=1 PORT=<port> python3 scripts/mock/mock_hub.py &
+(cd web && PERSONA_HUB_URL=http://127.0.0.1:<port> npx vite --port <web port> --strictPort &)
+node web/e2e/extension-nav-badge.mjs <loopback-web-origin> <artifact-directory> --hub http://127.0.0.1:<port> [Chromium executable]
+# a hub that cannot save (the mock with MOCK_NAV_BADGE=fail): --fail; one from before the setting (without MOCK_NAV_BADGE): --old-hub
+# dark screenshots instead of light ones: --dark
+```
+
+Against an exclusively owned mock-backed web server, in English. An extension's **Show badge in navigation** is turned off in a
+wide window: its page's badge leaves the sidebar, the collapsed rail of a second window, a phone's drawer and **More**, drawn
+and spoken, without a reload; the page still opens, and neither a new badge nor a reload brings it back. Turned on again from
+the phone, all show the badge of that moment. `--fail` checks that the switch and the badge go back with an error, also when the
+owner left the page before the hub answered, `--old-hub` that there is no switch and the badge counts as before. Screenshots of
+the navigation and the setting go to the artifact directory; a 180-second watchdog ends the run.
+
 ## Sidebar heading spacing (#10637)
 
 ```sh

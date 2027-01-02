@@ -82,6 +82,24 @@ import PersonaExtensionWire
         #expect(reads == 1)
     }
 
+    /// What the hub told while the socket was down may be gone: new or removed places, and which badges count.
+    @Test(arguments: [nil, "m-1"] as [String?])
+    func aReconnectReadsThePlacesOfTheAssistantShown(picked: String?) async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/managers", json: #"{"default":"assistant","managers":[{"id":"assistant","name":"Main"},{"id":"m-1","name":"Work"}]}"#)
+        let model = try appModel(hub)
+        model.assistantPicks[""] = picked
+        var read: [String?] = []
+        model.reloadExtensionPlaces = { read.append($0.scope?.manager) }
+        let hello = try #require(ServerEvent.decode(Data(#"{"type":"hello","features":[]}"#.utf8)))
+        model.handle(hello, group: "")
+        await settle({ read.count }, at: 1)
+        #expect(read.isEmpty, "the first connection: whatever shows the places reads them")
+        model.handle(hello, group: "")
+        await settle({ read.count }, at: 1)
+        #expect(read == [picked])
+    }
+
     @Test func aBurstOfAssistantPagesIsCoalesced() async throws {
         let model = try appModel(FakeHub())
         var reads = 0

@@ -18,6 +18,11 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.api.*
 import persona.core.designsystem.*
+import persona.core.hub.HubError
+import persona.core.hub.HubFailure
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.serialization.json.*
 import java.io.File
 
@@ -69,6 +74,12 @@ class ExtensionSettingsShotsTest {
         rule.onNodeWithText("运行时").assertExists()
         rule.onNodeWithText("检查更新").assertExists()
         rule.onNodeWithText("自动升级").assertExists()
+        // Only the hub knows whether it has a navigation page with a badge to leave out (#53043).
+        if (detail.extension.navBadge == null) rule.onNodeWithText("在导航中显示角标").assertDoesNotExist()
+        else {
+            rule.onNodeWithText("在导航中显示角标").assertIsOn()
+            rule.onNodeWithText("关闭后，导航不再显示或统计此扩展的数字和圆点。设置会同步到使用此助手且支持该功能的设备。扩展页面和通知不变。").assertExists()
+        }
         rule.onNodeWithText("卸载").assertExists()
         if (detail.extensionPack.isNotEmpty()) {
             rule.onNodeWithText("Base · >=2.0.0 · 版本不足（现在是 1.0.0）").assertExists()
@@ -107,7 +118,7 @@ class ExtensionSettingsShotsTest {
                 image.getPixels(pixels, 0, image.width, 0, 0, image.width, image.height)
                 assertTrue("Content rendered", pixels.distinct().size > 100)
                 if (!d) light = pixels else assertFalse("Light and dark must differ", pixels.contentEquals(light!!))
-                File(dir, "${detail.extension.id}${if (global) "" else "-updates-off"}-${s.key}-${if (d) "dark" else "light"}.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                File(dir, "${detail.extension.id}${if (global) "" else "-updates-off"}${if (detail.extension.navBadge == null) "" else "-nav-badge"}-${s.key}-${if (d) "dark" else "light"}.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
             }
         }
     }
@@ -115,6 +126,7 @@ class ExtensionSettingsShotsTest {
     @Test fun builtinVoiceInEveryStyle() = show(voice)
     @Test fun marketNotesInEveryStyle() = show(notes)
     @Test fun marketNotesWithUpdatesOffEverywhere() = show(notes, global = false)
+    @Test fun marketNotesWithANavigationPageInEveryStyle() = show(notes.copy(extension = notes.extension.copy(navBadge = true)))
     @Test fun configuredWeatherInEveryStyle() = show(weather)
     @Test fun installedPackInEveryStyle() = show(pack)
 
@@ -164,6 +176,45 @@ class ExtensionSettingsShotsTest {
         rule.onNodeWithText("保存").performScrollTo().performClick()
         rule.waitUntil { configs.isNotEmpty() }
         assertEquals(buildJsonObject { put("agent", true) }, configs.single())
+    }
+
+    /** It shows what navigation draws: at once, not to be switched again before the answer, also after leaving and coming back. */
+    @Test fun theNavigationBadgeSwitchFollowsNavigation() {
+        var answer = CompletableDeferred<ExtensionDetail>()
+        var places = listOf(ExtensionUiPlace("example-notes", "home", "Home", "nav_page", badge = ExtensionViewBadge("12")))
+        val detail = notes.copy(extension = notes.extension.copy(navBadge = true))
+        val api = object : ExtensionApiStub() {
+            override suspend fun extension(id: String) = detail
+            override suspend fun setNavBadge(id: String, enabled: Boolean) = answer.await()
+            override suspend fun uiPlaces(placement: String, launcher: String?, machine: String?) = if (placement.isEmpty()) places else emptyList()
+        }
+        val slots = ExtensionSlots(api, flowOf(true), emptyFlow())
+        var open by mutableStateOf(true)
+        rule.setContent {
+            LaunchedEffect(Unit) { slots.run(flowOf(true)) }
+            PersonaTheme(reduceMotion = true) { if (open) ExtensionPage(api, "example-notes", onBack = {}, slots = slots) }
+        }
+        fun switch() = rule.onNodeWithText("在导航中显示角标").performScrollTo()
+        rule.waitUntil { rule.onAllNodesWithText("在导航中显示角标").fetchSemanticsNodes().isNotEmpty() && slots.state.value.available }
+        switch().assertIsOn().performClick()
+        switch().assertIsOff().assertIsNotEnabled()
+        answer.completeExceptionally(HubFailure(HubError.Server, "hub 忙", status = 503))
+        rule.waitForIdle()
+        switch().assertIsOn().assertIsEnabled()
+        rule.onNodeWithText("未能关闭导航角标：hub 忙").assertExists()
+
+        answer = CompletableDeferred()
+        switch().performClick()
+        rule.runOnIdle { open = false }
+        rule.waitForIdle()
+        rule.runOnIdle { open = true }
+        rule.waitUntil { rule.onAllNodesWithText("在导航中显示角标").fetchSemanticsNodes().isNotEmpty() }
+        switch().assertIsOff().assertIsNotEnabled()
+        places = places.map { it.copy(badgeOff = true) }
+        answer.complete(detail.copy(extension = detail.extension.copy(navBadge = false)))
+        rule.waitForIdle()
+        switch().assertIsOff().assertIsEnabled()
+        assertEquals(SlotBadge(0), slots.state.value.tabBadge)
     }
 
     @Test fun lifecycleWritesAndChecksDoNotSubmitDirtyConfiguration() {

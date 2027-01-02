@@ -37,3 +37,20 @@
 ## 新增用例
 
 新增跨端可见性规则或边界场景（例如别名规范化、扩展页与内置页混合隐藏）时，在 `sidebar-default-hidden.json` 的 `cases` 中补充带完整 `name`、`description`、`source`、`input`、`expected` 的条目，更新本 README 的规则清单，并同时运行上述 Go 与 Web 校验命令确认一致。
+
+## Extension badges in navigation: `extension-badges.json`
+
+Which badges of extension pages (`nav_page`) count in navigation once the owner can turn one extension's badge off ([#53043](https://github.com/nwverse/persona/issues/53043), `docs/extensions/extensions.md` "Badges"). The manager and every app replay it. All extensions are made up.
+
+| Rule | Cases |
+| --- | --- |
+| 1. Without a saved preference every badge counts: numbers add up, and words alone are a dot. | `no_preference_counts_every_badge` |
+| 2. `badge_off` leaves out the number and the dot of every page of that extension, and of no other. | `turned_off_number_is_left_out`, `every_page_of_the_extension_is_left_out`, `turned_off_number_reveals_the_dot_of_a_word`, `turned_off_word_leaves_no_dot`, `everything_turned_off` |
+| 3. An event changes the badge of the page it names, and the preference of the whole extension only when it has `badge_off`. | `badge_update_does_not_turn_it_back_on`, `badge_update_repeats_the_preference`, `turning_it_off_elsewhere_applies_to_every_page_at_once` |
+| 4. The badge keeps updating while it is off, so turning it on shows what it is now. | `turning_it_back_on_shows_the_latest_value`, `badge_cleared_while_off_stays_empty` |
+
+- `input.places` are `nav_page` entries as `GET /api/v1/extensions/-/ui` answers them. `input.events`, when present, are `extension_ui` events to apply in order. An absent `badge` is none, and an absent `badge_off` in a place is `false`.
+- `expected.entries` is the badge text that navigation may show for `<extension>/<page>`, with `""` for none. A client that draws a word as a dot draws one for any text that is not a number.
+- `expected.total` is the one number (`count`) or dot (`dot`) of a client that adds all pages up, such as on Settings. A client without such a total checks `entries` only.
+
+Run it with `cd server && go test ./internal/extmgr/navbadge -run TestSharedFixture`, and in each client with the tests that read the file (`grep -rl extension-badges.json web/src android apple harmony`). A new rule needs a case here, a row above, and the same runs.

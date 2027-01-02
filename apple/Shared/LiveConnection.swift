@@ -142,7 +142,8 @@ nonisolated enum ServerEvent: Sendable {
     case fsChanged(machineID: String, cwd: String, dirs: [String], git: Bool)
     case webBundleRevoked(grant: String, manager: String)
     /// A plugin changed the badge on one of its main-navigation entries (docs/extensions/extensions.md「UI slots」 badges): nil clears it.
-    case pluginBadge(plugin: String, id: String, badge: ExtensionBadge?, manager: String?)
+    /// `badgeOff`: whether navigation leaves the extension's badges out (#53043), as it is now; nil: an older hub, which says nothing of it.
+    case pluginBadge(plugin: String, id: String, badge: ExtensionBadge?, badgeOff: Bool?, manager: String?)
     /// An extension's data changed (`ui.invalidate`, docs/extensions/extensions.md「ui.invalidate」): its interface `id` (nil: all of
     /// them) is drawn again where it is shown.
     case extensionInvalidate(extension: String, id: String?)
@@ -255,6 +256,7 @@ nonisolated enum ServerEvent: Sendable {
         var extensionID: String?
         var invalidate: Bool?
         var badge: ExtensionBadge?
+        var badgeOff: Bool?
         var cwd: String?
         var dirs: [String]?
         var git: Bool?
@@ -293,7 +295,7 @@ nonisolated enum ServerEvent: Sendable {
             case spaceOrder = "space_order"
             case answeredBy = "answered_by", createdAt = "created_at", recordingID = "recording_id"
             case grantID = "grant_id"
-            case extensionID = "extension"
+            case extensionID = "extension", badgeOff = "badge_off"
             case hubID = "hub_id", hubName = "hub_name", fp, fpNext = "fp_next", protocolVersion = "protocol", minAppBuild = "min_app_build", minClientProtocol = "min_client_protocol", publicURL = "public_url"
             case settingsChanged = "settings_changed", olAccount = "ol_account"
             case machineID = "machine_id", sessionID = "session_id", hasMore = "has_more", callID = "call_id",
@@ -508,7 +510,8 @@ nonisolated enum ServerEvent: Sendable {
             // An invalidate comes as extension_ui only (an older app would take a plugin_ui for a badge).
             if e.invalidate == true, let ext = e.extensionID ?? e.plugin { return .extensionInvalidate(extension: ext, id: e.id) }
             guard let plugin = e.extensionID ?? e.plugin, let id = e.id else { return nil }
-            return .pluginBadge(plugin: plugin, id: id, badge: e.badge.flatMap { $0.text.isEmpty ? nil : $0 }, manager: e.manager?.string)
+            return .pluginBadge(plugin: plugin, id: id, badge: e.badge.flatMap { $0.text.isEmpty ? nil : $0 }, badgeOff: e.badgeOff,
+                                manager: e.manager?.string)
         case "fs_changed":
             guard let m = e.machineID, let cwd = e.cwd, !cwd.isEmpty else { return nil }
             return .fsChanged(machineID: m, cwd: cwd, dirs: e.dirs ?? [], git: e.git ?? false)

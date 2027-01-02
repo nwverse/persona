@@ -34,6 +34,8 @@ nonisolated struct HubExtension: Codable, Hashable, Sendable, Identifiable {
     var autoUpgrade: Bool?
     /// Why its own switch does not apply now: "market_removed" once its market is gone, or "disabled" while it is off.
     var autoUpgradePaused: String?
+    /// Whether its badges count in navigation (#53043); nil: it has no page there, or an older hub.
+    var navBadge: Bool?
     var marketWasRemoved: Bool { autoUpgradePaused == "market_removed" }
     /// The market it upgrades from, retained after that market is removed (nil: a hub from before this field).
     var market: String?
@@ -62,6 +64,7 @@ nonisolated struct HubExtension: Codable, Hashable, Sendable, Identifiable {
         case id, name, kind, status, error, version, source, enabled, description, clients, contributes, warnings, market, upgrade, nodes, auth, tools, manager, attached, sandbox, downloads
         case iconURL = "icon_url", downloadsUpdatedAt = "downloads_updated_at", nodeStatus = "node_status"
         case needsSetup = "needs_setup", autoUpgrade = "auto_upgrade", autoUpgradePaused = "auto_upgrade_paused", upgradeNote = "upgrade_note"
+        case navBadge = "nav_badge"
     }
 
     /// Its identity in a merged list: the id and the manager (the same built-in is listed under each).
@@ -518,6 +521,10 @@ extension APIClient {
 
     func setExtension(_ id: String, autoUpgrade: Bool) async throws -> HubExtensionDetail {
         try await extensionDetail("PUT", extensionPath("/\(id)/-/auto-upgrade"), body: ["auto": autoUpgrade])
+    }
+
+    func setExtension(_ id: String, navBadge: Bool) async throws -> HubExtensionDetail {
+        try await extensionDetail("PUT", extensionPath("/\(id)/-/nav-badge"), body: ["enabled": navBadge])
     }
 
     func pluginUpgrades() async throws -> ExtensionUpgrades { try await get(extensionPath("/-/upgrades")) }
@@ -1062,7 +1069,16 @@ nonisolated enum ExtensionSetupTarget: Equatable, Sendable {
     struct Deps {
         var api: () -> APIClient?
         var drafts: ExtensionDrafts = ExtensionDrafts()
-        static var live: Deps { .init(api: { AppModel.shared.api }, drafts: .shared) }
+        /// Navigation, where its badges count or not.
+        var slots: ExtensionSlots = ExtensionSlots(deps: .init(api: { nil }), features: { [] })
+        /// The assistant a page without a `manager` is about, once the roster is read.
+        var defaultManagerID: () -> String? = { nil }
+        /// Says over the whole app what a page that was left cannot.
+        var toast: (Toast) -> Void = { _ in }
+        static var live: Deps {
+            .init(api: { AppModel.shared.api }, drafts: .shared, slots: .shared,
+                  defaultManagerID: { AppModel.shared.managerRoster?.defaultID }, toast: { AppModel.shared.toast = $0 })
+        }
     }
 
     let id: String
@@ -1074,6 +1090,13 @@ nonisolated enum ExtensionSetupTarget: Equatable, Sendable {
     private(set) var loading = false
     private(set) var saving = false
     private(set) var error: String?
+    /// The last choice about its navigation badge that was not saved, and why. For the switch itself: the page's `error`
+    /// gives way to the extension's own and ends with the next read.
+    private var navBadgeFailure: (wanted: Bool, text: String)?
+    /// Not while the switch shows what was wanted, which another device or a later try may have saved.
+    var navBadgeError: String? { navBadgeFailure.flatMap { $0.wanted == navBadge ? nil : $0.text } }
+    /// Not once the page was left, for good or for another page or tab: nobody sees then what it says.
+    @ObservationIgnored var onScreen = true
     private(set) var changingContribution: String?
     private(set) var changingEnabled = false
     private(set) var changingAutoUpgrade = false
@@ -1164,7 +1187,13 @@ nonisolated enum ExtensionSetupTarget: Equatable, Sendable {
         }
         let (whose, base) = (managerName == nil ? manager : nil, deps.api())
         async let name = ManagerRoster.name(of: whose, base)
-        await run(preservingDraft: true) { api in try await api.plugin(self.id) }
+        await run(preservingDraft: true) { api in
+            let (badges, key) = (self.deps.slots.navBadges, self.navBadgeKey(api))
+            let asked = badges.now()
+            let d = try await api.plugin(self.id)
+            if let on = d.plugin.navBadge { badges.hear(on, for: key, asked: asked) }
+            return d
+        }
         if detail?.extensionPack?.isEmpty == false, let list = try? await api?.plugins() {
             memberNames = ExtensionPackMemberLine.names(list)
         }
@@ -1264,6 +1293,45 @@ nonisolated enum ExtensionSetupTarget: Equatable, Sendable {
         changingAutoUpgrade = true
         defer { changingAutoUpgrade = false }
         await run(preservingDraft: true) { api in try await api.setExtension(self.id, autoUpgrade: on) }
+    }
+
+    /// Whether its badges count in navigation (#53043), as navigation itself has it; nil: there is nothing to switch. The
+    /// details' own word is for while nothing is heard: the hub just got another address, say.
+    var navBadge: Bool? {
+        guard let told = detail?.plugin.navBadge else { return nil }
+        return deps.api().flatMap { deps.slots.navBadges.isOn(navBadgeKey($0)) } ?? told
+    }
+
+    var changingNavBadge: Bool { deps.api().map { deps.slots.navBadges.isSending(navBadgeKey($0)) } ?? false }
+
+    private func navBadgeKey(_ api: APIClient) -> ExtensionNavBadges.Key {
+        .init(hub: api.config.url.absoluteString, group: api.group, assistant: manager ?? deps.defaultManagerID(), owner: id)
+    }
+
+    /// Shows at once, here and in navigation (`ExtensionSlots.setNavBadge`), and goes back when the hub does not take it. The
+    /// owner often leaves right after the tap, to look at navigation: they are told wherever they are then.
+    func setNavBadge(_ on: Bool) async {
+        guard navBadge != nil, !changingNavBadge else { return }
+        navBadgeFailure = nil
+        let asked = api
+        do {
+            guard let api = asked else { throw APIError(status: 0, message: String(localized: "Not connected to the hub yet")) }
+            try await deps.slots.setNavBadge(on, for: navBadgeKey(api)) {
+                // Details that do not say it are from a hub that did not take it.
+                guard let answer = try await api.setExtension(id, navBadge: on).plugin.navBadge else {
+                    throw APIError(status: 0, message: String(localized: "This assistant does not provide this action."))
+                }
+                if api.sameSettingsScope(as: self.api) { detail?.plugin.navBadge = answer }
+                return answer
+            }
+        } catch {
+            // Nothing to say to another hub, or to none. The same one may have another address by now, so that does not count.
+            let now = api
+            guard asked?.group == now?.group, asked?.config.token == now?.config.token else { return }
+            let failed = on ? String(localized: "Couldn't turn on the navigation badge") : String(localized: "Couldn't turn off the navigation badge")
+            let text = failed + "\n" + error.localizedDescription
+            if onScreen { navBadgeFailure = (on, text) } else { deps.toast(Toast(text, style: .error)) }
+        }
     }
 
     func save() async -> Bool {

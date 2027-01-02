@@ -993,6 +993,22 @@
       "value": "Extension market"
     },
     {
+      "name": "extension_nav_badge_title",
+      "value": "Show badge in navigation"
+    },
+    {
+      "name": "extension_nav_badge_detail",
+      "value": "When off, navigation no longer shows or counts this extension's numbers and dots. The setting syncs to devices that use this assistant and support this feature. The extension's pages and notifications don't change."
+    },
+    {
+      "name": "extension_nav_badge_on_failed",
+      "value": "Couldn't turn on the navigation badge"
+    },
+    {
+      "name": "extension_nav_badge_off_failed",
+      "value": "Couldn't turn off the navigation badge"
+    },
+    {
       "name": "connector_not_installed_hint",
       "value": "This extension is not installed on this server yet."
     },

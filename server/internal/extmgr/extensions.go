@@ -37,6 +37,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/contribsync"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
+	"github.com/nwverse/persona/server/internal/extmgr/navbadge"
 	"github.com/nwverse/persona/server/internal/extmgr/outboundhooks"
 	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
@@ -120,6 +121,7 @@ type ExtensionView struct {
 	// SkipWriteApproval is the owner's opt-in to skip per-call approval cards for this extension's non-outward
 	// mcp_tools writes (extension_write_approval.go); nil when the extension declares no eligible write tools.
 	SkipWriteApproval *bool                 `json:"skip_write_approval,omitempty"`
+	NavBadge          *bool                 `json:"nav_badge,omitempty"` // its badges count in the apps' navigation (navbadge.Badges.Counted)
 	Market            string                `json:"market,omitempty"`
 	Upgrade           *ExtensionUpgrade     `json:"upgrade,omitempty"`
 	UpgradeNote       *ExtensionUpgradeNote `json:"upgrade_note,omitempty"`
@@ -371,8 +373,8 @@ type extensions struct {
 	loopback loopbackAuthStore
 	// dev streams what the extensions being written log (extension_dev.go).
 	dev devTaps
-	// badges are the plugins' badges on their nav_pages' entries ("<plugin>/<ui>" → extension.Badge; extension_ui.go).
-	badges sync.Map
+	// badges are the plugins' badges on their nav_pages' entries, and whether the apps' navigation counts them.
+	badges navbadge.Badges
 	// events, todoEvents and larkEvents keep slow extension programs out of the assistant bus read loop and sync runs:
 	// separate queues so a flood of one does not push out another's.
 	events     extensionEvents
@@ -430,6 +432,11 @@ func newExtensionsWith(dir string, cfgs []ExtensionConfig, logf func(string, ...
 	ps.logf = func(format string, args ...any) {
 		logf(format, args...)
 		ps.stats.hubLine(fmt.Sprintf(format, args...))
+	}
+	if h != nil { // each as it is when it is needed: the registry and the store come later
+		store := func() navbadge.Store { s, _ := h.store.(navbadge.Store); return s }
+		tell := func(id string, event map[string]any) { h.broadcastExtension("ui", id, event) }
+		ps.badges.Serve(func(id string) *extension.Extension { return ps.reg.Snapshot(id) }, store, tell, ps.logf)
 	}
 	for _, c := range cfgs {
 		if !extensionIDPattern.MatchString(c.ID) || (c.Command == "" && c.Socket == "") {
@@ -595,6 +602,7 @@ func (ps *extensions) view(ctx context.Context, p *extension.Extension) Extensio
 	if ps.h != nil {
 		ps.h.extensionUpgrades().decorate(ctx, &v, p)
 		ps.decorateWriteApproval(ctx, &v, p)
+		v.NavBadge = ps.badges.Counted(ctx, p)
 		ps.h.decorateMarketMetadata(ctx, &v, p)
 		v.MarketSignature = ps.h.marketSignatureOf(ctx, p)
 		v.ShadowedMarket = ps.h.shadowedMarketOf(ctx, p)
@@ -801,6 +809,9 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	ps.startLeaseReadinessRefresh(ctx)      // the plugins' lease round answers from memory from the start (#18578)
 	ps.loadSandboxes(ctx)                   // before any of them starts (extension_sandbox.go)
 	ps.loadEventGrants(ctx, loadErr == nil) // the same: what an older install keeps hearing (event_scope_grants.go)
+	if err := ps.badges.Load(ctx); err != nil {
+		ps.logf("extensions: reading which badges count in navigation: %v", err)
+	}
 	for _, p := range reg.DependencyOrder() {
 		if len(p.Manifest.Items("connectors")) > 0 {
 			ps.apply(ctx, p.Record.ID)
@@ -1109,6 +1120,7 @@ func (ps *extensions) changed(c extension.Change) {
 			ps.forgetSandbox(ctx, c.Old.Record.StorageKey())
 		}
 		ps.forgetWriteApproval(ctx, c.Old.Record.StorageKey())
+		ps.badges.Forget(ctx, c.Old.Record.StorageKey())
 		ps.h.extensionUpgrades().forget(ctx, c.Old.Record.StorageKey()) // installed again later, it starts afresh (extension_autoupgrade.go)
 	}
 	if (c.Kind == "upgraded" || c.Kind == "rolled_back") && ps.h != nil && p != nil {
@@ -1951,7 +1963,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		return params, nil
 	}
 	s.Accept = func(res extension.InitializeResult) error {
-		ps.clearBadges(id)
+		ps.badges.Clear(id)
 		var said []extension.ConnectorItem
 		_ = json.Unmarshal(res.Contributes["connectors"], &said)
 		for _, c := range conns {
@@ -2112,7 +2124,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			return
 		}
 		if event == "ui.badge" {
-			ps.setBadge(id, params)
+			ps.badges.Say(id, params)
 			return
 		}
 		if event == "ui.invalidate" {

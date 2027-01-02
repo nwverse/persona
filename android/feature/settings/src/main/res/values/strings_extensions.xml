@@ -344,6 +344,10 @@
     <string name="settings_ext_auto_upgrade_off">Auto-upgrade off</string>
     <string name="settings_ext_auto_upgrade_on_failed">Couldn\'t turn on auto-upgrade: %1$s</string>
     <string name="settings_ext_auto_upgrade_off_failed">Couldn\'t turn off auto-upgrade: %1$s</string>
+    <string name="settings_ext_nav_badge">Show badge in navigation</string>
+    <string name="settings_ext_nav_badge_footer">When off, navigation no longer shows or counts this extension\'s numbers and dots. The setting syncs to devices that use this assistant and support this feature. The extension\'s pages and notifications don\'t change.</string>
+    <string name="settings_ext_nav_badge_on_failed">Couldn\'t turn on the navigation badge: %1$s</string>
+    <string name="settings_ext_nav_badge_off_failed">Couldn\'t turn off the navigation badge: %1$s</string>
     <string name="settings_ext_upgrade_waiting_idle">Upgrades when the extension is idle</string>
     <string name="settings_ext_upgrade_available">Upgrades automatically later</string>
     <string name="settings_ext_upgrade_rename">Changes the extension ID from %1$s to %2$s. Needs your confirmation; its settings and data stay.</string>

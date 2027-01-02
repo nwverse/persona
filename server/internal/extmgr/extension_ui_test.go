@@ -319,10 +319,7 @@ func TestOnePasswordOldHubCheckAgainReportsExtensionUpdateRequired(t *testing.T)
 		t.Fatal(err)
 	}
 	installDir(t, mux, h.cfg.Token, dir)
-	waitLong(t, "the old 1Password Hub program", func() bool {
-		hp := h.extensions.get(onepasswordExtensionID)
-		return hp != nil && hp.proc != nil && hp.proc.Ready()
-	})
+	waitExtensionUp(t, h, onepasswordExtensionID)
 
 	code, out := call(t, mux, "POST", "/api/v1/plugins/onepassword/-/ui/connection", h.cfg.Token, `{"action":"refresh"}`)
 	if code != http.StatusConflict || out["code"] != proto.CodeExtensionUpdateRequired {
@@ -348,10 +345,7 @@ func TestExtensionUIAndEvents(t *testing.T) {
 		t.Fatalf("the events it is told are shown before installing: %v", pv["permissions"])
 	}
 	call(t, mux, "POST", "/api/v1/plugins/-/install", master, fmt.Sprintf(`{"preview_id": %q, "permissions_digest": %q}`, pv["preview_id"], pv["permissions_digest"]))
-	waitLong(t, "the plugin up", func() bool {
-		hp := h.extensions.get("example-ui")
-		return hp != nil && hp.proc != nil && hp.proc.Ready()
-	})
+	waitExtensionUp(t, h, "example-ui")
 
 	b1Emit(h, "agent.finished", map[string]any{"machine_id": "mac", "machine": "Mac", "session_id": "s1", "title": "完成了"})
 	_, detail := call(t, mux, "GET", "/api/v1/plugins/example-ui/-/", master, "")
@@ -426,10 +420,7 @@ func TestExtensionUISlots(t *testing.T) {
 		t.Fatalf("where it draws is shown before installing: %v", shown)
 	}
 	call(t, mux, "POST", "/api/v1/plugins/-/install", master, fmt.Sprintf(`{"preview_id": %q, "permissions_digest": %q}`, pv["preview_id"], pv["permissions_digest"]))
-	waitLong(t, "the plugin up", func() bool {
-		hp := h.extensions.get("example-ui")
-		return hp != nil && hp.proc != nil && hp.proc.Ready()
-	})
+	waitExtensionUp(t, h, "example-ui")
 
 	_, all := call(t, mux, "GET", "/api/v1/plugins/-/ui", master, "")
 	list := fmt.Sprint(all["ui"])
@@ -535,10 +526,7 @@ func TestExtensionUISlotNavIconURL(t *testing.T) {
 				}
 			}
 			installDir(t, mux, h.cfg.Token, dir)
-			waitLong(t, "the extension up", func() bool {
-				hp := h.extensions.get("example-ui")
-				return hp != nil && hp.proc != nil && hp.proc.Ready()
-			})
+			waitExtensionUp(t, h, "example-ui")
 			if tc.wantURL != "" {
 				inbox := inboxUIPackage(t)
 				if err := os.Mkdir(filepath.Join(inbox, "assets"), 0o700); err != nil {
@@ -548,10 +536,7 @@ func TestExtensionUISlotNavIconURL(t *testing.T) {
 					t.Fatal(err)
 				}
 				installDir(t, mux, h.cfg.Token, inbox)
-				waitLong(t, "the Inbox extension up", func() bool {
-					hp := h.extensions.get("example-chat")
-					return hp != nil && hp.proc != nil && hp.proc.Ready()
-				})
+				waitExtensionUp(t, h, "example-chat")
 			}
 
 			phone := deviceToken("phone", roleFull)
@@ -622,10 +607,7 @@ func TestExtensionUIVersion3(t *testing.T) {
 	master := h.cfg.Token
 	_, pv := call(t, mux, "POST", "/api/v1/extensions/-/preview", master, `{"source": "dir:`+uiPackage(t)+`"}`)
 	call(t, mux, "POST", "/api/v1/extensions/-/install", master, fmt.Sprintf(`{"preview_id": %q, "permissions_digest": %q}`, pv["preview_id"], pv["permissions_digest"]))
-	waitLong(t, "the extension up", func() bool {
-		hp := h.extensions.get("example-ui")
-		return hp != nil && hp.proc != nil && hp.proc.Ready()
-	})
+	waitExtensionUp(t, h, "example-ui")
 
 	_, cur := call(t, mux, "GET", "/api/v1/extensions/-/ui?placement=extension_page", master, "")
 	_, old := call(t, mux, "GET", "/api/v1/plugins/-/ui?placement=plugin_page", master, "")
@@ -701,48 +683,62 @@ func TestExtensionUIVersion3(t *testing.T) {
 	}
 }
 
-func TestSetBadgeSilentlyDropsDisabledFullUIContribution(t *testing.T) {
-	var logs []string
-	reg := extension.NewRegistry(t.TempDir(), nil, nil, 0)
-	manifest, err := extension.Parse([]byte(fmt.Sprintf(`{
-		"manifest_version": 1,
-		"id": "rsshub",
-		"name": "RSSHub",
-		"version": "0.2.3",
-		"engines": {"plugin_protocol": 1},
-		"runtime": {"command": {%q: "bin/rsshub"}},
-		"activation_events": ["on_startup"],
-		"contributes": {
-			"ui": [{"id": "feeds", "placement": "nav_page", "title": "Feeds"}]
+func waitExtensionUp(t *testing.T, h *Manager, id string) {
+	t.Helper()
+	waitLong(t, id+" up", func() bool {
+		hp := h.extensions.get(id)
+		return hp != nil && hp.proc != nil && hp.proc.Ready()
+	})
+}
+
+// The owner turns one extension's navigation badge off (package navbadge has the rules): the manager's answers and events
+// say so, under the old names too, it is stored, and uninstalling forgets it.
+func TestOwnerTurnsNavBadgeOff(t *testing.T) {
+	const key, path, off = "extensions.nav_badges", "/api/v1/extensions/example-ui/-/nav-badge", `{"enabled": false}`
+	h, store := newTestManager(t), newExtensionStore()
+	h.store = store
+	_ = store.PutSetting(t.Context(), key, "damaged") // at first the manager cannot say what the owner chose
+	startTestExtensions(t, h)
+	mux, phone := h.routes(), deviceToken("dev_phone", roleFull)
+	installDir(t, mux, h.cfg.Token, uiPackage(t))
+	waitExtensionUp(t, h, "example-ui")
+	h.extensions.badges.Say("example-ui", json.RawMessage(`{"contribution": "nav", "text": "12"}`))
+	stored := func() string {
+		var saved any
+		_, err := store.Setting(t.Context(), key, &saved)
+		return fmt.Sprintf("%v %v", saved, err)
+	}
+	// want: the status and error code, badge and badge_off of its page, whether its nav_badge is true, what is stored
+	step := func(path, token, body, want string) {
+		t.Helper()
+		code, out := call(t, mux, "PUT", path, token, body)
+		_, ui := call(t, mux, "GET", "/api/v1/extensions/-/ui?placement=nav_page", phone, "")
+		_, list := call(t, mux, "GET", "/api/v1/extensions", phone, "")
+		page := ui["ui"].([]any)[0].(map[string]any)
+		got := fmt.Sprintf("%d %v %v %v %t %s", code, out["code"], page["badge"], page["badge_off"],
+			strings.Contains(fmt.Sprint(list), "nav_badge:true"), stored())
+		if got != want {
+			t.Errorf("PUT %s %s: %s, want %s", path, body, got, want)
 		}
-	}`, runtime.GOOS+"-"+runtime.GOARCH)))
-	if err != nil {
-		t.Fatal(err)
 	}
-	if err := reg.AddStandardBuiltin(manifest, true, nil); err != nil {
-		t.Fatal(err)
+	step(path, phone, off, "500 internal <nil> <nil> false damaged <nil>")
+	_ = store.PutSetting(t.Context(), key, nil)
+	step(path, deviceToken("dev_watch", roleAnswer), off, "403 forbidden map[text:12] <nil> true <nil> <nil>")
+	step(path, phone, `{}`, "400 bad_request map[text:12] <nil> true <nil> <nil>")
+	step("/api/v1/extensions/ghost/-/nav-badge", phone, off, "404 not_found map[text:12] <nil> true <nil> <nil>")
+	step("/api/v1/extensions/ego/-/nav-badge", phone, off, "400 no_nav_page map[text:12] <nil> true <nil> <nil>") // it has no page
+	_ = store.PutSetting(t.Context(), key, "damaged")
+	step(path, phone, off, "500 internal map[text:12] <nil> true damaged <nil>")
+	_ = store.PutSetting(t.Context(), key, map[string]any{})
+	step(path, phone, off, "200 <nil> map[text:12] true false map[off:map[example-ui:true]] <nil>")
+	h.extensions.badges.Say("example-ui", json.RawMessage(`{"contribution": "nav", "text": "13"}`))
+	told, old := hubOf(h).broadcastsOf("extension_ui"), hubOf(h).broadcastsOf("plugin_ui")
+	for _, last := range []map[string]any{told[len(told)-1], old[len(old)-1]} {
+		if got := fmt.Sprintf("%v %v %v", last["id"], last["badge"], last["badge_off"]); got != "nav map[text:13] true" {
+			t.Errorf("%v: %s", last["type"], got)
+		}
 	}
-	ext := reg.Get("rsshub")
-	if ext == nil {
-		t.Fatal("missing rsshub extension in registry")
-	}
-	ext.Full = manifest
-	ext.Manifest = &extension.Manifest{ID: "rsshub", Contributes: map[string]json.RawMessage{}}
-
-	ps := &extensions{
-		reg: reg,
-		logf: func(format string, args ...any) {
-			logs = append(logs, fmt.Sprintf(format, args...))
-		},
-	}
-
-	ps.setBadge("rsshub", json.RawMessage(`{"contribution":"feeds","text":"3","tone":"info"}`))
-	if len(logs) != 0 {
-		t.Fatalf("unexpected log for disabled UI contribution: %v", logs)
-	}
-
-	ps.setBadge("rsshub", json.RawMessage(`{"contribution":"ghost","text":"1","tone":"info"}`))
-	if len(logs) != 1 || !strings.Contains(logs[0], `ui.badge for "ghost", which it does not have: dropped`) {
-		t.Fatalf("expected warning log for unknown contribution, got: %v", logs)
+	if err := h.extensions.reg.Uninstall(t.Context(), "example-ui", true, "owner"); err != nil || stored() != "map[] <nil>" {
+		t.Errorf("after uninstalling (%v): %s", err, stored())
 	}
 }

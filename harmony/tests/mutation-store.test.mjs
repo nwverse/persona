@@ -14,7 +14,7 @@ registerHooks({
     if (specifier.endsWith('/core/ScheduleTemplates') || specifier.endsWith('/core/ScheduleEdit') || specifier.endsWith('/core/ScheduleTags') || specifier.endsWith('/core/ScheduledRunOutcomes')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
     if (specifier.endsWith('/core/PhoneSettingsPermissions') || specifier.endsWith('/core/IdleCloseSettings')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
     if (specifier.endsWith('/core/ModelSpeed') || specifier.endsWith('/core/QueuedModelChange')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
-    if (specifier.endsWith('/core/IntegrationsV2') || specifier.endsWith('/core/ClientLocale') || specifier.endsWith('/core/ModelSwitchAll')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
+    if (specifier.endsWith('/core/IntegrationsV2') || specifier.endsWith('/core/ClientLocale') || specifier.endsWith('/core/ModelSwitchAll') || specifier.endsWith('/core/ExtensionNavBadge')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
     if (specifier === './ClientModel' && context.parentURL?.endsWith('/ManagementModel.ets')) return {url:'persona-test:client',shortCircuit:true};
     if (specifier === '@kit.ArkTS') return {url:'persona-test:arkts',shortCircuit:true};
     if (specifier.endsWith('/platform/LocalStore')) return {url:'persona-test:local',shortCircuit:true};
@@ -247,6 +247,25 @@ function managementClient(call){return {epoch:42,forgottenEpoch:0,forgottenProfi
 test('settings can be reopened repeatedly regardless of connection generation',async()=>{
  const model=managementClient(async()=>({items:[{id:'one',connector:'mail'}]})),page=new ManagementModel();
  for(let i=0;i<3;i++){await page.load('ledger',model);assert.equal(page.loading,false);assert.equal(page.rows[0].id,'one');}
+});
+test('after one lost reply every tap on the navigation badge switch says that its result is pending',async()=>{
+ const local=new MemoryStore(),told=[];let saves=0,lost=true;
+ globalThis.__personaRequest=async(path,method)=>{
+   if(method==='PUT'){saves++;if(lost)throw new HttpFailure(0,'transport_failed',true);return '{"id":"calendar","nav_badge":false}';}
+   return JSON.stringify(path.endsWith('/-/')?{id:'calendar',nav_badge:true}:{extensions:[],ui:[]});
+ };
+ const open=async()=>{
+   const repo=new HubRepository({managerId:'personal',hubId:'badge'},local),client=Object.assign(managementClient(),{repo:()=>repo}),page=new ManagementModel();
+   await repo.mutations.load();await page.load('extensions',client);await page.openExtension(client,new ManagementRow('calendar'));
+   return async shown=>{assert.equal(await page.setExtensionNavBadge(client,false,()=>shown,error=>told.push(error)),false);return page.error;};
+ };
+ let tap=await open();
+ assert.equal(await tap(true),'result_unknown');lost=false;
+ assert.equal(await tap(true),'result_unknown');
+ tap=await open();
+ assert.equal(await tap(true),'result_unknown','also after a restart');assert.deepEqual(told,[]);
+ await tap(false);assert.deepEqual(told,['result_unknown']);
+ assert.equal(saves,1,'the journal holds the later ones back');
 });
 test('a previous connection cannot update the current settings page',async()=>{
  let finish;const model=managementClient(()=>new Promise(resolve=>finish=resolve)),page=new ManagementModel();

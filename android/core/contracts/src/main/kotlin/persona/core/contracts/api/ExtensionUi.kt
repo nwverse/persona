@@ -139,6 +139,8 @@ data class ExtensionUiPlace(
     val opens: String? = null,
     /** A `nav_page`'s badge, set by the extension (and changed by `extension_ui` events). */
     val badge: ExtensionViewBadge? = null,
+    /** A `nav_page`'s: the owner keeps this extension's badges out of navigation (#53043); [badge] stays what it is. */
+    @SerialName("badge_off") val badgeOff: Boolean = false,
     /** An `inbox_item`'s: the connector whose inbox items it draws (`lark`), the items' `source`. */
     val connector: String? = null,
     /**
@@ -155,7 +157,10 @@ data class ExtensionUiPlace(
     @SerialName("fallback_ui") val fallbackUi: String? = null,
     /** Files a button of this page (`action.upload`) may take from the user (`docs/extensions/extensions.md`). */
     val upload: ExtensionUIUpload? = null,
-)
+) {
+    /** The [badge] navigation counts and draws: the page's entry, More and the Settings total all go by this one. */
+    val navBadge: ExtensionViewBadge? get() = badge.takeUnless { badgeOff }
+}
 
 /**
  * One local file selected by the user for an extension page's `action.upload`.

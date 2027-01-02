@@ -313,6 +313,11 @@ data class ExtensionUiEvent(
     val invalidate: Boolean = false,
     /** The manager that sent it ([pushManager]): none from the assistant the hub starts (docs/assistant/managers.md). */
     val manager: String? = null,
+    /**
+     * Whether the owner keeps the whole extension's badges out of navigation now (#53043), said with every badge; null
+     * from a hub without the preference, which leaves it as it is.
+     */
+    @SerialName("badge_off") val badgeOff: Boolean? = null,
 ) : ServerEvent
 
 @Serializable

@@ -141,6 +141,10 @@ interface ExtensionManagement : ExtensionUi, ExtensionMarkets {
     suspend fun setAutoUpgrade(id: String, auto: Boolean): ExtensionDetail =
         throw UnsupportedOperationException("Auto-upgrades unsupported by this hub")
 
+    /** `PUT /api/v1/extensions/{id}/-/nav-badge`: whether navigation counts the badges of its pages (#53043). */
+    suspend fun setNavBadge(id: String, enabled: Boolean): ExtensionDetail =
+        throw UnsupportedOperationException("Navigation badge switch unsupported by this hub")
+
     // ---- signing in (#4507): only with a hub that says `extension_auth`; an older one has no "Sign in" section.
 
     /** The selected hub signs extensions in. */

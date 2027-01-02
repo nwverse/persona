@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/navbadge"
 	"github.com/nwverse/persona/server/internal/extmgr/programerr"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -56,10 +57,12 @@ type UIPlace struct {
 	Placement     string `json:"placement"`
 	Size          string `json:"size,omitempty"`
 	// Icon: a nav_page's (extension.UIIcons); Opens: the page an overview_card opens; Badge: on a nav_page's entry;
+	// BadgeOff: navigation leaves that badge out, as the owner chose (package navbadge);
 	// Connector: the connector whose items an inbox_item draws.
 	Icon      string           `json:"icon,omitempty"`
 	Opens     string           `json:"opens,omitempty"`
 	Badge     *extension.Badge `json:"badge,omitempty"`
+	BadgeOff  bool             `json:"badge_off,omitempty"`
 	Connector string           `json:"connector,omitempty"`
 	// Group: the sidebar group a nav_page names (#9071), its title in the request's language.
 	Group *extension.UIGroup `json:"group,omitempty"`
@@ -172,10 +175,7 @@ func (ps *extensions) uiPlaces(placement, base, platform string, caps extwire.UI
 				place.Placement = "extension_page" // the old paths answer plugin_page (legacyUIPlaces)
 			}
 			if slot.Badge {
-				if b, ok := ps.badges.Load(p.Record.ID + "/" + u.ID); ok {
-					badge := b.(extension.Badge)
-					place.Badge = &badge
-				}
+				place.Badge, place.BadgeOff, _ = ps.badges.Of(p, u.ID)
 			}
 			out = append(out, place)
 		}
@@ -714,6 +714,10 @@ func (h *Manager) extensionUIRoutes(api *http.ServeMux) {
 				base = gw.base
 			}
 		}
+		// Asks the store again when it could not say the owner's choices. Until it can, the pages are listed without badges.
+		if err := h.extensions.badges.Load(r.Context()); err != nil {
+			h.logf("extensions: reading which badges count in navigation: %v", err)
+		}
 		caps := principalOf(r.Context()).UICapabilities
 		places := h.extensions.localizeUI(h.requestLang(r), h.extensions.uiPlaces(placement, base, discoveryUIPlatform(r), caps))
 		pagesOverview := r.URL.Query().Get("pages_overview") == "1"
@@ -773,48 +777,37 @@ func (h *Manager) extensionUIRoutes(api *http.ServeMux) {
 	})
 }
 
-// setBadge takes a plugin's ui.badge: the badge on one of its nav_pages' entries, told to the apps (plugin_ui).
-func (ps *extensions) setBadge(id string, params json.RawMessage) {
-	p := ps.reg.Get(id)
-	var ev extension.BadgeEvent
-	if p == nil || json.Unmarshal(params, &ev) != nil {
-		return
-	}
-	matches := func(u extension.UIItem) bool { return u.ID == ev.Contribution }
-	i := slices.IndexFunc(p.Manifest.UIs(), matches)
-	if i < 0 {
-		if p.Full == nil || !slices.ContainsFunc(p.Full.UIs(), matches) {
-			ps.logf("plugin %s: ui.badge for %q, which it does not have: dropped", id, ev.Contribution)
+// navBadgeRoutes registers the owner's choice whether an extension's badges count in navigation, for full-access devices
+// and never an extension's token.
+func (h *Manager) navBadgeRoutes(api *http.ServeMux, full func(f func(w http.ResponseWriter, r *http.Request, p *extension.Extension)) http.HandlerFunc) {
+	api.HandleFunc("PUT /api/v1/extensions/{id}/-/nav-badge", full(func(w http.ResponseWriter, r *http.Request, p *extension.Extension) {
+		var in struct {
+			Enabled *bool `json:"enabled"`
 		}
-		return
-	}
-	if slot, _ := extension.Slot(p.Manifest.UIs()[i].Placement); !slot.Badge {
-		ps.logf("plugin %s: ui.badge for %s, which has no entry to badge: dropped", id, ev.Contribution)
-		return
-	}
-	if err := extension.CheckBadge(ev.Text, ev.Tone); err != nil {
-		ps.logf("plugin %s: ui.badge for %s: %v: dropped", id, ev.Contribution, err)
-		return
-	}
-	key := id + "/" + ev.Contribution
-	var badge *extension.Badge
-	if ev.Text == "" {
-		if _, had := ps.badges.LoadAndDelete(key); !had {
+		if principalOf(r.Context()).Extension != "" {
+			writeExtensionResponseErr(w, r, http.StatusForbidden, i18n.ErrEnglish("extension-status.read_only_device"))
 			return
 		}
-	} else {
-		b := extension.Badge{Text: ev.Text, Tone: ev.Tone}
-		if old, had := ps.badges.Swap(key, b); had {
-			ob := old.(extension.Badge)
-			if ob.Text == b.Text && ob.Tone == b.Tone && ob.Color == b.Color {
-				return
-			}
+		if !readExtensionJSON(w, r, &in) {
+			return
 		}
-		badge = &b
-	}
-	if ps.h != nil {
-		ps.h.broadcastExtension("ui", id, map[string]any{"id": ev.Contribution, "badge": badge})
-	}
+		if in.Enabled == nil {
+			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("enabled: true or false"))
+			return
+		}
+		err := h.extensions.badges.Choose(r.Context(), p, *in.Enabled)
+		d, ok := h.extensions.detailSnapshot(r.Context(), p.Record.ID)
+		switch {
+		case errors.Is(err, navbadge.ErrNoPage):
+			writeExtensionResponseError(w, r, http.StatusBadRequest, "no_nav_page", i18n.Err("hub-extension_routes.no_nav_page"))
+		case errors.Is(err, navbadge.ErrGone) || !ok:
+			writeExtensionResponseError(w, r, http.StatusNotFound, "not_found", errNoExtension)
+		case err != nil:
+			writeExtensionResponseError(w, r, http.StatusInternalServerError, "internal", err)
+		default:
+			writeExtensionJSON(w, r, detailOut(r, d))
+		}
+	}))
 }
 
 // invalidations belong to one runtime, from startup to retirement.
@@ -912,16 +905,6 @@ func (ps *extensions) tellInvalid(hp *hubExtension, p *extension.Extension) {
 	for _, ui := range slices.Sorted(maps.Keys(ids)) {
 		ps.h.broadcast(map[string]any{"type": "extension_ui", "extension": id, "id": ui, "invalidate": true})
 	}
-}
-
-// clearBadges forgets a plugin's badges: it (re)starts, and says them again.
-func (ps *extensions) clearBadges(id string) {
-	ps.badges.Range(func(k, _ any) bool {
-		if strings.HasPrefix(k.(string), id+"/") {
-			ps.badges.Delete(k)
-		}
-		return true
-	})
 }
 
 // emit tells the plugins subscribed to topic (running ones: events need on_startup) about it; never waits.

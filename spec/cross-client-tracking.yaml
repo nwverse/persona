@@ -3706,3 +3706,46 @@ items:
         - apple/Persona/Views/Settings/HubUpdateViews.swift
         - android/feature/settings/src/main/kotlin/persona/feature/settings/HubUpdateScreen.kt
         - harmony/entry/src/main/ets/core/PhoneSettingsNavigation.ts
+
+  - id: extension-nav-badge-preference
+    title: Leave one extension's badges out of navigation
+    priority: P2
+    kind: feature
+    client_changes:
+      - Offer Show badge in navigation on the extension's settings page when its details carry `nav_badge`, and save it with `PUT /api/v1/extensions/{id}/-/nav-badge`.
+      - Leave a page whose place has `badge_off` out of every navigation badge, total, More or group hint and spoken label. Keep the page, its entry and the badge in Settings.
+      - Take `badge_off` from each `extension_ui` badge event as the extension's state, and never from the reply of the save.
+    impact: An extension that uses its badge as information, such as a count of upcoming events, no longer hides the numbers that need the owner.
+    rollout: On for every extension until the owner turns it off. Older servers send no `nav_badge` and clients offer no switch. Older clients ignore the fields and count the badge as before.
+    clients:
+      server:
+        status: shipped
+        note: The manager that runs the extension stores the choice per extension, every badge event says it, and the hub applies it to the lists it kept while the manager is away.
+      web:
+        status: shipped
+        note: Sidebar row, collapsed rail, phone grid, More and folded groups leave the badge out; desktop uses the same pages.
+      ios:
+        status: shipped
+        note: Settings tab and sidebar totals and the page's own row leave the badge out on iPhone, iPad and Mac.
+      android:
+        status: shipped
+        note: Settings total, the page's sidebar row and More leave the badge out.
+      harmony:
+        status: shipped
+        note: The Apps list leaves the badge out of the page's entry; HarmonyOS has no Settings total.
+    exit_bar: The server and every client replay `spec/fixtures/navigation/extension-badges.json`, and a choice made on one client shows on the others after an event, a reconnect and a restart.
+    evidence:
+      issues: [53043]
+      paths:
+        - spec/fixtures/navigation/extension-badges.json
+        - server/internal/extmgr/navbadge/navbadge.go
+        - server/internal/hub/httpauth/keptanswers/keptanswers.go
+        - web/src/lib/extension-slots.ts
+        - web/src/views/settings/IntegrationDetail.tsx
+        - apple/Persona/Views/Settings/ExtensionSlots.swift
+        - apple/Persona/Views/Settings/ExtensionSettingsView.swift
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionSlots.kt
+        - android/feature/settings/src/main/kotlin/persona/feature/settings/ExtensionSettingsPage.kt
+        - harmony/entry/src/main/ets/models/ExtensionNavigation.ets
+        - harmony/entry/src/main/ets/components/ExtensionNavigationPage.ets
+        - harmony/entry/src/main/ets/components/settings/ExtensionNavBadgeSection.ets

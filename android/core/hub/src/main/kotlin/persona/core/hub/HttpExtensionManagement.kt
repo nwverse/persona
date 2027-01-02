@@ -157,6 +157,9 @@ class HttpExtensionManagement internal constructor(
         detail(call(withEntryLists(path(id, "-", "contributions", point.also { require(it.matches(ContributionPoint)) }, id(contribution))),
             "PUT", buildJsonObject { put("enabled", enabled) }))
 
+    override suspend fun setNavBadge(id: String, enabled: Boolean) =
+        detail(call(withEntryLists(path(id, "-", "nav-badge")), "PUT", buildJsonObject { put("enabled", enabled) }))
+
     override suspend fun quickPrompts() = declared("prompts", "prompts", ExtensionQuickPrompt.serializer())
     override suspend fun themes() = declared("themes", "themes", ExtensionTheme.serializer())
     override suspend fun triageTemplates() = declared("triage-templates", "templates", ExtensionTriageTemplate.serializer())

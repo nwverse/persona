@@ -36,6 +36,10 @@ import PersonaExtensionWire
     /// same-source refresh failure, which keeps the previously read catalog.
     private var catalogLoadedSource: Source?
     @ObservationIgnored private var reloadGeneration = 0
+    /// The badges events set since the list was last asked for: an answer still on its way may be from before them.
+    @ObservationIgnored private var badgesSinceAsked: [String: ExtensionBadge?] = [:]
+    /// Which extensions' badges navigation leaves out (`navigationBadge`).
+    @ObservationIgnored let navBadges = ExtensionNavBadges()
     @ObservationIgnored private let deps: ExtensionViewModel.Deps
     @ObservationIgnored private let currentSource: () -> Source
 
@@ -81,6 +85,8 @@ import PersonaExtensionWire
         }
         guard requested.slots == true, let api = deps.api(), let scope = requested.scope else { return }
         let pinned = deps.pinned(to: api)
+        let asked = navBadges.now()
+        badgesSinceAsked = [:]
         guard let catalog = try? await api.manager(scope.manager).extensionCatalog(),
               generation == reloadGeneration, requested == source, !Task.isCancelled else { return }
 
@@ -93,7 +99,12 @@ import PersonaExtensionWire
             }
         }
         if webPages != routes { webPages = routes }
-        let pages = all.filter { $0.placement == "nav_page" }
+        var pages = all.filter { $0.placement == "nav_page" }
+        for i in pages.indices {
+            if let key = navBadgeKey(pages[i].owner) { navBadges.hear(pages[i].badgeOff != true, for: key, asked: asked) }
+            pages[i].badgeOff = nil // `navBadges` has it from here on, where events keep it current
+            if let badge = badgesSinceAsked[pages[i].scopedID] { pages[i].badge = badge }
+        }
         if pages != listedPages { listedPages = pages }
         // Reserved manager cards are only drawn on the web Overview.
         let cards = all.filter { $0.placement == "overview_card" && !ReservedExtensionUI.reserved($0.owner) }
@@ -109,12 +120,47 @@ import PersonaExtensionWire
         catalogLoadedSource = requested
     }
 
-    /// Badge events carry a manager stamp normalized by the receiving Hub's roster.
-    func received(plugin: String, id: String, badge: ExtensionBadge?, group: String, manager: String?) {
-        guard let scope, group == scope.group, manager == scope.manager,
-              let i = listedPages.firstIndex(where: { $0.owner == plugin && $0.id == id }),
+    /// Badge events carry a manager stamp normalized by the receiving Hub's roster. `badgeOff` is the whole extension's
+    /// preference as it is now, whichever page the event is about; nil: an older hub, which has none.
+    func received(plugin: String, id: String, badge: ExtensionBadge?, badgeOff: Bool? = nil, group: String, manager: String?) {
+        guard let scope, group == scope.group, manager == scope.manager else { return }
+        if let badgeOff, let key = navBadgeKey(plugin) { navBadges.hear(!badgeOff, for: key) }
+        badgesSinceAsked.updateValue(badge, forKey: plugin + "/" + id)
+        guard let i = listedPages.firstIndex(where: { $0.owner == plugin && $0.id == id }),
               listedPages[i].badge != badge else { return }
         listedPages[i].badge = badge
+    }
+
+    /// The badge `place` wears in navigation: none while the owner has its extension's turned off (#53043). Its row in
+    /// Settings' Extensions section draws `place.badge`.
+    func navigationBadge(_ place: ExtensionUIPlace) -> ExtensionBadge? {
+        if let key = navBadgeKey(place.owner), navBadges.isOn(key) == false { return nil }
+        return place.badge
+    }
+
+    /// The owner's switch: navigation and the switch show `on` at once, and `send` asks the hub for it and says what it
+    /// answered. When that fails, what the hub last said shows again.
+    func setNavBadge(_ on: Bool, for key: ExtensionNavBadges.Key, send: () async throws -> Bool) async throws {
+        let choice = navBadges.choose(on, for: key)
+        let answer: Bool
+        do {
+            answer = try await send()
+        } catch {
+            navBadges.drop(choice)
+            throw error
+        }
+        navBadges.taken(choice)
+        guard scope != nil, navBadgeKey(key.owner) == key else {
+            // Another assistant's than navigation shows: no event or list comes for it, so the answer is the latest word.
+            return navBadges.hear(answer, for: key, asked: navBadges.now())
+        }
+        await reload()
+        navBadges.readEnded(for: choice)
+    }
+
+    private func navBadgeKey(_ owner: String) -> ExtensionNavBadges.Key? {
+        guard let loadedSource, let scope = loadedSource.scope else { return nil }
+        return .init(hub: scope.hub, group: scope.group, assistant: scope.manager ?? loadedSource.defaultManagerID, owner: owner)
     }
 
     func model(for card: ExtensionUIPlace) -> ExtensionViewModel? {
@@ -134,7 +180,7 @@ import PersonaExtensionWire
 
     /// What the entries' badges add up to on Settings (and its tab): their numbers summed; only words, a dot.
     var total: (count: Int, dot: Bool) {
-        let badges = pages.compactMap(\.badge)
+        let badges = pages.compactMap(navigationBadge)
         let count = badges.compactMap { Int($0.text) }.filter { $0 > 0 }.reduce(0, +)
         return (count, count == 0 && badges.contains { Int($0.text) == nil })
     }

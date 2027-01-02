@@ -567,12 +567,13 @@ extension AssistantSidebar {
     @ViewBuilder func extensionRow(_ p: ExtensionUIPlace, route: ExtensionNavRoute, run: @escaping () -> Void) -> some View {
         let symbol = ExtensionSlots.icon(p.icon)
         let selected = Self.isExtensionSelected(route, shown: shownPlace)
+        let badge = ExtensionSlots.shared.navigationBadge(p)
         sidebarActionRow(p.title, symbol: symbol, selected: selected, tintOnDuoRegular: false, run: run) {
-            if let b = p.badge { ExtensionBadgeView(badge: b) }
+            if let badge { ExtensionBadgeView(badge: badge) }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(p.title)
-        .accessibilityValue(p.badge?.text ?? "")
+        .accessibilityValue(badge?.text ?? "")
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { run() }
         .accessibilityIdentifier("sidebar-extension-\(p.owner)-\(p.id)")

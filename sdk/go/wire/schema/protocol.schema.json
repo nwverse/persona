@@ -449,7 +449,8 @@
         "badge": {"$ref": "view.schema.json#/$defs/Badge"},
         "connector": {"type": "string"},
         "group": {"$ref": "manifest.schema.json#/$defs/UIGroup", "description": "A nav_page's sidebar group, its title in the request's language (#9071)."},
-        "icon_color": {"$ref": "view.schema.json#/$defs/Color", "description": "A nav_page's icon color as its manifest names it, drawn only with Colored sidebar icons (#10822)."}
+        "icon_color": {"$ref": "view.schema.json#/$defs/Color", "description": "A nav_page's icon color as its manifest names it, drawn only with Colored sidebar icons (#10822)."},
+        "badge_off": {"type": "boolean", "description": "On a nav_page: navigation leaves the extension's badges out, as the owner chose (#53043). Absent: they count."}
       },
       "required": ["id", "title", "placement"]
     },

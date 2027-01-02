@@ -993,6 +993,22 @@
       "value": "拡張機能マーケット"
     },
     {
+      "name": "extension_nav_badge_title",
+      "value": "ナビゲーションにバッジを表示"
+    },
+    {
+      "name": "extension_nav_badge_detail",
+      "value": "オフにすると、この拡張機能の数字やドットはナビゲーションに表示されず、集計にも含まれません。設定は、このアシスタントを使用し、この機能に対応しているデバイス間で同期されます。拡張機能のページと通知は変わりません。"
+    },
+    {
+      "name": "extension_nav_badge_on_failed",
+      "value": "ナビゲーションのバッジをオンにできませんでした"
+    },
+    {
+      "name": "extension_nav_badge_off_failed",
+      "value": "ナビゲーションのバッジをオフにできませんでした"
+    },
+    {
       "name": "connector_not_installed_hint",
       "value": "このサーバーにはこの拡張機能がまだインストールされていません。"
     },

@@ -22,7 +22,8 @@ import { useExtensionAuthSync } from "./useExtensionAuthSync";
 export type Typed = Record<string, { text: string; integer: boolean }>;
 type Draft = { base: JsonObject; draft: JsonObject; typed: Typed; dirty: boolean; editedDuringSave?: boolean };
 type ExtensionResource = ResourceConfiguration<HubExtensionDetail, Draft>;
-export type ExtensionMutation = (label: "management" | "secret", send: (client: ScopedAssistantClient) => Promise<HubExtensionDetail>) => Promise<HubExtensionDetail>;
+/** A page that closed during its change is told only that it was aborted; `afterClose`: how the change ended even then. */
+export type ExtensionMutation = (label: "management" | "secret", send: (client: ScopedAssistantClient) => Promise<HubExtensionDetail>, afterClose?: boolean) => Promise<HubExtensionDetail>;
 
 const NO_CONFIG: JsonObject = {};
 const NO_TYPED: Typed = {};
@@ -238,14 +239,15 @@ export function useExtensionConfiguration(id: string, binding: ExtensionBinding,
     });
   };
 
-  const mutate: ExtensionMutation = async (label, send) => {
+  const mutate: ExtensionMutation = async (label, send, afterClose) => {
     if (!active.current) throw abortedConfiguration();
+    const told = () => active.current || afterClose;
     try {
       const saved = await resource.save({ label, prepare: () => ({ send: () => send(client) }) });
-      if (!active.current || !saved) throw abortedConfiguration();
+      if (!told() || !saved) throw abortedConfiguration();
       return saved;
     } catch (error) {
-      throw active.current ? error : abortedConfiguration();
+      throw told() ? error : abortedConfiguration();
     }
   };
   const reportSaveFailure = (error: unknown) => {

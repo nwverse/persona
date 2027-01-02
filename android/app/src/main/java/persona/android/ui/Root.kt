@@ -1652,8 +1652,8 @@ internal fun ShellTopNavigationPages(
         val title = page.title.ifBlank { page.id }
         add(ShellSidebarPage(
             NavItem(extensionRailKey(page.extension, page.id), title, extensionNavIcon(page.icon),
-                badge = page.badge?.text?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
-                dot = page.badge?.text?.trim()?.let { it.isNotEmpty() && it.toIntOrNull() == null } == true,
+                badge = page.navBadge?.text?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
+                dot = page.navBadge?.text?.trim()?.let { it.isNotEmpty() && it.toIntOrNull() == null } == true,
                 groupId = page.group?.id?.takeIf(String::isNotBlank),
                 groupTitle = page.group?.title?.takeIf(String::isNotBlank),
                 iconHue = persona.core.designsystem.JHue.of(page.iconColor)),

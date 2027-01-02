@@ -112,6 +112,27 @@ class ManagerScopedApisTest {
         }
     }
 
+    @Test fun pinnedExtensionManagementWritesTheNavigationBadgeToItsManager() = runBlocking {
+        AssistantManagerChoice.choose("hub", "m-2", "assistant")
+        try {
+            val seen = mutableListOf<Pair<Any?, String?>>()
+            val source = Proxy.newProxyInstance(
+                ExtensionManagement::class.java.classLoader,
+                arrayOf(ExtensionManagement::class.java),
+            ) { _, method, args ->
+                if (method.name != "setNavBadge") return@newProxyInstance null
+                val pins = (args.last() as kotlin.coroutines.Continuation<*>).context[ManagerPins]
+                seen += args.take(2) to pins?.manager(listOf("extensions", "calendar", "-", "nav-badge"), "hub")
+                throw UnsupportedOperationException("recorded")
+            } as ExtensionManagement
+            val pinned = source.pinned(ManagerPins.of(listOf(listOf("extensions"), listOf("plugins")), "m-2", "hub"))
+            val _ = runCatching { pinned.setNavBadge("calendar", false) }
+            assertEquals(listOf(listOf("calendar", false) to "m-2"), seen)
+        } finally {
+            AssistantManagerChoice.reset()
+        }
+    }
+
     @Test fun pinnedExtensionApisForwardUploadsAndActionUploadsWithManagerPins() = runBlocking {
         AssistantManagerChoice.choose("hub", "m-4", "assistant")
         try {

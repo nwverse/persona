@@ -60,6 +60,7 @@ import { UrgentCallSettingsPage } from './UrgentCallSettingsPage';
 import { LabsSettingsPage } from './LabsSettingsPage';
 import { AssistantWatchesPage } from './AssistantWatchesPage';
 import { InboxTwinSettingsPage } from './settings/InboxTwinSettingsPage';
+import { ExtensionNavBadgeSection } from './settings/ExtensionNavBadgeSection';
 import { MachineScreenActionRow } from './settings/MachineScreenActionRow';
 import { isInboxTwinSettingsRoute, parseInboxTwinRouteManager } from '../core/InboxTwinSettings';
 import { IntegrationsV2Page } from './IntegrationsV2Page';
@@ -2944,6 +2945,11 @@ export struct SettingsPage {
         ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('remove')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('remove', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('remove')).bindTips(tr('remove')).onClick(() => this.confirmExtensionRemove()) }
       this.extensionSchedulesSection()
       this.extensionTrustSection()
+      if (this.management.extensionNavBadge !== undefined) ListItem() {
+        ExtensionNavBadgeSection({
+          model: this.model, management: this.management, shown: (): boolean => this.mounted && this.active
+        })
+      }.margin({ top: Tokens.spaceS })
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))

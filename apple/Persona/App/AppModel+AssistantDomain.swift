@@ -317,8 +317,8 @@ extension AppModel {
         assistantDomain.keepLeaderOrder(order, from: api, in: self)
     }
 
-    func extensionPlacesChanged() {
-        assistantDomain.extensionPlacesChanged(in: self)
+    func extensionPlacesChanged(missed: Bool = false) {
+        assistantDomain.extensionPlacesChanged(in: self, missed: missed)
     }
 
     var dashboardsOffered: Bool { DashboardsUI.offered(features: hubFeatures, manager: assistantManagerID) }

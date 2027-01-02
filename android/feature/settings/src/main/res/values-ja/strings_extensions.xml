@@ -335,6 +335,10 @@
     <string name="settings_ext_auto_upgrade_off">自動アップグレードをオフにしました</string>
     <string name="settings_ext_auto_upgrade_on_failed">自動アップグレードをオンにできませんでした：%1$s</string>
     <string name="settings_ext_auto_upgrade_off_failed">自動アップグレードをオフにできませんでした：%1$s</string>
+    <string name="settings_ext_nav_badge">ナビゲーションにバッジを表示</string>
+    <string name="settings_ext_nav_badge_footer">オフにすると、この拡張機能の数字やドットはナビゲーションに表示されず、集計にも含まれません。設定は、このアシスタントを使用し、この機能に対応しているデバイス間で同期されます。拡張機能のページと通知は変わりません。</string>
+    <string name="settings_ext_nav_badge_on_failed">ナビゲーションのバッジをオンにできませんでした：%1$s</string>
+    <string name="settings_ext_nav_badge_off_failed">ナビゲーションのバッジをオフにできませんでした：%1$s</string>
     <string name="settings_ext_upgrade_waiting_idle">拡張機能がアイドルのときに自動で更新します</string>
     <string name="settings_ext_upgrade_available">後で自動で更新します</string>
     <string name="settings_ext_upgrade_rename">拡張機能の ID が %1$s から %2$s に変わります。確認が必要です。設定とデータはそのまま保持されます。</string>

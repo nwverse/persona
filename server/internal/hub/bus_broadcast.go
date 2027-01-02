@@ -122,6 +122,8 @@ func (h *Hub) deliverManagerBroadcast(parent context.Context, from string, event
 		return
 	case "inbox": // before the apps hear it: the list they ask for then is fetched afresh (inbox_answers.go)
 		h.listReads.InboxChanged(from)
+	case "extension_ui":
+		h.ext.kept.Heard(from, out)
 	case string(assistantwire.FeedItemChanged):
 		var feed assistantwire.FeedEvent
 		if json.Unmarshal(out, &feed) == nil && feed.Item.Kind == assistantwire.FeedNotice &&

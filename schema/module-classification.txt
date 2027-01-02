@@ -875,6 +875,7 @@ go server/internal/extmgr/marketseed core
 go server/internal/extmgr/memoryhost core
 go server/internal/extmgr/memoryrpc core
 go server/internal/extmgr/moduleslot core
+go server/internal/extmgr/navbadge core
 go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/nodeslots core
 go server/internal/extmgr/outboundhooks core
@@ -938,6 +939,7 @@ go server/internal/hub/files/servemime core
 go server/internal/hub/files/uploadstream core
 go server/internal/hub/httpauth core
 go server/internal/hub/httpauth/healthstatus core
+go server/internal/hub/httpauth/keptanswers core
 go server/internal/hub/hubttft core
 go server/internal/hub/inboxdelta core
 go server/internal/hub/inboxdelta/deltatest core

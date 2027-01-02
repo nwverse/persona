@@ -3687,6 +3687,7 @@ Automatic upgrades consider the selected release first. When it is already insta
 | `GET /api/v1/extensions/-/upgrades` | `{auto (master switch), upgrades: [the upgrade above], off (extensions switched off individually), last (extension → upgrade_note), market_handoffs (built-in → `market_handoff`, including those whose module is off)}` |
 | `PUT /api/v1/extensions/-/upgrades` `{auto}` | Master switch; returns the same as above |
 | `PUT /api/v1/extensions/{id}/-/auto-upgrade` `{auto}` | This extension's switch; one not installed from a marketplace returns 400 `not_from_market`; returns the details |
+| `PUT /api/v1/extensions/{id}/-/nav-badge` `{enabled}` | Whether its badges count in the apps' navigation ("Badges"); one without a `nav_page` returns 400 `no_nav_page`; returns the details |
 
 ## When it runs; crashes and timeouts
 
@@ -5322,6 +5323,20 @@ A `nav_page` entry can carry a badge (a number or short text, at most 8 characte
 Empty `text` clears it. The hub keeps it in memory, includes `badge` on that entry in `GET /api/v1/extensions/-/ui`, and pushes the WebSocket event `extension_ui {extension, id, badge}` to online apps (the app updates the badge on receipt without refetching the list).
 After the extension restarts, the hub clears its badges: the extension sends them again itself after `initialize` (extensions that need timely badges use `on_startup`). Badges not on a `nav_page`, too long, or with a bad `tone` are dropped and logged.
 
+**Leaving one extension's badges out of navigation** (#53043). Apps add these badges up in navigation: numbers are summed, and words alone are a dot. The owner can take one extension out of that with **Show badge in navigation** on its settings page. It is on until they turn it off.
+
+- `PUT /api/v1/extensions/{id}/-/nav-badge` `{"enabled": bool}` changes it. The manager that runs the extension stores it (setting `extensions.nav_badges`), one entry per extension, so changes to different extensions made at the same time are all kept. Every device that uses this assistant and supports the setting follows it. Another assistant with the same extension has its own, and an app from before the setting ignores it and counts the badge as before. Uninstalling the extension forgets it.
+- `nav_badge` in the extension's list entry and details says whether it is on. It is there only for an extension with a `nav_page`; an app that does not see it offers no switch (an older hub, or the manager could not read the setting).
+- `badge_off: true` is on each of that extension's `nav_page` entries in `GET /api/v1/extensions/-/ui`, next to the unchanged `badge`. Every `extension_ui` badge event says `badge_off` as well, `true` or `false`, for the whole extension, and changing the preference sends one for each of its pages. An event without the field (an older hub) does not change the preference. While the manager cannot read the setting, it lists the pages and sends the events without badge and without the field, as the badge may be one the owner turned off. Once it can read it, it tells every page that was listed or sent that way again.
+- Why every event says both: while a connection is behind, the hub keeps only the newest undelivered event of a page and puts it where the older one was (`bus.BroadcastCoalesceKey`). If ordinary badge updates left `badge_off` out, the next one would replace the event that carried the change, and the app would keep counting. An event that says both can take the place of an older one without losing anything. Apps therefore take `badge_off` as the extension's state, not as a signal that something changed.
+- The reply to the `PUT` and the events arrive on different channels, so a slow reply can be older than an event from another device. Apps do not take the preference from the reply: they show the chosen value over the list until a list read that started after the reply is in, and drop it at once with an error if the change fails, also when the owner has left the settings page by then to look at navigation. A successful reply without `nav_badge` is a failure, as the server did not take the change.
+- With `badge_off`, apps leave the badge out of every navigation surface: the Settings total (number and dot), the page's own entry, More and folded groups, and what a screen reader says for them. The entry stays and opens as before, Settings › Extensions still shows the badge, and the page, its reminders and its notifications do not change. Nothing is marked as read: turning it on again shows the badge the extension has now.
+- While the manager is away, the hub puts the latest preference it was told into the extension lists it kept, so reconnecting does not bring the badge back.
+
+The counting rule is `spec/fixtures/navigation/extension-badges.json`, which the manager and every app replay in their tests.
+
+To try it with made-up data, run the mock hub with `MOCK_EXTENSIONS=1 MOCK_NAV_BADGE=1` (`scripts/mock/nav_badge_mock.py`): example-gateway's page "usage" has a badge. `GET /mock/nav_badge?text=12` changes the badge and tells every app, `MOCK_NAV_BADGE=fail` refuses each change, and without `MOCK_NAV_BADGE` it is a hub from before the setting.
+
 ### Permissions
 
 Putting things into the main navigation, Overview or the machine detail page does not get its own entry in `permissions` (they do not get any extra data), but **people need to know**: like "Events", it is computed automatically from contributions —
@@ -6882,7 +6897,8 @@ Views, components, actions, responses, placements and context all use schema-gen
 - UI slots (#1517, "UI slots"): query and draw only when hub `features` includes `extension_ui_slots`. `ExtensionSlots` (`ExtensionSlots.swift`) fetches
   `nav_page` and `overview_card` together without `placement`, updating badges in place on `extension_ui`. iPhone / iPad: cards first below the Settings-home header (compact, tapping pushes `opens`),
   then an **Extensions** section with one row per `nav_page` (`icon` maps to `Theme.Icon.plugin…`, unknown icons use the extension icon; numeric badges use `CountBadge`, text `Chip`),
-  summing badges on the Settings tab and the new shell drawer's Settings button (a dot for text-only badges). Mac: `nav_page` in the left section column before Settings (`MacShellState.pluginPage`),
+  summing badges on the Settings tab and the new shell drawer's Settings button (a dot for text-only badges). An extension with **Show badge in navigation** off on its settings page (#53043)
+  adds to neither the number nor the dot, and its pages' own entries have no badge; its rows in Settings keep them ("Badges"). Mac: `nav_page` in the left section column before Settings (`MacShellState.pluginPage`),
   cards above the **Settings › Extensions** list. Machine details add each `machine_section` after the machine's own sections (`ExtensionMachineModel`, using the machine's hub group),
   hiding the section on hub 404. Every draw/action includes `context` (`ExtensionUIContext.here`: `tz`, `locale`, `platform`, `ui_version` (the app's `pageVersion` / `cardVersion`, see above), `size`, `launcher` / `machine` / `item`).
   New items: `chart` uses Swift Charts (`DataChart`: side-by-side / stacked bars, lines, data colors when series lack `tone`; press or hover a column to show each series' `display`,

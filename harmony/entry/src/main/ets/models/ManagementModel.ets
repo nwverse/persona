@@ -3,6 +3,9 @@ import { ModelPickReview, queuedModelPlan, queueRunningModel, readPendingSwitch 
 import { sessionModeAvailable, sessionModelLauncher, sessionModeSettingsPage } from './SessionModes';
 import { supportedInterfaceLocale } from '../core/ClientLocale';
 import { ClientModel } from './ClientModel';
+import { chooseNavBadge, dropNavBadge, endNavBadgeRead, navBadgeNow, navBadgeOff, navBadgeSaving, readNavBadge, takeNavBadge } from '../core/ExtensionNavBadge';
+import { sharedNavBadge } from './ExtensionNavBadge';
+import type { TracedNavBadgePreference } from './ExtensionNavBadge';
 import { ResourceRow, Wire } from './Wire';
 import { normalizeScheduleTags, scheduleTagError } from '../core/ScheduleTags';
 import { mergeScheduleEdit, scheduleCreatePayload, scheduleEditPatch, scheduleReceiptMatches } from '../core/ScheduleEdit';
@@ -217,6 +220,8 @@ export class ManagementModel {
   @Trace operation: Record<string, Object> = {};
   @Trace extensionDetail: Record<string, Object> = {};
   @Trace extensionDetailMissing: boolean = false;
+  /** Undefined hides the switch: the Hub has no such preference, or the extension has no page in navigation. */
+  @Trace extensionNavBadge: TracedNavBadgePreference | undefined = undefined;
   @Trace extensionRevision: string = '';
   @Trace extensionConfigConflict: HarmonySettingsConflict | undefined = undefined;
   @Trace extensionConfigFields: ManagementInput[] = [];
@@ -426,7 +431,7 @@ export class ManagementModel {
     this.catalogPurposes = []; this.providerModels = []; this.selectedId = '';
     this.modelInheritanceRevision = ''; this.modelSwitchAllSupported = false;
     this.catalogRows = []; this.catalogMarkets = []; this.preview = {}; this.operation = {}; this.extensionDetail = {}; this.extensionDetailMissing = false;
-    this.extensionRevision = ''; this.extensionConfigConflict = undefined;
+    this.extensionNavBadge = undefined; this.extensionRevision = ''; this.extensionConfigConflict = undefined;
     this.extensionConfigFields = []; this.extensionSecretFields = []; this.extensionSecretUsers = []; this.extensionHandoffRules = []; this.auth = {}; this.authPrompt = {}; this.authFields = [];
     this.extensionSchemaSupported = true;
     this.connectorPrompt = {}; this.connectorFields = []; this.channelDetail = {}; this.channelRevision = ''; this.channelConflict = undefined; this.pendingChannelPatch = undefined; this.channelPrompt = {}; this.channelFields = [];
@@ -1731,10 +1736,13 @@ export class ManagementModel {
     const generation = this.generation, scope = model.scope(), owner = model.profile.manager, id = row.id;
     if (this.page !== 'extensions' || !id) return false;
     this.saving = false; this.selectedId = id; this.selectedTarget = 'extension:' + id; this.extensionRevision = ''; this.extensionConfigConflict = undefined; this.error = ''; this.loading = true;
+    const began = navBadgeNow();
     try {
       const detail = await this.call(model, '/api/v1/extensions/' + segment(id) + '/-/');
       if (!this.detailOwner(model, generation, scope, owner, 'extensions', id)) return false;
       this.extensionDetail = detail; this.extensionRevision = Wire.text(detail, 'revision'); this.extensionSchemaSupported = true;
+      this.extensionNavBadge = typeof detail['nav_badge'] === 'boolean' ? sharedNavBadge(scope, id) : undefined;
+      if (this.extensionNavBadge) readNavBadge(this.extensionNavBadge, !Wire.bool(detail, 'nav_badge'), began);
       this.extensionConfigFields = this.schemaInputs(Wire.rows(Wire.object(detail, 'form'), 'fields'), Wire.object(detail, 'config'));
       this.extensionSecretFields = Wire.rows(detail, 'secrets').map((field: Record<string, Object>) => this.buildExtensionSecretInput(field));
       this.extensionSecretUsers = Wire.rows(detail, 'secret_users');
@@ -1744,6 +1752,53 @@ export class ManagementModel {
       return true;
     } catch (error) { if (this.detailOwner(model, generation, scope, owner, 'extensions', id)) this.fail(error as Error); return false; }
     finally { if (this.detailOwner(model, generation, scope, owner, 'extensions', id)) this.loading = false; }
+  }
+
+  extensionNavBadgeOn(): boolean { return !!this.extensionNavBadge && !navBadgeOff(this.extensionNavBadge); }
+  extensionNavBadgeSaving(): boolean { return this.saving || !!this.extensionNavBadge && navBadgeSaving(this.extensionNavBadge); }
+
+  /**
+   * Navigation and the switch follow the tap at once, and the Hub's last word again when it does not take it. The owner
+   * often leaves right after the tap, to look at navigation: once the page is not `shown`, `tell` gets the error instead.
+   */
+  async setExtensionNavBadge(model: ClientModel, on: boolean, shown: () => boolean, tell: (error: string) => void): Promise<boolean> {
+    if (!this.active(model, this.generation, this.scope)) return false;
+    const id = this.selectedId, generation = this.generation, scope = model.scope(), owner = model.profile.manager, connection = model.connectionGeneration();
+    const preference = this.extensionNavBadge;
+    if (!preference || preference !== sharedNavBadge(scope, id) || !this.detailOwner(model, generation, scope, owner, 'extensions', id) || this.saving) return false;
+    const choice = chooseNavBadge(preference, !on);
+    if (!choice) return false;
+    this.saving = true; this.error = '';
+    try {
+      const reply = await this.call(model, '/api/v1/extensions/' + segment(id) + '/-/nav-badge', 'PUT', Wire.payload(['enabled'], [on]));
+      if (typeof reply['nav_badge'] !== 'boolean') throw new Error('failed');
+      takeNavBadge(preference, choice);
+    } catch (error) {
+      dropNavBadge(preference, choice);
+      // A dropped connection is told too. After a change of Hub or assistant nobody would connect it with the tap.
+      if (!model.owns(model.connectionGeneration(), scope)) return false;
+      const here = shown() && this.page === 'extensions' && this.selectedId === id && this.scope === scope, before = this.error;
+      // An unknown result also holds back the next saves, so it is named, as the other switches do.
+      if (error instanceof HttpFailure && error.resultUnknown) this.fail(error);
+      else this.error = on ? 'extension_nav_badge_on_failed' : 'extension_nav_badge_off_failed';
+      if (!here) { tell(this.error); this.error = before; }
+      return false;
+    } finally { if (this.detailOwner(model, generation, scope, owner, 'extensions', id)) this.saving = false; }
+    await this.confirmExtensionNavBadge(model, connection, scope, id, preference, choice);
+    return true;
+  }
+
+  /** The reply can be older than an event already heard, so the list is read again and decides, with the events since. */
+  private async confirmExtensionNavBadge(model: ClientModel, connection: number, scope: string, id: string,
+    preference: TracedNavBadgePreference, choice: number): Promise<void> {
+    if (model.owns(connection, scope)) {
+      const began = navBadgeNow();
+      const list = await this.call(model, '/api/v1/extensions/-/ui?placement=nav_page').catch((): Record<string, Object> => ({}));
+      // A read that failed says nothing, and neither does a list without the extension: a stopped one has no page there.
+      const place = Wire.rows(list, 'ui').find((row: Record<string, Object>) => Wire.text(row, 'extension') === id);
+      if (place && model.owns(connection, scope)) readNavBadge(preference, Wire.bool(place, 'badge_off'), began);
+    }
+    endNavBadgeRead(preference, choice);
   }
 
   changeInput(fields: ManagementInput[], key: string, value: string): void {

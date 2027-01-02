@@ -5,9 +5,13 @@ import persona.core.designsystem.Status
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import persona.core.contracts.MachineComputer
@@ -66,6 +70,22 @@ private class FakeExtensions(var detail: ExtensionDetail) : ExtensionApiStub() {
         detail = detail.copy(extension = detail.extension.copy(autoUpgrade = auto))
         return detail
     }
+    val navBadges = mutableListOf<Boolean>()
+    /** Holds the answer to "Show badge in navigation" back. */
+    var holdNavBadge: CompletableDeferred<Unit>? = null
+    /** An answer without the switch: the hub did not take the change. */
+    var leavesOutNavBadge = false
+    var places: List<ExtensionUiPlace> = emptyList()
+    override suspend fun setNavBadge(id: String, enabled: Boolean): ExtensionDetail {
+        navBadges += enabled
+        holdNavBadge?.await()
+        fail?.let { throw it }
+        if (leavesOutNavBadge) return detail.copy(extension = detail.extension.copy(navBadge = null))
+        places = places.map { it.copy(badgeOff = !enabled) }
+        detail = detail.copy(extension = detail.extension.copy(navBadge = enabled))
+        return detail
+    }
+    override suspend fun uiPlaces(placement: String, launcher: String?, machine: String?) = if (placement.isEmpty()) places else emptyList()
     override suspend fun uninstall(id: String, keepData: Boolean, cascade: Boolean, members: Boolean): ExtensionRemoval {
         refuseDependents("uninstall", cascade)
         uninstalls += keepData; fail?.let { throw it }
@@ -442,6 +462,70 @@ class ExtensionsStateTest {
         assertEquals("没有关掉自动升级：hub 忙", model.state.value.error)
         assertFalse(model.setAutoUpgrade(true))
         assertEquals("没有打开自动升级：hub 忙", model.state.value.error)
+    }
+
+    private val calendar = ExtensionDetail(HubExtension("calendar", "Calendar", "connectors", "running", enabled = true, navBadge = true))
+
+    /** The shell's navigation beside the calendar's settings page; its one page shows 12. */
+    private fun TestScope.navigation(api: FakeExtensions): ExtensionSlots {
+        api.places = listOf(ExtensionUiPlace("calendar", "agenda", "Agenda", "nav_page", badge = ExtensionViewBadge("12"),
+            badgeOff = api.detail.extension.navBadge == false))
+        val slots = ExtensionSlots(api, flowOf(true), flowOf())
+        backgroundScope.launch { slots.run(flowOf(true)) }
+        runCurrent()
+        return slots
+    }
+
+    /** "Show badge in navigation" (#53043) already shows it done, so leaving the page does not take the save away. */
+    @Test fun theNavigationBadgeSwitchIsSavedAfterLeavingThePage() = runTest {
+        val api = FakeExtensions(calendar)
+        val slots = navigation(api)
+        val model = ExtensionModel(api, "calendar", res, slots = slots)
+        model.load()
+        val answer = CompletableDeferred<Unit>().also { api.holdNavBadge = it }
+        val page = launch { model.setNavBadge(false) }
+        try {
+            runCurrent()
+            assertEquals("at once", SlotBadge(0), slots.state.value.tabBadge)
+            assertEquals(false, slots.state.value.navBadge(null, "calendar"))
+            assertTrue(model.state.value.busy)
+            page.cancel()
+        } finally { answer.complete(Unit) } // Nothing cancels the save, so a failed check would wait for it forever.
+        runCurrent()
+        assertEquals(listOf(false), api.navBadges)
+        assertEquals("the hub's list has it", emptyMap<Any, Any>(), slots.state.value.navBadgeChoices)
+        assertEquals(SlotBadge(0), slots.state.value.tabBadge)
+        assertFalse(model.state.value.busy)
+    }
+
+    @Test fun aNavigationBadgeSwitchNotSavedGoesBackAndSaysWhichWay() = runTest {
+        for (on in listOf(false, true)) for (refused in listOf(true, false)) {
+            val api = FakeExtensions(calendar.copy(extension = calendar.extension.copy(navBadge = !on)))
+            val slots = navigation(api)
+            val before = slots.state.value.tabBadge
+            assertEquals(SlotBadge(if (on) 0 else 12), before)
+            val model = ExtensionModel(api, "calendar", res, slots = slots)
+            model.load()
+            // Refused, or answered without the switch: the hub did not take it.
+            if (refused) api.fail = HubFailure(HubError.Server, "hub 忙", status = 503) else api.leavesOutNavBadge = true
+            assertFalse(model.setNavBadge(on))
+            assertEquals((if (on) "未能打开导航角标：" else "未能关闭导航角标：") + if (refused) "hub 忙" else "hub 的回答读不懂", model.state.value.error)
+            assertEquals(before, slots.state.value.tabBadge)
+            assertEquals(!on, slots.state.value.navBadge(null, "calendar"))
+            assertEquals("the details stay what they were", !on, model.state.value.detail?.extension?.navBadge)
+        }
+    }
+
+    /** Navigation is the default manager's: another manager's extension has the switch on its own page only (#1834). */
+    @Test fun anotherManagersNavigationBadgeSwitchShowsItsAnswer() = runTest {
+        val api = FakeExtensions(calendar)
+        val slots = navigation(api)
+        val model = ExtensionModel(api, "calendar", res, manager = "m-3", slots = slots)
+        model.load()
+        assertTrue(model.setNavBadge(false))
+        assertEquals(false, model.state.value.detail?.extension?.navBadge)
+        assertEquals(SlotBadge(12), slots.state.value.tabBadge)
+        assertEquals(true, slots.state.value.navBadge(null, "calendar"))
     }
 
     @Test fun theListFollowsWhatItsPageChanged() = runBlocking {

@@ -172,6 +172,7 @@ type legacyUIPlace struct {
 	Icon          string           `json:"icon,omitempty"`
 	Opens         string           `json:"opens,omitempty"`
 	Badge         *extension.Badge `json:"badge,omitempty"`
+	BadgeOff      bool             `json:"-"` // an app old enough for these keys counts every badge
 	Connector     string           `json:"connector,omitempty"`
 	// Group as on the new path: an app old enough for these keys reads no group and ignores it
 	Group *extension.UIGroup `json:"group,omitempty"`

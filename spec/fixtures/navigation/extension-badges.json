@@ -1,0 +1,194 @@
+{
+  "version": 1,
+  "description": "Which extension badges count in navigation once the owner can turn one extension's badge off (#53043). Apply the events in order to the places, then read navigation from the result. All extensions are made up.",
+  "cases": [
+    {
+      "name": "no_preference_counts_every_badge",
+      "description": "Without a saved preference nothing changes: every number is added up.",
+      "source": "docs/extensions/extensions.md#badges",
+      "input": {
+        "places": [
+          { "extension": "calendar", "id": "agenda", "title": "Agenda", "placement": "nav_page", "badge": { "text": "12" } },
+          { "extension": "tracker", "id": "open", "title": "Open items", "placement": "nav_page", "badge": { "text": "1", "tone": "danger" } }
+        ]
+      },
+      "expected": {
+        "total": { "count": 13, "dot": false },
+        "entries": { "calendar/agenda": "12", "tracker/open": "1" }
+      }
+    },
+    {
+      "name": "turned_off_number_is_left_out",
+      "description": "One extension turned off leaves the total and its own entry; the other extension still counts.",
+      "source": "docs/extensions/extensions.md#badges",
+      "input": {
+        "places": [
+          { "extension": "calendar", "id": "agenda", "title": "Agenda", "placement": "nav_page", "badge": { "text": "12" }, "badge_off": true },
+          { "extension": "tracker", "id": "open", "title": "Open items", "placement": "nav_page", "badge": { "text": "1", "tone": "danger" } }
+        ]
+      },
+      "expected": {
+        "total": { "count": 1, "dot": false },
+        "entries": { "calendar/agenda": "", "tracker/open": "1" }
+      }
+    },
+    {
+      "name": "every_page_of_the_extension_is_left_out",
+      "description": "The preference is the extension's, so all of its navigation pages are left out together.",
+      "source": "docs/extensions/extensions.md#badges",
+      "input": {
+        "places": [
+          { "extension": "calendar", "id": "agenda", "title": "Agenda", "placement": "nav_page", "badge": { "text": "12" }, "badge_off": true },
+          { "extension": "calendar", "id": "invites", "title": "Invites", "placement": "nav_page", "badge": { "text": "2" }, "badge_off": true },
+          { "extension": "tracker", "id": "open", "title": "Open items", "placement": "nav_page", "badge": { "text": "1" } }
+        ]
+      },
+      "expected": {
+        "total": { "count": 1, "dot": false },
+        "entries": { "calendar/agenda": "", "calendar/invites": "", "tracker/open": "1" }
+      }
+    },
+    {
+      "name": "turned_off_number_reveals_the_dot_of_a_word",
+      "description": "With the only number turned off, a remaining word is a dot.",
+      "source": "docs/extensions/extensions.md#badges",
+      "input": {
+        "places": [
+          { "extension": "calendar", "id": "agenda", "title": "Agenda", "placement": "nav_page", "badge": { "text": "12" }, "badge_off": true },
+          { "extension": "notes", "id": "home", "title": "Notes", "placement": "nav_page", "badge": { "text": "New", "tone": "accent" } }
+        ]
+      },
+      "expected": {
+        "total": { "count": 0, "dot": true },
+        "entries": { "calendar/agenda": "", "notes/home": "New" }
+      }
+    },
+    {
+      "name": "turned_off_word_leaves_no_dot",
+      "description": "A word that is turned off draws no dot, neither on the total nor on its entry.",
+      "source": "docs/extensions/extensions.md#badges",
+      "input": {
+        "places": [
+          { "extension": "notes", "id": "home", "title": "Notes", "placement": "nav_page", "badge": { "text": "New" }, "badge_off": true },
+          { "extension": "tracker", "id": "open", "title": "Open items", "placement": "nav_page" }
+        ]
+      },
+      "expected": {
+        "total": { "count": 0, "dot": false },
+        "entries": { "notes/home": "", "tracker/open": "" }
+      }
+    },
+    {
+      "name": "everything_turned_off",
+      "description": "Numbers and words all turned off leave navigation without a number or a dot.",
+      "source": "docs/extensions/extensions.md#badges",
+      "input": {
+        "places": [
+          { "extension": "calendar", "id": "agenda", "title": "Agenda", "placement": "nav_page", "badge": { "text": "12" }, "badge_off": true },
+          { "extension": "notes", "id": "home", "title": "Notes", "placement": "nav_page", "badge": { "text": "New" }, "badge_off": true },
+          { "extension": "tracker", "id": "open", "title": "Open items", "placement": "nav_page", "badge": { "text": "1" }, "badge_off": true }
+        ]
+      },
+      "expected": {
+        "total": { "count": 0, "dot": false },
+        "entries": { "calendar/agenda": "", "notes/home": "", "tracker/open": "" }
+      }
+    },
+    {
+      "name": "badge_update_does_not_turn_it_back_on",
+      "description": "An event without badge_off, as an older server sends it, leaves the preference alone.",
+      "source": "docs/extensions/extensions.md#badges",
+      "input": {
+        "places": [
+          { "extension": "calendar", "id": "agenda", "title": "Agenda", "placement": "nav_page", "badge": { "text": "12" }, "badge_off": true },
+          { "extension": "tracker", "id": "open", "title": "Open items", "placement": "nav_page", "badge": { "text": "1" } }
+        ],
+        "events": [
+          { "type": "extension_ui", "extension": "calendar", "id": "agenda", "badge": { "text": "15" } },
+          { "type": "extension_ui", "extension": "tracker", "id": "open", "badge": { "text": "3" } }
+        ]
+      },
+      "expected": {
+        "total": { "count": 3, "dot": false },
+        "entries": { "calendar/agenda": "", "tracker/open": "3" }
+      }
+    },
+    {
+      "name": "badge_update_repeats_the_preference",
+      "description": "Every event says the page's badge and the extension's preference, so a later one never turns the badge back on.",
+      "source": "docs/extensions/extensions.md#badges",
+      "input": {
+        "places": [
+          { "extension": "calendar", "id": "agenda", "title": "Agenda", "placement": "nav_page", "badge": { "text": "12" }, "badge_off": true },
+          { "extension": "calendar", "id": "invites", "title": "Invites", "placement": "nav_page", "badge": { "text": "2" }, "badge_off": true },
+          { "extension": "tracker", "id": "open", "title": "Open items", "placement": "nav_page", "badge": { "text": "1" } }
+        ],
+        "events": [
+          { "type": "extension_ui", "extension": "calendar", "id": "agenda", "badge": { "text": "15" }, "badge_off": true },
+          { "type": "extension_ui", "extension": "tracker", "id": "open", "badge": { "text": "3" }, "badge_off": false },
+          { "type": "extension_ui", "extension": "calendar", "id": "invites", "badge": null, "badge_off": true }
+        ]
+      },
+      "expected": {
+        "total": { "count": 3, "dot": false },
+        "entries": { "calendar/agenda": "", "calendar/invites": "", "tracker/open": "3" }
+      }
+    },
+    {
+      "name": "turning_it_off_elsewhere_applies_to_every_page_at_once",
+      "description": "An event's badge_off is the whole extension's: it applies to all of its navigation pages, so no partial total shows in between.",
+      "source": "docs/extensions/extensions.md#badges",
+      "input": {
+        "places": [
+          { "extension": "calendar", "id": "agenda", "title": "Agenda", "placement": "nav_page", "badge": { "text": "12" } },
+          { "extension": "calendar", "id": "invites", "title": "Invites", "placement": "nav_page", "badge": { "text": "2" } },
+          { "extension": "tracker", "id": "open", "title": "Open items", "placement": "nav_page", "badge": { "text": "1" } }
+        ],
+        "events": [
+          { "type": "extension_ui", "extension": "calendar", "id": "agenda", "badge": { "text": "12" }, "badge_off": true }
+        ]
+      },
+      "expected": {
+        "total": { "count": 1, "dot": false },
+        "entries": { "calendar/agenda": "", "calendar/invites": "", "tracker/open": "1" }
+      }
+    },
+    {
+      "name": "turning_it_back_on_shows_the_latest_value",
+      "description": "The badge keeps updating while it is off; turning it on shows the value it has now, not the one it had.",
+      "source": "docs/extensions/extensions.md#badges",
+      "input": {
+        "places": [
+          { "extension": "calendar", "id": "agenda", "title": "Agenda", "placement": "nav_page", "badge": { "text": "12" }, "badge_off": true },
+          { "extension": "tracker", "id": "open", "title": "Open items", "placement": "nav_page", "badge": { "text": "1" } }
+        ],
+        "events": [
+          { "type": "extension_ui", "extension": "calendar", "id": "agenda", "badge": { "text": "15" } },
+          { "type": "extension_ui", "extension": "calendar", "id": "agenda", "badge": { "text": "15" }, "badge_off": false }
+        ]
+      },
+      "expected": {
+        "total": { "count": 16, "dot": false },
+        "entries": { "calendar/agenda": "15", "tracker/open": "1" }
+      }
+    },
+    {
+      "name": "badge_cleared_while_off_stays_empty",
+      "description": "A badge the extension cleared while it was off does not come back with the preference.",
+      "source": "docs/extensions/extensions.md#badges",
+      "input": {
+        "places": [
+          { "extension": "calendar", "id": "agenda", "title": "Agenda", "placement": "nav_page", "badge": { "text": "12" }, "badge_off": true }
+        ],
+        "events": [
+          { "type": "extension_ui", "extension": "calendar", "id": "agenda", "badge": null },
+          { "type": "extension_ui", "extension": "calendar", "id": "agenda", "badge": null, "badge_off": false }
+        ]
+      },
+      "expected": {
+        "total": { "count": 0, "dot": false },
+        "entries": { "calendar/agenda": "" }
+      }
+    }
+  ]
+}

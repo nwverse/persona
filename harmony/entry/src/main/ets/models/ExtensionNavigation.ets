@@ -1,9 +1,12 @@
 import type { ClientModel } from './ClientModel';
 import type { ExtensionConversation } from '../core/ExtensionConversation';
+import { hearNavBadge, navBadgeNow, navBadgeOff, navigationBadge, navigationLabel, readNavBadge } from '../core/ExtensionNavBadge';
 import { parseExtensionUploadSpec } from '../core/ExtensionPageUploads';
 import type { ExtensionUploadSpec } from '../core/ExtensionPageUploads';
 import { parseSidePanelPlaces } from '../core/ExtensionSidePanel';
 import type { ExtensionSidePanelPlace } from '../core/ExtensionSidePanel';
+import { sharedNavBadge } from './ExtensionNavBadge';
+import type { TracedNavBadgePreference } from './ExtensionNavBadge';
 import type { ResourceRow } from './Wire';
 import { Wire } from './Wire';
 import { extensionCatalogueEvent, extensionIdentity, extensionSidePanelSlotsPath, extensionSlotsPath, hasExtensionSlots, extensionUIEvent } from './Compatibility';
@@ -24,11 +27,17 @@ export class ExtensionNavigationEntry {
   readonly key: string;
   readonly extensionId: string;
   readonly uiId: string;
+  readonly preference: TracedNavBadgePreference;
   @Trace title: string = '';
+  /** As the extension set it. What navigation shows is `navigationBadge()`. */
   @Trace badge: string = '';
   @Trace icon: string = '';
   upload?: ExtensionUploadSpec = undefined;
-  constructor(key: string, extensionId: string, uiId: string) { this.key = key; this.extensionId = extensionId; this.uiId = uiId; }
+  constructor(key: string, extensionId: string, uiId: string, preference: TracedNavBadgePreference) {
+    this.key = key; this.extensionId = extensionId; this.uiId = uiId; this.preference = preference;
+  }
+  navigationBadge(): string { return navigationBadge(this.badge, navBadgeOff(this.preference)); }
+  navigationLabel(): string { return navigationLabel(this.title, this.navigationBadge()); }
 }
 
 /** A directory is display data; only a fresh read for its captured owner authorizes opening it. */
@@ -51,6 +60,8 @@ export class ExtensionNavigation {
   private pollTimer: number = -1;
   private featureGeneration: number = -1;
   private negotiatedFeatures: string[] = [];
+  // Badges that came by event since the last read began, by entry key. They are newer than what it answers.
+  private arrived: Map<string, string> = new Map<string, string>();
 
   bind(client: ClientModel): void {
     const owner = JSON.stringify([client.profile.id, client.profile.manager, client.scope()]);
@@ -69,8 +80,14 @@ export class ExtensionNavigation {
       const invalidated = uiEvent && Wire.bool(data, 'invalidate');
       const retired = kind === 'extension_ui_stream' && Wire.text(data, 'kind') === 'closed' && !Wire.text(data, 'request_id');
       if (uiEvent && !invalidated && Wire.has(data, 'badge')) {
-        const entry = this.entries.find((item: ExtensionNavigationEntry): boolean => item.extensionId === extensionIdentity(data) && item.uiId === Wire.text(data, 'id'));
-        if (entry && this.accepts(entry)) entry.badge = Wire.text(Wire.object(data, 'badge'), 'text').slice(0, 8);
+        const extensionId = extensionIdentity(data), uiId = Wire.text(data, 'id');
+        if (!extensionId) return;
+        const badge = Wire.text(Wire.object(data, 'badge'), 'text').slice(0, 8);
+        // It tells the preference of the whole extension, not of this page. An older Hub leaves it out, which changes nothing.
+        if (typeof data['badge_off'] === 'boolean') hearNavBadge(sharedNavBadge(client.scope(), extensionId), Wire.bool(data, 'badge_off'));
+        this.arrived.set(JSON.stringify([this.owner, extensionId, uiId]), badge);
+        const entry = this.entries.find((item: ExtensionNavigationEntry): boolean => item.extensionId === extensionId && item.uiId === uiId);
+        if (entry && this.accepts(entry)) entry.badge = badge;
         return;
       }
       if (kind === 'hello' || catalogueEvent || invalidated || retired) {
@@ -112,7 +129,8 @@ export class ExtensionNavigation {
     if (!client) return;
     this.stopPoll();
     if (this.timer !== -1) { clearTimeout(this.timer); this.timer = -1; }
-    const request = ++this.sequence, generation = client.connectionGeneration(), scope = client.scope(), owner = this.owner;
+    const request = ++this.sequence, generation = client.connectionGeneration(), scope = client.scope(), owner = this.owner, began = navBadgeNow();
+    this.arrived.clear();
     const reauthorizing = revoke || !this.ready;
     if (revoke) this.ready = false;
     this.error = ''; this.loading = false;
@@ -132,9 +150,11 @@ export class ExtensionNavigation {
         const extensionId = extensionIdentity(data), uiId = Wire.text(data, 'id');
         if (Wire.text(data, 'placement') !== 'nav_page' || !extensionId || !uiId) continue;
         const key = JSON.stringify([owner, extensionId, uiId]); if (seen.has(key)) continue; seen.add(key);
-        const entry = previous.get(key) || new ExtensionNavigationEntry(key, extensionId, uiId);
+        const preference = sharedNavBadge(scope, extensionId);
+        readNavBadge(preference, Wire.bool(data, 'badge_off'), began);
+        const entry = previous.get(key) || new ExtensionNavigationEntry(key, extensionId, uiId, preference);
         entry.title = Wire.text(data, 'title') || uiId;
-        entry.badge = Wire.text(Wire.object(data, 'badge'), 'text').slice(0, 8);
+        entry.badge = this.arrived.get(key) ?? Wire.text(Wire.object(data, 'badge'), 'text').slice(0, 8);
         entry.icon = Wire.text(data, 'icon');
         entry.upload = parseExtensionUploadSpec(data['upload']);
         next.push(entry);

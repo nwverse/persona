@@ -70,7 +70,8 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
             launcherModels = services.agentCreation.takeUnless { demo }?.let { creation ->
                 { machineId, launcher -> creation.launcherModels(machineId, launcher) }
             },
-            onModel = { purposeId, owner -> navigator.navigate(ModelPurposeRoute(purposeId, owner)) })
+            onModel = { purposeId, owner -> navigator.navigate(ModelPurposeRoute(purposeId, owner)) },
+            slots = services.extensionSlots)
     }
     entry<ConnectorRoute> { route ->
         val subscriptionsTitle = stringResource(R.string.settings_subscriptions_title)

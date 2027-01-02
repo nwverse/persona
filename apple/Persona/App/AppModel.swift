@@ -2573,8 +2573,8 @@ final class AppModel {
             DirectionFilings.shared.hello(group)
             if isHub { hubHellos += 1 }
             ExtensionUIRegistry.shared.invalidate(extension: HealthIntakeUI.id, ui: nil, group: group)
-            // `assistant_pages` sent while the socket was down is gone: a hub with Dashboards has its places read again.
-            if isHub, hubHellos > 1, hello.features.contains(DashboardsUI.feature) { extensionPlacesChanged() }
+            // `assistant_pages` and badges sent while the socket was down may be gone: the extensions' places are read again.
+            if isHub, hubHellos > 1 { extensionPlacesChanged(missed: true) }
             ConversationTopicsStore.shared.reconnect(group: group, features: Set(hello.features), api: api(group))
             #if os(iOS)
             if isHub { HomeWidgetData.shared.intakeChanged() }
@@ -2919,9 +2919,9 @@ final class AppModel {
             if !op.isActive { ExtensionDeclarations.changed() }
         case .extensionAuth(let id, let auth, let manager):
             if isHub { ExtensionAuthStore.shared.received(id, auth, manager: pushedBy(manager)) }
-        case .pluginBadge(let plugin, let id, let badge, let manager):
+        case .pluginBadge(let plugin, let id, let badge, let badgeOff, let manager):
             if isHub {
-                ExtensionSlots.shared.received(plugin: plugin, id: id, badge: badge, group: group, manager: pushedBy(manager))
+                ExtensionSlots.shared.received(plugin: plugin, id: id, badge: badge, badgeOff: badgeOff, group: group, manager: pushedBy(manager))
             }
         case .webBundleRevoked: break // Delivered directly to pages on this connection.
         case .extensionInvalidate(let ext, let id):

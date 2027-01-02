@@ -199,7 +199,9 @@ export function buildSidebarPages({
       ? extensionPages.map((u) => {
           const key = extensionNavKey(u.extension, u.id);
           const extensionTitle = u.extension_name ? `${u.title} · ${u.extension_name}` : u.title;
-          return tint({ k: key, to: pageRoute(u.extension, u.id), icon: navIcon(u.icon), ...(u.nav_icon_url ? { navIconUrl: u.nav_icon_url, manager: shown } : {}), label: u.title, badge: u.badge?.text || undefined, badgeTone: BADGE_TONE[toneOf(u.badge?.tone)], badgeLabel: u.badge?.text, title: u.badge?.text ? `${extensionTitle} · ${u.badge.text}` : extensionTitle, group: u.group }, colorOf(u.icon_color));
+          // every mark, count and spoken name in navigation comes from here, so a badge turned off (#53043) shows in none
+          const badge = u.badge_off ? undefined : u.badge;
+          return tint({ k: key, to: pageRoute(u.extension, u.id), icon: navIcon(u.icon), ...(u.nav_icon_url ? { navIconUrl: u.nav_icon_url, manager: shown } : {}), label: u.title, badge: badge?.text || undefined, badgeTone: BADGE_TONE[toneOf(badge?.tone)], badgeLabel: badge?.text, title: badge?.text ? `${extensionTitle} · ${badge.text}` : extensionTitle, group: u.group }, colorOf(u.icon_color));
         })
       : []),
     ...(page[k] ? [tint(page[k], k === "terminal" || k === "starred" || k === "review-center" || k === "published" ? undefined : BUILTIN_PAGE_COLORS[k])] : []),

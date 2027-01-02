@@ -993,6 +993,22 @@
       "value": "扩展市场"
     },
     {
+      "name": "extension_nav_badge_title",
+      "value": "在导航中显示角标"
+    },
+    {
+      "name": "extension_nav_badge_detail",
+      "value": "关闭后，导航不再显示或统计此扩展的数字和圆点。设置会同步到使用此助手且支持该功能的设备。扩展页面和通知不变。"
+    },
+    {
+      "name": "extension_nav_badge_on_failed",
+      "value": "未能打开导航角标"
+    },
+    {
+      "name": "extension_nav_badge_off_failed",
+      "value": "未能关闭导航角标"
+    },
+    {
       "name": "connector_not_installed_hint",
       "value": "此服务器尚未安装该扩展。"
     },

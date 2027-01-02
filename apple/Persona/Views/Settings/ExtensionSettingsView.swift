@@ -45,6 +45,7 @@ struct ExtensionSettingsView<Configuration: View, AdvancedInformation: View>: Vi
     var body: some View {
         Group {
             enabled
+            navigationBadge
             // Every group of a configuration has a heading of its own; this one stands only over there being none (#8853).
             if !hasConfiguration {
                 Section {
@@ -92,6 +93,25 @@ struct ExtensionSettingsView<Configuration: View, AdvancedInformation: View>: Vi
         } footer: {
             Text(enabledReason)
                 .accessibilityIdentifier("extension-enabled-reason")
+        }
+    }
+
+    @ViewBuilder private var navigationBadge: some View {
+        if let on = page.navBadge {
+            Section {
+                SettingsSwitchRow(
+                    title: String(localized: "Show badge in navigation"),
+                    detail: String(localized: "When off, navigation no longer shows or counts this extension's numbers and dots. The setting syncs to devices that use this assistant and support this feature. The extension's pages and notifications don't change."),
+                    symbol: Theme.Icon.sidebar,
+                    accessibilityID: "plugin-nav-badge",
+                    isOn: Binding(get: { on }, set: { on in Task { await page.setNavBadge(on) } })
+                )
+                .disabled(busy || page.changingNavBadge)
+                if let error = page.navBadgeError {
+                    Text(error).font(Theme.Font.label).foregroundStyle(Theme.danger).textSelection(.enabled)
+                        .accessibilityIdentifier("plugin-nav-badge-error")
+                }
+            }
         }
     }
 

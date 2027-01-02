@@ -330,6 +330,16 @@ object MachineManagementModule {
         override fun adminNetworkUrl(id: String) = runCatching { api().adminNetworkUrl(id) }.getOrNull()
         override suspend fun setEnabled(id: String, enabled: Boolean, cascade: Boolean) = changed { api().setEnabled(id, enabled, cascade) }
         override suspend fun setAutoUpgrade(id: String, auto: Boolean) = changed { api().setAutoUpgrade(id, auto) }
+        // Not one of the [changes]: what extensions offer stays the same, and the navigation follows the switch itself.
+        override suspend fun setNavBadge(id: String, enabled: Boolean): ExtensionDetail {
+            val hub = runtime.scopedData.value
+            return try { api().setNavBadge(id, enabled) } catch (failure: Exception) {
+                // A failure is told app-wide once its page is left, but not on another hub or after signing out (which
+                // ends the call): a cancellation then, as in GroupStacks.use.
+                if (runtime.scopedData.value !== hub) throw CancellationException("Pairing changed").apply { initCause(failure) }
+                throw failure
+            }
+        }
         override suspend fun autoUpgrades() = api().autoUpgrades()
         override suspend fun setAutoUpgrades(auto: Boolean) = changed { api().setAutoUpgrades(auto) }
         override suspend fun setConfig(id: String, config: JsonObject) = api().setConfig(id, config)

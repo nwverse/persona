@@ -23,6 +23,8 @@ export interface UIPlace {
   opens?: string;
   /** On a nav_page's entry; updated by the extension_ui event. */
   badge?: UIBadge | null;
+  /** The owner turned "Show badge in navigation" off for the extension (#53043): navigation leaves `badge` out. */
+  badge_off?: boolean;
   /** The connector whose inbox items an inbox_item draws (the items' `source`). */
   connector?: string;
   /** The sidebar group a nav_page goes in unless the user put it elsewhere (#9071), its title in the app's language. */
@@ -121,22 +123,26 @@ export const placesOf = (list: readonly UIPlace[], placement: SlotName) => list.
 export const inboxItemPlace = (list: readonly UIPlace[], source?: string): UIPlace | undefined =>
   source ? list.find((u) => u.placement === "inbox_item" && !!u.connector && u.connector === source) : undefined;
 
-/** The extension_ui event: a nav_page's badge changed (null clears it). */
+/** The extension_ui event: a nav_page's badge changed (null clears it). `badge_off` is the extension's preference as it
+ *  is now, for all of its nav_pages; an older hub leaves it out. */
 export interface BadgeEvent {
   extension: string;
   id: string;
   badge?: UIBadge | null;
+  badge_off?: boolean;
 }
 
-/** The list with one badge changed; the same list when nothing did. */
+/** The list with one badge, or its extension's preference, changed; the same list when nothing did. */
 export function applyBadge(list: UIPlace[], ev: BadgeEvent): UIPlace[] {
   const badge = ev.badge && typeof ev.badge.text === "string" && ev.badge.text ? { text: ev.badge.text, ...(ev.badge.tone ? { tone: ev.badge.tone } : {}) } : null;
   let changed = false;
   const out = list.map((u) => {
-    if (u.extension !== ev.extension || u.id !== ev.id) return u;
-    if ((u.badge?.text ?? "") === (badge?.text ?? "") && (u.badge?.tone ?? "") === (badge?.tone ?? "")) return u;
+    if (u.extension !== ev.extension) return u;
+    const own = u.id === ev.id && ((u.badge?.text ?? "") !== (badge?.text ?? "") || (u.badge?.tone ?? "") !== (badge?.tone ?? ""));
+    const preference = u.placement === "nav_page" && typeof ev.badge_off === "boolean" && ev.badge_off !== !!u.badge_off;
+    if (!own && !preference) return u;
     changed = true;
-    return { ...u, badge };
+    return { ...u, ...(own && { badge }), ...(preference && { badge_off: ev.badge_off }) };
   });
   return changed ? out : list;
 }

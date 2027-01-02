@@ -329,4 +329,63 @@ struct ExtensionSettingsLifecycleTests {
         #expect(!page.changingAutoUpgrade && page.draft["value"] == .string("editing"))
         #expect(hub.sent("PUT", "/api/v1/extensions/p/-/auto-upgrade").count == 1)
     }
+
+    private static let badgePath = "/api/v1/extensions/notes/-/nav-badge"
+
+    /// A built-in extension with a page in navigation: this switch is not only for those of a market (#53043).
+    private static func notes(_ navBadge: Bool) -> String {
+        #"{"id":"notes","name":"Notes","kind":"ui","status":"running","source":"builtin","nav_badge":\#(navBadge)}"#
+    }
+
+    @Test func theNavigationBadgeSwitchShowsAtOnceAndKeepsTheDraft() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/extensions/notes/-/", json: Self.notes(true))
+        let page = ExtensionModel(id: "notes", deps: .init(api: { hub.client }))
+        await page.load()
+        page.draft["value"] = .string("editing")
+        #expect(page.navBadge == true)
+        var sent: JSONValue?
+        hub.on("PUT", Self.badgePath) { req in
+            #expect(page.navBadge == false && page.changingNavBadge)
+            sent = try JSON.decoder.decode(JSONValue.self, from: req.body ?? Data())
+            return Data(Self.notes(false).utf8)
+        }
+        await page.setNavBadge(false)
+        #expect(sent == .object(["enabled": .bool(false)]))
+        #expect(page.navBadge == false && !page.changingNavBadge && page.navBadgeError == nil)
+        #expect(page.draft["value"] == .string("editing"))
+    }
+
+    @Test(arguments: ["refused", "not in the answer", "not connected"])
+    func aNavigationBadgeTheHubDidNotTakeGoesBackAndSaysSo(why: String) async throws {
+        for on in [true, false] {
+            let hub = FakeHub()
+            var client: APIClient? = hub.client, toasts: [Toast] = []
+            hub.on("GET", "/api/v1/extensions/notes/-/", json: Self.notes(!on))
+            let page = ExtensionModel(id: "notes", deps: .init(api: { client }, toast: { toasts.append($0) }))
+            await page.load()
+            hub.on("PUT", Self.badgePath) { _ in
+                if why == "refused" { throw APIError(status: 500, message: "internal") }
+                return Data(#"{"id":"notes","name":"Notes","kind":"ui","status":"running"}"#.utf8)
+            }
+            if why == "not connected" { client = nil }
+            await page.setNavBadge(on)
+            #expect(page.navBadge == !on && !page.changingNavBadge)
+            let words = on ? String(localized: "Couldn't turn on the navigation badge") : String(localized: "Couldn't turn off the navigation badge")
+            #expect(page.navBadgeError?.hasPrefix(words) == true && toasts.isEmpty, "the page is there to say it")
+            client = hub.client
+            await page.load()
+            #expect(page.navBadgeError?.hasPrefix(words) == true, "a read of the page, such as one begun during the save, leaves it")
+        }
+    }
+
+    @Test func anExtensionWithoutTheNavigationBadgeHasNoSwitchForIt() async throws {
+        let hub = FakeHub()
+        configure(hub)
+        let page = ExtensionModel(id: "p", deps: .init(api: { hub.client }))
+        await page.load()
+        #expect(page.detail != nil && page.navBadge == nil, "no page in navigation, or an older hub")
+        await page.setNavBadge(false)
+        #expect(hub.sent("PUT", "/api/v1/extensions/p/-/nav-badge").isEmpty && page.navBadgeError == nil)
+    }
 }

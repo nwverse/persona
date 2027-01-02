@@ -76,21 +76,21 @@ func TestExtensionUIKeptAnswersByPlatform(t *testing.T) {
 		return r.WithContext(context.WithValue(r.Context(), requestClientKey{}, parseRequestClient(client)))
 	}
 
-	h.ext.kept = map[string]keptAnswer{}
 	for client, body := range map[string]string{
 		"":            "unfiltered",
 		"ios-app/1":   "iOS",
 		"macos-app/1": "Mac",
-		"web/1":       "Web",
+		"web/1":       `{"ui":[{"extension":"notes","id":"home","placement":"nav_page","title":"Web"}]}`,
 	} {
 		r := request(path, client)
-		h.ext.kept[keptAnswerKey(r, manager, relayedUIPlatform(r), "")] = keptAnswer{body: []byte(body)}
+		h.ext.kept.Of(r, manager, relayedUIPlatform(r), "").Keep(nil, []byte(body))
 	}
+	h.deliverManagerBroadcast(t.Context(), manager, managerBroadcast{"extension_ui", []byte(`{"extension":"notes","id":"home","badge":null,"badge_off":true}`)})
 	override := path + "&platform=ios"
 	r := request(override, "web/1")
-	h.ext.kept[keptAnswerKey(r, manager, relayedUIPlatform(r), "")] = keptAnswer{body: []byte("explicit iOS")}
-	h.ext.kept[keptAnswerKey(r, manager, "ios", extwire.UIWebBundle)] = keptAnswer{body: []byte("custom")}
-	h.ext.kept[keptAnswerKey(r, manager, "ios", extwire.UINone)] = keptAnswer{body: []byte("standard")}
+	h.ext.kept.Of(r, manager, relayedUIPlatform(r), "").Keep(nil, []byte("explicit iOS"))
+	h.ext.kept.Of(r, manager, "ios", extwire.UIWebBundle).Keep(nil, []byte("custom"))
+	h.ext.kept.Of(r, manager, "ios", extwire.UINone).Keep(nil, []byte("standard"))
 	for caps, expected := range map[string]string{"future, web_bundle": "custom", "none": "standard", "unknown": "standard", "": "standard"} {
 		req := request(override, "desktop/1")
 		req.Header.Set(extwire.HeaderUICapabilities, caps)
@@ -108,7 +108,7 @@ func TestExtensionUIKeptAnswersByPlatform(t *testing.T) {
 		{path, "ios-app/2", "iOS", http.StatusOK},
 		{path, "watchos-widget/2", "iOS", http.StatusOK},
 		{path, "macos-app/2", "Mac", http.StatusOK},
-		{path, "desktop/1", "Web", http.StatusOK},
+		{path, "desktop/1", `"badge_off":true,"extension":"notes"`, http.StatusOK}, // turned off since (package keptanswers)
 		{path, "android/1", "assistant_offline", http.StatusServiceUnavailable},
 		{path, "unknown/1", "unfiltered", http.StatusOK},
 		{override, "desktop/1", "explicit iOS", http.StatusOK},
@@ -221,7 +221,7 @@ func TestKeptRoutePrimedThroughGzipServesValidOfflineResponses(t *testing.T) {
 				t.Fatalf("online decoded mismatch: len=%d want=%d", len(got), len(payload))
 			}
 
-			// 2. Take the manager offline so subsequent requests are served from writeKept.
+			// 2. Take the manager offline so subsequent requests are served from h.ext.kept.
 			h.bus.mu.Lock()
 			delete(h.bus.current, devicesOwner)
 			h.bus.mu.Unlock()
