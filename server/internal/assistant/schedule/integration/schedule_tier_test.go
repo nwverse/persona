@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_schedule
-
-package assistant
+package integration_test
 
 import (
 	"context"
@@ -9,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -16,16 +15,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func putTask(t *testing.T, s *Service, id string, body map[string]any) (int, string) {
+func putTask(t *testing.T, s *assistant.Service, id string, body map[string]any) (int, string) {
 	t.Helper()
 	raw, _ := json.Marshal(body)
-	r := request(s, http.MethodPut, "/api/v1/assistant/tasks/"+id, string(raw))
+	r := schedRequest(s, http.MethodPut, "/api/v1/assistant/tasks/"+id, string(raw))
 	return r.Code, r.Body.String()
 }
 
-func listedTask(t *testing.T, s *Service, id string) map[string]any {
+func listedTask(t *testing.T, s *assistant.Service, id string) map[string]any {
 	t.Helper()
-	r := request(s, http.MethodGet, "/api/v1/assistant/tasks", "")
+	r := schedRequest(s, http.MethodGet, "/api/v1/assistant/tasks", "")
 	var out struct {
 		Tasks []map[string]any `json:"tasks"`
 	}
@@ -41,7 +40,7 @@ func listedTask(t *testing.T, s *Service, id string) map[string]any {
 	return nil
 }
 
-func sentModel(t *testing.T, f *fakeHub) [3]any {
+func sentModel(t *testing.T, f *schedFakeHub) [3]any {
 	t.Helper()
 	got := f.lastSend(t)
 	return [3]any{got["launcher"], got["model"], got["effort"]}
@@ -80,7 +79,7 @@ func TestRoutineTierFollowsTheProfileInUse(t *testing.T) {
 	if got := sentModel(t, f); got != [3]any{"beta", "m-deep", "high"} {
 		t.Fatalf("performance run: %v", got)
 	}
-	if task, _ := taskByID(s, "report"); task.Tier != "core" || modelRecordOf(t, s, "task.report").Binding != (ModelBinding{}) {
+	if task, _ := taskByID(s, "report"); task.Tier != "core" || modelRecordOf(t, s, "task.report").Binding != (assistant.ModelBinding{}) {
 		t.Fatalf("the switch edited the task: %+v", task)
 	}
 }
@@ -90,7 +89,7 @@ func TestRoutineTierOnCreate(t *testing.T) {
 	s, _ := routineTierFixture(t)
 	post := func(tier string) (int, string) {
 		raw, _ := json.Marshal(map[string]any{"title": "Report", "prompt": "Give the report", "repeat": "interval", "every_minutes": 30, "enabled": true, "tier": tier})
-		r := request(s, http.MethodPost, "/api/v1/assistant/tasks", string(raw))
+		r := schedRequest(s, http.MethodPost, "/api/v1/assistant/tasks", string(raw))
 		return r.Code, r.Body.String()
 	}
 	if code, body := post("kimi"); code != http.StatusBadRequest || !strings.Contains(body, "core") {
@@ -150,7 +149,7 @@ func TestRoutineTierReplacesItsOwnModel(t *testing.T) {
 		t.Fatalf("tier: %d %s", code, body)
 	}
 	record := modelRecordOf(t, s, "task.report")
-	if task, _ := taskByID(s, "report"); task.Tier != "core" || record.Binding != (ModelBinding{}) {
+	if task, _ := taskByID(s, "report"); task.Tier != "core" || record.Binding != (assistant.ModelBinding{}) {
 		t.Fatalf("tier kept the own model: %+v %+v", task, record)
 	}
 	if _, err := runNow(t, s, "report"); err != nil {
@@ -193,9 +192,9 @@ func TestRoutineWithoutTierUnchanged(t *testing.T) {
 
 // schedule_routine takes a tier as the task body does.
 func TestScheduleRoutineToolTakesTier(t *testing.T) {
-	s, _ := routineTierFixture(t)
+	s, f := routineTierFixture(t)
 	ctx := context.Background()
-	attestScheduleOwner(t, s, "server", "main")
+	attestScheduleOwner(t, s, f, "server", "main")
 	tool := func(args string) error {
 		var m map[string]any
 		if err := json.Unmarshal([]byte(args), &m); err == nil {
@@ -203,19 +202,19 @@ func TestScheduleRoutineToolTakesTier(t *testing.T) {
 			b, _ := json.Marshal(m)
 			args = string(b)
 		}
-		_, err := s.runTool(ctx, "server", "main", "schedule_routine", json.RawMessage(args))
+		_, err := schedToolCall(t, ctx, s, "server", "main", "schedule_routine", json.RawMessage(args))
 		return err
 	}
 	if err := tool(`{"title":"巡检","prompt":"看看","time":"09:00","tier":"core"}`); err != nil {
 		t.Fatal(err)
 	}
 	var rt schedule.Task
-	for _, task := range s.schedule().TasksView(ctx, nil) {
+	for _, task := range s.ScheduleComponent().TasksView(ctx, nil) {
 		if task.Title == "巡检" {
 			rt = task
 		}
 	}
-	if rt.Tier != "core" || modelRecordOf(t, s, "task."+rt.ID).Binding != (ModelBinding{}) {
+	if rt.Tier != "core" || modelRecordOf(t, s, "task."+rt.ID).Binding != (assistant.ModelBinding{}) {
 		t.Fatalf("routine: %+v", rt)
 	}
 	if rt.Execution == nil || rt.Execution.Launcher != "alpha" || rt.Execution.Effort != "medium" {
@@ -227,7 +226,7 @@ func TestScheduleRoutineToolTakesTier(t *testing.T) {
 	if err := tool(`{"title":"坏的","prompt":"看看","time":"10:00","tier":"kimi"}`); err == nil || !strings.Contains(err.Error(), "core") {
 		t.Fatalf("unknown tier: %v", err)
 	}
-	for _, task := range s.schedule().TasksView(ctx, nil) {
+	for _, task := range s.ScheduleComponent().TasksView(ctx, nil) {
 		if task.Title == "坏的" {
 			t.Fatal("a routine on an unknown tier was left behind")
 		}
@@ -254,7 +253,7 @@ func TestScheduleTierRequiresAssistantLauncher(t *testing.T) {
 	setTasks(s, schedule.Task{ID: "report", Title: "Report", Prompt: "Review changes", Enabled: true, Repeat: schedule.RepeatInterval, EveryMinutes: 30})
 	for _, tool := range []string{"schedule_routine", "schedule_followup"} {
 		raw := json.RawMessage(`{"at":"30m","time":"09:00","title":"Check","prompt":"Review changes","new_conversation":true,"tier":"terminal"}`)
-		if _, err := s.runTool(ctx, "server", "main", tool, raw); err == nil || !strings.Contains(err.Error(), "terminal") || !strings.Contains(err.Error(), "pi") {
+		if _, err := schedToolCall(t, ctx, s, "server", "main", tool, raw); err == nil || !strings.Contains(err.Error(), "terminal") || !strings.Contains(err.Error(), "pi") {
 			t.Errorf("%s accepted or obscured an incompatible tier: %v", tool, err)
 		}
 	}
@@ -263,22 +262,22 @@ func TestScheduleTierRequiresAssistantLauncher(t *testing.T) {
 		if method != http.MethodPost {
 			path += "/report"
 		}
-		r := request(s, method, path, `{"title":"Check","prompt":"Review changes","repeat":"interval","every_minutes":30,"tier":"terminal"}`)
+		r := schedRequest(s, method, path, `{"title":"Check","prompt":"Review changes","repeat":"interval","every_minutes":30,"tier":"terminal"}`)
 		if r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "terminal") {
 			t.Errorf("%s refusal: %d %s", method, r.Code, r.Body.String())
 		}
 	}
-	if tasks := s.schedule().TasksView(ctx, nil); len(tasks) != 1 || tasks[0].Title != "Report" || tasks[0].Tier != "" {
+	if tasks := s.ScheduleComponent().TasksView(ctx, nil); len(tasks) != 1 || tasks[0].Title != "Report" || tasks[0].Tier != "" {
 		t.Errorf("refusals changed the schedule: %+v", tasks)
 	}
-	b, err := s.schedule().TaskTierBinding(ctx, "mixed", "server")
+	b, err := s.ScheduleComponent().TaskTierBinding(ctx, "mixed", "server")
 	if err != nil || b.Provider != "launcher.traex" || b.Effort != "high" {
 		t.Fatalf("mixed tier: %+v, %v", b, err)
 	}
-	if _, err := s.runTool(ctx, "server", "main", "schedule_followup", json.RawMessage(`{"at":"30m","title":"Follow up","prompt":"Review changes later","new_conversation":true,"tier":"mixed"}`)); err != nil {
+	if _, err := schedToolCall(t, ctx, s, "server", "main", "schedule_followup", json.RawMessage(`{"at":"30m","title":"Follow up","prompt":"Review changes later","new_conversation":true,"tier":"mixed"}`)); err != nil {
 		t.Fatal(err)
 	}
-	for _, task := range s.schedule().TasksView(ctx, nil) {
+	for _, task := range s.ScheduleComponent().TasksView(ctx, nil) {
 		if task.Title == "Follow up" && task.Tier == "mixed" && task.Execution != nil && task.Execution.Launcher == "traex" {
 			if code, body := putTask(t, s, task.ID, map[string]any{"permission_mode": "plan"}); code != http.StatusOK {
 				t.Fatalf("set the task permission mode: %d %s", code, body)
@@ -303,13 +302,13 @@ func TestFollowupReschedulesWithTier(t *testing.T) {
 	ctx := t.Context()
 	task := schedule.Task{ID: "follow", Title: "Review", Prompt: "Review changes", Repeat: schedule.RepeatOnce, MachineID: "server"}
 	setTasks(s, task)
-	sc := s.schedule().LoadSchedule(ctx)
+	sc := s.ScheduleComponent().LoadSchedule(ctx)
 	sc.Mu.Lock()
 	sc.Runs = append(sc.Runs, schedule.ScheduleRun{RefID: task.ID, SessionID: "previous", Status: schedule.RunOK})
 	sc.Mu.Unlock()
 	update := func(tier string) error {
 		raw, _ := json.Marshal(map[string]string{"at": "30m", "title": task.Title, "prompt": task.Prompt, "tier": tier})
-		_, err := s.runTool(ctx, "server", "previous", "schedule_followup", raw)
+		_, err := schedToolCall(t, ctx, s, "server", "previous", "schedule_followup", raw)
 		return err
 	}
 	if err := update("missing"); err == nil {
@@ -330,12 +329,11 @@ func TestFollowupReschedulesWithTier(t *testing.T) {
 
 // routineTierFixture: one computer with launchers alpha and beta, Main chat on alpha, and two profiles. Economy (in
 // use) has only core, on alpha; performance has core on beta and deep.
-func routineTierFixture(t *testing.T) (*Service, *fakeHub) {
+func routineTierFixture(t *testing.T) (*assistant.Service, *schedFakeHub) {
 	t.Helper()
-	f := newFakeHub().withMachine()
-	f.ownModels = true
+	f := newSchedFakeHub().withMachine()
 	f.launcherList = []proto.Launcher{{Name: "alpha", Source: "zshrc", Agent: "claude"}, {Name: "beta", Source: "zshrc", Agent: "claude"}}
-	s := newTestService(t, f)
+	s := newSchedService(t, f)
 	setTasks(s)
 	efforts := []string{"low", "medium", "high", "xhigh", "max"}
 	f.answerNode(assistantwire.DeviceLaunchersModels, func(string, json.RawMessage) (any, error) {
@@ -345,7 +343,7 @@ func routineTierFixture(t *testing.T) (*Service, *fakeHub) {
 			{ID: "m-deep", Efforts: efforts},
 		}}, nil
 	})
-	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.alpha", Model: "m-fast", Effort: "low"})
+	setModel(t, s, "assistant", assistant.ModelBinding{Provider: "launcher.alpha", Model: "m-fast", Effort: "low"})
 	putTierProfiles(t, s, "economy",
 		map[string]models.ModelTier{"core": {Launcher: "alpha", Model: "m-fast", Effort: "medium"}},
 		map[string]models.ModelTier{"core": {Launcher: "beta", Model: "m-deep", Effort: "high"}, "deep": {Launcher: "beta", Effort: "xhigh"}})

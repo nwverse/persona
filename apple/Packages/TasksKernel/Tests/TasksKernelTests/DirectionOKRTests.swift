@@ -1,737 +1,729 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import PersonaWire
 import TasksKernel
 import TaskWorkspace
 import Testing
 
-// MARK: - Query & Wire Decoding Tests
+@MainActor
+struct DirectionOKRTests {
+    private actor MockHub {
+        struct Response: Sendable {
+            let status: Int
+            let json: String
+            let delayNanoseconds: UInt64
+        }
 
-@Test func directionOKRBoardDefaultReadOmitsPresentationAndOptInPinsSnapshot() async throws {
-    let hub = StubHub([
-        okrBoardResponse(includePresentation: false),
-        okrBoardResponse(includePresentation: true, page: 1, observationID: "obs-1", factDigest: "dig-1"),
-        okrBoardResponse(includePresentation: true, page: 2, observationID: "obs-1", factDigest: "dig-1"),
-    ])
-    let client = TaskWorkspaceClient(transport: hub.transport, manager: primary)
+        private(set) var requests: [URLRequest] = []
+        private var responses: [Response] = []
+        private var delayNanoseconds: UInt64 = 0
 
-    // 1. Default read omits presentation=view, page, observation_id.
-    let compact = try await client.directionOKRBoard(directionID: ConversationID("dir+main"))
-    #expect(compact.directionID == "dir+main")
-    #expect(compact.tenureID == "ten-1")
-    #expect(compact.controls.uiVisible == true)
-    #expect(compact.cycle?.cycle.title == "Q4 Latency Reduction")
-    #expect(compact.metrics.count == 1)
-    #expect(compact.metrics.first?.primarySeries?.progressRatio == 0.75)
-    #expect(compact.metrics.first?.primarySeries?.freshnessState == .fresh)
-    #expect(compact.presentation == nil)
+        func enqueue(status: Int = 200, json: String, delayNanoseconds: UInt64 = 0) {
+            responses.append(Response(status: status, json: json, delayNanoseconds: delayNanoseconds))
+        }
 
-    // 2. Opt-in page 1 sends presentation=view&page=1.
-    let page1 = try await client.directionOKRBoard(
-        directionID: ConversationID("dir+main"),
-        query: DirectionOKRBoardQuery(tenureID: "ten+1", includePresentation: true, page: 1)
-    )
-    #expect(page1.presentation?.status == .active)
-    #expect(page1.presentation?.kind == .matrixGrid)
-    #expect(page1.presentation?.observationID == "obs-1")
-    #expect(page1.presentation?.factDigest == "dig-1")
-    #expect(page1.presentation?.page == 1)
-    #expect(page1.presentation?.totalRows == 24)
-    #expect(page1.presentation?.hasMore == true)
+        func setDelay(_ nanoseconds: UInt64) {
+            delayNanoseconds = nanoseconds
+        }
 
-    // 3. Page 2 pins observation_id to keep pagination within the same snapshot.
-    let page2 = try await client.directionOKRBoard(
-        directionID: ConversationID("dir+main"),
-        query: DirectionOKRBoardQuery(
-            tenureID: "ten+1",
-            includePresentation: true,
-            page: 2,
-            observationID: "obs-1"
+        func requestCount() -> Int { requests.count }
+
+        func handle(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+            requests.append(request)
+            let response = responses.removeFirst()
+            let wait = response.delayNanoseconds > 0 ? response.delayNanoseconds : delayNanoseconds
+            if wait > 0 {
+                try await Task.sleep(nanoseconds: wait)
+            }
+            let url = request.url ?? URL(string: "https://hub.example")!
+            let http = HTTPURLResponse(
+                url: url,
+                statusCode: response.status,
+                httpVersion: nil,
+                headerFields: nil
+            )!
+            return (Data(response.json.utf8), http)
+        }
+
+        nonisolated func makeTransport() -> TaskTransport {
+            TaskTransport(baseURL: URL(string: "https://hub.example")!) { request in
+                try await self.handle(request)
+            }
+        }
+    }
+
+    private let manager = TaskManagerID("assistant")
+    private let direction = ConversationID("dir-refactor")
+
+    private func scope(_ directionID: ConversationID? = nil, account: String = "account-1",
+                      manager: TaskManagerID? = nil) -> DirectionOKRScope {
+        DirectionOKRScope(
+            accountID: account,
+            manager: manager ?? self.manager,
+            directionID: directionID ?? direction
         )
-    )
-    #expect(page2.presentation?.page == 2)
+    }
 
-    let requests = await hub.requests
-    #expect(requests.count == 3)
-    #expect(requests.allSatisfy { $0.httpMethod == "GET" })
-    #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "X-Persona-Manager") == "primary" })
-    #expect(requests[0].url?.path == "/api/v1/modules/task-workspace/okr/directions/dir+main")
-    #expect(requests[0].url?.query == nil)
+    @Test func snapshotUsesNewEndpointAndDecodesZeroAndNullableFields() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: Self.snapshotJSON)
+        let client = TaskWorkspaceClient(transport: hub.makeTransport(), manager: manager)
 
-    let q1 = try requestQuery(requests[1])
-    #expect(q1 == ["tenure_id": "ten+1", "presentation": "view", "page": "1"])
-    let q2 = try requestQuery(requests[2])
-    #expect(q2 == ["tenure_id": "ten+1", "presentation": "view", "page": "2", "observation_id": "obs-1"])
-}
+        let snapshot = try await client.directionOKR(directionID: direction)
 
-@Test func directionOKRBoardIgnoresUnknownKeyResultsAndEmptyMetrics() throws {
-    // PR A adds optional key_results to the cycle snapshot and allows cycles with no metrics.
-    // Older clients decode both without knowing the new field; unknown keys are ignored and an
-    // absent/empty metrics array defaults to empty.
-    let rawJSON = #"""
+        #expect(snapshot.directionID == "dir-refactor")
+        #expect(snapshot.okr?.enabled == true)
+        #expect(snapshot.okr?.keyResults.map(\.id) == ["kr-tests"])
+        #expect(snapshot.okr?.keyResults.first?.criteria == ["Tests pass", "Docs updated"])
+        #expect(snapshot.okr?.keyResults.first?.linkedTaskIDs == ["todo_demo_working", "missing-task"])
+        #expect(snapshot.okr?.guardrails == ["Keep the public API stable"])
+        #expect(snapshot.okr?.outOfScope == ["Rewrite the UI"])
+        #expect(snapshot.legacyChanged == true)
+
+        #expect(snapshot.notes["kr-tests"]?.items.map(\.id) == ["note-1", "note-2", "note-3"])
+        #expect(snapshot.notes["kr-tests"]?.nextCursor == "notes-page-2")
+
+        #expect(snapshot.metrics?.enabled == true)
+        #expect(snapshot.metrics?.metrics.first?.baseline == 120)
+        #expect(snapshot.metrics?.metrics.first?.target == 80)
+        #expect(snapshot.metrics?.table?.columns == ["Phase", "State"])
+        #expect(snapshot.points["metric-cycle"]?.items.first?.value == 0)
+        #expect(snapshot.points["metric-cycle"]?.nextCursor == "points-page-2")
+
+        let requests = await hub.requests
+        #expect(requests.count == 1)
+        #expect(requests[0].url?.path == "/api/v1/modules/task-workspace/directions/dir-refactor/okr")
+        #expect(requests[0].url?.query == nil)
+        #expect(requests[0].value(forHTTPHeaderField: "X-Persona-Manager") == "assistant")
+    }
+
+    @Test func notesPageSendsKRCursorAndLimit() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: #"{"items":[{"id":"n2","direction_id":"d","kr_id":"kr-tests","text":"New note","at":"2026-12-31T10:00:00Z"}],"next_cursor":""}"#)
+        let client = TaskWorkspaceClient(transport: hub.makeTransport(), manager: manager)
+
+        let page = try await client.directionOKRNotes(
+            directionID: direction,
+            request: DirectionOKRPageRequest(krID: "kr-tests", cursor: "notes-page-2", limit: 50)
+        )
+
+        #expect(page.items.map(\.id) == ["n2"])
+        #expect(page.nextCursor == nil)
+        let request = try #require(await hub.requests.first)
+        let url = request.url ?? URL(string: "https://hub.example")!
+        let query = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        #expect(query == [
+            URLQueryItem(name: "kr_id", value: "kr-tests"),
+            URLQueryItem(name: "cursor", value: "notes-page-2"),
+            URLQueryItem(name: "limit", value: "50")
+        ])
+    }
+
+    @Test func pointsPageSendsMetricCursorAndPreservesZero() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: #"{"items":[{"id":"p-zero","direction_id":"d","metric_id":"metric-cycle","value":0}]}"#)
+        let client = TaskWorkspaceClient(transport: hub.makeTransport(), manager: manager)
+
+        let page = try await client.directionOKRPoints(
+            directionID: direction,
+            request: DirectionOKRPageRequest(metricID: "metric-cycle", cursor: "points-page-2")
+        )
+
+        #expect(page.items.first?.value == 0)
+        let request = try #require(await hub.requests.first)
+        #expect(request.url?.query?.contains("metric_id=metric-cycle") == true)
+        #expect(request.url?.query?.contains("cursor=points-page-2") == true)
+        #expect(request.url?.query?.contains("kr_id=") == false)
+    }
+
+    @Test func overviewUsesOverviewRouteAndDecodesCompactKRs() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: Self.overviewJSON)
+        let client = TaskWorkspaceClient(transport: hub.makeTransport(), manager: manager)
+
+        let items = try await client.directionOKROverview()
+
+        #expect(items.map(\.directionID) == ["dir-refactor", "dir-japanese"])
+        #expect(items.first?.directionName == "Code Refactor")
+        #expect(items.first?.keyResults.map(\.id) == ["kr-tests"])
+        #expect(items.first?.keyResults.first?.status == .met)
+        #expect(items.first?.legacyChanged == true)
+        let request = try #require(await hub.requests.first)
+        #expect(request.url?.path == "/api/v1/modules/task-workspace/okr/overview")
+    }
+
+    @Test func unavailableClassificationCoversMissingDisabledAndStorageFailures() {
+        for status in [404, 501, 503] {
+            #expect(isDirectionOKRUnavailable(TaskRequestError.http(status: status, code: nil, message: nil)))
+        }
+        #expect(isDirectionOKRUnavailable(TaskRequestError.http(status: 400, code: "storage_unavailable", message: nil)))
+        #expect(isDirectionOKRUnavailable(TaskRequestError.http(status: 404, code: "direction_not_found", message: nil)))
+        #expect(isDirectionOKRUnavailable(TaskRequestError.http(status: 503, code: "unavailable", message: nil)))
+        #expect(!isDirectionOKRUnavailable(TaskRequestError.http(status: 500, code: "internal", message: nil)))
+        #expect(!isDirectionOKRUnavailable(TaskRequestError.invalidResponse))
+    }
+
+    @Test func storeLoadsAndMergesNotesAndPointsWithoutDuplicates() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: Self.snapshotJSON)
+        await hub.enqueue(json: #"{"items":[{"id":"note-4","direction_id":"d","kr_id":"kr-tests","text":"Fourth","at":"2026-12-31T11:00:00Z"},{"id":"note-1","direction_id":"d","kr_id":"kr-tests","text":"Old duplicate","at":"2026-12-31T09:00:00Z"}],"next_cursor":null}"#)
+        await hub.enqueue(json: #"{"items":[{"id":"point-4","direction_id":"d","metric_id":"metric-cycle","value":3,"at":"2026-12-31T11:00:00Z"}],"next_cursor":null}"#)
+        let client = TaskWorkspaceClient(transport: hub.makeTransport(), manager: manager)
+        let store = DirectionOKRStore()
+        store.setScope(scope(), client: client)
+
+        await store.load()
+        #expect(store.snapshot?.directionID == "dir-refactor")
+        #expect(store.notesByKR["kr-tests"]?.items.map(\.id) == ["note-1", "note-2", "note-3"])
+        #expect(store.notesByKR["kr-tests"]?.hasMore == true)
+        #expect(store.pointsByMetric["metric-cycle"]?.items.first?.value == 0)
+
+        await store.loadMoreNotes(krID: "kr-tests")
+        #expect(store.notesByKR["kr-tests"]?.items.map(\.id) == ["note-4", "note-1", "note-2", "note-3"])
+        #expect(store.notesByKR["kr-tests"]?.isExhausted == true)
+
+        await store.loadMorePoints(metricID: "metric-cycle")
+        #expect(store.pointsByMetric["metric-cycle"]?.items.map(\.id) == ["point-4", "point-1", "point-2", "point-3"])
+        #expect(store.pointsByMetric["metric-cycle"]?.isExhausted == true)
+
+        let requests = await hub.requests
+        #expect(requests.map { $0.url?.path } == [
+            "/api/v1/modules/task-workspace/directions/dir-refactor/okr",
+            "/api/v1/modules/task-workspace/directions/dir-refactor/okr",
+            "/api/v1/modules/task-workspace/directions/dir-refactor/okr"
+        ])
+        #expect(requests[1].url?.query?.contains("kr_id=kr-tests") == true)
+        #expect(requests[2].url?.query?.contains("metric_id=metric-cycle") == true)
+    }
+
+    @Test func pageRequestKeepsDotAndSlashIDsInQueryItems() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: #"{"items":[]}"#)
+        await hub.enqueue(json: #"{"items":[]}"#)
+        let client = TaskWorkspaceClient(transport: hub.makeTransport(), manager: manager)
+
+        let request = DirectionOKRPageRequest(
+            krID: "kr/a.b",
+            metricID: "metric/c.d",
+            cursor: "cursor/.x",
+            limit: 10
+        )
+        _ = try await client.directionOKRNotes(directionID: direction, request: request)
+
+        let url = try #require(await hub.requests.first?.url)
+        #expect(url.path == "/api/v1/modules/task-workspace/directions/dir-refactor/okr")
+        let query = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        #expect(query.contains(URLQueryItem(name: "kr_id", value: "kr/a.b")))
+        #expect(query.contains(URLQueryItem(name: "metric_id", value: "metric/c.d")))
+        #expect(query.contains(URLQueryItem(name: "cursor", value: "cursor/.x")))
+        #expect(query.contains(URLQueryItem(name: "limit", value: "10")))
+
+        let blank = DirectionOKRPageRequest(krID: "   ", metricID: "", cursor: nil)
+        _ = try await client.directionOKRNotes(directionID: direction, request: blank)
+        let blankURL = try #require(await hub.requests.last?.url)
+        #expect(blankURL.query == nil)
+    }
+
+    @Test func tablePreservesEmptyHeadersAndCellsWithoutShift() throws {
+        let json = #"""
+        {"title":"","columns":["","State"],"rows":[["Done",""],[""]]}
+        """#
+        let table = try JSONDecoder().decode(DirectionOKRMetricTable.self, from: Data(json.utf8))
+        #expect(table.columns == ["", "State"])
+        #expect(table.rows[0] == ["Done", ""])
+        // A short row keeps its leading cell; the view pads the missing trailing column with "".
+        #expect(table.rows[1] == [""])
+    }
+
+    @Test func refreshFailureWhilePageLoadIsInFlightClearsLoadingAndAllowsRetry() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: Self.snapshotJSON)
+        // The continuation page is delayed so a refresh starts while it is still in flight.
+        await hub.enqueue(
+            json: #"{"items":[{"id":"note-late","direction_id":"d","kr_id":"kr-tests","text":"Late","at":"2026-12-31T11:00:00Z"}],"next_cursor":null}"#,
+            delayNanoseconds: 200_000_000
+        )
+        // The overlapping refresh fails with a generic error.
+        await hub.enqueue(status: 500, json: #"{"code":"internal"}"#)
+        // A retry after the failure succeeds.
+        await hub.enqueue(json: #"{"items":[{"id":"note-4","direction_id":"d","kr_id":"kr-tests","text":"Fourth","at":"2026-12-31T11:00:00Z"}],"next_cursor":null}"#)
+
+        let client = TaskWorkspaceClient(transport: hub.makeTransport(), manager: manager)
+        let store = DirectionOKRStore()
+        store.setScope(scope(), client: client)
+
+        await store.load()
+        #expect(store.notesByKR["kr-tests"]?.isLoading == false)
+        #expect(store.notesByKR["kr-tests"]?.hasMore == true)
+
+        let pageTask = Task { await store.loadMoreNotes(krID: "kr-tests") }
+        while await hub.requestCount() < 2 {
+            await Task.yield()
+        }
+        #expect(store.notesByKR["kr-tests"]?.isLoading == true)
+
+        await store.refresh()
+        #expect(store.loadError != nil)
+        #expect(store.notesByKR["kr-tests"]?.isLoading == false,
+                "a failed refresh must release the pagination loading bit")
+        #expect(store.notesByKR["kr-tests"]?.items.map(\.id) == ["note-1", "note-2", "note-3"])
+        #expect(store.notesByKR["kr-tests"]?.hasMore == true)
+
+        // The stale continuation reply is fenced by the snapshot generation.
+        await pageTask.value
+        #expect(store.notesByKR["kr-tests"]?.isLoading == false)
+        #expect(store.notesByKR["kr-tests"]?.items.map(\.id) == ["note-1", "note-2", "note-3"])
+
+        // The control must not stay disabled after the failed refresh.
+        await store.loadMoreNotes(krID: "kr-tests")
+        #expect(store.notesByKR["kr-tests"]?.items.map(\.id) == ["note-4", "note-1", "note-2", "note-3"])
+        #expect(store.notesByKR["kr-tests"]?.isExhausted == true)
+    }
+
+    @Test func paginationDuringRefreshIsBlockedAndCannotOverwriteNewHomepage() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: Self.snapshotJSON)
+        await hub.enqueue(
+            json: Self.refreshedSnapshotJSON,
+            delayNanoseconds: 200_000_000
+        )
+        let client = TaskWorkspaceClient(transport: hub.makeTransport(), manager: manager)
+        let store = DirectionOKRStore()
+        store.setScope(scope(), client: client)
+
+        await store.load()
+        #expect(store.notesByKR["kr-tests"]?.items.map(\.id) == ["note-1", "note-2", "note-3"])
+        #expect(store.pointsByMetric["metric-cycle"]?.items.count == 3)
+        let generationAfterLoad = store.snapshotGeneration
+
+        let refreshTask = Task { await store.refresh() }
+        while await hub.requestCount() < 2 {
+            await Task.yield()
+        }
+        #expect(store.isLoading)
+
+        // Pagination calls while the refresh is in flight must be rejected before issuing any request.
+        await store.loadMoreNotes(krID: "kr-tests")
+        await store.loadMorePoints(metricID: "metric-cycle")
+        #expect(await hub.requestCount() == 2)
+        #expect(store.notesByKR["kr-tests"]?.items.map(\.id) == ["note-1", "note-2", "note-3"])
+
+        await refreshTask.value
+        #expect(store.isLoading == false)
+        #expect(store.snapshotGeneration > generationAfterLoad)
+        #expect(store.notesByKR["kr-tests"]?.items.map(\.id) == ["note-fresh"])
+        #expect(store.notesByKR["kr-tests"]?.isExhausted == true)
+        #expect(store.pointsByMetric["metric-cycle"]?.items.map(\.id) == ["point-fresh"])
+    }
+
+    @Test func linkedTaskDetailIsFetchedOncePerGenerationAndMapped() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: Self.snapshotJSON)
+        await hub.enqueue(json: Self.taskDetailJSON(id: "todo_demo_working", phase: "done", title: "Finished refactor"))
+        let transport = hub.makeTransport()
+        let client = TaskWorkspaceClient(transport: transport, manager: manager)
+        let taskClient = CoreTasksClient(transport: transport)
+        let store = DirectionOKRStore()
+        store.setScope(scope(), client: client, taskClient: taskClient)
+
+        await store.load()
+        await store.loadLinkedTask(id: "todo_demo_working")
+
+        let linked = try #require(store.linkedTasks["todo_demo_working"])
+        #expect(linked.title == "Finished refactor")
+        #expect(linked.phase == .done)
+
+        // The same ID is fetched at most once per snapshot generation.
+        await store.loadLinkedTask(id: "todo_demo_working")
+        let taskRequests = await hub.requests.filter { $0.url?.path == "/api/v1/tasks/todo_demo_working" }
+        #expect(taskRequests.count == 1)
+        #expect(taskRequests.first?.value(forHTTPHeaderField: "X-Persona-Manager") == "assistant")
+    }
+
+    @Test func linkedTaskDetailFailureStaysPlaceholderAndIsNotRetriedInGeneration() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: Self.snapshotJSON)
+        await hub.enqueue(status: 404, json: #"{"code":"task_not_found"}"#)
+        let transport = hub.makeTransport()
+        let client = TaskWorkspaceClient(transport: transport, manager: manager)
+        let taskClient = CoreTasksClient(transport: transport)
+        let store = DirectionOKRStore()
+        store.setScope(scope(), client: client, taskClient: taskClient)
+
+        await store.load()
+        await store.loadLinkedTask(id: "missing-task")
+        #expect(store.linkedTasks["missing-task"] == nil)
+
+        await store.loadLinkedTask(id: "missing-task")
+        let taskRequests = await hub.requests.filter { $0.url?.path == "/api/v1/tasks/missing-task" }
+        #expect(taskRequests.count == 1)
+    }
+
+    @Test func refreshClearsAndDiscardsInFlightLinkedTaskDetail() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: Self.snapshotJSON)
+        await hub.enqueue(
+            json: Self.taskDetailJSON(id: "missing-task", phase: "done", title: "Late detail"),
+            delayNanoseconds: 200_000_000
+        )
+        await hub.enqueue(json: Self.snapshotJSON)
+        await hub.enqueue(json: Self.taskDetailJSON(id: "missing-task", phase: "done", title: "Fresh detail"))
+        let transport = hub.makeTransport()
+        let client = TaskWorkspaceClient(transport: transport, manager: manager)
+        let taskClient = CoreTasksClient(transport: transport)
+        let store = DirectionOKRStore()
+        store.setScope(scope(), client: client, taskClient: taskClient)
+
+        await store.load()
+        let detailTask = Task { await store.loadLinkedTask(id: "missing-task") }
+        while await hub.requests.filter({ $0.url?.path == "/api/v1/tasks/missing-task" }).count < 1 {
+            await Task.yield()
+        }
+
+        let refreshTask = Task { await store.refresh() }
+        while await hub.requestCount() < 3 {
+            await Task.yield()
+        }
+        // Refresh immediately clears the previous generation's resolved details.
+        #expect(store.linkedTasks.isEmpty)
+        await refreshTask.value
+        await detailTask.value
+        // The late reply is fenced by the generation and must not land.
+        #expect(store.linkedTasks["missing-task"] == nil)
+
+        // A new generation allows one fresh on-demand fetch.
+        await store.loadLinkedTask(id: "missing-task")
+        #expect(store.linkedTasks["missing-task"]?.title == "Fresh detail")
+        let taskRequests = await hub.requests.filter { $0.url?.path == "/api/v1/tasks/missing-task" }
+        #expect(taskRequests.count == 2)
+    }
+
+    @Test func cancelledLinkedTaskFetchAllowsReExpansionRetry() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: Self.snapshotJSON)
+        await hub.enqueue(
+            json: Self.taskDetailJSON(id: "missing-task", phase: "done", title: "Late"),
+            delayNanoseconds: 300_000_000
+        )
+        await hub.enqueue(json: Self.taskDetailJSON(id: "missing-task", phase: "done", title: "Retry detail"))
+        let transport = hub.makeTransport()
+        let client = TaskWorkspaceClient(transport: transport, manager: manager)
+        let taskClient = CoreTasksClient(transport: transport)
+        let store = DirectionOKRStore()
+        store.setScope(scope(), client: client, taskClient: taskClient)
+        await store.load()
+
+        let fetchTask = Task { await store.loadLinkedTask(id: "missing-task") }
+        while await hub.requests.filter({ $0.url?.path == "/api/v1/tasks/missing-task" }).count < 1 {
+            await Task.yield()
+        }
+        fetchTask.cancel()
+        await fetchTask.value
+
+        // The cancelled .task must not leave the generation dedupe marker set.
+        await store.loadLinkedTask(id: "missing-task")
+        // The second call reaches the hub and consumes the delayed reply; the first reply is cancelled.
+        let taskRequests = await hub.requests.filter { $0.url?.path == "/api/v1/tasks/missing-task" }
+        #expect(taskRequests.count == 2)
+    }
+
+    @Test func metricPresentationIsCachedInModelAfterLoadAndPaging() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: Self.snapshotJSON)
+        await hub.enqueue(json: #"{"items":[{"id":"point-4","direction_id":"d","metric_id":"metric-cycle","value":3,"at":"2026-12-31T12:00:00Z"}],"next_cursor":null}"#)
+        let client = TaskWorkspaceClient(transport: hub.makeTransport(), manager: manager)
+        let store = DirectionOKRStore()
+        store.setScope(scope(), client: client)
+
+        await store.load()
+        let initial = try #require(store.metricPresentations["metric-cycle"])
+        #expect(initial.latest?.id == "point-1")
+        #expect(initial.chartValues == [101, 92, 0])
+        #expect(abs(initial.lowerBound - (-10.1)) < 1e-9)
+        #expect(abs(initial.upperBound - 111.1) < 1e-9)
+
+        await store.loadMorePoints(metricID: "metric-cycle")
+        let paged = try #require(store.metricPresentations["metric-cycle"])
+        #expect(paged.latest?.id == "point-4")
+        #expect(paged.chartValues == [101, 92, 0, 3])
+        // Bounds are recomputed with the paged history rather than scanned again in the chart body.
+        #expect(abs(paged.lowerBound - (-10.1)) < 1e-9)
+        #expect(abs(paged.upperBound - 111.1) < 1e-9)
+    }
+
+    @Test func scopeSwitchDiscardsInFlightLinkedTaskDetail() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: Self.snapshotJSON)
+        await hub.enqueue(
+            json: Self.taskDetailJSON(id: "missing-task", phase: "done", title: "Old scope detail"),
+            delayNanoseconds: 200_000_000
+        )
+        let transport = hub.makeTransport()
+        let client = TaskWorkspaceClient(transport: transport, manager: manager)
+        let taskClient = CoreTasksClient(transport: transport)
+        let store = DirectionOKRStore()
+        store.setScope(scope(), client: client, taskClient: taskClient)
+
+        await store.load()
+        let detailTask = Task { await store.loadLinkedTask(id: "missing-task") }
+        while await hub.requests.filter({ $0.url?.path == "/api/v1/tasks/missing-task" }).count < 1 {
+            await Task.yield()
+        }
+
+        store.setScope(scope(ConversationID("dir-japanese"), account: "account-2"),
+                       client: client, taskClient: taskClient)
+        await detailTask.value
+        #expect(store.linkedTasks.isEmpty)
+    }
+
+    @Test func tableColumnCountFallsBackToWidestRowWithoutHeader() throws {
+        let json = #"""
+        {"columns":[],"rows":[["Design","Done","Now"],["Build","Done"]]}
+        """#
+        let table = try JSONDecoder().decode(DirectionOKRMetricTable.self, from: Data(json.utf8))
+        #expect(table.columns.isEmpty)
+        #expect(DirectionOKRModel.tableColumnCount(table) == 3)
+
+        let withHeader = try JSONDecoder().decode(
+            DirectionOKRMetricTable.self,
+            from: Data(#"{"columns":["A","B"],"rows":[["1"]]}"#.utf8)
+        )
+        #expect(DirectionOKRModel.tableColumnCount(withHeader) == 2)
+
+        let empty = try JSONDecoder().decode(
+            DirectionOKRMetricTable.self,
+            from: Data(#"{"columns":[],"rows":[]}"#.utf8)
+        )
+        #expect(DirectionOKRModel.tableColumnCount(empty) == 0)
+    }
+
+    @Test func storeSilentlyMarksUnavailableFor404501503() async {
+        for status in [404, 501, 503] {
+            let hub = MockHub()
+            await hub.enqueue(status: status, json: #"{"code":"unavailable"}"#)
+            let client = TaskWorkspaceClient(transport: hub.makeTransport(), manager: manager)
+            let store = DirectionOKRStore()
+            store.setScope(scope(), client: client)
+
+            await store.load()
+
+            #expect(store.isUnavailable)
+            #expect(store.snapshot == nil)
+            #expect(store.notesByKR.isEmpty)
+            #expect(store.pointsByMetric.isEmpty)
+        }
+    }
+
+    @Test func scopeSwitchClearsStateAndDiscardsInFlightResponse() async throws {
+        let hub = MockHub()
+        await hub.setDelay(120_000_000)
+        await hub.enqueue(json: Self.snapshotJSON)
+        let client = TaskWorkspaceClient(transport: hub.makeTransport(), manager: manager)
+        let store = DirectionOKRStore()
+        let scopeA = scope()
+        store.setScope(scopeA, client: client)
+
+        let loadTask = Task { await store.load() }
+        while await hub.requestCount() == 0 {
+            await Task.yield()
+        }
+
+        let scopeB = scope(ConversationID("dir-japanese"), account: "account-2")
+        store.setScope(scopeB, client: client)
+        #expect(store.scope == scopeB)
+        #expect(store.snapshot == nil)
+        #expect(store.notesByKR.isEmpty)
+        #expect(store.pointsByMetric.isEmpty)
+        #expect(store.isUnavailable == false)
+
+        await loadTask.value
+        #expect(store.snapshot == nil, "late response from the old direction must not land")
+    }
+
+    @Test func overviewStoreResetsOnAccountOrManagerSwitchAndHidesUnavailable() async throws {
+        let hub = MockHub()
+        await hub.enqueue(json: Self.overviewJSON)
+        await hub.enqueue(status: 503, json: #"{"code":"unavailable"}"#)
+        let client = TaskWorkspaceClient(transport: hub.makeTransport(), manager: manager)
+        let store = DirectionOKROverviewStore()
+        let scopeA = DirectionOKROverviewScope(accountID: "account-1", manager: manager)
+        store.setScope(scopeA, client: client)
+        await store.load()
+        #expect(store.items?.count == 2)
+
+        let scopeB = DirectionOKROverviewScope(accountID: "account-2", manager: TaskManagerID("other"))
+        store.setScope(scopeB, client: client)
+        #expect(store.items == nil)
+        #expect(store.isUnavailable == false)
+
+        await store.load()
+        #expect(store.isUnavailable)
+        #expect(store.items == nil)
+    }
+
+    @Test func pureOrderingKeepsTimedPointsBeforeLegacyOrderOnlyAndDeduplicates() {
+        let timed = DirectionOKRMetricPoint(
+            id: "timed", directionID: "d", metricID: "m", value: 1,
+            at: Date(timeIntervalSince1970: 100), order: nil, note: nil
+        )
+        let olderTimed = DirectionOKRMetricPoint(
+            id: "older", directionID: "d", metricID: "m", value: 2,
+            at: Date(timeIntervalSince1970: 50), order: nil, note: nil
+        )
+        let legacy = DirectionOKRMetricPoint(
+            id: "legacy", directionID: "d", metricID: "m", value: 3,
+            at: nil, order: 10, note: nil
+        )
+        let ordered = DirectionOKRModel.orderedPoints([legacy, olderTimed, timed])
+        #expect(ordered.map(\.id) == ["timed", "older", "legacy"])
+        #expect(DirectionOKRModel.chartValues([legacy, olderTimed, timed]) == [3, 2, 1])
+        let domain = DirectionOKRModel.chartDomain(for: [3, 2, 1])
+        #expect(domain.lower == 0.8)
+        #expect(domain.upper == 3.2)
+        // Constant series expands by at least the value magnitude; non-finite readings are ignored.
+        let flat = DirectionOKRModel.chartDomain(for: [5, 5, .nan])
+        #expect(flat.lower == 0)
+        #expect(flat.upper == 10)
+        let empty = DirectionOKRModel.chartDomain(for: [])
+        #expect(empty.lower == -0.1)
+        #expect(empty.upper == 1.1)
+        #expect(DirectionOKRModel.latestPoint(in: [legacy, olderTimed, timed])?.id == "timed")
+
+        let merged = DirectionOKRModel.mergeByID(
+            existing: [timed],
+            incoming: [timed, legacy]
+        )
+        #expect(merged.map(\.id) == ["timed", "legacy"])
+        #expect(DirectionOKRModel.shortTaskID("todo_demo_working") == "working")
+        #expect(DirectionOKRModel.shortTaskID("deleted-task-4821") == "4821")
+        #expect(DirectionOKRModel.shortTaskID("task-123456789") == "23456789")
+    }
+
+    @Test func linkedTaskIDsAreDeduplicatedAtDecode() throws {
+        let json = #"""
+        {"id":"kr-1","title":"Duplicates","criteria":[],"linked_task_ids":["task-1","task-1","task-2"]}
+        """#
+        let kr = try JSONDecoder().decode(DirectionOKRKeyResult.self, from: Data(json.utf8))
+        #expect(kr.linkedTaskIDs == ["task-1", "task-2"])
+        #expect(DirectionOKRModel.uniqueIDs(["a", "b", "a", "b", "c"]) == ["a", "b", "c"])
+    }
+
+    private static let snapshotJSON = #"""
     {
-      "direction_id": "dir-1",
-      "tenure_id": "ten-1",
-      "controls": { "ui_visible": true },
-      "controls_revision": 1,
-      "metrics": [],
-      "cycle": {
-        "cycle": {
-          "id": "cycle-1",
-          "direction_id": "dir-1",
-          "tenure_id": "ten-1",
-          "title": "Objective",
-          "phase": "tracking",
-          "period_start": "2026-12-20T00:00:00Z",
-          "period_end": "2027-01-05T00:00:00Z",
-          "status": "active",
-          "revision": 1
-        },
+      "direction_id": "dir-refactor",
+      "okr": {
+        "direction_id": "dir-refactor",
+        "revision": 3,
+        "enabled": true,
+        "objective": "Make the workspace kernel easier to change safely.",
+        "guardrails": ["Keep the public API stable"],
+        "out_of_scope": ["Rewrite the UI"],
         "key_results": [
           {
-            "id": "kr-1",
-            "title": "Result",
-            "status": "partial",
-            "acceptance": "Accepted by a second agent",
-            "reason": "Measured on the isolated hub"
+            "id": "kr-tests",
+            "title": "Green focused suite",
+            "scale": "0–100%",
+            "status": "met",
+            "criteria": ["Tests pass", "Docs updated"],
+            "linked_task_ids": ["todo_demo_working", "missing-task"]
           }
         ],
-        "metrics": [],
+        "updated_at": "2026-12-31T10:00:00Z"
+      },
+      "notes": {
+        "kr-tests": {
+          "items": [
+            {"id":"note-1","direction_id":"dir-refactor","kr_id":"kr-tests","text":"First","at":"2026-12-31T10:00:00Z"},
+            {"id":"note-2","direction_id":"dir-refactor","kr_id":"kr-tests","text":"Second","at":"2026-12-30T10:00:00Z"},
+            {"id":"note-3","direction_id":"dir-refactor","kr_id":"kr-tests","text":"Third","at":"2026-12-29T10:00:00Z"}
+          ],
+          "next_cursor": "notes-page-2"
+        }
+      },
+      "metrics": {
+        "direction_id": "dir-refactor",
         "revision": 1,
-        "updated_at": "2026-12-28T10:00:00Z"
-      }
-    }
-    """#
-    let board = try JSONDecoder().decode(DirectionOKRBoard.self, from: Data(rawJSON.utf8))
-    #expect(board.cycle?.cycle.id == "cycle-1")
-    #expect(board.metrics.isEmpty)
-}
-
-@Test func directionOKRBoardNormalizesGoZeroTimestampAndDecodesStringifiedPresentationView() throws {
-    let rawJSON = #"""
-    {
-      "direction_id": "dir-1",
-      "tenure_id": "ten-1",
-      "controls": { "ui_visible": true, "target_accepted": true, "collection_authorized": true, "alerts_subscribed": false },
-      "controls_revision": 3,
-      "metrics": [],
-      "presentation": {
-        "status": "active",
-        "layout_revision": 4,
-        "observation_id": "obs-9",
-        "fact_digest": "digest-9",
-        "measured_at": "0001-01-01T00:00:00Z",
-        "freshness_state": "fresh",
-        "kind": "table",
-        "page": 1,
-        "page_size": 10,
-        "total_rows": 5,
-        "has_more": false,
-        "view": "{\"title\":\"Rows\",\"fallback\":\"5 rows ready\",\"sections\":[{\"title\":\"Rows\",\"items\":[{\"type\":\"text\",\"text\":\"Row 1\"}]}]}"
-      }
-    }
-    """#
-    let board = try JSONDecoder().decode(DirectionOKRBoard.self, from: Data(rawJSON.utf8))
-    let pv = try #require(board.presentation)
-    #expect(pv.measuredAt == nil, "Go zero time 0001-01-01T00:00:00Z must decode as nil")
-    #expect(pv.view?.title == "Rows")
-    #expect(pv.view?.fallback == "5 rows ready")
-    if case .render(let rendered) = DirectionOKRPresentationValidator.evaluate(pv) {
-        #expect(rendered.sections.first?.title == nil, "Duplicate single-section title is deduplicated")
-    } else {
-        Issue.record("Expected stringified valid presentation view to render")
-    }
-}
-
-@Test func directionOKRUnavailableClassificationCoversDisabledAndLegacyHubs() {
-    #expect(isDirectionOKRUnavailable(TaskRequestError.http(status: 404, code: nil, message: nil)))
-    #expect(isDirectionOKRUnavailable(TaskRequestError.http(status: 501, code: nil, message: nil)))
-    #expect(isDirectionOKRUnavailable(TaskRequestError.http(status: 503, code: nil, message: nil)))
-    #expect(isDirectionOKRUnavailable(TaskRequestError.http(status: 400, code: "storage_unavailable", message: nil)))
-    #expect(isDirectionOKRUnavailable(TaskRequestError.http(status: 400, code: "direction_not_found", message: nil)))
-    #expect(!isDirectionOKRUnavailable(TaskRequestError.http(status: 500, code: "internal", message: "boom")))
-    #expect(!isDirectionOKRUnavailable(TaskRequestError.invalidResponse))
-}
-
-@Test func seriesHasCurrentMeasurementIsFalseForMissingOrNoMeasurementFallbackValues() throws {
-    let omittedJSON = #"""
-    {
-      "series": { "id": "s1", "metric_id": "m1", "env_fingerprint": "prod", "role": "primary" },
-      "baseline": 640,
-      "verified_self": 0,
-      "verified_external": 0,
-      "unverified": 0,
-      "measurement_trust": "missing",
-      "target_status": "no_measurement",
-      "budget_status": "unknown",
-      "change_significance": "observing",
-      "attribution_status": "none",
-      "freshness_state": "missing"
-    }
-    """#
-    let omitted = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(omittedJSON.utf8))
-    #expect(omitted.current == nil)
-    #expect(omitted.netChange == nil)
-    #expect(!omitted.hasCurrentMeasurement)
-
-    let missingJSON = #"""
-    {
-      "series": { "id": "s1", "metric_id": "m1", "env_fingerprint": "prod", "role": "primary" },
-      "baseline": 640,
-      "current": 640,
-      "net_change": 0,
-      "verified_self": 0,
-      "verified_external": 0,
-      "unverified": 0,
-      "measurement_trust": "missing",
-      "target_status": "no_measurement",
-      "budget_status": "unknown",
-      "change_significance": "observing",
-      "attribution_status": "none",
-      "freshness_state": "missing"
-    }
-    """#
-    let missing = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(missingJSON.utf8))
-    #expect(missing.current == 640)
-    #expect(!missing.hasCurrentMeasurement)
-
-    let noMeasurementOnlyJSON = missingJSON.replacingOccurrences(of: #""measurement_trust": "missing""#, with: #""measurement_trust": "provisional""#)
-    let noMeasurementOnly = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(noMeasurementOnlyJSON.utf8))
-    #expect(!noMeasurementOnly.hasCurrentMeasurement)
-
-    // Definition-migration fallback without a backing observation must not report baseline as current.
-    let migrationFallbackJSON = missingJSON
-        .replacingOccurrences(of: #""measurement_trust": "missing""#, with: #""measurement_trust": "definition_changed""#)
-        .replacingOccurrences(of: #""target_status": "no_measurement""#, with: #""target_status": "not_configured""#)
-    let migrationFallback = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(migrationFallbackJSON.utf8))
-    #expect(!migrationFallback.hasCurrentMeasurement)
-
-    // Definition-changed series with an earlier comparable current observation keeps that reading.
-    let migrationMeasuredJSON = migrationFallbackJSON
-        .replacingOccurrences(of: #""current": 640,"#, with: #""current": 510, "current_observation_id": "obs_prev","#)
-    let migrationMeasured = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(migrationMeasuredJSON.utf8))
-    #expect(migrationMeasured.hasCurrentMeasurement)
-
-    let measuredJSON = missingJSON
-        .replacingOccurrences(of: #""measurement_trust": "missing""#, with: #""measurement_trust": "trusted""#)
-        .replacingOccurrences(of: #""target_status": "no_measurement""#, with: #""target_status": "not_achieved""#)
-    let measured = try JSONDecoder().decode(DirectionOKRSeriesState.self, from: Data(measuredJSON.utf8))
-    #expect(measured.hasCurrentMeasurement)
-}
-
-// MARK: - Pagination Anchor, Range & Drift Tests
-
-@Test func presentationPageRangeAndDriftDetection() {
-    let page1 = DirectionOKRPresentationView(
-        status: .active,
-        layoutRevision: 2,
-        contractFingerprint: "fp-a",
-        observationID: "obs-1",
-        factDigest: "dig-1",
-        kind: .table,
-        page: 1,
-        pageSize: 10,
-        totalRows: 25,
-        hasMore: true
-    )
-    let range1 = DirectionOKRPresentationPageRange.compute(from: page1)
-    #expect(range1.page == 1)
-    #expect(range1.totalPages == 3)
-    #expect(range1.startRow == 1)
-    #expect(range1.endRow == 10)
-    #expect(!range1.isCompleteScope)
-    #expect(!range1.hasPrev)
-    #expect(range1.hasNext)
-
-    let complete = DirectionOKRPresentationView(
-        status: .active,
-        page: 1,
-        pageSize: 10,
-        totalRows: 7,
-        hasMore: false
-    )
-    let completeRange = DirectionOKRPresentationPageRange.compute(from: complete)
-    #expect(completeRange.isCompleteScope)
-    #expect(completeRange.startRow == 1)
-    #expect(completeRange.endRow == 7)
-    #expect(!completeRange.hasNext)
-
-    let anchor = DirectionOKRPresentationAnchor.extract(from: page1)
-    #expect(anchor != nil)
-
-    // Same snapshot -> no drift.
-    let sameSnapPage2 = DirectionOKRPresentationView(
-        status: .active,
-        layoutRevision: 2,
-        contractFingerprint: "fp-a",
-        observationID: "obs-1",
-        factDigest: "dig-1",
-        page: 2
-    )
-    #expect(DirectionOKRPresentationDrift.detect(anchor: anchor, incoming: sameSnapPage2) == nil)
-
-    // Changed observation_id or fact_digest or coherence_conflict -> snapshotChanged.
-    let newObs = DirectionOKRPresentationView(
-        status: .active, layoutRevision: 2, contractFingerprint: "fp-a", observationID: "obs-2", factDigest: "dig-1"
-    )
-    #expect(DirectionOKRPresentationDrift.detect(anchor: anchor, incoming: newObs) == .snapshotChanged)
-
-    let newDigest = DirectionOKRPresentationView(
-        status: .active, layoutRevision: 2, contractFingerprint: "fp-a", observationID: "obs-1", factDigest: "dig-2"
-    )
-    #expect(DirectionOKRPresentationDrift.detect(anchor: anchor, incoming: newDigest) == .snapshotChanged)
-
-    let conflict = DirectionOKRPresentationView(status: .coherenceConflict)
-    #expect(DirectionOKRPresentationDrift.detect(anchor: anchor, incoming: conflict) == .snapshotChanged)
-
-    // Changed layout_revision, contract_fingerprint, or contract_changed -> layoutChanged.
-    let newLayout = DirectionOKRPresentationView(
-        status: .active, layoutRevision: 3, contractFingerprint: "fp-a", observationID: "obs-1", factDigest: "dig-1"
-    )
-    #expect(DirectionOKRPresentationDrift.detect(anchor: anchor, incoming: newLayout) == .layoutChanged)
-
-    let newContract = DirectionOKRPresentationView(
-        status: .active, layoutRevision: 2, contractFingerprint: "fp-b", observationID: "obs-1", factDigest: "dig-1"
-    )
-    #expect(DirectionOKRPresentationDrift.detect(anchor: anchor, incoming: newContract) == .layoutChanged)
-
-    let contractStatus = DirectionOKRPresentationView(status: .contractChanged)
-    #expect(DirectionOKRPresentationDrift.detect(anchor: anchor, incoming: contractStatus) == .layoutChanged)
-}
-
-// MARK: - Whole-View Atomic Degradation Validator Tests
-
-@Test func presentationValidatorAtomicallyDegradesUnsupportedOrActivePayloads() throws {
-    // 1. Valid matrix_grid renders.
-    let validBoard = try decodeBoard(okrBoardJSON(includePresentation: true, page: 1, observationID: "obs-1", factDigest: "dig-1"))
-    if case .render(let view) = DirectionOKRPresentationValidator.evaluate(validBoard.presentation) {
-        #expect(view.sections.count == 1)
-    } else {
-        Issue.record("Expected valid matrix_grid view to render")
-    }
-
-    // 2. Mixed valid table + unknown component degrades WHOLE view to fallback text (no partial render).
-    let mixedUnknownJSON = #"""
-    {
-      "direction_id": "dir-1", "tenure_id": "ten-1",
-      "controls": { "ui_visible": true }, "controls_revision": 1, "metrics": [],
-      "presentation": {
-        "status": "active",
-        "view": {
-          "title": "Coverage",
-          "fallback": "Plain text summary for 12 rows.",
-          "sections": [{
-            "items": [
-              { "type": "text", "text": "Supported text" },
-              { "type": "future_matrix_v99", "data": [1, 2, 3] }
-            ]
-          }]
+        "enabled": true,
+        "metrics": [
+          {"id":"metric-cycle","title":"Cycle time","unit":"min","baseline":120,"target":80},
+          {"id":"metric-errors","title":"New regressions","unit":"count","baseline":4,"target":0}
+        ],
+        "table": {"title":"Phases","columns":["Phase","State"],"rows":[["Design","Done"],["Build","Done"]]},
+        "updated_at":"2026-12-31T10:00:00Z"
+      },
+      "points": {
+        "metric-cycle": {
+          "items": [
+            {"id":"point-1","direction_id":"dir-refactor","metric_id":"metric-cycle","value":0,"at":"2026-12-31T10:00:00Z"},
+            {"id":"point-2","direction_id":"dir-refactor","metric_id":"metric-cycle","value":92,"at":"2026-12-30T10:00:00Z"},
+            {"id":"point-3","direction_id":"dir-refactor","metric_id":"metric-cycle","value":101,"at":"2026-12-29T10:00:00Z"}
+          ],
+          "next_cursor":"points-page-2"
         }
-      }
+      },
+      "legacy_changed": true
     }
     """#
-    let mixedBoard = try decodeBoard(mixedUnknownJSON)
-    #expect(
-        DirectionOKRPresentationValidator.evaluate(mixedBoard.presentation)
-            == .fallbackText("Plain text summary for 12 rows.", reason: .unsupportedComponent)
-    )
 
-    // 3. Forbidden active key ($expr / action) fails closed to fallback text.
-    let activeKeyJSON = #"""
-    {
-      "direction_id": "dir-1", "tenure_id": "ten-1",
-      "controls": { "ui_visible": true }, "controls_revision": 1, "metrics": [],
-      "presentation": {
-        "status": "active",
-        "view": {
-          "fallback": "Safe text fallback",
-          "sections": [{
-            "items": [
-              { "type": "text", "text": "Row", "$expr": "1+1" }
-            ]
-          }]
-        }
-      }
-    }
+    private static let overviewJSON = #"""
+    {"items":[
+      {"direction_id":"dir-refactor","direction_name":"Code Refactor","objective":"Safe changes",
+       "key_results":[{"id":"kr-tests","title":"Green suite","scale":"100%","status":"met"}],
+       "updated_at":"2026-12-31T10:00:00Z","legacy_changed":true},
+      {"direction_id":"dir-japanese","direction_name":"Japanese Learning","objective":"Daily practice",
+       "key_results":[{"id":"kr-jp","title":"Read one chapter","status":"partial"}],
+       "legacy_changed":false}
+    ]}
     """#
-    let activeKeyBoard = try decodeBoard(activeKeyJSON)
-    #expect(
-        DirectionOKRPresentationValidator.evaluate(activeKeyBoard.presentation)
-            == .fallbackText("Safe text fallback", reason: .forbiddenActiveContent)
-    )
 
-    // 4. Malformed hidden section fails closed.
-    let malformedHiddenJSON = #"""
+    private static let refreshedSnapshotJSON = #"""
     {
-      "direction_id": "dir-1", "tenure_id": "ten-1",
-      "controls": { "ui_visible": true }, "controls_revision": 1, "metrics": [],
-      "presentation": {
-        "status": "active",
-        "view": {
-          "fallback": "Fallback after malformed hidden section",
-          "sections": [
-            { "visible": false, "items": "not-an-array" },
-            { "items": [{ "type": "text", "text": "Visible" }] }
+      "direction_id": "dir-refactor",
+      "okr": {
+        "direction_id": "dir-refactor",
+        "revision": 4,
+        "enabled": true,
+        "objective": "Refreshed objective",
+        "guardrails": [],
+        "out_of_scope": [],
+        "key_results": [
+          {"id": "kr-tests", "title": "Green focused suite", "criteria": [], "linked_task_ids": []}
+        ]
+      },
+      "notes": {
+        "kr-tests": {
+          "items": [
+            {"id":"note-fresh","direction_id":"dir-refactor","kr_id":"kr-tests","text":"Fresh","at":"2026-12-31T12:00:00Z"}
           ]
         }
-      }
-    }
-    """#
-    let malformedBoard = try decodeBoard(malformedHiddenJSON)
-    #expect(
-        DirectionOKRPresentationValidator.evaluate(malformedBoard.presentation)
-            == .fallbackText("Fallback after malformed hidden section", reason: .unsupportedComponent)
-    )
-
-    // 5. Missing view and no fallback degrades to native header only.
-    let missingView = DirectionOKRPresentationView(status: .active, view: nil, rawView: nil)
-    #expect(DirectionOKRPresentationValidator.evaluate(missingView) == .nativeHeaderOnly(reason: .missingView))
-}
-
-// MARK: - DirectionOKRStore Lifecycle, Pagination, Drift & Identity Reset Tests
-
-@MainActor
-@Test func directionOKRStoreHandlesOptInPaginationDriftAndReloadLatest() async throws {
-    let hub = StubHub([
-        okrBoardResponse(includePresentation: false),
-        okrBoardResponse(includePresentation: true, page: 1, observationID: "obs-1", factDigest: "dig-1"),
-        // Page 2 returns drifted observation_id obs-2!
-        okrBoardResponse(includePresentation: true, page: 2, observationID: "obs-2", factDigest: "dig-2"),
-        // Reload latest fetches fresh page 1 with obs-2 without pinning obs-1.
-        okrBoardResponse(includePresentation: true, page: 1, observationID: "obs-2", factDigest: "dig-2"),
-    ])
-    let client = TaskWorkspaceClient(transport: hub.transport, manager: primary)
-    let store = DirectionOKRStore()
-    let scope = DirectionOKRScope(accountID: "acct-1", manager: primary, directionID: ConversationID("dir-1"))
-    store.setScope(scope, client: client)
-
-    // Default load omits presentation=view.
-    await store.loadBoard()
-    #expect(!store.isUnavailable)
-    #expect(!store.presentationExpanded)
-    #expect(store.presentation == nil)
-    #expect(store.board.value?.metrics.first?.primarySeries?.progressRatio == 0.75)
-
-    // Opt-in toggle expands and fetches presentation=view&page=1.
-    await store.togglePresentation()
-    #expect(store.presentationExpanded)
-    #expect(store.presentation?.page == 1)
-    #expect(store.anchor?.observationID == "obs-1")
-    #expect(store.drift == nil)
-
-    // Paging to page 2 detects snapshot drift and preserves page 1 without mixing batches.
-    await store.goToPage(2)
-    #expect(store.drift == .snapshotChanged)
-    #expect(store.presentation?.page == 1, "Drifted page must not overwrite pinned page 1")
-    #expect(store.presentation?.observationID == "obs-1")
-
-    // One-click reload latest clears drift and binds new anchor.
-    await store.reloadLatestPresentation()
-    #expect(store.drift == nil)
-    #expect(store.presentation?.observationID == "obs-2")
-    #expect(store.anchor?.observationID == "obs-2")
-
-    let requests = await hub.requests
-    let queries = try requests.map(requestQuery)
-    #expect(queries == [
-        [:],
-        ["tenure_id": "ten-1", "presentation": "view", "page": "1"],
-        ["tenure_id": "ten-1", "presentation": "view", "page": "2", "observation_id": "obs-1"],
-        ["tenure_id": "ten-1", "presentation": "view", "page": "1"],
-    ])
-}
-
-@MainActor
-@Test func directionOKRStoreGracefullyDegradesOn404501503() async {
-    for status in [404, 501, 503] {
-        let hub = StubHub([StubResponse(status: status, json: #"{"code":"unavailable","error":"off"}"#)])
-        let client = TaskWorkspaceClient(transport: hub.transport, manager: primary)
-        let store = DirectionOKRStore()
-        store.setScope(
-            DirectionOKRScope(accountID: "acct-1", manager: primary, directionID: ConversationID("dir-1")),
-            client: client
-        )
-        await store.loadBoard()
-        #expect(store.isUnavailable, "HTTP \(status) should trigger graceful unavailable state")
-        #expect(store.board.value == nil)
-        #expect(store.presentation == nil)
-    }
-}
-
-@MainActor
-@Test func directionOKRStoreResetsStrictlyOnDirectionAccountManagerOrTenureSwitchAndDiscardsLateReplies() async throws {
-    let hub = PausedHub()
-    let client = TaskWorkspaceClient(transport: hub.transport, manager: primary)
-    let store = DirectionOKRStore()
-
-    let scopeA = DirectionOKRScope(
-        accountID: "acct-1",
-        manager: primary,
-        directionID: ConversationID("dir-a"),
-        tenureID: "ten-1"
-    )
-    store.setScope(scopeA, client: client)
-
-    // Load board + presentation for scope A.
-    let loadA = Task { await store.loadBoard() }
-    _ = await hub.waitForRequest()
-    try await hub.reply(okrBoardResponse(includePresentation: false))
-    await loadA.value
-
-    let openA = Task { await store.togglePresentation() }
-    _ = await hub.waitForRequest()
-    try await hub.reply(okrBoardResponse(includePresentation: true, page: 1, observationID: "obs-a", factDigest: "dig-a"))
-    await openA.value
-    #expect(store.presentationExpanded)
-    #expect(store.anchor?.observationID == "obs-a")
-
-    // Start a page 2 fetch for scope A, then switch account BEFORE reply arrives.
-    let slowPage2 = Task { await store.goToPage(2) }
-    _ = await hub.waitForRequest()
-
-    let scopeOtherAccount = DirectionOKRScope(
-        accountID: "acct-2",
-        manager: primary,
-        directionID: ConversationID("dir-a"),
-        tenureID: "ten-1"
-    )
-    let changedAccount = store.setScope(scopeOtherAccount, client: client)
-    #expect(changedAccount)
-    #expect(store.board.value == nil)
-    #expect(!store.presentationExpanded)
-    #expect(store.presentation == nil)
-    #expect(store.anchor == nil)
-
-    // Late reply from acct-1 arrives and MUST be discarded.
-    try await hub.reply(okrBoardResponse(includePresentation: true, page: 2, observationID: "obs-a", factDigest: "dig-a"))
-    await slowPage2.value
-    #expect(store.board.value == nil, "Late reply from previous account must be discarded")
-    #expect(store.presentation == nil)
-
-    // Switching direction, manager, or tenure each triggers a full synchronous reset.
-    let scopeOtherDirection = DirectionOKRScope(accountID: "acct-2", manager: primary, directionID: ConversationID("dir-b"), tenureID: "ten-1")
-    #expect(store.setScope(scopeOtherDirection, client: client))
-    let scopeOtherManager = DirectionOKRScope(accountID: "acct-2", manager: secondary, directionID: ConversationID("dir-b"), tenureID: "ten-1")
-    #expect(store.setScope(scopeOtherManager, client: client))
-    let scopeOtherTenure = DirectionOKRScope(accountID: "acct-2", manager: secondary, directionID: ConversationID("dir-b"), tenureID: "ten-2")
-    #expect(store.setScope(scopeOtherTenure, client: client))
-    #expect(!store.setScope(scopeOtherTenure, client: client), "Identical scope should not trigger redundant reset")
-}
-
-// MARK: - Fixtures
-
-private func decodeBoard(_ json: String) throws -> DirectionOKRBoard {
-    try JSONDecoder().decode(DirectionOKRBoard.self, from: Data(json.utf8))
-}
-
-private func okrBoardResponse(
-    includePresentation: Bool,
-    page: Int = 1,
-    observationID: String = "obs-1",
-    factDigest: String = "dig-1"
-) -> StubResponse {
-    StubResponse(json: okrBoardJSON(
-        includePresentation: includePresentation,
-        page: page,
-        observationID: observationID,
-        factDigest: factDigest
-    ))
-}
-
-private func okrBoardJSON(
-    includePresentation: Bool,
-    page: Int,
-    observationID: String,
-    factDigest: String
-) -> String {
-    let presentationJSON: String
-    if includePresentation {
-        presentationJSON = #"""
-        ,
-        "presentation": {
-          "status": "active",
-          "layout_revision": 2,
-          "schema_version": "v1",
-          "contract_fingerprint": "fp-1",
-          "observation_id": "\#(observationID)",
-          "fact_digest": "\#(factDigest)",
-          "measured_at": "2026-12-25T10:00:00Z",
-          "freshness_state": "fresh",
-          "kind": "matrix_grid",
-          "page": \#(page),
-          "page_size": 12,
-          "total_rows": 24,
-          "has_more": \#(page == 1 ? "true" : "false"),
-          "view": {
-            "title": "Coverage Matrix",
-            "fallback": "Coverage matrix page \#(page) of 2 (24 rows).",
-            "sections": [
-              {
-                "title": "Coverage Matrix",
-                "items": [
-                  {
-                    "type": "matrix_grid",
-                    "columns": 2,
-                    "column_labels": ["Module", "Status"],
-                    "row_labels": ["Row 1"],
-                    "cells": [
-                      { "label": "Auth", "tone": "positive" },
-                      { "label": "Pass", "tone": "positive" }
-                    ]
-                  }
-                ]
-              }
-            ]
-          }
-        }
-        """#
-    } else {
-        presentationJSON = ""
-    }
-
-    return #"""
-    {
-      "direction_id": "dir+main",
-      "tenure_id": "ten-1",
-      "controls": {
-        "ui_visible": true,
-        "target_accepted": true,
-        "collection_authorized": true,
-        "alerts_subscribed": false
       },
-      "controls_revision": 1,
-      "cycle": {
-        "cycle": {
-          "id": "cyc-1",
-          "direction_id": "dir+main",
-          "tenure_id": "ten-1",
-          "title": "Q4 Latency Reduction",
-          "objective": "Keep P95 under budget across all core endpoints.",
-          "phase": "tracking",
-          "period_start": "2026-10-01T00:00:00Z",
-          "period_end": "2026-12-31T00:00:00Z",
-          "status": "active",
-          "revision": 2
-        },
-        "metrics": [],
+      "metrics": {
+        "direction_id": "dir-refactor",
         "revision": 2,
-        "updated_at": "2026-12-25T09:00:00Z"
+        "enabled": true,
+        "metrics": [
+          {"id":"metric-cycle","title":"Cycle time","unit":"min"}
+        ]
       },
-      "metrics": [
-        {
-          "metric": {
-            "id": "m-p95",
-            "direction_id": "dir+main",
-            "title": "API P95 Latency",
-            "unit": "ms",
-            "direction": "lower_is_better",
-            "baseline": 400,
-            "target": 200,
-            "budget_limit": 350,
-            "definition_version": "v1"
-          },
-          "primary_series_id": "s-prod",
-          "series": [
-            {
-              "series": {
-                "id": "s-prod",
-                "metric_id": "m-p95",
-                "env_fingerprint": "prod-us",
-                "role": "primary"
-              },
-              "baseline": 400,
-              "current": 250,
-              "net_change": -150,
-              "verified_self": -120,
-              "verified_external": 0,
-              "unverified": -30,
-              "progress_ratio": 0.75,
-              "change_rate": -0.375,
-              "measurement_trust": "trusted",
-              "target_status": "not_achieved",
-              "budget_status": "within",
-              "change_significance": "confirmed_change",
-              "attribution_status": "mixed",
-              "current_observation_id": "\#(observationID)",
-              "last_measured_at": "2026-12-25T10:00:00Z",
-              "freshness_state": "fresh",
-              "collection_state": "active",
-              "updated_at": "2026-12-25T10:01:00Z"
-            }
+      "points": {
+        "metric-cycle": {
+          "items": [
+            {"id":"point-fresh","direction_id":"dir-refactor","metric_id":"metric-cycle","value":1}
           ]
         }
-      ]\#(presentationJSON)
-    }
-    """#
-}
-
-@Test func directionOKRWireToleratesUnknownEnumsAndMalformedOptionalFields() throws {
-    let json = #"""
-    {
-      "direction_id": 123,
-      "controls": { "ui_visible": "invalid", "target_accepted": 1 },
-      "controls_revision": "bad",
-      "collection_binding": { "state": "future_binding_state", "next_run_at": "not-a-date" },
-      "cycle": {
-        "cycle": {
-          "id": "c-1",
-          "title": "Future Cycle",
-          "phase": "future_phase",
-          "status": "future_status"
-        }
       },
-      "metrics": [
-        {
-          "metric": {
-            "id": "m-1",
-            "title": "Latency",
-            "direction": "future_dir",
-            "baseline": "bad"
-          },
-          "primary_series_id": "   ",
-          "series": [
-            {
-              "series": { "id": "s-1", "role": "future_role" },
-              "measurement_trust": "future_trust",
-              "target_status": "future_target",
-              "budget_status": "future_budget",
-              "budget_anomaly": "future_anomaly",
-              "change_significance": "future_sig",
-              "attribution_status": "future_attr",
-              "freshness_state": "future_fresh",
-              "collection_state": "future_collect",
-              "baseline_observation_id": "   ",
-              "current_observation_id": "  obs-7  "
-            }
-          ]
-        }
-      ]
+      "legacy_changed": false
     }
     """#
-    let board = try JSONDecoder().decode(DirectionOKRBoard.self, from: Data(json.utf8))
-    #expect(board.directionID == "")
-    #expect(board.tenureID == "")
-    #expect(board.controls == DirectionOKRControls(uiVisible: true, targetAccepted: false, collectionAuthorized: false, alertsSubscribed: false))
-    #expect(board.controlsRevision == 0)
-    #expect(board.collectionBinding?.state == .unknown("future_binding_state"))
-    #expect(board.collectionBinding?.nextRunAt == nil)
-    #expect(board.cycle?.cycle.phase == .unknown("future_phase"))
-    #expect(board.cycle?.cycle.status == .unknown("future_status"))
 
-    let metricBoard = try #require(board.metrics.first)
-    #expect(metricBoard.primarySeriesID == nil)
-    #expect(metricBoard.metric.direction == .unknown("future_dir"))
-    #expect(metricBoard.metric.baseline == nil)
-
-    let state = try #require(metricBoard.series.first)
-    #expect(state.series.role == .unknown("future_role"))
-    #expect(state.measurementTrust == .unknown("future_trust"))
-    #expect(state.targetStatus == .unknown("future_target"))
-    #expect(state.budgetStatus == .other("future_budget"))
-    #expect(state.budgetAnomaly == .other("future_anomaly"))
-    #expect(state.changeSignificance == .unknown("future_sig"))
-    #expect(state.attributionStatus == .unknown("future_attr"))
-    #expect(state.freshnessState == .unknown("future_fresh"))
-    #expect(state.collectionState == .unknown("future_collect"))
-    #expect(state.baselineObservationID == nil)
-    #expect(state.currentObservationID == "obs-7")
+    private static func taskDetailJSON(id: String, phase: String, title: String) -> String {
+        #"""
+        {"task":{"id":"\#(id)","manager":"assistant","title":"\#(title)","phase":"\#(phase)",
+        "updated_at":"2026-12-31T10:00:00Z","notes":"","quiet":false,
+        "created_at":"2026-12-31T10:00:00Z","agents":[]},
+        "criteria":[],"rounds":[],"decisions":[]}
+        """#
+    }
 }

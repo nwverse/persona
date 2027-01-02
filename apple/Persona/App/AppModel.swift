@@ -2970,10 +2970,12 @@ final class AppModel {
             }
             #endif
             let hadTailBranches = !store.tailBranches.isEmpty
-            // Subscribe backlogs from the end (`backlog && span.from == nil`) are authoritative latest pages carrying
-            // the hub's `committed_to_seq` watermark (including explicit 0); routing them through `.latest` lets
-            // `ChatStore` prune replaced synthetic tails when `committed_to_seq == 0` reconnects without `since_seq`.
-            let gap = applyBatch(store, kind: backlog && span.from == nil ? .latest : .pushed, items: items, span: span,
+            // Subscribe backlogs from the end (`span.from == nil`, or clear-floored tail pages carrying `has_more`
+            // alongside `clear_floor_seq` and `from_seq`) are authoritative latest pages carrying the hub's
+            // `committed_to_seq` watermark (including explicit 0); routing them through `.latest` lets `ChatStore`
+            // prune replaced synthetic tails and replace degraded fallback snapshots cleanly.
+            let isLatestTail = ChatStore.isLatestTailBacklog(backlog: backlog, hasMore: hasMore, span: span)
+            let gap = applyBatch(store, kind: isLatestTail ? .latest : .pushed, items: items, span: span,
                                  backlog: backlog, hasMore: hasMore, moreAfter: moreAfter, fallback: fallback,
                                  batchMore: batchMore)
             if backlog && !fallback && !moreAfter && !batchMore {

@@ -49,7 +49,7 @@ func (s *Owner) ForceClose(ctx context.Context, mid, sid string) error {
 	closeParams := idleclose.ForceCloseParams(sid, row.Rev, ixIDs)
 	// Closing kills the terminal or closes the provider runtime. Never press Enter or approve the pending request.
 	// The node checks blocked again; a failed close leaves the Agent visible and its cards intact.
-	if err := s.host.NodeCall(closeCtx, row.MachineID, "session.close", closeParams, nil); err != nil {
+	if err := s.nodeCall(closeCtx, row.MachineID, "session.close", closeParams, nil); err != nil {
 		// The request may already be cancelled. Roll back with a separate bounded context.
 		_, rollbackErr := s.confirmationArchiveFenceAt(context.WithoutCancel(ctx), row, false)
 		return errors.Join(err, rollbackErr)
