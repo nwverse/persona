@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -12,8 +11,6 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memguard"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -32,6 +29,7 @@ type page struct {
 	Pos        map[string]int `json:"pos,omitempty"`   // list name -> offset; each list owns its position
 	From       *page          `json:"from,omitempty"`  // previous browsing layer for old clients
 	PartFilter string         `json:"pf,omitempty"`    // person-card part filter
+	Edit       bool           `json:"edit,omitempty"`  // entry detail: show the editor only after tapping Edit
 	Show       string         `json:"show,omitempty"`  // "reported": a card with its reported-only lines unfolded; rulebook filter, or "priority" on Review
 	Query      string         `json:"q,omitempty"`     // people tab or rulebook search query
 	FB         string         `json:"fb,omitempty"`    // transient in-memory feedback ID for managed rulebook or review batch actions
@@ -64,7 +62,7 @@ func tabsFor(graph bool) []wire.Tab {
 var statusLabel = map[string]string{
 	"candidate": "待确认", "active": "有效", "stale": "过时", "superseded": "被取代", "rejected": "已驳回", "merged": "已合并",
 	"habitual": "稳定习惯", "stable": "稳定", "shifting": "在变", "deleted": "已删", "seed": "种子（还没有证据）", "observed": "偶现", "recurring": "反复", "established": "固定", "dormant": "休眠",
-	"pending": "待确认", "later": "稍后", "accepted": "已合入", "auto": "自动合入", "expired": "已过期", "blocked": "等 hub 支持", "held": "被锁着", "undone": "已撤销",
+	"pending": "待确认", "later": "稍后", "accepted": "已合入", "auto": "自动合入", "expired": "已过期", "blocked": "暂时不能处理", "held": "受保护，未自动改", "undone": "已撤销",
 }
 
 var riskTone = map[string]string{"low": wire.TonePositive, "medium": wire.ToneCaution, "high": wire.ToneDanger}
@@ -234,10 +232,7 @@ func (a *app) listPage(t tr, s page) *wire.View {
 		defer done()
 		head := wire.Section{}
 		if cfg := c.Config(); cfg.Shadow(st.Installed, time.Now()) {
-			head.Items = append(head.Items, secondary(fmt.Sprintf("影子期（前 %d 天）：只提议、不改知识库。点「对」「不对」帮它校准，各类提议的准确率够了再开自动合入。", cfg.ShadowDays)))
-		}
-		if p, ok := c.Live.Progress(); ok {
-			head.Items = append(head.Items, wire.Component{Type: wire.ComponentText, Text: progressText(p, time.Now()) + "。下面是上次整理完的结果，跑完会更新。", Tone: wire.ToneCaution})
+			head.Items = append(head.Items, secondary(fmt.Sprintf("试运行期（前 %d 天）：只提议、不改知识库。点「对」「不对」帮它校准，各类提议的准确率够了再开自动合入。", cfg.ShadowDays)))
 		}
 		a.mu.Lock()
 		if a.running != "" && !strings.HasPrefix(a.running, "daily") && !strings.HasPrefix(a.running, "weekly") {
@@ -317,7 +312,7 @@ func (a *app) listPage(t tr, s page) *wire.View {
 		case "reports":
 			for i := len(st.Runs) - 1; i >= 0 && len(rows) < 30; i-- {
 				r := st.Runs[i]
-				rows = append(rows, wire.Component{Type: wire.ComponentRow, Title: map[string]string{"daily": "日级", "weekly": "周级"}[r.Kind] + " " + r.Period,
+				rows = append(rows, wire.Component{Type: wire.ComponentRow, Title: map[string]string{"daily": "每日", "weekly": "每周"}[r.Kind] + " " + r.Period,
 					Subtitle: fmt.Sprintf("约 %d token", r.Tokens), Action: ext.Open("open:"+r.ID, "", page{Tab: s.Tab, Open: r.ID}, r.Period)})
 			}
 		}
@@ -353,21 +348,22 @@ func (a *app) proposalPage(t tr, s page) *wire.View {
 	if p == nil {
 		return &wire.View{Title: "不见了", Sections: []wire.Section{{Items: []wire.Component{{Type: wire.ComponentEmpty, Title: "这条提议不见了"}}}}}
 	}
-	v := &wire.View{Title: p.ID}
+	kindTitle := proposalKindTitle(t, p.Kind)
+	v := &wire.View{Title: kindTitle}
 	title := short(p.Title, 1900)
 	if title == "" {
-		title = p.ID
+		title = kindTitle
 	}
 	info := []wire.Component{text(title)}
 	if p.Detail != "" {
 		info = append(info, secondary(short(p.Detail, 1900)))
 	}
-	info = append(info, secondary(short(fmt.Sprintf("风险：%s · 状态：%s · 改动：%s", p.Risk, statusLabel[p.Status], p.Target), 1900)))
+	info = append(info, secondary(statusLabel[p.Status]))
 	switch {
 	case p.Status == "held":
-		info = append(info, secondary(short(p.Needs+"。要改，请先在知识库里自己改那一处，或者把锁交还。", 1900)))
+		info = append(info, secondary(short("这一项和你或其他扩展改过的内容有冲突；先在知识库里处理那一处，再回来决定。", 1900)))
 	case p.Needs != "":
-		info = append(info, secondary(short("要等 hub 支持："+p.Needs+"。现在只列出来，不执行。", 1900)))
+		info = append(info, secondary(short("这一项要等助手服务的新版本才能处理，现在不用决定。", 1900)))
 	}
 	var ch curate.Change
 	_ = json.Unmarshal(p.Change, &ch)
@@ -413,9 +409,9 @@ func (a *app) proposalPage(t tr, s page) *wire.View {
 	case p.Shadow && curate.ProposalKinds[p.Kind].KB:
 		acts = append(acts, button("对", "right", ""), button("不对", "wrong", ""))
 	case p.Kind == "not_a_person":
-		acts = append(acts, button(t.s("移出焦点名单", "Exclude from Focus Roster"), "accept", t.s(
-			"停止为这个联系人计分并移出焦点名单？可以撤销。",
-			"Exclude this contact from scoring and the Focus Roster? You can undo this.",
+		acts = append(acts, button(t.s("移出重点人物", "Remove from key people"), "accept", t.s(
+			"停止为这个联系人计分并移出重点人物？可以撤销。",
+			"Stop scoring this contact and remove them from key people? You can undo this.",
 		)), button("不改", "reject", ""), button("稍后", "later", ""))
 	default:
 		acts = append(acts, button("接受", "accept", "按这条改知识库？能撤销。"))
@@ -644,6 +640,14 @@ var browsingActions = map[string]browsingAction{
 		*s = page{Tab: tabFacets, Facet: v["facet"]}
 		return "", true, nil
 	},
+	"facet:state": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
+		state := v["state"]
+		if state != "invalid" && state != "wrong" {
+			state = ""
+		}
+		s.Show, s.Pos = state, nil
+		return "", true, nil
+	},
 	"facet:chart": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
 		mode := chartModeCount
 		if v["chart_mode"] == chartModeShare {
@@ -657,6 +661,10 @@ var browsingActions = map[string]browsingAction{
 		return "", true, nil
 	},
 	"people:search": browseSearch, "entry:search": browseSearch, "card:search": browseSearch,
+	"entry:edit": func(_ *app, s *page, _ map[string]string, _ tr) (string, bool, error) {
+		s.Edit = true
+		return "", true, nil
+	},
 	"card:filter": func(_ *app, s *page, v map[string]string, _ tr) (string, bool, error) {
 		s.PartFilter, s.Pos = v["part"], nil
 		return "", true, nil
@@ -868,106 +876,57 @@ func (a *app) health(ctx context.Context, r *ext.UIRequest) (*wire.View, error) 
 	if a.c == nil {
 		return &wire.View{Title: "记忆体检", Sections: []wire.Section{{Items: []wire.Component{secondary("还没准备好")}}}}, nil
 	}
+	t := a.lang(r)
 	c := a.c
-	var owner wire.KBOwner
-	if c.Src != nil {
-		owner, _ = c.Src.Owner(ctx)
+	st, done := a.read()
+	defer done()
+	v := &wire.View{Title: t.s("记忆体检", "Memory health")}
+	v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{secondary(a.curationStatus(t, st))}})
+	open := func(id, title string, page page) *wire.Action {
+		return ext.Open(id, "enkeep-memory", page, title)
 	}
-	var names []string
-	for _, n := range append(append([]string{owner.Name}, owner.Aliases...), c.Config().OwnerAliases...) {
-		if strings.TrimSpace(n) != "" {
-			names = append(names, n)
-		}
-	}
-	if len(names) == 0 {
-		names = []string{"还不知道：请在助手设置里填你的名字和别名"}
-	}
-	v := &wire.View{Title: "记忆体检"}
-	v.Sections = append(v.Sections, wire.Section{Title: "我是谁", Footer: "在助手设置里改你的别名；这里额外的写法在扩展设置的 owner_aliases。",
-		Items: []wire.Component{text(strings.Join(names, "、"))}})
-	cp := a.weeklyCheckpoint()
-	if a.backgroundPaused() {
-		items := []wire.Component{{
-			Type: wire.ComponentText,
-			Text: "pause_background 已开启：所有自动后台调度已暂停，在线记忆读取、页面浏览、手动标记与按需工具仍完全可用。",
-			Tone: wire.ToneCaution,
-		}}
-		if cp != nil {
-			items = append(items, secondary(fmt.Sprintf("已保留周级断点：%s · 阶段 %s（已完成 %d/%d 阶段，模型调用 %d 次），关闭暂停后将精确续跑。",
-				cp.Week, cp.Stage, cp.CompletedTopStages(), curate.WeeklyTotalStages, cp.ModelCalls)))
-		}
-		v.Sections = append(v.Sections, wire.Section{Title: "后台定时调度已暂停", Items: items})
-	}
-	// Never the store's lock here: a daily pass holds it for its whole run, and the hub gives up on a page after 20
-	// seconds (a 502). What the page shows is the snapshot taken when the state last settled, and the progress of the
-	// run in progress.
-	running := false
-	if p, ok := c.Live.Progress(); ok {
-		running = true
-		v.Sections = append(v.Sections, wire.Section{Title: "整理中", Footer: "下面是上次整理完的结果；这次跑完会更新。",
-			Items: []wire.Component{{Type: wire.ComponentText, Text: progressText(p, time.Now()), Tone: wire.ToneCaution}}})
-	}
-	if !running && !a.backgroundPaused() && cp != nil {
-		v.Sections = append(v.Sections, wire.Section{
-			Title:  "周级断点进度",
-			Footer: "检测到未完成的周级断点文件（weekly-checkpoint.json），下次周级任务将自动跳过已完成阶段与批次并精确续跑。",
-			Items: []wire.Component{{
-				Type: wire.ComponentText,
-				Text: fmt.Sprintf("周 %s · 阶段 %s（已完成 %d/%d 阶段，模型调用 %d 次，更新于 %s）",
-					cp.Week, cp.Stage, cp.CompletedTopStages(), curate.WeeklyTotalStages, cp.ModelCalls, cp.UpdatedAt),
-				Tone: wire.ToneCaution,
-			}},
-		})
-	}
-	if report := a.unfinishedCheckpointReport(); report.Count > 0 && report.Level != curate.UnfinishedCheckpointLevelOK {
-		tone := wire.ToneDanger
-		if report.Level == curate.UnfinishedCheckpointLevelWarn {
-			tone = wire.ToneCaution
-		}
-		v.Sections = append(v.Sections, wire.Section{
-			Title:  "Unfinished daily checkpoints",
-			Footer: "Unfinished checkpoints are never deleted by age-based cleanup. They resume oldest first when background work is allowed; explicit cleanup remains a user or operator decision.",
-			Items:  []wire.Component{{Type: wire.ComponentText, Text: report.Summary(), Tone: tone}},
-		})
-	}
-	v.Sections = append(v.Sections, runtimeHealthSection(a.runtimeHealth()))
-	snap := c.Live.Snapshot()
-	if snap != nil && snap.State != nil && snap.State.SourceClean != nil {
-		v.Sections = append(v.Sections, sourceCleanSection(snap.State.SourceClean))
-	}
-	if snap != nil && len(snap.FunnelToks) > 0 {
-		var rows [][]string
-		for _, k := range sortedKeys(snap.FunnelToks) {
-			rows = append(rows, []string{k, fmt.Sprint(snap.FunnelToks[k])})
-		}
-		v.Sections = append(v.Sections, wire.Section{Title: "分拣 " + snap.FunnelDay, Items: []wire.Component{{Type: wire.ComponentTable,
-			Columns: []wire.TableColumn{{Title: "结论"}, {Title: "约 token"}}, Rows: rows}}})
-	}
-	if snap != nil && snap.Daily != nil && len(snap.Daily.Refusals) > 0 {
-		v.Sections = append(v.Sections, refusalSections(snap.Daily)...)
-	}
-	if snap != nil && snap.State != nil {
-		if sec, ok := a.healthV05Section(snap.State); ok {
-			v.Sections = append(v.Sections, sec)
-		}
-	}
+	v.Sections = append(v.Sections, wire.Section{Title: t.s("可以做的事", "Things you can do"), Items: []wire.Component{
+		row(t.s("整理记录", "Run history"), t.s("查看每次整理的结果", "See what each run finished"), nil,
+			open("open:tab:reports", t.s("整理记录", "Run history"), page{Tab: tabReports})),
+		row(t.s("抽查记忆是否准确", "Check accuracy"), t.s("对照原话逐条看", "Compare memories with their sources"), nil,
+			open("open:tab:check", t.s("抽查记忆是否准确", "Check accuracy"), page{Tab: tabCheck})),
+		row(t.s("自动整理与使用范围", "Curation and scope"), t.s("整理开关、来源和私人信息范围", "Schedules, sources and private-data scope"), nil,
+			open("open:tab:switches", t.s("自动整理与使用范围", "Curation and scope"), page{Tab: tabSwitches})),
+		row(t.s("已删除的记忆", "Deleted memories"), t.s("搜索并恢复删掉的条目", "Find and restore deleted entries"), nil,
+			open("open:deleted", t.s("已删除的记忆", "Deleted memories"), page{Tab: tabFacets, Show: "deleted"})),
+	}})
 	v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{
-		button("现在跑一次日级（昨天）", "run-daily", ""), button("现在跑一次周级（上周）", "run-weekly", ""),
+		button(t.s("现在整理昨天", "Organize yesterday now"), "run-daily", ""),
+		button(t.s("现在整理上周", "Organize last week"), "run-weekly", ""),
 	}})
 	a.mu.Lock()
 	trial, failed := a.lastTrial, a.lastErr
 	a.mu.Unlock()
-	items := []wire.Component{
-		{Type: wire.ComponentField, Name: "day", Label: "哪天", Kind: wire.FieldKindDate, Placeholder: "空着就是昨天"},
-		{Type: wire.ComponentButton, Title: "试跑这一天", Action: &wire.Action{ID: "trial-daily", Submit: true}},
+	trialItems := []wire.Component{
+		{Type: wire.ComponentField, Name: "day", Label: t.s("哪天", "Day"), Kind: wire.FieldKindDate, Placeholder: t.s("空着就是昨天", "Defaults to yesterday")},
+		{Type: wire.ComponentButton, Title: t.s("试跑这一天", "Trial this day"), Action: &wire.Action{ID: "trial-daily", Submit: true}},
 	}
 	if trial != "" {
-		items = append(items, secondary(trial))
+		trialItems = append(trialItems, secondary(trial))
 	}
 	if strings.HasPrefix(failed, "试跑") {
-		items = append(items, secondary(failed))
+		trialItems = append(trialItems, secondary(failed))
 	}
-	v.Sections = append(v.Sections, wire.Section{Title: "试跑", Footer: "用你给这个扩展选的模型跑一天的日级整理：不写知识库、不保存结果，报告留在扩展的数据目录 dryruns/。", Items: items})
+	v.Sections = append(v.Sections, wire.Section{Title: t.s("试跑", "Trial run"),
+		Footer: t.s("用你给这个扩展选的模型跑一天：不写知识库，不改已有的记忆，会留一份试跑报告。", "Run one day with the selected model: no knowledge-base writes, no changes to existing memories, and a trial report is saved."), Items: trialItems})
+	if snap := c.Live.Snapshot(); snap != nil && snap.Daily != nil && len(snap.Daily.Refusals) > 0 {
+		v.Sections = append(v.Sections, refusalSections(snap.Daily)...)
+	}
+	if ls := a.ledgerSnapshot(); ls != nil && ls.MappedRefused > 0 {
+		sub := t.f("最近一次规则归类有 %d 批被模型拒答、未能处理，将在下次每周整理时重试。", "%d ledger-mapping batches were refused and will be retried in the next weekly run.", ls.MappedRefused)
+		if ls.MappedAt != "" {
+			sub = t.f("最近一次规则归类（%s）有 %d 批被模型拒答、未能处理，将在下次每周整理时重试。", "The latest rule classification (%s) had %d refused batches; they will be retried in the next weekly run.", ls.MappedAt, ls.MappedRefused)
+		}
+		v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{{
+			Type: wire.ComponentRow, Title: t.s("规则归类拒答", "Rule classification refused"), Subtitle: sub,
+			Badge: &wire.Badge{Text: t.f("拒答 %d 批", "%d batches refused", ls.MappedRefused), Tone: wire.ToneCaution},
+		}}})
+	}
 	return v, nil
 }
 
@@ -979,12 +938,12 @@ func (a *app) healthAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionR
 	switch r.Action {
 	case "run-daily":
 		if a.backgroundPaused() {
-			return &wire.ActionResult{Toast: "后台定时调度已暂停（pause_background），请先在设置中关闭后再运行"}, nil
+			return &wire.ActionResult{Toast: "自动整理现在暂停着，请先在设置里恢复后再运行"}, nil
 		}
 		ok = a.start(context.WithoutCancel(ctx), "daily", now.AddDate(0, 0, -1).Format("2006-01-02"))
 	case "run-weekly":
 		if a.backgroundPaused() {
-			return &wire.ActionResult{Toast: "后台定时调度已暂停（pause_background），请先在设置中关闭后再运行"}, nil
+			return &wire.ActionResult{Toast: "自动整理现在暂停着，请先在设置里恢复后再运行"}, nil
 		}
 		ok = a.start(context.WithoutCancel(ctx), "weekly", curate.ISOWeek(now.AddDate(0, 0, -7).Format("2006-01-02")))
 	case "trial-daily": // a day's pass that changes nothing (dryrun_hub.go); values.day, default yesterday
@@ -998,7 +957,7 @@ func (a *app) healthAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionR
 		if !a.startTrial(context.WithoutCancel(ctx), day) {
 			return &wire.ActionResult{Toast: "已经有一次在跑了"}, nil
 		}
-		return &wire.ActionResult{Toast: "开始试跑 " + day + "：不写知识库、不保存结果，跑完结果显示在这里"}, nil
+		return &wire.ActionResult{Toast: "开始试跑 " + day + "：不写知识库，不改已有的记忆，会留一份试跑报告"}, nil
 	}
 	if !ok {
 		return &wire.ActionResult{Toast: "已经有一次在跑了"}, nil
@@ -1006,60 +965,8 @@ func (a *app) healthAction(ctx context.Context, r *ext.UIRequest) (*wire.ActionR
 	return &wire.ActionResult{Toast: "开始了，跑完会在「enkeep 记忆」里看到"}, nil
 }
 
-// runtimeHealthSection renders process memory guardrails, hot/cold storage sizes, and health alerts.
-// Keeps each StatGrid to at most 6 stats to satisfy wire.CheckView.
-func runtimeHealthSection(rh memguard.RuntimeHealth) wire.Section {
-	fmtProcMiB := func(b int64) string {
-		if b <= 0 {
-			return "N/A"
-		}
-		return fmt.Sprintf("%d MiB", b/memguard.MiB)
-	}
-	fmtMiB := func(b int64) string {
-		return fmt.Sprintf("%.1f MiB", float64(b)/float64(memguard.MiB))
-	}
-	limitVal := fmt.Sprintf("auto / %d", rh.Sample.GOGC)
-	if rh.Sample.LimitBytes > 0 {
-		limitVal = fmt.Sprintf("%d MiB / %d", rh.Sample.LimitBytes/memguard.MiB, rh.Sample.GOGC)
-	}
-	memStats := []wire.Stat{
-		{Label: "VmRSS", Value: fmtProcMiB(rh.Sample.VmRSSBytes)},
-		{Label: "VmHWM", Value: fmtProcMiB(rh.Sample.VmHWMBytes)},
-		{Label: "VmSwap", Value: fmtProcMiB(rh.Sample.VmSwapBytes)},
-		{Label: "HeapAlloc", Value: fmtMiB(int64(rh.Sample.HeapAllocBytes))},
-		{Label: "HeapInuse", Value: fmtMiB(int64(rh.Sample.HeapInuseBytes))},
-		{Label: "GOMEMLIMIT / GOGC", Value: limitVal},
-	}
-	storeStats := []wire.Stat{
-		{Label: "热态 state.json", Value: fmtMiB(rh.StateBytes)},
-		{Label: "活跃 events.jsonl", Value: fmtMiB(rh.EventsActiveBytes)},
-		{Label: "归档事件段", Value: fmt.Sprintf("%d 段 / %s", rh.EventsArchiveCount, fmtMiB(rh.EventsArchiveBytes))},
-	}
-	items := []wire.Component{
-		{Type: wire.ComponentStatGrid, Stats: memStats},
-		{Type: wire.ComponentStatGrid, Stats: storeStats},
-	}
-	for _, al := range rh.Alerts {
-		tone := wire.ToneCaution
-		if al.Level == "ALERT" {
-			tone = wire.ToneDanger
-		}
-		items = append(items, wire.Component{
-			Type: wire.ComponentText,
-			Text: fmt.Sprintf("[%s] %s", al.Level, al.Message),
-			Tone: tone,
-		})
-	}
-	return wire.Section{
-		Title:  "运行内存与存储健康",
-		Footer: "告警阈值：events.jsonl > 32/64 MiB、state.json > 110/150 MiB、VmRSS > 85% GOMEMLIMIT。",
-		Items:  items,
-	}
-}
-
-// progressText is a run in progress in one line: what, which stage, how far, for how long.
 func progressText(p curate.Progress, now time.Time) string {
-	kind := map[string]string{"daily": "日级", "weekly": "周级"}[p.Kind]
+	kind := map[string]string{"daily": "每日", "weekly": "每周"}[p.Kind]
 	t := "正在整理：" + kind + " " + p.Period
 	if p.Stage != "" {
 		t += " · " + p.Stage
@@ -1160,41 +1067,6 @@ func unreadableSection(period string, items []store.Refusal) wire.Section {
 		Columns: []wire.TableColumn{{Title: "来源"}, {Title: "步骤"}, {Title: "行"}, {Title: "原因"}, {Title: "结果"}}, Rows: rows}}}
 }
 
-// cleanLabels name the categories of what the one-off clean removed.
-var cleanLabels = map[string]string{
-	"agent":     "Agent 以你的名义写的、Persona 替你打进去的",
-	"assistant": "助手的话（含转述「你说过…」）",
-	"decision":  "你只回了「好」，其实是助手的决定",
-	"bot":       "机器人、推送",
-	"others":    "别人说的、没点名你",
-}
-
-// sourceCleanSection shows what the one-off clean of the old state did: before and after, what went by category.
-func sourceCleanSection(sc *store.SourceClean) wire.Section {
-	var rows [][]string
-	for _, k := range sortedKeys(sc.Removed) {
-		layer, cat, _ := strings.Cut(k, ":")
-		name := map[string]string{"memory": "记忆", "item": "条目"}[layer]
-		label := cleanLabels[cat]
-		if label == "" {
-			label = cat
-		}
-		rows = append(rows, []string{name, label, fmt.Sprint(sc.Removed[k])})
-	}
-	items := []wire.Component{
-		text(fmt.Sprintf("记忆 %d → %d 条，条目 %d → %d 条；%d 条改为待确认，%d 个提议撤回。", sc.MemoryBefore, sc.MemoryAfter,
-			sc.ItemsBefore, sc.ItemsAfter, sc.Candidates, sc.ProposalsExpired)),
-	}
-	if len(rows) > 0 {
-		items = append(items, wire.Component{Type: wire.ComponentTable,
-			Columns: []wire.TableColumn{{Title: "层"}, {Title: "来源其实是"}, {Title: "删掉"}}, Rows: rows})
-	}
-	return wire.Section{Title: "旧数据清理 " + sc.At[:10], Footer: "只依据你本人说的话；删之前备份在扩展的数据目录（" + filepath.Base(sc.Backup) + "）。",
-		Items: items}
-}
-
-// judgementRows lists how the owner works: traits first, then patterns by how often they occur. What the assistant
-// may be shown (curate.Brief) comes first, as text.
 func (a *app) judgementRows(st *store.State, v *wire.View) []wire.Component {
 	v.Sections = append(v.Sections, wire.Section{Items: []wire.Component{secondary("旧的思路层已迁移成条目，见「六个方面」页；这里只读旧数据。")}})
 	var rows []wire.Component
@@ -1360,103 +1232,4 @@ func (a *app) rulePage(s page) *wire.View {
 	}
 	acts := append([]wire.Component{{Type: wire.ComponentButton, Title: "按上面改过的保存", Action: &wire.Action{ID: "own:edit", Submit: true}}}, ownButtons(r.Pinned)...)
 	return &wire.View{Title: "规矩", Sections: []wire.Section{{Items: info}, {Title: "出处（他本人的话）", Items: evidenceItems(r.Evidence)}, {Items: acts}}}
-}
-
-// healthV05Section surfaces v0.5 S3 read issues, dirty recordings queue, and Top-20 ExitTrace summary on the health page.
-func (a *app) healthV05Section(st *store.State) (wire.Section, bool) {
-	if st == nil {
-		return wire.Section{}, false
-	}
-	var items []wire.Component
-	if len(st.DirtyRecordings) > 0 {
-		items = append(items, toned(fmt.Sprintf("待重读的更新录音：%d 条（将在下次日级整理中自动重读并替换旧结论）", len(st.DirtyRecordings)), wire.ToneCaution))
-	}
-	// Show standing_auto_promote state and the rules shadow mode holds back.
-	if ls := a.ledgerSnapshot(); ls != nil {
-		items = append(items, a.shadowStatusRow(tr{}, ls))
-		if ls.MappedRefused > 0 {
-			sub := fmt.Sprintf("最近一次总账映射有 %d 批被模型拒答、未能处理，将在下次每周整理时重试。", ls.MappedRefused)
-			if ls.MappedAt != "" {
-				sub = fmt.Sprintf("最近一次总账映射（%s）有 %d 批被模型拒答、未能处理，将在下次每周整理时重试。", ls.MappedAt, ls.MappedRefused)
-			}
-			items = append(items, wire.Component{
-				Type:     wire.ComponentRow,
-				Title:    "总账映射拒答",
-				Subtitle: sub,
-				Badge:    &wire.Badge{Text: fmt.Sprintf("拒答 %d 批", ls.MappedRefused), Tone: wire.ToneCaution},
-			})
-		}
-	}
-	// Shared lineage tombstone & collateral hit observability on the health page.
-	tsHealth := a.tombstoneHealthSummary()
-	if tsHealth.TombstoneCount > 0 || tsHealth.CollateralCount > 0 || a.ledgerHolder() != nil || a.portraitLoadedSnapshot() != nil {
-		badge := &wire.Badge{Text: "正常 (连坐 0)", Tone: wire.TonePositive}
-		if tsHealth.CollateralCount > 0 {
-			badge = &wire.Badge{Text: fmt.Sprintf("告警 · 连坐 %d", tsHealth.CollateralCount), Tone: wire.ToneDanger}
-		}
-		items = append(items, wire.Component{
-			Type:     wire.ComponentRow,
-			Title:    "共享血缘墓碑状态",
-			Subtitle: fmt.Sprintf("已生效墓碑 %d 条 · 非原条目连坐命中 %d 条", tsHealth.TombstoneCount, tsHealth.CollateralCount),
-			Badge:    badge,
-		})
-		if tsHealth.CollateralCount > 0 {
-			var ids []string
-			ids = append(ids, tsHealth.CollateralRuleIDs...)
-			ids = append(ids, tsHealth.CollateralClaimIDs...)
-			if len(ids) > 8 {
-				ids = append(ids[:8], fmt.Sprintf("…共 %d 条", tsHealth.CollateralCount))
-			}
-			items = append(items, wire.Component{
-				Type: wire.ComponentText,
-				Text: fmt.Sprintf("[ALERT] 共享血缘墓碑连坐告警：命中 %d 条非原条目（%s），请核查共享证据的规则或画像是否被宽匹配误伤。",
-					tsHealth.CollateralCount, strings.Join(ids, "、")),
-				Tone: wire.ToneDanger,
-			})
-		}
-	}
-	var s3Issues [][]string
-	rawS3Issues := st.S3ReadIssues()
-	for _, iss := range rawS3Issues[:min(len(rawS3Issues), 15)] {
-		why := iss.ReadErr
-		if why == "" && iss.Truncated {
-			why = "truncated"
-		}
-		if why == "" {
-			why = iss.EmptyReason
-		}
-		s3Issues = append(s3Issues, []string{short(iss.ID, 24), short(iss.Title, 24), short(why, 48)})
-	}
-	if len(s3Issues) > 0 {
-		items = append(items, secondary(fmt.Sprintf("S3 会话读取异常或空读：%d 条", len(rawS3Issues))),
-			wire.Component{Type: wire.ComponentTable,
-				Columns: []wire.TableColumn{{Title: "会话"}, {Title: "标题"}, {Title: "原因"}},
-				Rows:    s3Issues})
-	}
-	_, traces := a.exitTraces(st)
-	topExcl := memsrc.TopExcludedTraces(traces, 20)
-	if a.standingProfile() == memsrc.StandingProfileNucleus4K {
-		if s, ok := a.nucleus4KStandingSummary(); ok {
-			items = append(items, secondary(fmt.Sprintf(
-				"Nucleus 常驻：%d 条 / %d B（主线告警 %d B，超线=%t）；其他对话 %d 条 / %d B（告警 %d B，超线=%t）",
-				s.Count, s.Bytes, s.MainWarnBytes, s.OverMain,
-				s.OtherCount, s.OtherBytes, s.OtherWarnBytes, s.OverOther)))
-		} else {
-			items = append(items, secondary("Nucleus 常驻：读取失败，暂时无法统计。"))
-		}
-	}
-	if len(topExcl) > 0 {
-		var rows [][]string
-		for _, ti := range topExcl {
-			rows = append(rows, []string{short(ti.ID, 24), ti.Disposition, ti.ExcludeReason, short(ti.Text, 36)})
-		}
-		items = append(items, secondary(fmt.Sprintf("ExitTrace Top-%d 未进常驻重要条目（详见主页「规则与边界账本」）：", len(topExcl))),
-			wire.Component{Type: wire.ComponentTable,
-				Columns: []wire.TableColumn{{Title: "ID"}, {Title: "去向"}, {Title: "原因"}, {Title: "摘要"}},
-				Rows:    rows})
-	}
-	if len(items) == 0 {
-		return wire.Section{}, false
-	}
-	return wire.Section{Title: "v0.5 诊断与常驻审计（ExitTrace）", Items: items}, true
 }

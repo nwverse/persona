@@ -92,7 +92,7 @@ func TestHealthPageDuringARun(t *testing.T) {
 		t.Fatal(err)
 	}
 	page := viewText(t, a)
-	for _, s := range []string{"分拣 2026-11-03", "模型拒答 2026-11-03", "Orchard 项目群", "3–7（5 行）", "跳过（这几行没读）"} {
+	for _, s := range []string{"模型拒答 2026-11-03", "Orchard 项目群", "3–7（5 行）", "跳过（这几行没读）"} {
 		if !strings.Contains(page, s) {
 			t.Errorf("after the run the page does not show %q: %s", s, page)
 		}
@@ -114,7 +114,7 @@ func TestHealthPageDuringARun(t *testing.T) {
 		t.Fatal("the run never reached a daily call")
 	}
 	page = viewText(t, a)
-	for _, s := range []string{"整理中", "正在整理：日级 2026-11-04 · 摘要 0/", "分拣 2026-11-03", "模型拒答 2026-11-03"} {
+	for _, s := range []string{"正在整理", "模型拒答 2026-11-03"} {
 		if !strings.Contains(page, s) {
 			t.Errorf("during the run the page does not show %q: %s", s, page)
 		}
@@ -137,7 +137,7 @@ func TestHealthPageDuringARun(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	page = viewText(t, a)
-	if !strings.Contains(page, "分拣 2026-11-04") || strings.Contains(page, "整理中") {
+	if !strings.Contains(page, "内容整理到 11月4日") || strings.Contains(page, "正在整理：日级") {
 		t.Errorf("after the second run the page is not the new snapshot: %s", page)
 	}
 }
@@ -303,7 +303,7 @@ func TestHealthPageShowsLedgerMapRefusedCount(t *testing.T) {
 		t.Fatalf("health view 1 failed CheckView: %v", err)
 	}
 	hb1, _ := json.Marshal(hv1)
-	for _, want := range []string{"总账映射拒答", "拒答 1 批", "最近一次总账映射（2026-11-20）有 1 批被模型拒答、未能处理，将在下次每周整理时重试。"} {
+	for _, want := range []string{"规则归类拒答", "拒答 1 批", "最近一次规则归类（2026-11-20）有 1 批被模型拒答、未能处理，将在下次每周整理时重试。"} {
 		if !strings.Contains(string(hb1), want) {
 			t.Errorf("health page after refused ledger map missing %q: %s", want, string(hb1))
 		}
@@ -325,7 +325,7 @@ func TestHealthPageShowsLedgerMapRefusedCount(t *testing.T) {
 		t.Fatalf("health view 2 failed CheckView: %v", err)
 	}
 	hb2, _ := json.Marshal(hv2)
-	if strings.Contains(string(hb2), "总账映射拒答") {
+	if strings.Contains(string(hb2), "规则归类拒答") {
 		t.Errorf("health page still shows ledger map refusal after clean pass: %s", string(hb2))
 	}
 }
